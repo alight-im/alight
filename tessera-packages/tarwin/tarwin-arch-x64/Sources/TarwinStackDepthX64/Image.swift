@@ -12,9 +12,19 @@ public struct StackFunction: Equatable, Sendable {
   /// Other symbols at the function's address. An annotation may name the
   /// function by any of them.
   public var aliases: [String]
+  /// Addresses of indirect jumps the image proves stay inside the function:
+  /// jump tables whose entries were read and checked.
+  public var localJumps: Set<UInt64>
+
+  /// Positions and lengths parallel to `effects` when the function was
+  /// decoded from bytes. The image reader uses them to prove jump tables;
+  /// they are not part of the check's public facts about a function.
+  var instructionAddresses: [UInt64]
+  var instructionLengths: [Int]
+
   public init(
     name: String, address: UInt64, end: UInt64, effects: [StackEffect], declared: Bool = false,
-    aliases: [String] = []
+    aliases: [String] = [], localJumps: Set<UInt64> = []
   ) {
     self.name = name
     self.address = address
@@ -22,13 +32,24 @@ public struct StackFunction: Equatable, Sendable {
     self.effects = effects
     self.declared = declared
     self.aliases = aliases
+    self.localJumps = localJumps
+    instructionAddresses = []
+    instructionLengths = []
   }
 
   /// Decode `code`, the function's bytes starting at `address`.
   public init(name: String, address: UInt64, code: [UInt8], declared: Bool = false) {
+    let instructions = stackInstructionTrace(code: code[...], address: address)
     self.init(
       name: name, address: address, end: address + UInt64(code.count),
-      effects: stackEffects(code: code[...], address: address), declared: declared)
+      effects: instructions.map(\.effect), declared: declared)
+    instructionAddresses = instructions.map(\.address)
+    instructionLengths = instructions.map(\.length)
+  }
+
+  public static func == (a: Self, b: Self) -> Bool {
+    a.name == b.name && a.address == b.address && a.end == b.end && a.effects == b.effects
+      && a.declared == b.declared && a.aliases == b.aliases && a.localJumps == b.localJumps
   }
 }
 
@@ -140,7 +161,10 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
     if !mappedData, !objectData, limit > start {
       let from = try offset(section.offset + (start - section.address))
       let to = try offset(section.offset + (limit - section.address))
-      function.effects += stackEffects(code: bytes[from..<to], address: start)
+      let instructions = stackInstructionTrace(code: bytes[from..<to], address: start)
+      function.effects += instructions.map(\.effect)
+      function.instructionAddresses += instructions.map(\.address)
+      function.instructionLengths += instructions.map(\.length)
     }
     function.end = limit
     current = function
@@ -178,6 +202,76 @@ public func stackFunctions(elf bytes: [UInt8]) throws -> [StackFunction] {
       objectData = false
     }
     index += 1
+  }
+
+  // Jump tables. A table is read only from a section that is loaded and
+  // never writable, so what the check reads is what the kernel jumps through.
+  func readOnly(_ address: UInt64, _ count: Int) -> [UInt8]? {
+    for section in sections
+    where section.type == 1 && section.flags & 2 != 0 && section.flags & 1 == 0 {
+      guard address >= section.address, count >= 0,
+        address - section.address <= section.size,
+        UInt64(count) <= section.size - (address - section.address)
+      else { continue }
+      let start = section.offset + (address - section.address)
+      guard start <= UInt64(bytes.count), UInt64(count) <= UInt64(bytes.count) - start else {
+        return nil
+      }
+      return Array(bytes[Int(start)..<Int(start) + count])
+    }
+    return nil
+  }
+  var landings: Set<UInt64> = []
+  for function in functions {
+    for effect in function.effects {
+      switch effect {
+      case .call(let target), .jump(let target), .branch(let target): landings.insert(target)
+      default: break
+      }
+    }
+  }
+
+  var tables: [(function: Int, effect: Int, guarded: Range<UInt64>, targets: [UInt64])] = []
+  for (number, function) in functions.enumerated() {
+    guard function.instructionAddresses.count == function.effects.count,
+      function.instructionLengths.count == function.effects.count
+    else { continue }
+    var code: Set<UInt64>?
+    var instructions: [(address: UInt64, bytes: [UInt8])]?
+    for effectIndex in function.effects.indices where function.effects[effectIndex] == .indirectJump {
+      if instructions == nil {
+        var traced: [(address: UInt64, bytes: [UInt8])] = []
+        traced.reserveCapacity(function.effects.count)
+        var complete = true
+        for index in function.effects.indices {
+          let address = function.instructionAddresses[index]
+          guard let bytes = readOnly(address, function.instructionLengths[index]),
+            bytes.count == function.instructionLengths[index]
+          else {
+            complete = false
+            break
+          }
+          traced.append((address, bytes))
+        }
+        guard complete else { break }
+        instructions = traced
+      }
+      guard let instructions,
+        let proof = jumpTableProof(
+          instructions: instructions, position: effectIndex, landings: landings, read: readOnly)
+      else { continue }
+      if code == nil { code = Set(function.instructionAddresses) }
+      guard let code, proof.targets.allSatisfy({ code.contains($0) })
+      else { continue }
+      tables.append((number, effectIndex, proof.guarded, proof.targets))
+    }
+  }
+  // A table entry that lands inside another table's guarded run would reach
+  // its indirect jump with an unchecked index; such a table proves nothing.
+  let tableLandings = Set(tables.flatMap(\.targets))
+  for table in tables
+  where !tableLandings.contains(where: { table.guarded.contains($0) }) {
+    functions[table.function].localJumps.insert(functions[table.function].instructionAddresses[table.effect])
   }
   return functions
 }

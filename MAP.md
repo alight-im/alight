@@ -18,7 +18,10 @@ Files at the top:
 - `.github/workflows/`: the mirror's CI — `ci.yml` builds and tests the
   published Swift packages a push dirties (`.github/scripts/detect_dirty.swift`
   walks the mirror's package graph); `release.yml` makes a tagged binary
-  release of one published package on demand.
+  release of one published package on demand, after registered validation,
+  reproducible scratch builds and exact asset verification pass.
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
+- `RELEASES.md`: the release policy: CI publication gates, Tarwin train
+  metadata, package versions and release-note rotation.
 - `GITHUB_MIRROR_ALLOW_LIST.txt`: what this mirror publishes.

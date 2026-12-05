@@ -22,8 +22,8 @@ let package = Package(
   name: "TarwinBlockHosted", platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinBlockHosted", targets: ["TarwinBlockHosted"])],
   dependencies: [
-    .package(path: "../.."), .package(path: "../../../tarwin-ipc"),
-    .package(path: "../../../tarwin-device"),
+    .package(path: "../.."), .package(path: "../../qos"),
+    .package(path: "../../../tarwin-ipc"), .package(path: "../../../tarwin-device"),
   ],
   targets: [
     blockTarget,
@@ -32,6 +32,7 @@ let package = Package(
       dependencies: [
         "TarwinBlockHosted", .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinBlock", package: "tarwin-block"),
+        .product(name: "TarwinBlockQos", package: "qos"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
       ], path: "tests/TarwinBlockHostedTests"),

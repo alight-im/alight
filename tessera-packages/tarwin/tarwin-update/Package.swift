@@ -14,6 +14,7 @@ let package = Package(
     .library(name: "TarwinUpdateLive", targets: ["TarwinUpdateLive"]),
     .library(name: "TarwinUpdateNet", targets: ["TarwinUpdateNet"]),
     .library(name: "TarwinUpdateFiles", targets: ["TarwinUpdateFiles"]),
+    .library(name: "TarwinTrainPublish", targets: ["TarwinTrainPublish"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
@@ -131,6 +132,7 @@ let package = Package(
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinFAT", package: "trfs"),
       ]),
     .executableTarget(
       name: "tarwin-train-publish",
@@ -212,7 +214,8 @@ let package = Package(
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TRFS", package: "trfs"), .product(name: "KCore", package: "kcore"),
-        .product(name: "TarwinFAT", package: "trfs"), .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinFAT", package: "trfs"),
+        .product(name: "TarwinReadOnlyFS", package: "trfs"), .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinImage", package: "tarwin-image"),
         .product(name: "TarwinImageLink", package: "tarwin-image"),
       ],

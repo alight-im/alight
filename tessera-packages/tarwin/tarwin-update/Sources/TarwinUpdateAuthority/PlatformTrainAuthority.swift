@@ -197,7 +197,7 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
     let result = unsafe authenticateBootSetWithBlake3(  // Invariant: the archive, driver-name list, signature and disjoint aligned work memory all stay valid for the call, exactly as this type's initializer contract requires.
       archive: ArchiveBytes(bytes: bootSet.archive), driverNames: bootDrivers,
       scratch: slice(mldsaWorkBytes, configurationScratchBytes), digestScratch: &memberScratch,
-      allowedKernelOptions: allowedBootKernelOptions(signer: nil),
+      allowedKernelOptions: { allowedBootKernelOptions(signer: nil) },
       flagBit: { bootFlagBit($0, signer: bootSigner) },
       archiveSignature: { archive in
         var scratch = BootBlake3Scratch()

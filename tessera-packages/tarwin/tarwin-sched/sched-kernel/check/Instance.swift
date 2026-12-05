@@ -171,6 +171,17 @@ public func checkSchedulerInstance(
   seen += scheduler.serviceTime(1) ?? 0
   seen += UInt64(scheduler.resident(of: 1) ?? 0)
   if scheduler.setOnline(0, true) { seen += 1 }
+  var scan: UInt64 = 0
+  withUnsafeMutablePointer(to: &scan) { start in
+    let threads = unsafe UnsafeMutableBufferPointer(start: start, count: 1)
+    if scheduler.setOnline(0, false),
+      let evacuation = scheduler.evacuateOffline(0, threads: threads)
+    {
+      seen += UInt64(evacuation.migratedThreads)
+      seen += UInt64(evacuation.migratedTimers)
+    }
+    _ = scheduler.setOnline(0, true)
+  }
   if scheduler.setThermalHeadroom(0, true) { seen += 1 }
   if scheduler.balance(cluster: 0) { seen += 1 }
   var member: UInt64 = 0

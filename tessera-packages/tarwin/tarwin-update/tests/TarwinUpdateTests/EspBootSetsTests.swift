@@ -2,12 +2,13 @@ import Foundation
 import Tarboot
 import TarwinBoot
 import TarwinFAT
+import TarwinReadOnlyFS
 import TarwinUpdate
 import Testing
 
 /// An EFI system partition in memory with a write cache: a write is lost at
 /// a power cut unless a flush completed after it.
-final class EspDisk: EspMedia, FatMedia {
+final class EspDisk: EspMedia, FatMedia, MutableVolumeMedia {
   let blockBytes: Int
   var stable: [UInt8]
   var live: [UInt8]
@@ -53,6 +54,13 @@ final class EspDisk: EspMedia, FatMedia {
   func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
     guard block < blocks, from.count == blockBytes, proceed() else { return false }
     live.replaceSubrange((Int(block) * blockBytes)..<((Int(block) + 1) * blockBytes), with: from)
+    writes += 1
+    return true
+  }
+
+  func write(at: UInt64, bytes: [UInt8]) -> Bool {
+    guard at + UInt64(bytes.count) <= byteCount, proceed() else { return false }
+    live.replaceSubrange(Int(at)..<(Int(at) + bytes.count), with: bytes)
     writes += 1
     return true
   }

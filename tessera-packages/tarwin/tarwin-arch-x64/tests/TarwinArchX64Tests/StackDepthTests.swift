@@ -287,6 +287,144 @@ private let ret: [UInt8] = [0xc3]
       == .violations([.unknownAnnotatedSymbol("gone")]))
 }
 
+private func littleEndian32(_ value: UInt32) -> [UInt8] {
+  (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func littleEndian64(_ value: UInt64) -> [UInt8] {
+  (0..<8).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func instructionBytes(_ instructions: [[UInt8]], start: UInt64 = 0x1000) -> [(address: UInt64, bytes: [UInt8])] {
+  var address = start
+  return instructions.map { bytes in
+    let instruction = (address: address, bytes: bytes)
+    address += UInt64(bytes.count)
+    return instruction
+  }
+}
+
+private func readTableBytes(_ table: [UInt8], base: UInt64, address: UInt64, count: Int) -> [UInt8]? {
+  guard address >= base, Int(address - base) + count <= table.count else { return nil }
+  return Array(table[Int(address - base)..<Int(address - base) + count])
+}
+
+/// The position-independent sequence at 0x1000: compare rdi with two, jump
+/// away above it, form the table address with RIP-relative lea, load a signed
+/// 32-bit entry, add the table base and jump through it. The table is at
+/// 0x2000 and the three targets are the returns after the jump.
+private let relativeTableInstructions: [[UInt8]] = [
+  [0x48, 0x83, 0xff, 0x02],  // cmpq $2, %rdi
+  [0x77, 0x2a],  // ja 0x1030
+  [0x48, 0x8d, 0x05] + littleEndian32(0x2000 - 0x100d),  // leaq 0x2000(%rip), %rax
+  [0x48, 0x63, 0x0c, 0xb8],  // movslq (%rax,%rdi,4), %rcx
+  [0x48, 0x01, 0xc1],  // addq %rax, %rcx
+  [0xff, 0xe1],  // jmpq *%rcx
+  [0xc3], [0xc3], [0xc3],
+]
+
+private func relativeTableBytes() -> [UInt8] {
+  ([0x1016, 0x1017, 0x1018] as [UInt64]).flatMap {
+    littleEndian32(UInt32(truncatingIfNeeded: Int64(bitPattern: $0) - 0x2000))
+  }
+}
+
+private func relativeTableTargets(
+  instructions: [[UInt8]] = relativeTableInstructions, table: [UInt8]? = nil, landings: Set<UInt64> = [0x1030]
+) -> [UInt64]? {
+  let bytes = table ?? relativeTableBytes()
+  return jumpTableTargets(instructions: instructionBytes(instructions), position: 5, landings: landings) {
+    address, count in readTableBytes(bytes, base: 0x2000, address: address, count: count)
+  }
+}
+
+@Test func stackJumpTableIsProvenFromItsCompareAndRelativeEntries() {
+  #expect(relativeTableTargets() == [0x1016, 0x1017, 0x1018])
+  // jae admits one entry fewer than ja for the same compare immediate.
+  var instructions = relativeTableInstructions
+  instructions[1] = [0x73, 0x2a]
+  #expect(relativeTableTargets(instructions: instructions) == [0x1016, 0x1017])
+}
+
+@Test func stackJumpTableRefusesARelativeSequenceItCannotProve() {
+  // The table ends before the last entry.
+  #expect(relativeTableTargets(table: Array(relativeTableBytes().dropLast())) == nil)
+  // A branch of the image lands inside the guarded sequence.
+  #expect(relativeTableTargets(landings: [0x1030, 0x1006]) == nil)
+  #expect(relativeTableTargets(landings: [0x1030, 0x1004]) == nil)
+  var instructions = relativeTableInstructions
+  instructions[1] = [0x90, 0x90]  // no conditional branch after the compare
+  #expect(relativeTableTargets(instructions: instructions) == nil)
+  instructions = relativeTableInstructions
+  instructions[2] = [0xbf, 1, 0, 0, 0]  // movl $1, %edi replaces the compared index
+  #expect(relativeTableTargets(instructions: instructions) == nil)
+  instructions = relativeTableInstructions
+  instructions[4] = [0x48, 0x29, 0xc1]  // subq, not the target add
+  #expect(relativeTableTargets(instructions: instructions) == nil)
+  instructions = relativeTableInstructions
+  instructions[5] = [0xff, 0xe0]  // jmpq *%rax: the table base, not the computed target
+  #expect(relativeTableTargets(instructions: instructions) == nil)
+}
+
+/// The absolute sequence: compare rdi with two, jump away above it and read
+/// the target directly from eight-byte table entries at 0x2000.
+private let absoluteTableInstructions: [[UInt8]] = [
+  [0x48, 0x83, 0xff, 0x02],  // cmpq $2, %rdi
+  [0x77, 0x28],  // ja 0x1030
+  [0xff, 0x24, 0xfd] + littleEndian32(0x2000),  // jmpq *0x2000(,%rdi,8)
+  [0xc3], [0xc3], [0xc3],
+]
+
+private func absoluteTableBytes() -> [UInt8] {
+  ([0x100d, 0x100e, 0x100f] as [UInt64]).flatMap(littleEndian64)
+}
+
+@Test func stackJumpTableIsProvenFromAbsoluteEntries() {
+  let instructions = instructionBytes(absoluteTableInstructions)
+  let table = absoluteTableBytes()
+  #expect(
+    jumpTableTargets(instructions: instructions, position: 2, landings: [0x1030]) { address, count in
+      readTableBytes(table, base: 0x2000, address: address, count: count)
+    } == [0x100d, 0x100e, 0x100f])
+  // A memory jump with no index register is not the absolute table form.
+  var wrong = absoluteTableInstructions
+  wrong[2] = [0xff, 0x24, 0x25] + littleEndian32(0x2000)
+  #expect(
+    jumpTableTargets(instructions: instructionBytes(wrong), position: 2, landings: [0x1030]) { address, count in
+      readTableBytes(table, base: 0x2000, address: address, count: count)
+    } == nil)
+}
+
+@Test func stackJumpTableIsProvenFromALargeCodeModelBase() {
+  // movabsq $0x2000, %rax; jmpq *(%rax,%rdi,8), as large-code-model LLVM
+  // emits when the table address cannot be a signed 32-bit displacement.
+  let instructions = instructionBytes([
+    [0x48, 0x83, 0xff, 0x02],
+    [0x77, 0x28],
+    [0x48, 0xb8] + littleEndian64(0x2000),
+    [0xff, 0x24, 0xf8],
+    [0xc3], [0xc3], [0xc3],
+  ])
+  let table = ([0x1013, 0x1014, 0x1015] as [UInt64]).flatMap(littleEndian64)
+  #expect(
+    jumpTableTargets(instructions: instructions, position: 3, landings: [0x1030]) { address, count in
+      readTableBytes(table, base: 0x2000, address: address, count: count)
+    } == [0x1013, 0x1014, 0x1015])
+  // Replacing the compared index before the memory jump is not the guarded table.
+  let overwritten = instructionBytes([
+    [0x48, 0x83, 0xff, 0x02],
+    [0x77, 0x28],
+    [0xbf, 1, 0, 0, 0],
+    [0x48, 0xb8] + littleEndian64(0x2000),
+    [0xff, 0x24, 0xf8],
+    [0xc3], [0xc3], [0xc3],
+  ])
+  #expect(
+    jumpTableTargets(instructions: overwritten, position: 4, landings: [0x1030]) { address, count in
+      readTableBytes(table, base: 0x2000, address: address, count: count)
+    } == nil)
+}
+
 @Test func stackAnnotationsRejectMalformedLines() {
   #expect(StackAnnotations(text: "# only a comment\n\nframe a 16 # trailing\n")?.frames == ["a": 16])
   #expect(StackAnnotations(text: "foreign a\n")?.foreign == ["a"])

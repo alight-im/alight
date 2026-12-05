@@ -36,6 +36,11 @@ private struct Scheduler: FenceScheduler {
 }
 
 @MainActor
+private final class TestClock {
+  var now: UInt64 = 0
+}
+
+@MainActor
 private final class KernelFence: HostedFenceSink {
   private let header: UnsafeMutablePointer<ObjectHeader>
   private let storage: UnsafeMutableBufferPointer<HandleCell>
@@ -146,7 +151,7 @@ final class HostedMetalGPUTests: XCTestCase {
   func testChargedRenderFenceReleaseAndPresentationAreSeparate() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()
-    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
     let sink = KernelFence()
     defer { sink.close() }
 
@@ -204,7 +209,7 @@ final class HostedMetalGPUTests: XCTestCase {
   func testReadSourceBlocksRewriteOnlyUntilRenderCompletion() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()
-    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
     let sourceSink = KernelFence()
     let destinationSink = KernelFence()
     defer {
@@ -270,10 +275,59 @@ final class HostedMetalGPUTests: XCTestCase {
   }
 
   @MainActor
+  func testExpiredWorkIntervalIsRejectedByTrustedExecutionClock() async throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = Accounting()
+    let clock = TestClock()
+    let gpu = try XCTUnwrap(HostedMetalGPU(
+      device: device, accounting: accounting, executionClock: { clock.now }))
+    let sink = KernelFence()
+    defer { sink.close() }
+    let (grant, fence) = try XCTUnwrap(gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 9, surface: 5, width: 1, height: 1,
+      fence: sink))
+    var lane = MetalPresentationLane(grant)
+    var bytes: [UInt8] = []
+    XCTAssertNil(lane.present(
+      by: 3, epoch: 9, now: 1, deadline: 10, operation: .clear(0xff20_6080),
+      canRead: { _ in false },
+      submit: {
+        bytes = Array($0)
+        return .notSubmitted
+      }))
+    XCTAssertEqual(bytes.count, 64)
+
+    clock.now = 10
+    guard case .notSubmitted = gpu.submit(
+      bytes, client: 3, context: 4, surface: 5, now: 1, deadline: 10)
+    else {
+      XCTFail("a command consumed at its deadline was admitted")
+      return
+    }
+    XCTAssertTrue(gpu.pollRenders().isEmpty)
+    XCTAssertEqual(fence.completedValue, 0)
+    XCTAssertEqual(sink.value, 0)
+
+    clock.now = 9
+    guard case .accepted = gpu.submit(
+      bytes, client: 3, context: 4, surface: 5, now: 1, deadline: 10)
+    else {
+      XCTFail("a provably unsubmitted command could not be retried before its deadline")
+      return
+    }
+    let render = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(render.phase, .rendered)
+    XCTAssertEqual(fence.completedValue, 1)
+    XCTAssertEqual(sink.value, 1)
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 5, epoch: 9))
+    XCTAssertEqual(accounting.charged, 0)
+  }
+
+  @MainActor
   func testOutputBackingRecyclesOnlyAfterReplacementLatch() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()
-    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
     let sink = KernelFence()
     defer { sink.close() }
     let (grant, _) = try XCTUnwrap(gpu.register(
@@ -344,7 +398,7 @@ final class HostedMetalGPUTests: XCTestCase {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()
     accounting.admit = false
-    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
     let backing = try XCTUnwrap(IOSurface(properties: [
       .width: 16, .height: 16, .bytesPerElement: 4, .pixelFormat: 0x42475241,
     ]))

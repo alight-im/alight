@@ -161,8 +161,12 @@ public struct TrainDirectory: TrainPublishSink {
 /// Whether `name` is exactly one edition directory's name: `FROM-` and the
 /// root as 64 lowercase hexadecimal digits. Other entries of a publication
 /// directory are not the publisher's to remove.
-private func isTrainEditionDirectoryName(_ name: String) -> Bool {
-  let bytes = Array(name.utf8)
+func isTrainEditionDirectoryName(_ name: String) -> Bool {
+  isTrainEditionDirectoryName(Array(name.utf8))
+}
+
+/// Whether `bytes` are exactly one edition directory name.
+func isTrainEditionDirectoryName(_ bytes: [UInt8]) -> Bool {
   guard bytes.count == 5 + 64, bytes.starts(with: Array("FROM-".utf8)) else { return false }
   for byte in bytes[5...] {
     guard (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66) else { return false }
