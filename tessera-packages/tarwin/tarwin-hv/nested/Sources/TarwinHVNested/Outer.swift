@@ -37,6 +37,38 @@ func nestedFaultIsPermission(_ fault: NestedFault) -> Bool {
   }
 }
 
+/// The hardware port an inner vCPU observes. Every fact is the machine's own
+/// except the counter: a guest hypervisor programs the inner counter scale
+/// and offset against the time it itself observes, which is the outer vCPU's
+/// virtual counter, never the raw machine counter. Scaling the machine count
+/// only by the inner control would bypass the outer virtualization of time
+/// for every guest the hypervisor runs, so the two layers compose exactly as
+/// the outer vCPU's own `readCounter` defines them. The base port is copied
+/// in and written back around the inner run, so cancellation, interrupt and
+/// buffer state the inner run mutates are never lost.
+private struct NestedCounterComposingHardware<H: TVISAHardware>: TVISAHardware {
+  var base: H
+  let outerScale: UInt64
+  let outerOffset: UInt64
+
+  mutating func machineCounter() -> UInt64 {
+    TVISAInterpreter.scaledCounter(base.machineCounter(), multiplier: outerScale)
+      &- outerOffset
+  }
+  mutating func trainPredictor(guest: UInt64, target: UInt64) {
+    base.trainPredictor(guest: guest, target: target)
+  }
+  mutating func leaveDataInBuffers(_ value: UInt64, guest: UInt64) {
+    base.leaveDataInBuffers(value, guest: guest)
+  }
+  mutating func sampleBuffers(guest: UInt64) -> UInt64 { base.sampleBuffers(guest: guest) }
+  mutating func samplePredictor(guest: UInt64) -> UInt64 { base.samplePredictor(guest: guest) }
+  mutating func physicalInterruptPending() -> Bool { base.physicalInterruptPending() }
+  mutating func consumeCancelRequest() -> Bool { base.consumeCancelRequest() }
+  mutating func hasFileInterrupt() -> Bool { base.hasFileInterrupt() }
+  mutating func claimFileInterrupt() -> UInt32? { base.claimFileInterrupt() }
+}
+
 /// Runs one outer TVISA vCPU with nested virtualization enabled. The
 /// coordinator implements the two pieces of nested semantics the hardware
 /// leaves to Tarwin: system registers in the control window are ordinary
@@ -163,11 +195,14 @@ public struct NestedOuterCoordinator: Sendable {
         }
 
       case .nestedEntry:
+        var composing = NestedCounterComposingHardware(
+          base: hardware, outerScale: state.counterScale, outerOffset: state.counterOffset)
         let inner = engine.enterAndRun(
           registerPageBase: registerPageBase,
           registerPageBytes: registerPageBytes,
-          stage2: stage2, memory: memory, hardware: &hardware,
+          stage2: stage2, memory: memory, hardware: &composing,
           instructionBudget: remaining, guestIdentity: guestIdentity)
+        hardware = composing.base
         switch inner {
         case .unsupported:
           return .unsupported

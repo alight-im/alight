@@ -6,10 +6,11 @@ import TarwinObjectCalls
 import TarwinPower
 import TarwinPowerPolicy
 import TarwinSyscall
+import TarwinThermal
 
 // What the power service asks of the kernel through its `Power` resource
 // (Tarwin §9.4, §26.2; decision PW-110): the train-private calls of the
-// banks at 0x10900, 0x10910, 0x10920, 0x10930, 0x10940, 0x10950, 0x10960 and 0x10970. `Power.wakeLocks`
+// banks at 0x10900, 0x10910, 0x10920, 0x10930, 0x10940, 0x10950, 0x10960, 0x10970 and 0x10980. `Power.wakeLocks`
 // is how "the power service sees who holds what", and `Power.revokeWakeLock`
 // is its revocation under thermal or battery policy. The thermal calls (§26.4;
 // decision PW-111) carry a sensor driver's zones and samples to the kernel's
@@ -23,6 +24,8 @@ import TarwinSyscall
 // the service's view of the registry. `Power.energyAccounts` (§26.5;
 // decision PW-115) is the power service's battery-usage read of the kernel's
 // process-energy accounts. `Power.shutdown` (§26.4; decision PW-116) drives power-off and restart, and `Power.sleep` (§26.1–3; decision PW-117) drives suspend-to-idle and connected standby.
+// `Power.publishInfo` (§26.4 rule 2; decision PW-135) is the service's
+// publication of the PowerInfo baseline facts it owns.
 
 /// How one call of the power service ended.
 public enum PowerServiceOutcome: Equatable, Sendable {
@@ -134,6 +137,17 @@ public protocol PowerServiceContext {
   /// in flight or the terminal state after shutdown is `BadState`, and a
   /// mode or sleep composition the machine does not have is `Unsupported`.
   mutating func sleep(resource: UInt64, mode: SleepMode) -> PowerServiceOutcome
+  /// Publish the service's PowerInfo baseline facts — battery or supply
+  /// percentage, power state, external supply, low-power mode, the time
+  /// and rate fields and the GPU throttle — onto the power page, preserving
+  /// the kernel's thermal band and CPU throttle (§26.4 rule 2, 16-libtessera
+  /// section 18's shared page; decision PW-135). The page is stamped with
+  /// the publication's Boot-clock instant and the thermal state in force,
+  /// never with a band the service states.
+  mutating func publishInfo(
+    resource: UInt64, percent: UInt32, state: UInt32, external: UInt32, lowPower: Bool,
+    timeToEmpty: UInt64, timeToFull: UInt64, drawMilliwatts: UInt32, gpuThrottle: UInt32
+  ) -> PowerServiceOutcome
 }
 
 /// The first result word of `Power.thermalState`: bits 0 to 7 the state (0
@@ -315,6 +329,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerEnergyAccounts: 5
     case TarwinCall.powerShutdown: 2
     case TarwinCall.powerSleep: 2
+    case TarwinCall.powerPublishInfo: 6
     default: nil
     }
   }
@@ -459,6 +474,23 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerSleep:
       guard let mode = unsafe SleepModeWire.mode(words[1]) else { return Self.error(1) }
       return unsafe Self.map(context.sleep(resource: words[0], mode: mode))
+    case TarwinCall.powerPublishInfo:
+      // words[1]: percent low, state high; words[2]: external low,
+      // low-power high; words[3] and words[4] the times; words[5]: draw
+      // low, GPU throttle high. The kernel reads the state fields out of
+      // the service's hands: the band is always the kernel's own.
+      let percent = UInt32(truncatingIfNeeded: unsafe words[1])
+      let state = UInt32(truncatingIfNeeded: unsafe words[1] >> 32)
+      let external = UInt32(truncatingIfNeeded: unsafe words[2])
+      let lowPower = UInt32(truncatingIfNeeded: unsafe words[2] >> 32)
+      let drawMilliwatts = UInt32(truncatingIfNeeded: unsafe words[5])
+      let gpuThrottle = UInt32(truncatingIfNeeded: unsafe words[5] >> 32)
+      guard lowPower <= 1 else { return Self.error(1) }
+      return unsafe Self.map(
+        context.publishInfo(
+          resource: words[0], percent: percent, state: state, external: external,
+          lowPower: lowPower != 0, timeToEmpty: words[3], timeToFull: words[4],
+          drawMilliwatts: drawMilliwatts, gpuThrottle: gpuThrottle))
     default: return Self.error(10)
     }
   }
@@ -474,7 +506,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///         wakeSources: wakeSources, energy: energy, resources: resources))
 ///
 /// for the call numbers of the banks at 0x10900, 0x10910, 0x10920,
-/// 0x10930, 0x10940, 0x10950, 0x10960 and 0x10970.
+/// 0x10930, 0x10940, 0x10950, 0x10960, 0x10970 and 0x10980.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
@@ -483,16 +515,18 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
   public let policy: UnsafePointer<KernelPowerPolicySpace>
   public let wakeSources: UnsafePointer<KernelWakeSourceSpace>
   public let energy: UnsafePointer<KernelEnergySpace>
+  public let page: UnsafePointer<KernelPowerPage>
   public let resources: UnsafePointer<ResourceDirectory>
 
-  /// `space`, `thermal`, `policy`, `wakeSources`, `energy` and `resources`
-  /// are pinned kernel storage that outlives the call; `space` is built over
-  /// the object space `calls` uses.
+  /// `space`, `thermal`, `policy`, `wakeSources`, `energy`, `page` and
+  /// `resources` are pinned kernel storage that outlives the call; `space`
+  /// is built over the object space `calls` uses.
   // Invariant: The caller's promise above, taken once.
   public init(
     calls: KernelCallContext<M>, space: UnsafePointer<KernelPowerSpace>,
     thermal: UnsafePointer<KernelThermalSpace>, policy: UnsafePointer<KernelPowerPolicySpace>,
     wakeSources: UnsafePointer<KernelWakeSourceSpace>, energy: UnsafePointer<KernelEnergySpace>,
+    page: UnsafePointer<KernelPowerPage>,
     resources: UnsafePointer<ResourceDirectory>
   ) {
     self.calls = calls
@@ -501,6 +535,7 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     unsafe self.policy = policy
     unsafe self.wakeSources = wakeSources
     unsafe self.energy = energy
+    unsafe self.page = page
     unsafe self.resources = resources
   }
 
@@ -755,6 +790,31 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     case .recovering: return .done(first: 3, second: 0)
     case .busy: return .badState
     }
+  }
+
+  /// §26.4 rule 2 with 16-libtessera section 18: the service publishes the
+  /// power-supply facts it owns — what its battery, supply and GPU drivers
+  /// report — and the kernel stamps the record with the publication's
+  /// Boot-clock instant and the thermal state in force. A service that
+  /// states a thermal band, a CPU throttle or a time of its own is not
+  /// trusted with them: the band is the kernel's answer, the throttle what
+  /// the thermal revision left, and the clock the machine's. A field
+  /// outside the ABI's range is the `InvalidArgument` the writer answers;
+  /// the publication hook runs only when the page changed.
+  // Invariant: `page` and `thermal` are the pinned spaces.
+  public mutating func publishInfo(
+    resource: UInt64, percent: UInt32, state: UInt32, external: UInt32, lowPower: Bool,
+    timeToEmpty: UInt64, timeToFull: UInt64, drawMilliwatts: UInt32, gpuThrottle: UInt32
+  ) -> PowerServiceOutcome {
+    if let refused = refusal(resource) { return refused }
+    let machine = calls.machine
+    let band = unsafe thermalVisibleBand(thermal.pointee.inForce.evaluation)
+    let published = unsafe page.pointee.publishService(
+      percent: percent, state: state, external: external, lowPower: lowPower,
+      timeToEmpty: timeToEmpty, timeToFull: timeToFull,
+      drawMilliwatts: drawMilliwatts, gpuThrottle: gpuThrottle,
+      thermal: band, at: machine.bootTime(), notify: { machine.powerInfoPublished() })
+    return published ? .done(first: 0, second: 0) : .invalidArgument
   }
 
   /// §26.1–3: the service drives suspend-to-idle and connected standby

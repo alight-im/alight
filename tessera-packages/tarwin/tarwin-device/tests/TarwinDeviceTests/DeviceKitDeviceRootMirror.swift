@@ -51,6 +51,23 @@ final class DeviceKitDeviceRootMirrorTests: XCTestCase {
     XCTAssertEqual(registry.node(2)?.state, .discovered)
   }
 
+  func testSnapshotCarriesFirmwareEvidenceIntoInsertedNodeProperties() {
+    var registry = DeviceKitRegistry(nodeLimit: 16)!
+    var mirror = DeviceRootInventoryMirror()
+    let node = registryNode(1)
+    let value = FirmwareMatchEvidence.acpi(
+      hardwareID: Array("ACPI0001".utf8), compatibleIDs: [], uniqueID: nil,
+      address: 0x0001_0000)
+    let evidence = [node.device.location: value]
+
+    let plan = mirror.planSnapshot([node], registry: registry, firmwareEvidence: evidence)
+
+    XCTAssertEqual(plan?.firmwareEvidence, evidence)
+    XCTAssertNil(mirror.apply(plan!, to: &registry))
+    XCTAssertEqual(registry.node(1)?.properties["acpi.hid"], .string("ACPI0001"))
+    XCTAssertEqual(registry.node(1)?.properties["acpi.adr"], .u64(0x0001_0000))
+  }
+
   func testOrderlyRemovalEventPlansLifecycleBeforeCommittingSubtreeRemoval() {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()

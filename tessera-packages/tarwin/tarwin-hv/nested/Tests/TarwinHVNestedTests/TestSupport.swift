@@ -120,6 +120,11 @@ struct FlatStage2: NestedStageTwoSpace {
 struct TestHardware: TVISAHardware {
   var counter: UInt64 = 0
   var cancel = false
+  /// When set, the cancel answer is false until this many cancel checks have
+  /// been consumed, letting a test latch cancellation inside a nested run
+  /// rather than before the first outer instruction.
+  var cancelAfterChecks: Int? = nil
+  var cancelChecks = 0
   var physicalInterrupt = false
   var fileInterrupts: [UInt32] = []
   var trainedTargets: [UInt64] = []
@@ -133,6 +138,8 @@ struct TestHardware: TVISAHardware {
   mutating func samplePredictor(guest: UInt64) -> UInt64 { predictorTarget }
   mutating func physicalInterruptPending() -> Bool { physicalInterrupt }
   mutating func consumeCancelRequest() -> Bool {
+    cancelChecks += 1
+    if let cancelAfterChecks, cancelChecks <= cancelAfterChecks { return false }
     let value = cancel
     cancel = false
     return value

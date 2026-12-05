@@ -36,7 +36,7 @@ private func trip(_ name: String, _ millidegrees: Int32, _ type: String) -> Tree
     ])
 }
 
-private func zone(
+private func thermalZoneNode(
   _ name: String, polling: UInt32? = 1_000, passive: UInt32? = 250, sensor: [UInt32] = [5, 1],
   trips: [TreeNode], status: String? = nil
 ) -> TreeNode {
@@ -67,16 +67,16 @@ private func board(_ zones: [TreeNode]) -> TreeNode {
 final class DeviceTreeThermalZoneTests: XCTestCase {
   private func phone() -> TreeNode {
     board([
-      zone(
+      thermalZoneNode(
         "cpu-thermal",
         trips: [
           trip("alert", 75_000, "passive"), trip("hot", 90_000, "hot"),
           trip("crit", 105_000, "critical"),
         ]),
-      zone(
+      thermalZoneNode(
         "skin-thermal", polling: nil, passive: nil, sensor: [6],
         trips: [trip("warm", 41_000, "passive"), trip("crit", 48_000, "critical")]),
-      zone("fan-thermal", trips: [trip("fan", 50_000, "active")], status: "disabled"),
+      thermalZoneNode("fan-thermal", trips: [trip("fan", 50_000, "active")], status: "disabled"),
     ])
   }
 
@@ -116,7 +116,7 @@ final class DeviceTreeThermalZoneTests: XCTestCase {
 
   func testTemperaturesBelowZeroAreSigned() throws {
     let zones = try read(
-      board([zone("cold", trips: [trip("low", -20_000, "passive"), trip("c", 60_000, "critical")])])
+      board([thermalZoneNode("cold", trips: [trip("low", -20_000, "passive"), trip("c", 60_000, "critical")])])
     ).get()
     XCTAssertEqual(zones[0].trips.map(\.millidegrees), [-20_000, 60_000])
   }
@@ -130,25 +130,25 @@ final class DeviceTreeThermalZoneTests: XCTestCase {
     let good = trip("crit", 100_000, "critical")
     // A trip type the binding does not have.
     XCTAssertEqual(
-      read(board([zone("z", trips: [trip("t", 50_000, "warm")])])).failure, .malformedZone)
+      read(board([thermalZoneNode("z", trips: [trip("t", 50_000, "warm")])])).failure, .malformedZone)
     // A trip without a temperature.
     var blank = good
     blank.properties.removeAll { $0.0 == "temperature" }
-    XCTAssertEqual(read(board([zone("z", trips: [blank])])).failure, .malformedZone)
+    XCTAssertEqual(read(board([thermalZoneNode("z", trips: [blank])])).failure, .malformedZone)
     // A temperature below absolute zero.
     XCTAssertEqual(
-      read(board([zone("z", trips: [trip("t", -300_000, "critical")])])).failure, .malformedZone)
+      read(board([thermalZoneNode("z", trips: [trip("t", -300_000, "critical")])])).failure, .malformedZone)
     // No sensor, or a sensor list that is not one sensor.
-    XCTAssertEqual(read(board([zone("z", sensor: [], trips: [good])])).failure, .malformedZone)
+    XCTAssertEqual(read(board([thermalZoneNode("z", sensor: [], trips: [good])])).failure, .malformedZone)
     XCTAssertEqual(
-      read(board([zone("z", sensor: [5, 0, 6, 0], trips: [good])])).failure, .malformedZone)
+      read(board([thermalZoneNode("z", sensor: [5, 0, 6, 0], trips: [good])])).failure, .malformedZone)
     // More trips than the scratch holds.
     XCTAssertEqual(
-      read(board([zone("z", trips: [trip("a", 1, "passive"), good])]), tripCapacity: 1).failure,
+      read(board([thermalZoneNode("z", trips: [trip("a", 1, "passive"), good])]), tripCapacity: 1).failure,
       .capacity)
     // A good zone before a bad one does not make the read succeed.
     XCTAssertEqual(
-      read(board([zone("a", trips: [good]), zone("b", trips: [blank])])).failure, .malformedZone)
+      read(board([thermalZoneNode("a", trips: [good]), thermalZoneNode("b", trips: [blank])])).failure, .malformedZone)
   }
 
   func testEveryTruncationIsRefused() {

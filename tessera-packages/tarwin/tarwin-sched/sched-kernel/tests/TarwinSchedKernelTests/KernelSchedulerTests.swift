@@ -743,4 +743,81 @@ final class KernelSchedulerTests: XCTestCase {
     // One interrupt wakes at most `batch` of them.
     XCTAssertGreaterThanOrEqual(seen.interrupts, sleepers / UInt64(batch))
   }
+
+  /// Sections 12.6 rule 2 and 12.7 rule 1 on a heterogeneous machine: a
+  /// Background thread runs only on the efficiency cores, however the
+  /// machine is balanced and however long it runs, and only that cluster's
+  /// frequency follows the load.
+  func testBackgroundLoadStaysOnTheEfficiencyClusterAndRaisesOnlyItsFrequency() {
+    let low: UInt64 = 1_000_000_000
+    let high: UInt64 = 2_000_000_000
+    let world = HostWorld(
+      cpus: 4, clusters: [0, 0, 1, 1],
+      frequencyPoints: [
+        FrequencyPoint(hz: low, capacity: 600_000_000, energy: 1),
+        FrequencyPoint(hz: high, capacity: 1_000_000_000, energy: 3),
+      ],
+      efficiencies: [false, false, true, true])
+    let stop = Atomic<Bool>(false)
+    let firstMask = Atomic<UInt64>(0)
+    let secondMask = Atomic<UInt64>(0)
+    let result = Mutex<(raised: Bool, performanceHigh: Bool, first: UInt64, second: UInt64)>(
+      (false, true, 0, 0))
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      // Each Background thread records every processor it ever runs on.
+      world.spawn(2, qos: SchedClass.background) { world in
+        while !stop.load(ordering: .relaxed) {
+          let cpu = HostContext.current.cpu
+          while true {
+            let seen = firstMask.load(ordering: .relaxed)
+            if seen & (1 << cpu) != 0 { break }
+            if firstMask.compareExchange(
+              expected: seen, desired: seen | (1 << cpu), ordering: .relaxed
+            ).exchanged { break }
+          }
+          world.poll()
+        }
+      }
+      world.spawn(3, qos: SchedClass.background) { world in
+        while !stop.load(ordering: .relaxed) {
+          let cpu = HostContext.current.cpu
+          while true {
+            let seen = secondMask.load(ordering: .relaxed)
+            if seen & (1 << cpu) != 0 { break }
+            if secondMask.compareExchange(
+              expected: seen, desired: seen | (1 << cpu), ordering: .relaxed
+            ).exchanged { break }
+          }
+          world.poll()
+        }
+      }
+      // The frequency drivers of both clusters have arrived: governance of
+      // each starts, as a composition starts it, independently.
+      XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+      XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 2))
+      // Frequency passes run every cluster period; the load ramps up over
+      // the first of them. Nothing but the two Background threads computes.
+      _ = scheduler.sleep(until: scheduler.monotonic() + 400 * millisecond, tolerance: .strict)
+      let requests = world.frequencyRequests
+      result.withLock {
+        $0 = (
+          requests.contains { $0.cluster == 1 && $0.hz == high },
+          requests.contains { $0.cluster == 0 && $0.hz == high },
+          firstMask.load(ordering: .relaxed), secondMask.load(ordering: .relaxed))
+      }
+      stop.store(true, ordering: .relaxed)
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    // Both threads ran, and neither ever ran on a performance processor.
+    XCTAssertEqual(seen.first & 0b11, 0)
+    XCTAssertEqual(seen.second & 0b11, 0)
+    XCTAssertNotEqual(seen.first & 0b1100, 0)
+    XCTAssertNotEqual(seen.second & 0b1100, 0)
+    // The efficiency cluster alone was raised to its fastest point.
+    XCTAssertTrue(seen.raised)
+    XCTAssertFalse(seen.performanceHigh)
+  }
 }

@@ -61,6 +61,12 @@ public protocol PowerCallMachine: CallMachine {
   /// `UInt64.max` when there is none. The kernel programs its wake-capable
   /// timer for it.
   func powerDeadlineChanged(_ deadline: UInt64)
+  /// A publication refreshed the PowerInfo page (decision PW-135): notify
+  /// whoever the composition has waiting on a power-state change. Called
+  /// under the power page's leaf lock, so this is a bounded non-sleeping
+  /// signal that never reenters the power spaces; what it wakes, if
+  /// anything, is the composition's.
+  func powerInfoPublished()
   /// Whether the process with this koid is a live system service, the only
   /// kind of process Tarwin §10.5 rule 2 allows a dedicated polling CPU.
   /// Called before the power-policy lock is taken; a process that exits

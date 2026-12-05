@@ -58,7 +58,7 @@ struct Service {
         calls: client.calls, space: UnsafePointer(host.power),
         thermal: UnsafePointer(host.thermal), policy: UnsafePointer(host.powerPolicy),
         wakeSources: UnsafePointer(host.wakeSources), energy: UnsafePointer(host.energy),
-        resources: resources.directory))
+        page: UnsafePointer(host.powerPage), resources: resources.directory))
     power = client.install(resources.power, rights: ResourceDirectory.maximumRights)
   }
 

@@ -443,4 +443,18 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertTrue(
       result.outcome.rows.contains { $0 == "power-behavior\tthermal-policy\tcompleted-passed" })
   }
+
+  func testTraceMonotonicOrderingHolds() {
+    let result = run("trace.monotonic")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "trace monotonic ordering wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tper-cpu-publication-order\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tproducer-refuses-older-record\tcompleted-passed"
+      })
+  }
 }

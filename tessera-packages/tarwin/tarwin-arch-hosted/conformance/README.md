@@ -84,6 +84,7 @@ Implemented suites so far:
 | `power.connected-standby` | Connected-standby admission, maintenance wake handling and return to Running over the same production suspend path |
 | `power.wake` | Wake-source ownership and authority, fixed network-pattern validation, sleep arming rollback and deferred process teardown |
 | `power.thermal` | Thermal-zone band selection, fail-closed frequency actuation, escalation allowances and scheduler-class protection |
+| `trace.monotonic` | Concurrent per-CPU ring publication through production `KernelTraceRings` on hosted virtual CPUs, machine-clock bounded ordering, stale-reading clamping, cross-CPU emission order and producer refusal of older records |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog
 keys: the syscall coverage cases require the full valid and invalid call

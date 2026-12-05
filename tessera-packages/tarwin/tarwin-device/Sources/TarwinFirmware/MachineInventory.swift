@@ -60,12 +60,17 @@ public struct MachineFirmwareDevice: Equatable, Sendable {
   /// under one stream): devices with the same value form one group. Nil is a
   /// device with a group of its own.
   public var dmaGroup: UInt64?
+  /// Textual match evidence, separate from the fixed-size kernel hardware
+  /// record. Malformed text makes the device unusable rather than publishing
+  /// replacement characters or a partial identifier.
+  public var matchEvidence: FirmwareMatchEvidence?
 
   public init(
     id: UInt64, parent: UInt64?, path: [UInt8], identity: UInt64, memory: [DeviceRange] = [],
     interrupts: [MachineWiredInterrupt] = [], powerStates: UInt8 = DevicePowerState.d0.bit,
     wakeCapable: Bool = false, address: UInt64? = nil, pciRoot: AcpiPciRoot? = nil,
-    kernelOwned: Bool = false, unusable: Bool = false, dmaGroup: UInt64? = nil
+    kernelOwned: Bool = false, unusable: Bool = false, dmaGroup: UInt64? = nil,
+    matchEvidence: FirmwareMatchEvidence? = nil
   ) {
     self.id = id
     self.parent = parent
@@ -80,7 +85,12 @@ public struct MachineFirmwareDevice: Equatable, Sendable {
     self.kernelOwned = kernelOwned
     self.unusable = unusable
     self.dmaGroup = dmaGroup
+    self.matchEvidence = matchEvidence
   }
+}
+
+private func validFirmwareText(_ bytes: [UInt8]) -> Bool {
+  !bytes.isEmpty && bytes.withUnsafeBytes { validUTF8($0) }
 }
 
 /// The registry's 64-bit identity of a firmware device, from its most
@@ -115,6 +125,9 @@ extension MachineFirmwareDevice {
       device.hardwareID == Array("PNP0C02".utf8) || device.hardwareID == Array("PNP0C01".utf8)
     var memory: [DeviceRange] = []
     var malformed = false
+    if let hardwareID = device.hardwareID, !validFirmwareText(hardwareID) { malformed = true }
+    if device.compatibleIDs.contains(where: { !validFirmwareText($0) }) { malformed = true }
+    if let uniqueID = device.uniqueID, !validFirmwareText(uniqueID) { malformed = true }
     if !reservation, device.pciRoot == nil {
       for range in device.memory {
         let aperture = DeviceRange(base: range.base, length: range.length)
@@ -131,7 +144,10 @@ extension MachineFirmwareDevice {
       },
       powerStates: (device.powerStates & 31) | DevicePowerState.d0.bit,
       wakeCapable: device.wakeCapable, address: device.address, pciRoot: device.pciRoot,
-      kernelOwned: device.pciRoot != nil, unusable: device.faulted || malformed)
+      kernelOwned: device.pciRoot != nil, unusable: device.faulted || malformed,
+      matchEvidence: .acpi(
+        hardwareID: device.hardwareID, compatibleIDs: device.compatibleIDs,
+        uniqueID: device.uniqueID, address: device.address))
   }
 
   /// Compatibility form for callers which still enumerate one device at a
@@ -166,14 +182,21 @@ extension MachineFirmwareDevice {
     deviceTree node: FirmwarePlatformNode, source: S, controllers: FirmwareInterruptControllerSet,
     interruptMaps: FirmwareInterruptMapSet?
   ) {
-    var identifier: [UInt8] = []
-    var at: UInt64 = 0
-    while at < node.compatible.length {
-      let byte = source.byteAt(node.compatible.at + at)
-      if byte == 0 { break }
-      identifier.append(byte)
-      at += 1
+    var compatibleIDs: [[UInt8]] = []
+    var stringStart: UInt64 = 0
+    while stringStart < node.compatible.length {
+      var end = stringStart
+      while end < node.compatible.length, source.byteAt(node.compatible.at + end) != 0 { end += 1 }
+      var identifier: [UInt8] = []
+      var at = stringStart
+      while at < end {
+        identifier.append(source.byteAt(node.compatible.at + at))
+        at += 1
+      }
+      compatibleIDs.append(identifier)
+      stringStart = end + 1
     }
+    let identifier = compatibleIDs.first ?? []
     var interrupts: [MachineWiredInterrupt] = []
     var undecoded = false
     switch decodeFirmwareInterrupts(
@@ -207,11 +230,14 @@ extension MachineFirmwareDevice {
     }
     var powerStates = DevicePowerState.d0.bit
     if node.power.powerDomains != nil { powerStates |= DevicePowerState.d3cold.bit }
+    let malformedText =
+      !validFirmwareText(node.path) || compatibleIDs.contains { !validFirmwareText($0) }
     self.init(
       id: node.node, parent: node.parent, path: node.path,
       identity: firmwareIdentity(identifier), memory: node.registers, interrupts: interrupts,
       powerStates: powerStates, wakeCapable: node.power.wakeupSource,
-      kernelOwned: node.interruptController || node.isProcessor, unusable: undecoded)
+      kernelOwned: node.interruptController || node.isProcessor, unusable: undecoded || malformedText,
+      matchEvidence: .deviceTree(path: node.path, compatibleIDs: compatibleIDs))
   }
 }
 
@@ -362,6 +388,10 @@ public struct MachineInventory: Equatable {
   /// The ACPI or device-tree object accompanying a PCI function, by the
   /// function's location: where its firmware methods and power resources are.
   public let companions: [DeviceLocation: UInt64]
+  /// Textual match evidence by hardware location. Evidence of a firmware
+  /// object accompanying a PCI function is carried under that function's PCI
+  /// location because the object itself is not a separate hardware node.
+  public let matchEvidence: [DeviceLocation: FirmwareMatchEvidence]
   public let withheld: [MachineWithheld]
 }
 
@@ -552,6 +582,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   }
 
   var drafts: [Draft] = []
+  var matchEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
   // In device order within each reason, so the same machine reports the same list.
   var withheld: [MachineWithheld] = []
   var kernelRanges = reserved
@@ -559,6 +590,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var stables: Set<StableDeviceID> = []
   for index in firmwareOrder where !absent[index] && companionOf[index] == nil {
     let device = firmware[index]
+    if let evidence = device.matchEvidence { matchEvidence[.firmware(device.id)] = evidence }
     guard let stable = stableIdentity(device.path), stable.high != 0 || stable.low != 0,
       stables.insert(stable).inserted
     else { throw .stableIdentity }
@@ -659,6 +691,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       powerStates |= firmware[companion].powerStates & 31
       wake = wake || firmware[companion].wakeCapable
       companions[location] = firmware[companion].id
+      if let evidence = firmware[companion].matchEvidence { matchEvidence[location] = evidence }
     }
     let leader = functions[functionGroup[index]]
     var parent: DeviceLocation?
@@ -769,5 +802,6 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     interrupts.append(draft.interrupts)
   }
   return MachineInventory(
-    devices: devices, interrupts: interrupts, companions: companions, withheld: withheld)
+    devices: devices, interrupts: interrupts, companions: companions,
+    matchEvidence: matchEvidence, withheld: withheld)
 }

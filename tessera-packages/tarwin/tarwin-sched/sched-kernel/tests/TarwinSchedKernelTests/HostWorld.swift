@@ -199,7 +199,7 @@ final class HostWorld: @unchecked Sendable {
     policy: KernelSchedulerPolicy = KernelSchedulerPolicy(), idleStates: [IdleState] = [],
     idleLatency: IdleLatencyPolicy = IdleLatencyPolicy(
       background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0),
-    frequencyPoints: [FrequencyPoint] = []
+    frequencyPoints: [FrequencyPoint] = [], efficiencies: [Bool]? = nil
   ) {
     self.cpus = cpus
     self.threadLimit = threadLimit
@@ -228,7 +228,7 @@ final class HostWorld: @unchecked Sendable {
     let described = (0..<cpus).map { cpu in
       KernelSchedulerCPU(
         cluster: clusters?[cpu] ?? 0, features: .max, capacity: 1_000, energy: 1,
-        efficiency: false, isolatedSiblings: false)
+        efficiency: efficiencies?[cpu] ?? false, isolatedSiblings: false)
     }
     scheduler = described.withUnsafeBufferPointer { described in
       unsafe Scheduler.compose(

@@ -54,6 +54,9 @@ public func hostedSuites() -> [HostedSuite] {
     HostedSuite(
       name: HostedSuiteName.power,
       cases: powerCases()),
+    HostedSuite(
+      name: HostedSuiteName.trace,
+      cases: [makeTraceMonotonicCase()]),
   ]
 }
 

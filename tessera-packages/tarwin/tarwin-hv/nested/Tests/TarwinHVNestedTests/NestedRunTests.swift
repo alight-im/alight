@@ -272,4 +272,114 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), 0)
   }
+
+  func testInnerCounterComposesWithOuterVirtualCounter() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    // Inner guest: read the counter into x5, then hypercall.
+    memory.writeInstruction(0x4000, .readCounter(register: 5))
+    memory.writeInstruction(0x4010, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+    // Inner counter: identity scale, offset 3.
+    _ = memory.store64(0x1000 + NestedRegisterLayout.counterOffset * 8, 3)
+
+    var state = TVISAGuestState()
+    state.counterScale = 1 << 31
+    state.counterOffset = 7
+    var hardware = TestHardware()
+    hardware.counter = 1 << 33
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    // The machine count 2^33 scaled by the outer 2^-1 is 2^32; less the outer
+    // offset 7 the inner machine count is 2^32 - 7, and the inner offset 3
+    // makes the guest value 2^32 - 10. Raw machine time never reaches the
+    // inner guest.
+    XCTAssertEqual(
+      memory.readWord(0x1000 + (NestedRegisterLayout.firstGeneralRegister + 5) * 8),
+      (UInt64(1) << 32) - 10)
+  }
+
+  func testInnerCounterScalingAppliesToTheComposedOuterCounter() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .readCounter(register: 5))
+    memory.writeInstruction(0x4010, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+    // Inner counter: doubling scale, zero offset.
+    _ = memory.store64(0x1000 + NestedRegisterLayout.counterScale * 8, UInt64(2) << 32)
+
+    var state = TVISAGuestState()
+    state.counterScale = 1 << 31
+    state.counterOffset = 7
+    var hardware = TestHardware()
+    hardware.counter = 1 << 33
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    // Outer virtual count 2^32 - 7 doubled is 2^33 - 14.
+    XCTAssertEqual(
+      memory.readWord(0x1000 + (NestedRegisterLayout.firstGeneralRegister + 5) * 8),
+      (UInt64(1) << 33) - 14)
+  }
+
+  func testUnscaledOuterCounterReachesTheInnerGuestUnchanged() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .readCounter(register: 5))
+    memory.writeInstruction(0x4010, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.counter = 0x1234_5678
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(
+      memory.readWord(0x1000 + (NestedRegisterLayout.firstGeneralRegister + 5) * 8),
+      0x1234_5678)
+  }
+
+  func testInnerRunHardwareMutationsSurviveCounterComposition() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+
+    var state = TVISAGuestState()
+    state.counterScale = 1 << 31
+    state.counterOffset = 7
+    var hardware = TestHardware()
+    // The first cancel check is the outer interpreter's, before enterGuest;
+    // the second is the inner run's. Latching the cancel there proves the
+    // composing port mutates the real hardware rather than a lost copy.
+    hardware.cancel = true
+    hardware.cancelAfterChecks = 1
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.canceled))
+    XCTAssertFalse(hardware.cancel, "the inner run consumed the cancel on the real hardware port")
+    XCTAssertEqual(hardware.cancelChecks, 2, "the cancel was consumed inside the inner run")
+  }
 }

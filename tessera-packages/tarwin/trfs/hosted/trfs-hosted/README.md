@@ -83,5 +83,9 @@ name; `rename` takes `old 0x00 new` from directory `node` to directory
 bytes) and returns the new node; `readLink` returns exact link contents and
 `.noSpace` without a prefix when the output share is too small;
 `setAttributes` sets the size to `offset`; `statFileSystem` returns the fixed
-64-byte `FsVolumeStatistics` payload in host allocation units. Run only
-filtered tests here.
+64-byte `FsVolumeStatistics` payload in host allocation units. Allocation
+zeroing keeps the size on both hosts; Linux uses `fallocate` for
+preallocation, exact hole punching and zeroing, while macOS uses `F_PUNCHHOLE`
+for a hole exactly aligned to the host filesystem's blocks and answers
+unsupported for preallocation or an unaligned punch rather than changing bytes
+outside the request. Run only filtered tests here.
