@@ -139,7 +139,15 @@ final class PowerThermalCallTests: XCTestCase {
       XCTAssertEqual(host.read { $0.programmedMaximums[index] }, 1_000_000_000)
       XCTAssertEqual(host.frequencyClusters[index].band, .serious)
       XCTAssertEqual(host.frequencyClusters[index].maximumHz, 1_000_000_000)
+      let enforcement = host.read { $0.thermalEnforcements[UInt32(index)] }
+      XCTAssertEqual(enforcement?.measuredBand, .serious)
+      XCTAssertEqual(enforcement?.enforcedBand, .serious)
+      XCTAssertEqual(enforcement?.frequencyEnforced, true)
     }
+    XCTAssertEqual(
+      Array(host.read { $0.thermalSteps }.suffix(4)),
+      [.program(0), .program(1), .enforce(0), .enforce(1)],
+      "frequency is programmed everywhere before class enforcement begins")
 
     host.refuseFrequencyActuator = true
     XCTAssertEqual(sample(&service, zone, 95_000), 0)
@@ -156,6 +164,45 @@ final class PowerThermalCallTests: XCTestCase {
       XCTAssertEqual(host.read { $0.programmedMaximums[index] }, 500_000_000)
       XCTAssertEqual(host.frequencyClusters[index].maximumHz, 500_000_000)
     }
+  }
+
+  /// Positive frequency evidence is part of enforcement. When hardware has
+  /// accepted a ceiling without evidence that the ceiling is in force, the
+  /// scheduler receives the next protection step while the power service
+  /// still sees the measured thermal state.
+  func testMissingFrequencyEvidenceEscalatesEnforcementWithoutChangingVisibleState() {
+    let host = Host(userWords: 512, clusters: 2)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 85_000), 0)
+    host.frequencyEnforcementEvidence = false
+
+    XCTAssertEqual(poll(host).band, .serious)
+    XCTAssertEqual(state(&service).band, 2, "the visible state remains the measured one")
+    let round = host.thermal.pointee.propagationRound
+    XCTAssertEqual(round?.visibleBand, .serious)
+    XCTAssertEqual(round?.frequencyEnforced, 0)
+    XCTAssertEqual(round?.escalated, 2)
+    for index in 0..<2 {
+      let enforcement = host.read { $0.thermalEnforcements[UInt32(index)] }
+      XCTAssertEqual(enforcement?.measuredBand, .serious)
+      XCTAssertEqual(enforcement?.enforcedBand, .critical)
+      XCTAssertEqual(enforcement?.escalated, true)
+      XCTAssertEqual(enforcement?.frequencyEnforced, false)
+      XCTAssertEqual(enforcement?.thermalHeadroom, false)
+    }
+
+    for index in 0..<2 {
+      let refresh = host.thermal.pointee.refreshFrequencyEvidence(
+        cluster: UInt32(index), ceilingKept: true, machine: host.machine)
+      XCTAssertEqual(refresh?.changed, true)
+      XCTAssertEqual(refresh?.decision.measuredBand, .serious)
+      let enforcement = host.read { $0.thermalEnforcements[UInt32(index)] }
+      XCTAssertEqual(enforcement?.enforcedBand, .serious)
+      XCTAssertEqual(enforcement?.frequencyEnforced, true)
+    }
+    XCTAssertEqual(state(&service).band, 2, "later evidence does not invent a thermal state")
   }
 
   /// §26.4 rule 1's firmware half: a table polling period reaches the

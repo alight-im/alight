@@ -80,7 +80,7 @@ public final class UsbPrinterDriver {
         ], score: 400)!
     ],
     familiesOffered: [PrinterFamily.familyName], familiesUsed: [UsbDeviceFamily.familyName],
-    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
+    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["printer"]))
 
   public let function: UsbPrinterFunction
   public let configuration: UsbPrinterConfiguration
@@ -256,8 +256,7 @@ public final class UsbPrinterDriver {
     var result = UsbPrinterService()
     guard state == .suspended else { return result }
     state = .running
-    serveControl()
-    submitIdle()
+    restoreTransfers()
     pump(&result)
     flush(&result)
     return result
@@ -441,6 +440,14 @@ public final class UsbPrinterDriver {
   private func handle(_ completion: UsbRingCompletion, _ result: inout UsbPrinterService) {
     if completion.operation == UsbRingOperation.wokeUp.rawValue, completion.tag == 0 {
       result.events.append(.wokeUp)
+      // The USB core has already brought the device back: the transfers
+      // suspend took off the bus belong there again at once. Completions
+      // arrive ahead of it, so every cancellation the suspend caused has
+      // been accounted for when this event arrives.
+      if state == .suspended {
+        state = .running
+        restoreTransfers()
+      }
       return
     }
     if completion.status == .deviceRemoved { return fail(.deviceRemoved, &result) }
@@ -458,10 +465,14 @@ public final class UsbPrinterDriver {
     case .transmit: transmitCompleted(completion, lane: index, &result)
     case .clearHalt:
       let endpoint = UInt8(truncatingIfNeeded: index)
-      recovering.remove(endpoint)
       guard completion.status == .completed else {
+        // A recovery the suspend took off the bus is tried again after the
+        // device runs; any other failure is the endpoint's.
+        guard state != .suspended else { return }
+        recovering.remove(endpoint)
         return fail(.hardware(UInt32(endpoint), "an endpoint could not be recovered"), &result)
       }
+      recovering.remove(endpoint)
       submitIdle()
     case .cancel:
       if case .cancelling(let cancels) = abort, cancels > 0 {
@@ -480,13 +491,32 @@ public final class UsbPrinterDriver {
     serveControl()
   }
 
+  /// Whether the transfer was taken back before the device had it. Requests
+  /// still waiting for the USB session when the device went to sleep are
+  /// rejected rather than cancelled; both are put back on resume. A busy
+  /// host is retried the same way: nothing was transferred.
+  private func takenOffBus(_ completion: UsbRingCompletion) -> Bool {
+    completion.status == .cancelled
+      || (completion.status == .rejected
+        && (completion.detail == UsbRingRefusal.invalid.rawValue
+          || completion.detail == UsbRingRefusal.busy.rawValue))
+  }
+
+  /// Puts control and recovery requests suspend interrupted, and the
+  /// transfer lanes, back on the bus once the device is running.
+  private func restoreTransfers() {
+    for endpoint in recovering.sorted() { send(.clearHalt(endpoint)) }
+    serveControl()
+    submitIdle()
+  }
+
   /// A transfer that did not complete. A halted endpoint is recovered and
   /// its transfers put back; an endpoint that keeps failing ends the
   /// function rather than spin.
   private func troubled(
     _ endpoint: UInt8, _ completion: UsbRingCompletion, _ result: inout UsbPrinterService
   ) {
-    if completion.status == .cancelled { return }
+    if takenOffBus(completion) { return }
     failures[endpoint, default: 0] += 1
     guard failures[endpoint, default: 0] <= Self.failureLimit else {
       return fail(.hardware(UInt32(endpoint), "an endpoint keeps failing"), &result)
@@ -520,6 +550,7 @@ public final class UsbPrinterDriver {
       result.events.append(.ready(identity))
       submitIdle()
     case .portStatus:
+      if takenOffBus(completion) { break }
       statusWanted = false
       if ok, completion.transferred >= 1,
         let byte = region.read(offset: UInt32(UsbPrinterLayout.control), count: 1)?.first
@@ -536,6 +567,10 @@ public final class UsbPrinterDriver {
       }
     case .softReset:
       guard case .resetting = abort else { return }
+      if takenOffBus(completion) {
+        abort = .waitingToReset
+        break
+      }
       // A printer without the request has nothing of the exchange left
       // either: its transfers were taken off the bus.
       guard ok || stalled else {
@@ -621,7 +656,7 @@ public final class UsbPrinterDriver {
       receiveBusy[lane] = false
     }
     guard completion.status == .completed else {
-      if completion.status != .cancelled { counters.receiveErrors += 1 }
+      if !takenOffBus(completion) { counters.receiveErrors += 1 }
       troubled(function.bulkIn.address, completion, &result)
       return
     }
@@ -646,7 +681,7 @@ public final class UsbPrinterDriver {
     }
     if completion.status == .completed {
       failures[function.bulkOut.address] = nil
-    } else if completion.status == .cancelled {
+    } else if takenOffBus(completion) {
       // Taken off the bus for a suspend: what did not leave goes again,
       // in the order it was taken off.
       if moved < length,

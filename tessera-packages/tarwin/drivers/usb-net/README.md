@@ -13,9 +13,11 @@ open.
   notification endpoint, and the Ethernet Networking and NCM descriptors.
   Descriptors that leave out what the class requires describe no function.
 - `NetworkBlockParameters`, `NetworkBlockWriter` and `networkBlockFrames`
-  are NCM's 16-bit transfer blocks: what the function says about its
-  blocks, a block built from frames to those rules, and the frames of a
-  received block, which is checked whole before anything in it is used.
+  are NCM's 16-bit and 32-bit transfer blocks: what the function says about
+  its blocks, a block built from frames to those rules, and the frames of a
+  received block, which is checked whole before anything in it is used. The
+  driver keeps the interoperable initial 16-bit format wherever the
+  function has it and selects the 32-bit format for a function without it.
 - `UsbNetworkDriver` is the driver of one function. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of one network ring
@@ -69,7 +71,6 @@ benchmark of a frame's cost through the interface.
 ## Not written
 
 A conformer of `UsbNetworkEnvironment` over the driver runtime, which does
-not exist yet. The 32-bit NCM block format, frame check sequences in
-blocks, and waking the host on network activity (nothing arms the
-function's remote wakeup, and the manifest declares no wake event) are not
-implemented.
+not exist yet. Frame check sequences in blocks and waking the host on
+network activity (nothing arms the function's remote wakeup, and the
+manifest declares no wake event) are not implemented.

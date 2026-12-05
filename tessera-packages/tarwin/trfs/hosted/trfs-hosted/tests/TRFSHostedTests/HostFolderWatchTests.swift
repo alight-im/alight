@@ -48,7 +48,6 @@ final class HostFolderWatchTests: XCTestCase {
     return mount.link.overflows != 0
   }
 
-  #if os(macOS)
   func testOutsideChangeOnTheHostCompletesTheParkedWatch() throws {
     var volume = mount.mount(dir, watchStage: true)
     XCTAssertTrue(volume.armServerWatch())
@@ -65,21 +64,34 @@ final class HostFolderWatchTests: XCTestCase {
     XCTAssertTrue(volume.armServerWatch())
     pump(2)
     mkdir(dir + "/docs/deep", 0o755)
-    writeFile(dir + "/docs/deep/b.txt", "nested")
-    XCTAssertTrue(deliverOverflow(&volume, attempts: 120), "a nested change never reached the mount")
+    XCTAssertTrue(deliverOverflow(&volume, attempts: 120), "a new nested directory never reached the mount")
 
     // The subscription is re-armed by the operation that served the last
-    // completion; a later removal is a fresh batch.
+    // completion. Writing inside the directory created above proves that
+    // recursive watching covers a tree that appeared after the subscription
+    // was armed, not only the creation event of its parent.
     let first = mount.link.overflows
+    writeFile(dir + "/docs/deep/b.txt", "nested")
+    var nestedRounds = 0
+    while mount.link.overflows == first, nestedRounds < 120 {
+      pump(2)
+      _ = volume.statistics()
+      usleep(50_000)
+      nestedRounds += 1
+    }
+    XCTAssertGreaterThan(mount.link.overflows, first, "a change inside a newly created tree never arrived")
+
+    // A later removal is another fresh batch.
+    let second = mount.link.overflows
     unlink(dir + "/docs/a.txt")
     var rounds = 0
-    while mount.link.overflows == first, rounds < 120 {
+    while mount.link.overflows == second, rounds < 120 {
       pump(2)
       _ = volume.statistics()
       usleep(50_000)
       rounds += 1
     }
-    XCTAssertGreaterThan(mount.link.overflows, first, "a removal after re-arming never arrived")
+    XCTAssertGreaterThan(mount.link.overflows, second, "a removal after re-arming never arrived")
   }
 
   func testOrdinaryRequestsAreAnsweredWhileTheWatchIsParked() throws {
@@ -117,5 +129,4 @@ final class HostFolderWatchTests: XCTestCase {
     writeFile(dir + "/docs/later", "y")
     XCTAssertTrue(deliverOverflow(&volume, attempts: 120))
   }
-  #endif
 }

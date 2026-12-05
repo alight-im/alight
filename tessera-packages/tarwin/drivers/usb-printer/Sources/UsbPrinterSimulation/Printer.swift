@@ -24,6 +24,8 @@ public final class SimulatedPrinter: SimulatedUsbDevice {
     public var hasDeviceID = true
     public var hasPortStatus = true
     public var hasSoftReset = true
+    /// Whether the configuration advertises remote wakeup.
+    public var remoteWake = false
     public init() {}
   }
 
@@ -83,7 +85,10 @@ public final class SimulatedPrinter: SimulatedUsbDevice {
           number: number, alternate: options.legacySetting ? 1 : 0, classCode: 7, subclass: 1,
           interfaceProtocol: 4, endpoints: pair, extra: []))
     }
-    super.init(speed: .high, configurations: [SimulatedConfiguration(interfaces: interfaces)])
+    super.init(speed: .high, configurations: [
+      SimulatedConfiguration(
+        attributes: options.remoteWake ? 0xa0 : 0x80, interfaces: interfaces)
+    ])
   }
 
   /// The interface number of a channel.
