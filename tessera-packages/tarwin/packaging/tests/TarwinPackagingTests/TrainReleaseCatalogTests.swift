@@ -35,10 +35,22 @@ private func catalogTestMetadata(
 private func catalogTestInput(
   prefix: String, metadata: TrainReleaseMetadata
 ) -> TrainReleaseCatalogInput {
+  TrainReleaseCatalogInput(
+    releasePrefix: prefix, encodedMetadata: encodeTrainReleaseMetadata(metadata))
+}
+
+private func catalogTestEntry(
+  prefix: String, metadata: TrainReleaseMetadata
+) -> TrainReleaseCatalogEntry {
   let encoded = encodeTrainReleaseMetadata(metadata)
-  return TrainReleaseCatalogInput(
+  return TrainReleaseCatalogEntry(
     releasePrefix: prefix,
-    metadata: metadata,
+    train: metadata.train,
+    securityVersion: metadata.securityVersion,
+    kernelArchitecture: metadata.kernelArchitecture,
+    systemRoot: metadata.systemRoot,
+    packageDigest: metadata.packageDigest,
+    packageBytes: metadata.packageBytes,
     metadataBytes: UInt64(encoded.count),
     metadataDigest: catalogTestHash(encoded))
 }
@@ -85,6 +97,34 @@ final class TrainReleaseCatalogTests: XCTestCase {
     }
   }
 
+  func testCatalogRejectsReusingOneReleasePrefix() {
+    let first = catalogTestMetadata(year: 26, week: 2, architecture: .aarch64, securityVersion: 7, seed: 16)
+    let second = catalogTestMetadata(year: 26, week: 1, architecture: .x64, securityVersion: 7, seed: 17)
+    XCTAssertThrowsError(
+      try makeTrainReleaseCatalog(inputs: [
+        catalogTestInput(prefix: "/train/", metadata: first),
+        catalogTestInput(prefix: "/train/", metadata: second),
+      ])
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseCatalogError, .duplicateReleasePrefix("/train/"))
+    }
+  }
+
+  func testCatalogRejectsDifferentSecurityVersionsForOneTrain() {
+    let arm = catalogTestMetadata(year: 26, week: 2, architecture: .aarch64, securityVersion: 8, seed: 18)
+    let x64 = catalogTestMetadata(year: 26, week: 2, architecture: .x64, securityVersion: 7, seed: 19)
+    XCTAssertThrowsError(
+      try makeTrainReleaseCatalog(inputs: [
+        catalogTestInput(prefix: "/arm/", metadata: arm),
+        catalogTestInput(prefix: "/x64/", metadata: x64),
+      ])
+    ) { error in
+      guard case TrainReleaseCatalogError.trainInconsistent = error else {
+        return XCTFail("unexpected error: \(error)")
+      }
+    }
+  }
+
   func testCatalogRejectsOlderTrainWithHigherSecurityVersion() {
     let newer = catalogTestMetadata(year: 26, week: 2, architecture: .aarch64, securityVersion: 7, seed: 5)
     let older = catalogTestMetadata(year: 26, week: 1, architecture: .aarch64, securityVersion: 8, seed: 6)
@@ -117,20 +157,9 @@ final class TrainReleaseCatalogTests: XCTestCase {
     let newer = catalogTestMetadata(year: 26, week: 2, architecture: .aarch64, securityVersion: 8, seed: 8)
     let older = catalogTestMetadata(year: 26, week: 1, architecture: .aarch64, securityVersion: 7, seed: 9)
     let entries = [
-      catalogTestInput(prefix: "/older/", metadata: older),
-      catalogTestInput(prefix: "/newer/", metadata: newer),
-    ].map { input in
-      TrainReleaseCatalogEntry(
-        releasePrefix: input.releasePrefix,
-        train: input.metadata.train,
-        securityVersion: input.metadata.securityVersion,
-        kernelArchitecture: input.metadata.kernelArchitecture,
-        systemRoot: input.metadata.systemRoot,
-        packageDigest: input.metadata.packageDigest,
-        packageBytes: input.metadata.packageBytes,
-        metadataBytes: input.metadataBytes,
-        metadataDigest: input.metadataDigest)
-    }
+      catalogTestEntry(prefix: "/older/", metadata: older),
+      catalogTestEntry(prefix: "/newer/", metadata: newer),
+    ]
     let encoded = encodeTrainReleaseCatalog(TrainReleaseCatalog(entries: entries))
     XCTAssertThrowsError(try decodeTrainReleaseCatalog(encoded)) { error in
       guard case TrainReleaseCatalogError.malformedCatalog = error else {

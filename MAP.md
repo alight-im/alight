@@ -96,7 +96,12 @@ Files at the top:
   rebuild even when the failed restore still reported a same-input matched
   key. Cache restore and save failures never decide the run's verdict, and
   a compile failure with incremental-cache corruption signatures is rebuilt
-  once from a clean tree. Every run is independent: no concurrency group
+  once from a clean tree. Weekly and explicit full matrices deliberately do
+  not restore those incremental object trees: exact reuse can leave unchanged
+  inputs uncompiled, so the environmental backstop would otherwise only
+  relink and test what a previous environment compiled. Those cold builds
+  still save their green trees for later incremental ranges. Every run is
+  independent: no concurrency group
   retires a queued or in-flight validation, matrix fan-out bounds only how
   many legs run at once, and every job carries a bounded timeout. Detection
   enforces that uncancelled shape before choosing a validation base: a
@@ -131,7 +136,8 @@ Files at the top:
   release of one published package on demand, after registered validation,
   reproducible scratch builds in scrubbed, deliberately varied environments
   pinned to the commit's `SOURCE_DATE_EPOCH` and exact verification of
-  executable format, machine architecture and assets pass. Planning
+  executable format, machine architecture, runtime dependency closure and
+  assets pass. Planning
   resolves every validation filter to a test target or suite type the tagged
   checkout declares, so a renamed or phantom filter fails the plan before any
   build starts. Tarwin packaging registers its complete test target rather

@@ -255,11 +255,13 @@ if pendingCatalogPrefix != nil {
   stop(2, "--release-prefix needs its --metadata")
 }
 
-func catalogSourceArguments() -> [TrainReleaseCatalogSource] {
-  guard !catalogSourcesInput.isEmpty else {
+func catalogSourceArguments(
+  _ input: [(prefix: String, metadataPath: String)]
+) -> [TrainReleaseCatalogSource] {
+  guard !input.isEmpty else {
     stop(2, "at least one --release-prefix/--metadata pair is required")
   }
-  return catalogSourcesInput.map {
+  return input.map {
     TrainReleaseCatalogSource(releasePrefix: $0.prefix, metadataPath: $0.metadataPath)
   }
 }
@@ -366,11 +368,14 @@ do {
     printMetadata(try checkTrainReleaseMetadata(metadata: metadataPath, package: package))
   case "catalog":
     guard let output else { usage() }
-    printCatalog(try emitTrainReleaseCatalog(sources: catalogSourceArguments(), output: output))
+    printCatalog(
+      try emitTrainReleaseCatalog(
+        sources: catalogSourceArguments(catalogSourcesInput), output: output))
   case "catalogcheck":
     guard let catalogPath else { usage() }
     printCatalog(
-      try checkTrainReleaseCatalog(catalog: catalogPath, sources: catalogSourceArguments()))
+      try checkTrainReleaseCatalog(
+        catalog: catalogPath, sources: catalogSourceArguments(catalogSourcesInput)))
   case "validate":
     guard let package else { usage() }
     printReport(try validateTrainPackage(path: package, options: validationOptions()))

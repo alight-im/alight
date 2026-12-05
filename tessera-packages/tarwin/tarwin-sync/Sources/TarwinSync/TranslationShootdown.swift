@@ -40,15 +40,35 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
     completed.load(ordering: .acquiring)
   }
 
+  /// Withdraw exactly `ticket`'s request, whether or not the CPU has
+  /// already acknowledged it. The replacement is the following even value,
+  /// which is never a servable shootdown ticket. A newer request already
+  /// published by a retry is never moved backwards.
+  @_semantics("tarwin.context.any")
+  borrowing func cancelRequest(_ ticket: UInt64) {
+    while true {
+      let current = requested.load(ordering: .sequentiallyConsistent)
+      guard current == ticket else { return }
+      if requested.compareExchange(
+        expected: ticket, desired: ticket + 1, ordering: .sequentiallyConsistent
+      ).exchanged {
+        return
+      }
+    }
+  }
+
   /// Record that this CPU invalidated through `ticket`. The exact-equality
   /// request check prevents a handler for an abandoned generation from
   /// turning itself into evidence for a retry that has already superseded it.
+  /// The second request sample is the acknowledgment's linearization with
+  /// cancellation or supersession: a stale completion word is harmless, but
+  /// it is never reported as accepted evidence.
   @_semantics("tarwin.context.any")
   @discardableResult
   public borrowing func acknowledge(_ ticket: UInt64) -> Bool {
     guard ticket & 1 == 1, ticket == requested.load(ordering: .acquiring) else { return false }
     Self.publishMaximum(completed, ticket)
-    return true
+    return ticket == requested.load(ordering: .sequentiallyConsistent)
   }
 }
 
@@ -80,7 +100,7 @@ public enum TranslationShootdownStart: Equatable, Sendable {
   case complete(UInt64)
   /// Remote invalidations are in flight; poll completion before backing reuse.
   case pending(UInt64)
-  /// Another shootdown has not completed.
+  /// Another shootdown has not completed or been abandoned.
   case busy
   /// The CPU references, initiating CPU or target list are malformed.
   case invalid
@@ -90,9 +110,26 @@ public enum TranslationShootdownStart: Equatable, Sendable {
 }
 
 public enum TranslationShootdownCompletion: Equatable, Sendable {
+  /// No generation is active. This is never evidence that an abandoned
+  /// generation's invalidations completed; backing reuse requires `complete`.
   case idle
   case pending(UInt64)
   case complete(UInt64)
+}
+
+/// Outcome of explicitly abandoning a published translation-shootdown
+/// generation. Abandonment never makes the abandoned invalidation complete:
+/// it withdraws the exact generation ticket from every captured mailbox so
+/// the memory owner can retry the invalidation instead of remaining busy
+/// behind a removed or nonresponsive CPU. `complete` means every captured
+/// target acknowledgment was already present in the pre-withdrawal snapshot,
+/// so the generation's evidence is not uncertain after all. `abandoned`
+/// counts the captured target entries missing from that snapshot; duplicate
+/// target entries are counted separately exactly as they are signalled.
+public enum TranslationShootdownAbandonment: Equatable, Sendable {
+  case idle
+  case complete(UInt64)
+  case abandoned(ticket: UInt64, unacknowledged: Int)
 }
 
 /// The target-CPU half of one translation-shootdown generation. The local
@@ -121,13 +158,14 @@ public enum TranslationShootdownTargetOutcome: Equatable, Sendable {
 /// encodings, IPI mechanism, CPU mask policy or blocking primitive: the
 /// architecture/platform composition supplies those operations. Its exact
 /// contract is the ordering and evidence — target publication, broadcast
-/// versus IPI selection, per-CPU acknowledgment, and no completion before
-/// every CPU that may hold the translation has invalidated. A delivered IPI
-/// receiver composes its local architecture operation through `serveTarget`
-/// rather than open-coding ticket sampling and acknowledgment. Unchecked
-/// sendability is the same caller-owned-memory lifetime boundary as its CPU
-/// reference and target-list buffers; all mutable shared state is atomic or
-/// serialized by the coordinator gate.
+/// versus IPI selection, per-CPU acknowledgment, no completion before every
+/// CPU that may hold the translation has invalidated, and exact withdrawal
+/// when machine ownership abandons a target that can never finish. A
+/// delivered IPI receiver composes its local architecture operation through
+/// `serveTarget` rather than open-coding ticket sampling and acknowledgment.
+/// Unchecked sendability is the same caller-owned-memory lifetime boundary as
+/// its CPU reference and target-list buffers; all mutable shared state is
+/// atomic or serialized by the coordinator gate.
 ///
 /// `isTarget` is the translation-residency snapshot for one context: true for
 /// a CPU that may hold a translation of the identity being invalidated. ASID
@@ -615,49 +653,120 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     return false
   }
 
-  /// Complete the evidence half of a scan after its captured-target critical
-  /// section. The finishing ticket transition is atomic and therefore outside
-  /// the scratch gate.
+  /// Poll the current generation while the scratch gate is held. Reading
+  /// the active ticket inside the gate is what keeps the poll linearizable
+  /// with abandonment: cancellation can never make a scan of the old ticket
+  /// look complete after the old generation has been retired.
   @_semantics("tarwin.context.any")
-  private borrowing func finishCompletion(
-    ticket: UInt64, incomplete: Bool
-  ) -> TranslationShootdownCompletion {
-    guard !incomplete else { return .pending(ticket) }
+  private borrowing func completionLocked() -> TranslationShootdownCompletion {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    guard !incompleteLocked(ticket: ticket) else { return .pending(ticket) }
     if finishActive(ticket) { return .complete(ticket) }
-    // A concurrent poller may have won the single completion transition; the
-    // shootdown itself is complete either way.
-    return .complete(ticket)
+    // Terminal transitions are serialized by this gate, so a failed compare
+    // is not evidence for either completion or abandonment.
+    return .idle
+  }
+
+  /// Abandon the current generation while the scratch gate is held. The
+  /// reservation remains owned across the state transition and every mailbox
+  /// withdrawal, so no repair generation can interleave with half-cancelled
+  /// target evidence or overwrite the captured target list being read here.
+  @_semantics("tarwin.context.any")
+  private borrowing func abandonLocked() -> TranslationShootdownAbandonment {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    let count = publishedTargetCount.load(ordering: .acquiring)
+
+    var unacknowledged = 0
+    for position in 0..<count {
+      let cpu = targetScratch[position]
+      if cpus[cpu].mailbox.completedTicket() < ticket {
+        unacknowledged += 1
+      }
+    }
+    if unacknowledged == 0 {
+      if finishActive(ticket) { return .complete(ticket) }
+      return .idle
+    }
+
+    guard state.compareExchange(
+      expected: ticket, desired: ticket + 1, ordering: .sequentiallyConsistent
+    ).exchanged else { return .idle }
+    for position in 0..<count {
+      let cpu = targetScratch[position]
+      cpus[cpu].mailbox.cancelRequest(ticket)
+    }
+    releaseReservation(ticket)
+    return .abandoned(ticket: ticket, unacknowledged: unacknowledged)
+  }
+
+  /// Abandon the published active shootdown when memory ownership has
+  /// decided that waiting for one of its captured targets is no longer
+  /// useful — for example because the target CPU was removed or failed to
+  /// accept service. This does not pretend the invalidation completed:
+  /// backing whose translation needed the abandoned ticket remains unsafe
+  /// until a repair shootdown completes. The operation first takes a
+  /// completion snapshot; if every captured target had already acknowledged,
+  /// the generation is finished normally. Otherwise its active state is
+  /// withdrawn and its exact ticket is cancelled in every captured mailbox
+  /// while the generation reservation is still held. The returned count is
+  /// the exact pre-withdrawal snapshot; acknowledgments racing later cannot
+  /// turn the abandoned generation into completion evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func abandon() -> TranslationShootdownAbandonment {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    gate.lock()
+    let outcome = abandonLocked()
+    gate.unlock()
+    return outcome
+  }
+
+  /// Interrupt-safe abandonment. The mask covers the complete gate-protected
+  /// evidence snapshot, state withdrawal and exact ticket cancellation edge;
+  /// the exact caller token is restored after the gate is released. No
+  /// architecture invalidation or IPI delivery runs inside this operation.
+  @_semantics("tarwin.context.any")
+  public borrowing func abandonInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> TranslationShootdownAbandonment {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    return withGateInterrupts(mask: mask, restore: restore) {
+      abandonLocked()
+    }
   }
 
   /// Poll the active shootdown. Completion becomes true exactly once every
   /// mailbox requested for this ticket has acknowledged it; the state then
-  /// admits the next generation. Callers reusing backing must wait for this
-  /// result, not merely for IPI delivery. The scan visits the captured target
-  /// list, never unrelated CPUs.
+  /// admits the next generation. Callers reusing backing must wait for
+  /// `complete`, not merely for IPI delivery or for an idle state that an
+  /// abandonment may have produced. The scan visits the captured target list,
+  /// never unrelated CPUs.
   @_semantics("tarwin.context.any")
   public borrowing func completion() -> TranslationShootdownCompletion {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
     gate.lock()
-    let incomplete = incompleteLocked(ticket: ticket)
+    let outcome = completionLocked()
     gate.unlock()
-    return finishCompletion(ticket: ticket, incomplete: incomplete)
+    return outcome
   }
 
   /// Interrupt-safe completion poll. The mask is taken only once the caller
-  /// has an active ticket to scan, covers exactly the gate-protected captured
-  /// target scan, and is restored after the gate is released. The final
-  /// atomic ticket transition and all target-mailbox acknowledgments need no
-  /// interrupt mask because they never own the coordinator gate.
+  /// has an active ticket to scan and covers exactly the gate-protected
+  /// captured-target scan and terminal ticket transition. Target-mailbox
+  /// acknowledgments need no mask because they never own the coordinator
+  /// gate.
   @_semantics("tarwin.context.any")
   public borrowing func completionInterrupts(
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> TranslationShootdownCompletion {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
-    let incomplete = withGateInterrupts(mask: mask, restore: restore) {
-      incompleteLocked(ticket: ticket)
+    return withGateInterrupts(mask: mask, restore: restore) {
+      completionLocked()
     }
-    return finishCompletion(ticket: ticket, incomplete: incomplete)
   }
 }

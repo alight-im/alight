@@ -1,5 +1,6 @@
 import Synchronization
 import TarwinArchHostedMachine
+import TarwinBoot
 import TarwinKernelRandom
 import TarwinRandomCalls
 import TarwinRandomCore
@@ -91,6 +92,34 @@ public final class HostedKernelRandom: @unchecked Sendable {
     }
     withUnsafeMutableBytes(of: &words) { volatileZeroBytes($0) }
     return outcome
+  }
+
+  /// Establish the hosted random service from the boot composition's
+  /// exact-once seed owner.
+  ///
+  /// The owner is consumed before any hosted validation, entropy collection
+  /// or generator construction through `KernelRandom.withConsumedBootSeedBytes`.
+  /// A nil answer therefore never means the seed may be presented again: an
+  /// invalid generation-page size, missing entropy instruction, refused
+  /// provenance or failed first hardware sample is terminal boot evidence.
+  /// The transferred byte copy is erased on every path, and a zero owner is
+  /// refused as already consumed. Like the raw-buffer initializer, this must
+  /// run for a CPU of `machine` because construction draws the first sample.
+  public static func establish(
+    machine: HostedMachine,
+    consumingBootSeed bootSeed: inout BootEntropySeed,
+    generation: RandomEpoch,
+    policy: KernelEntropyPolicy = .certified,
+    source: CheckedEntropySource = .physicalHardware,
+    generationPageBytes: Int? = nil
+  ) -> HostedKernelRandom? {
+    let establishment = KernelRandom.withConsumedBootSeedBytes(consuming: &bootSeed) { seed in
+      return HostedKernelRandom(
+        machine: machine, bootSeed: seed, generation: generation, policy: policy,
+        source: source, generationPageBytes: generationPageBytes)
+    }
+    guard let service = establishment else { return nil }
+    return service
   }
 
   /// Seed the kernel generator from the protected 64-byte boot seed and a
