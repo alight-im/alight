@@ -48,8 +48,9 @@ name: Release
 #   publication or explicitly excluded as internal tooling, so a newly added
 #   user-facing tool cannot drift out of the release contract unnoticed.
 #   Tarwin image releases carry the complete hosted tool surface — link, sign,
-#   boot-set sign, compose, stage and verify — while internal benchmarks such
-#   as cairn-server-bench stay out through the explicit exclusion registry;
+#   boot-set sign, compose, stage and verify — while tarboot releases carry
+#   tarboot-set, the streaming boot-set archive packer. Internal benchmarks
+#   such as cairn-server-bench stay out through the explicit exclusion registry;
 # - the plan first runs the release automation's fixture regression suite, so
 #   a validator that stopped refusing bad input cannot be used to publish a
 #   release merely because the workflow itself still parses. Changes to the
@@ -81,10 +82,10 @@ name: Release
 #   filter to a declared test target or suite type in the tagged checkout,
 #   then zero-match, skipped or cancelled, warning and known-issue runs are
 #   rejected from a portable console transcript whose symbols cannot be
-#   hidden by a runner's terminal, colour or font capabilities, so image
-#   and train package tooling is never published merely because it compiled
-#   on one host platform — or because a renamed validation target or suite
-#   silently vanished from the release gate;
+#   hidden by a runner's terminal, colour or font capabilities, so image,
+#   boot-set and train package tooling is never published merely because it
+#   compiled on one host platform — or because a renamed validation target or
+#   suite silently vanished from the release gate;
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
 #   be picked up. Each builder also stages a name-bound SHA-256 sidecar for

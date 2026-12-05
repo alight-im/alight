@@ -75,6 +75,10 @@ let releaseProducts: [String: [String: [String]]] = [
             "tarwin-image-compose", "tarwin-image-stage", "tarwin-image-verify",
         ],
     ],
+    "tessera-packages/tarwin/tarboot": [
+        "macos": ["tarboot-set"],
+        "linux": ["tarboot-set"],
+    ],
     "tessera-packages/tarwin/packaging": [
         "macos": ["tarwin-package-check", "tarwin-package-pack"],
         "linux": ["tarwin-package-check", "tarwin-package-pack"],
@@ -102,19 +106,25 @@ let releaseTagPrefixes: [String: String] = [
     "infrastructure/cairn-swift": "cairn",
     "infrastructure/meshscale": "meshscale",
     "tessera-packages/tarwin/tarwin-image": "tarwin-image",
+    "tessera-packages/tarwin/tarboot": "tarboot",
     "tessera-packages/tarwin/packaging": "packaging",
 ]
 
 // Test-suite filters release.yml runs before building a package for
 // publication. A filter names either a whole test target or one suite type;
 // release-info verifies that promise against the checkout before any build
-// starts. Tarwin releases publish image and train-package tooling whose
-// behavioral contracts are the release artifact's contract, so publication
-// does not start until those suites pass at the tagged commit.
+// starts. Tarwin releases publish image, boot-set and train-package tooling
+// whose behavioral contracts are the release artifact's contract, so
+// publication does not start until those suites pass at the tagged commit.
 let releaseValidationFilters: [String: [String]] = [
     "tessera-packages/tarwin/tarwin-image": [
         "TarwinImageTests", "TarwinImageLinkTests",
     ],
+    // tarboot-set's contract is the archive it streams: the producer suite
+    // packs complete and partial sets through memory and files, then proves
+    // tarboot's own reader admits exactly those bytes. The rest of Tarboot's
+    // large target exercises kernel loading rather than this host tool.
+    "tessera-packages/tarwin/tarboot": ["BootSetArchiveTests"],
     // Packaging validates through its whole test target rather than a list
     // of suite types: publication, recovery-media, archive and metadata
     // behavior plus the large-object throughput benchmark are all part of

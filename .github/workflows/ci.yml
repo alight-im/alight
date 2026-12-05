@@ -19,11 +19,14 @@ name: CI
 # never fires on this mirror at all, so the hourly and weekly crons below are
 # only a redundant backstop rather than the chain's driver. A batch that
 # fails red is re-covered by the next push because only green batches become
-# checkpoints. Before the first green checkpoint exists each batch restarts
-# at the parent of the oldest batch GitHub still reports, so a failed first
-# batch cannot fall out of validation when a later unrelated batch runs; a
-# genuinely first batch starts at its own parent rather than multiplying
-# expensive full matrices before the checkpoint chain can start. A
+# checkpoints. If the checkpoint evidence scan itself is unavailable, a push
+# deliberately degrades to the event-local boundary it already carries rather
+# than converting one API outage into a fleet of full matrices. Before the
+# first green checkpoint exists each batch restarts at the parent of the
+# oldest batch GitHub still reports, so a failed first batch cannot fall out
+# of validation when a later unrelated batch runs; a genuinely first batch
+# starts at its own parent rather than multiplying expensive full matrices
+# before the checkpoint chain can start. A
 # full-matrix backstop is due whenever its newest green checkpoint artifact
 # is absent or too old, so a delayed or dropped schedule slot cannot erase
 # the whole-tree validation cadence. Pull requests still receive an
@@ -165,9 +168,12 @@ name: CI
 #   way: every API query inside carries its own timeout, and the whole scan is
 #   wrapped in a hard time budget so a degraded — rather than absent — API
 #   cannot stretch its retry and paging cascade across detection's entire job
-#   allowance. An overrun takes the everything-dirty fallback exactly as an
-#   outage does, because a slow API is environmental and never a verdict on
-#   the tested revision.
+#   allowance. An overrun is environmental exactly as an outage is. A push
+#   batch then falls back to the preceding head its event already carries, so
+#   the push still receives a verdict on its own range rather than amplifying
+#   the outage into one everything-dirty matrix for every overlapping
+#   uncancelled push; scheduled and manual batches have no event-local
+#   boundary and retain the wider fallback.
 # - Incremental verdicts cover only what their validation range dirtied, so
 #   environmental drift in undisturbed packages — a mutable `swift:` container
 #   image update, a runner image change, a retired upstream dependency host —
@@ -264,6 +270,7 @@ jobs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
       cold-cache: ${{ steps.validation-base.outputs.cold-cache }}
+      checkpoint-eligible: ${{ steps.validation-base.outputs.checkpoint-eligible }}
     steps:
       # Checkout is retried once after a backoff: a transient network outage
       # during the action's own fetch is environmental, not a verdict on the
@@ -450,6 +457,18 @@ jobs:
               exit 1
             fi
           done
+          # A push degraded to its event-local range by an evidence-scan
+          # outage is still a verdict, but it is not batch-chain evidence.
+          # The write and first upload both have to consult detection's
+          # eligibility output; otherwise a green degraded run could move the
+          # checkpoint base past batches it never validated.
+          checkpoint_gates=$(grep -cE \
+            '^        if: success\(\).*needs\.detect\.outputs\.checkpoint-eligible' \
+            "$workflow" || true)
+          if [ "$checkpoint_gates" -lt 2 ]; then
+            echo "validation checkpoint publishing is not gated on checkpoint eligibility" >&2
+            exit 1
+          fi
       - id: validation-base
         name: Choose the validation base
         env:
@@ -494,6 +513,7 @@ jobs:
           base=""
           need_base=0
           cold_cache=0
+          checkpoint_eligible=0
           case "$EVENT_NAME" in
             pull_request)
               # The exact merge input is the checked-out merge commit's first
@@ -540,6 +560,10 @@ jobs:
                 need_base=1
               else
                 cold_cache=1
+                # An explicit full validation covers the whole tree, so its
+                # green result is valid checkpoint evidence when the ref gate
+                # below proves it targeted the default branch.
+                checkpoint_eligible=1
               fi ;;
             schedule)
               # The cron entry is deliberately not inspectable here. One
@@ -549,6 +573,7 @@ jobs:
               need_base=1 ;;
           esac
           if [ "$need_base" -eq 1 ]; then
+            checkpoint_eligible=1
             cat > .ci-validation-base.swift <<'SWIFT'
           import Foundation
           #if canImport(FoundationNetworking)
@@ -1130,8 +1155,8 @@ jobs:
             # scan — close to detection's job budget even though no single
             # query hangs. An overrun here is environmental, never a verdict
             # on the tested revision, so a timed-out scan takes the same
-            # everything-dirty fallback an API outage does instead of letting
-            # the job timeout red-mark the run. A non-timeout nonzero exit
+            # scan-error handling an API outage does instead of letting the
+            # job timeout red-mark the run. A non-timeout nonzero exit
             # stays fatal exactly as before: the script's deliberate paths all
             # exit zero, so any other failure is a detector defect, and the
             # empty-output case below fails closed on the same reasoning.
@@ -1141,8 +1166,7 @@ jobs:
             rm -f .ci-validation-base.swift
             if [ "$checkpoint_rc" -eq 124 ]; then
               echo "validation-base scan exceeded its time budget;" \
-                "treating the overrun as an API outage and using the" \
-                "everything-dirty fallback" >&2
+                "treating the overrun as an API outage" >&2
               checkpoint=error
             elif [ "$checkpoint_rc" -ne 0 ]; then
               exit "$checkpoint_rc"
@@ -1181,8 +1205,32 @@ jobs:
                   "as an ancestor of the tested head; detection treats every" \
                   "package as dirty" >&2 ;;
               error)
-                echo "validation-base query failed after retries;" \
-                  "detection treats every package as dirty" >&2 ;;
+                # A push event already carries the exact preceding branch
+                # head for its own range. When the checkpoint evidence scan
+                # is unavailable, using that boundary keeps this push's
+                # verdict event-local instead of multiplying an API outage
+                # into one everything-dirty matrix for every overlapping
+                # uncancelled push. Scheduled and manual batches have no
+                # event-local boundary, so they retain the wider fallback.
+                if [ "$EVENT_NAME" = push ] &&
+                   [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ] &&
+                   printf '%s' "$PUSH_BEFORE" |
+                   grep -qE '^[0-9a-f]{40}$'; then
+                  base=$PUSH_BEFORE
+                  # This run still receives its event-local verdict, but that
+                  # verdict is not checkpoint evidence for the batch chain:
+                  # anything an earlier failed batch covered may remain
+                  # outside the range, so a green result here must not move
+                  # the base later batches trust.
+                  checkpoint_eligible=0
+                  echo "validation-base query failed after retries; using" \
+                    "the push event's preceding head $base rather than" \
+                    "amplifying the outage into a full matrix; this" \
+                    "event-local verdict will not become checkpoint evidence" >&2
+                else
+                  echo "validation-base query failed after retries;" \
+                    "detection treats every package as dirty" >&2
+                fi ;;
               *)
                 # Every deliberate script path prints exactly one token
                 # above. Empty or malformed output means the detector script
@@ -1203,6 +1251,7 @@ jobs:
           fi
           echo "before=$base" >> "$GITHUB_OUTPUT"
           echo "cold-cache=$cold_cache" >> "$GITHUB_OUTPUT"
+          echo "checkpoint-eligible=$checkpoint_eligible" >> "$GITHUB_OUTPUT"
       # Once detection chooses the full matrix, publish the retry lease before
       # fan-out starts. The lease is not validation evidence: only the final
       # green checkpoint artifact is. It exists so hourly batches that start
@@ -2745,8 +2794,12 @@ jobs:
       # repository metadata. Scan-time trust verification still checks the
       # publishing run's branch server-side, so an over-published artifact
       # can never become evidence; the shape here only avoids noise.
+      # Detection also withholds checkpoint eligibility when an evidence-scan
+      # outage degrades a push to its event-local range: that run still has a
+      # verdict, but green event-local validation is not proof that every
+      # earlier unvalidated batch range is covered.
       - name: Write the validation checkpoint marker
-        if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+        if: success() && needs.detect.outputs.checkpoint-eligible == '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
         continue-on-error: true
         run: |
           {
@@ -2755,7 +2808,7 @@ jobs:
             date -u '+completed=%Y-%m-%dT%H:%M:%SZ\n'
           } > validation-checkpoint
       - id: validation-marker-first
-        if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+        if: success() && needs.detect.outputs.checkpoint-eligible == '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
         uses: actions/upload-artifact@v7
         continue-on-error: true
         with:

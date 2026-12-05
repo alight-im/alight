@@ -1782,11 +1782,14 @@ EOF
     # validates its whole target, every present and future suite including
     # the publication throughput benchmark, while image validation also
     # names whole targets even though no suite type carries a target's name.
+    # tarboot-set instead names the one producer suite that covers its
+    # archive-packing contract; the rest of Tarboot tests kernel loading.
     printf 'infrastructure\nlanguages/kmir\ntessera-packages/tarwin\n' \
         > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
     mkdir -p "$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests" \
         "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageTests" \
-        "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageLinkTests"
+        "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageLinkTests" \
+        "$mirror/tessera-packages/tarwin/tarboot/tests/TarbootTests"
     cat > "$mirror/tessera-packages/tarwin/packaging/Package.swift" <<'EOF'
 // swift-tools-version: 6.0
 import PackageDescription
@@ -1851,6 +1854,26 @@ EOF
     cat > "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageLinkTests/LinkSuites.swift" <<'EOF'
 struct KernelImageLinkTests {}
 EOF
+    cat > "$mirror/tessera-packages/tarwin/tarboot/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Tarboot",
+    products: [
+        .executable(name: "tarboot-set", targets: ["set"]),
+    ],
+    targets: [
+        .executableTarget(name: "set"),
+        .testTarget(
+            name: "TarbootTests",
+            dependencies: [],
+            path: "tests/TarbootTests"),
+    ]
+)
+EOF
+    cat > "$mirror/tessera-packages/tarwin/tarboot/tests/TarbootTests/BootSetArchiveTests.swift" <<'EOF'
+struct BootSetArchiveTests {}
+EOF
 
     output_file="$work/github-output-packaging"
     set +e
@@ -1900,6 +1923,28 @@ EOF
         grep -Fq '"product":"tarwin-image-compose"' "$work/out-image"
     check "image matrix carries artifact verification" 0 \
         grep -Fq '"product":"tarwin-image-verify"' "$work/out-image"
+
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-tarboot" \
+        "${detect_dirty_runner[@]}" \
+        --release-info tessera-packages/tarwin/tarboot \
+        --tag tarboot-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        passes=$((passes + 1))
+        echo "ok   tarboot release validation suite resolves"
+    else
+        failures=$((failures + 1))
+        echo "FAIL tarboot release validation suite resolves (status $status)"
+        sed 's/^/     | /' "$work/last-out" | head -5
+    fi
+    check "tarboot matrix carries the archive packer" 0 \
+        grep -Fq '"product":"tarboot-set"' "$work/out-tarboot"
+    check "tarboot artifact names carry both Linux architectures" 0 \
+        grep -Fq 'tarboot-set-linux-aarch64' "$work/out-tarboot"
+    check "tarboot validation emits the archive producer suite" 0 \
+        grep -Fq 'BootSetArchiveTests' "$work/out-tarboot"
 
     # Rename the registered packaging test target away. The plan must refuse
     # before validation jobs start rather than rediscover the phantom filter

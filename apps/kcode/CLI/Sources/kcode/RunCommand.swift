@@ -12,19 +12,17 @@ struct Run: AsyncParsableCommand {
 
   @OptionGroup var options: BuildOptions
 
-  @Argument(parsing: .captureForPassthrough, help: "Arguments passed to the program, after --.")
+  @Argument(parsing: .remaining, help: "Arguments passed to the program, after --.")
   var programArguments: [String] = []
 
   func run() async throws {
     let driver = SwiftPMDriver()
     let request = try await options.resolvedRequest(driver: driver)
-    // ArgumentParser's passthrough capture retains the `--` separator. It
-    // is CLI syntax, not a program argument; SwiftPM adds its own separator
-    // for a plain run and a bundled executable receives the arguments
-    // directly.
-    let forwardedArguments = programArguments.first == "--"
-      ? Array(programArguments.dropFirst())
-      : programArguments
+    // `.remaining` keeps `--help` a command-line help request and leaves the
+    // `--` separator out of the captured input; SwiftPM adds its own
+    // separator for a plain run and a bundled executable receives the
+    // arguments directly.
+    let forwardedArguments = programArguments
     if options.dryRun {
       let manifest = try await driver.manifest(for: request.package, using: request)
       let runRequest = try driver.runRequest(for: request, manifest: manifest)
