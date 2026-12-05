@@ -50,15 +50,23 @@ private struct Card {
     copy.header |= 0x80
     return copy
   }
+  /// A PCI-to-PCI bridge whose prefetchable window can use 64-bit addresses.
+  static func bridge() -> Card {
+    var bridge = Card()
+    bridge.identity = 0x0604_1b36
+    bridge.header = 1
+    bridge.prefetchableWindow = 0x0001_fff1
+    return bridge
+  }
   /// A port on bus `primary` forwarding `memory` and `prefetchable`.
   static func port(
-    primary: UInt32 = 0, secondary: UInt32 = 1, memory: Range<UInt64>?,
-    prefetchable: Range<UInt64>?
+    primary: UInt32 = 0, secondary: UInt32 = 1, subordinate: UInt32? = nil,
+    memory: Range<UInt64>?, prefetchable: Range<UInt64>?
   ) -> Card {
     var port = Card()
     port.identity = 0x000c_1b36
     port.header = 1
-    port.buses = secondary << 16 | secondary << 8 | primary
+    port.buses = (subordinate ?? secondary) << 16 | secondary << 8 | primary
     if let memory {
       port.memoryWindow =
         UInt32((memory.upperBound - 1) >> 16 & 0xfff0) << 16 | UInt32(memory.lowerBound >> 16 & 0xfff0)
@@ -81,11 +89,11 @@ private struct Machine: PciEnumerationAccess {
   /// Requesters read that are neither the port nor on its secondary bus.
   var strayReads = 0
   var port: UInt16 = 0x0008
-  var cardBus: UInt16 = 1
+  var visibleBuses: Set<UInt16> = [1]
 
   mutating func read32(segment: UInt16, requester: UInt16, offset: UInt32) -> UInt32 {
     accesses += 1
-    if requester != port, requester >> 8 != cardBus { strayReads += 1 }
+    if requester != port, !visibleBuses.contains(requester >> 8) { strayReads += 1 }
     guard let card = functions[UInt32(segment) << 16 | UInt32(requester)] else {
       return 0xffff_ffff
     }
@@ -112,6 +120,15 @@ private struct Machine: PciEnumerationAccess {
     let type = functions[key]!.header & 0x7f
     switch offset {
     case 0x04: functions[key]!.command = value & 0xffff
+    case 0x18 where type == 1:
+      functions[key]!.buses = value
+      let secondary = UInt16((value >> 8) & 0xff)
+      let subordinate = UInt16((value >> 16) & 0xff)
+      if secondary <= subordinate { visibleBuses.formUnion(secondary...subordinate) }
+    case 0x20 where type == 1: functions[key]!.memoryWindow = value
+    case 0x24 where type == 1: functions[key]!.prefetchableWindow = value
+    case 0x28 where type == 1: functions[key]!.prefetchableBaseHigh = value
+    case 0x2c where type == 1: functions[key]!.prefetchableLimitHigh = value
     case 0x10...0x24 where type == 0, 0x10...0x14:
       let index = Int(offset - 0x10) / 4
       if functions[key]!.command & 3 != 0 { barWritesWhileDecoding += 1 }
@@ -120,8 +137,10 @@ private struct Machine: PciEnumerationAccess {
     default: break
     }
   }
-  mutating func add(_ card: Card, bus: UInt32 = 1, function: UInt32 = 0) {
-    functions[bus << 8 | function] = card
+  mutating func add(
+    _ card: Card, bus: UInt32 = 1, device: UInt32 = 0, function: UInt32 = 0
+  ) {
+    functions[bus << 8 | device << 3 | function] = card
   }
   mutating func assign(granule: UInt64 = 4096) -> PciHotPlugAssignment? {
     try? assignHotPluggedBars(segment: 0, port: port, granule: granule, access: &self).get()
@@ -133,10 +152,12 @@ private let gib4: UInt64 = 1 << 32
 final class PciHotPlugResourceTests: XCTestCase {
   private func machine(
     memory: Range<UInt64>? = 0xe000_0000..<0xe020_0000,
-    prefetchable: Range<UInt64>? = 0x80_0000_0000..<0x80_1000_0000
+    prefetchable: Range<UInt64>? = 0x80_0000_0000..<0x80_1000_0000,
+    subordinate: UInt32? = nil
   ) -> Machine {
     var machine = Machine()
-    machine.functions[0x0008] = .port(memory: memory, prefetchable: prefetchable)
+    machine.functions[0x0008] = .port(
+      subordinate: subordinate, memory: memory, prefetchable: prefetchable)
     return machine
   }
 
@@ -152,7 +173,8 @@ final class PciHotPlugResourceTests: XCTestCase {
     XCTAssertEqual(machine.strayReads, 0, file: file, line: line)
     var spans: [Range<UInt64>] = []
     for bar in assignment.placed {
-      let card = machine.functions[UInt32(assignment.bus) << 8 | UInt32(bar.function)]!
+      let key = UInt32(bar.bus) << 8 | UInt32(bar.device) << 3 | UInt32(bar.function)
+      let card = machine.functions[key]!
       let index = Int(bar.index)
       var held = UInt64(card.bars[index])
       let wide = card.flags[index] & 4 != 0
@@ -172,10 +194,13 @@ final class PciHotPlugResourceTests: XCTestCase {
       XCTAssertLessThanOrEqual(before.upperBound, after.lowerBound, file: file, line: line)
     }
     for bar in assignment.unplaced {
-      let card = machine.functions[UInt32(assignment.bus) << 8 | UInt32(bar.function)]!
+      let key = UInt32(bar.bus) << 8 | UInt32(bar.device) << 3 | UInt32(bar.function)
+      let card = machine.functions[key]!
       XCTAssertEqual(card.bars[Int(bar.index)], 0, file: file, line: line)
     }
-    for (key, card) in machine.functions where key >> 8 == UInt32(assignment.bus) {
+    for (key, card) in machine.functions
+    where UInt16(truncatingIfNeeded: key) != machine.port && key >> 8 != 0
+    {
       XCTAssertEqual(card.command & 7, 0, file: file, line: line)
     }
   }
@@ -221,7 +246,7 @@ final class PciHotPlugResourceTests: XCTestCase {
     machine.add(Card().memory64(0, size: 0x8000, prefetchable: true).memory32(2, size: 0x1000))
     assignment = try XCTUnwrap(machine.assign())
     XCTAssertEqual(assignment.placed.map(\.index), [0])
-    XCTAssertEqual(assignment.unplaced, [.init(function: 0, index: 2, reason: .noRoom)])
+    XCTAssertEqual(assignment.unplaced, [.init(bus: 1, function: 0, index: 2, reason: .noRoom)])
     check(assignment, machine, memory: nil, prefetchable: 0x80_0000_0000..<0x80_1000_0000)
 
     // A prefetchable window above 4 GiB cannot hold a 32-bit BAR.
@@ -249,8 +274,8 @@ final class PciHotPlugResourceTests: XCTestCase {
     XCTAssertEqual(
       assignment.unplaced,
       [
-        .init(function: 0, index: 0, reason: .noRoom),
-        .init(function: 0, index: 3, reason: .noRoom),
+        .init(bus: 1, function: 0, index: 0, reason: .noRoom),
+        .init(bus: 1, function: 0, index: 3, reason: .noRoom),
       ])
     check(
       assignment, machine, memory: 0xe000_0000..<0xe010_0000,
@@ -270,10 +295,10 @@ final class PciHotPlugResourceTests: XCTestCase {
     XCTAssertEqual(
       assignment.unplaced,
       [
-        .init(function: 0, index: 0, reason: .ioPort),
-        .init(function: 0, index: 2, reason: .malformed),
-        .init(function: 0, index: 3, reason: .refused),
-        .init(function: 0, index: 5, reason: .malformed),
+        .init(bus: 1, function: 0, index: 0, reason: .ioPort),
+        .init(bus: 1, function: 0, index: 2, reason: .malformed),
+        .init(bus: 1, function: 0, index: 3, reason: .refused),
+        .init(bus: 1, function: 0, index: 5, reason: .malformed),
       ])
     check(
       assignment, machine, memory: 0xe000_0000..<0xe020_0000,
@@ -314,16 +339,89 @@ final class PciHotPlugResourceTests: XCTestCase {
     }
   }
 
-  func testABridgeOnTheCardIsNamedAndNothingBelowItConfigured() throws {
+  func testABridgeWithoutReservedBusNumbersIsNamedExactly() throws {
     var machine = machine()
-    var bridge = Card()
-    bridge.header = 1
-    machine.add(bridge.memory32(0, size: 0x1000).multifunction)
+    machine.add(Card.bridge().memory32(0, size: 0x1000).multifunction)
     machine.add(Card().memory32(0, size: 0x1000), function: 1)
     let assignment = try XCTUnwrap(machine.assign())
     XCTAssertEqual(assignment.bridges, [0])
     XCTAssertEqual(assignment.placed.map(\.function), [0, 1])
     XCTAssertEqual(machine.functions[0x0100]!.buses, 0)
+    XCTAssertEqual(assignment.bridgeTopology.count, 1)
+    XCTAssertEqual(assignment.bridgeTopology[0].failure, .noBusNumbers)
+    XCTAssertNil(assignment.bridgeTopology[0].secondaryBus)
+  }
+
+  func testASwitchHierarchyIsNumberedWindowedAndAssigned() throws {
+    var machine = machine(
+      memory: 0xe000_0000..<0xe080_0000,
+      prefetchable: 0x80_0000_0000..<0x80_0800_0000, subordinate: 4)
+    machine.add(Card.bridge(), bus: 1)
+    machine.add(Card.bridge(), bus: 2, device: 0)
+    machine.add(Card.bridge(), bus: 2, device: 1)
+    machine.add(Card().memory32(0, size: 0x4000), bus: 3)
+    machine.add(Card().memory64(0, size: 0x8000, prefetchable: true), bus: 4)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.bridges, [0])
+    XCTAssertEqual(assignment.unplaced, [])
+    XCTAssertEqual(assignment.bridgeTopology.count, 3)
+    XCTAssertEqual(assignment.bridgeTopology.map(\.failure), [nil, nil, nil])
+    XCTAssertEqual(assignment.bridgeTopology.map(\.bus), [1, 2, 2])
+    XCTAssertEqual(assignment.bridgeTopology.map(\.device), [0, 0, 1])
+    XCTAssertEqual(assignment.bridgeTopology.map(\.secondaryBus), [2, 3, 4])
+    XCTAssertEqual(assignment.bridgeTopology.map(\.subordinateBus), [4, 3, 4])
+    XCTAssertEqual(Set(assignment.placed.map(\.bus)), [3, 4])
+
+    let upstream = assignment.bridgeTopology[0]
+    let firstDownstream = assignment.bridgeTopology[1]
+    let secondDownstream = assignment.bridgeTopology[2]
+    XCTAssertNotNil(upstream.memory)
+    XCTAssertNotNil(upstream.prefetchable)
+    XCTAssertNotNil(firstDownstream.memory)
+    XCTAssertNil(firstDownstream.prefetchable)
+    XCTAssertNil(secondDownstream.memory)
+    XCTAssertNotNil(secondDownstream.prefetchable)
+    for bar in assignment.placed where bar.bus == 3 {
+      XCTAssertTrue(firstDownstream.memory!.contains(bar.range))
+    }
+    for bar in assignment.placed where bar.bus == 4 {
+      XCTAssertTrue(secondDownstream.prefetchable!.contains(bar.range))
+    }
+    for bridge in assignment.bridgeTopology {
+      if let memory = bridge.memory {
+        XCTAssertTrue(memory.base & 0xf_ffff == 0)
+        XCTAssertTrue(memory.length & 0xf_ffff == 0)
+      }
+      if let prefetchable = bridge.prefetchable {
+        XCTAssertTrue(prefetchable.base & 0xf_ffff == 0)
+        XCTAssertTrue(prefetchable.length & 0xf_ffff == 0)
+      }
+    }
+    check(
+      assignment, machine, memory: 0xe000_0000..<0xe080_0000,
+      prefetchable: 0x80_0000_0000..<0x80_0800_0000)
+  }
+
+  func testAPrefetchableHierarchyFallsBackIntoMemoryWindows() throws {
+    var machine = machine(
+      memory: 0xe000_0000..<0xe040_0000, prefetchable: nil, subordinate: 3)
+    machine.add(Card.bridge(), bus: 1)
+    machine.add(Card.bridge(), bus: 2, device: 0)
+    machine.add(Card().memory64(0, size: 0x8000, prefetchable: true), bus: 3)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.unplaced, [])
+    XCTAssertEqual(assignment.bridgeTopology.count, 2)
+    XCTAssertEqual(assignment.bridgeTopology.map(\.failure), [nil, nil])
+    XCTAssertEqual(assignment.bridgeTopology.map(\.prefetchable), [nil, nil])
+    XCTAssertNotNil(assignment.bridgeTopology[0].memory)
+    XCTAssertNotNil(assignment.bridgeTopology[1].memory)
+    XCTAssertEqual(assignment.placed.map(\.bus), [3])
+    XCTAssertTrue(assignment.bridgeTopology[1].memory!.contains(assignment.placed[0].range))
+    XCTAssertLessThan(assignment.placed[0].range.base + assignment.placed[0].range.length, gib4)
+    check(
+      assignment, machine, memory: 0xe000_0000..<0xe040_0000, prefetchable: nil)
   }
 
   func testWhatIsNotAPortWithACardIsRefused() {

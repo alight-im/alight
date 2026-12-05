@@ -105,5 +105,6 @@ public enum HostedSuiteName {
   public static let memory = "memory"
   public static let allocator = "allocator"
   public static let time = "time"
+  public static let security = "security"
   public static let power = "power"
 }

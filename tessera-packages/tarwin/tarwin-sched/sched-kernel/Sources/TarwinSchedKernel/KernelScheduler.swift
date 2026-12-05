@@ -527,12 +527,16 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   /// Wake a sleeping or suspended thread wherever section 12.8 puts it, and
   /// tell that processor. The caller holds the scheduler lock on processor
   /// `here`. A thread that sleeps to a deadline keeps its timer: the thread
-  /// takes it back when it runs. False when the thread does not exist or is
+  /// takes it back when it runs. `owedAt` is the instant the wake was owed
+  /// when that is before `now`, as a timer deadline is; the section 12.11
+  /// measurement counts from it. False when the thread does not exist or is
   /// not waiting.
   // Invariant: as the accessors above and `setResident`.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public func wakeLocked(_ thread: UInt64, now: UInt64, from here: Int) -> Bool {
+  public func wakeLocked(
+    _ thread: UInt64, now: UInt64, owedAt: UInt64 = .max, from here: Int
+  ) -> Bool {
     guard let record = unsafe Platform.record(of: thread) else { return false }
     let resident = unsafe record.pointee.resident
     let facts = Platform.placement(of: thread)
@@ -540,7 +544,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       thread: thread, resident: resident, now: now, job: facts.job,
       requiredFeatures: facts.requiredFeatures, demand: facts.demand,
       jobUsedPpb: facts.jobUsedPpb, jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled,
-      environments: environmentBuffer, ledger: &ledger.pointee,
+      environments: environmentBuffer, ledger: &ledger.pointee, owedAt: owedAt,
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
     switch outcome {
     case .woke(let cpu, _):
@@ -593,9 +597,11 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       woken += 1
       // The timer is gone from the queue: the thread has none to take back.
       guard let record = unsafe Platform.record(of: due.cookie) else { continue }
+      let owedAt = unsafe record.pointee.sleepDeadline
       unsafe record.pointee.sleepTimer = nil
+      unsafe record.pointee.sleepDeadline = .max
       guard unsafe record.pointee.directWait else {
-        wakeLocked(due.cookie, now: now.monotonic, from: cpu)
+        wakeLocked(due.cookie, now: now.monotonic, owedAt: owedAt, from: cpu)
         continue
       }
       // The deadline of a direct operation: the owner of the wait ends it,

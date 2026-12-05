@@ -16,7 +16,9 @@ import TarwinMMChannelTransfers
 /// service paths in this package establish that ordering; passing the value
 /// to an unserialized path is a composition error.
 public typealias KernelLargeMessageTransfers<M: MemoryCallMachine> =
-  LargeMessagePrecapturingTransfers<MemoryChannelTransfers<KernelMemoryContext<M>>>
+  SerializedLargeMessagePrecapturingTransfers<
+    MemoryChannelTransfers<KernelMemoryContext<M>>, KernelLargeMessageSerialization<M>
+  >
 
 /// Build the production transfer owner for one calling thread. Nil means the
 /// calling process has no live address space in `memory`; such a process
@@ -30,6 +32,7 @@ public func kernelLargeMessageTransfers<M: MemoryCallMachine>(
   precapture: UnsafeMutablePointer<LargeMessageTransferPrecaptureState>
 ) -> KernelLargeMessageTransfers<M>? {
   guard let context = unsafe KernelMemoryContext(calls: calls, space: memory) else { return nil }
-  return unsafe LargeMessagePrecapturingTransfers(
-    base: MemoryChannelTransfers(context: context, table: table), state: precapture)
+  return unsafe SerializedLargeMessagePrecapturingTransfers(
+    base: MemoryChannelTransfers(context: context, table: table), state: precapture,
+    serialization: KernelLargeMessageSerialization<M>(space: memory))
 }

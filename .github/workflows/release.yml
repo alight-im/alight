@@ -21,6 +21,11 @@ name: Release
 #   architecture when it is built, and again in the release job after the
 #   artifact round-trip (which does not preserve executable bits — every
 #   file is chmodded back before publishing);
+# - the release job requires exactly the artifact set the plan promised, so
+#   a missing or unexpected upload can never become a partial release;
+# - a tag already pointing at this commit is treated as resumable publication
+#   and its generated assets are replaced, while the same tag at any other
+#   commit is refused;
 # - the release job runs only when every build succeeded, and the release
 #   carries a checksums.txt so downloads can be verified.
 
@@ -48,16 +53,14 @@ jobs:
     outputs:
       macos: ${{ steps.info.outputs.macos }}
       linux: ${{ steps.info.outputs.linux }}
+      artifacts: ${{ steps.info.outputs.artifacts }}
     steps:
       - uses: actions/checkout@v4
-      - name: Refuse a tag that already exists
+      - name: Refuse a conflicting existing tag
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
-            echo "tag $TAG already exists on origin" >&2
-            exit 1
-          fi
+          bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
       - id: info
         run: swift .github/scripts/detect_dirty.swift \
           --release-info "${{ inputs.package }}" --tag "${{ inputs.tag }}"
@@ -141,12 +144,33 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Validate and checksum the binaries
+        env:
+          EXPECTED_ARTIFACTS: ${{ needs.plan.outputs.artifacts }}
         run: |
           set -euo pipefail
-          [ "$(find dist -type f | wc -l)" -gt 0 ] || {
-            echo "no binaries were built" >&2; exit 1; }
+          expected_count=$(jq 'length' <<<"$EXPECTED_ARTIFACTS")
+          [ "$expected_count" -gt 0 ] || {
+            echo "the release plan promised no binaries" >&2; exit 1; }
+          missing=0
+          while IFS= read -r artifact; do
+            if [ ! -f "dist/$artifact" ]; then
+              echo "missing planned artifact dist/$artifact" >&2
+              missing=1
+            fi
+          done < <(jq -r '.[]' <<<"$EXPECTED_ARTIFACTS")
+          actual=$(cd dist && for f in *; do printf '%s\n' "$f"; done | sort)
+          actual_count=$(printf '%s\n' "$actual" | sed '/^$/d' | wc -l | tr -d ' ')
+          if [ "$actual_count" -ne "$expected_count" ]; then
+            echo "artifact count $actual_count does not match planned count $expected_count" >&2
+            echo "planned artifacts:" >&2
+            jq -r '.[]' <<<"$EXPECTED_ARTIFACTS" | sort >&2
+            echo "downloaded artifacts:" >&2
+            printf '%s\n' "$actual" >&2
+            exit 1
+          fi
+          [ "$missing" -eq 0 ] || exit 1
           # The artifact round-trip does not preserve executable bits.
-          chmod +x dist/*
+          find dist -maxdepth 1 -type f -exec chmod +x {} +
           for f in dist/*; do
             case "$f" in
               *-macos-arm64) platform=macos-arm64 ;;
@@ -166,7 +190,16 @@ jobs:
           PKG: ${{ inputs.package }}
         run: |
           set -euo pipefail
-          if [ -f "$PKG/RELEASE.md" ]; then
+          # Check again after the build matrix: the tag must not have moved
+          # or been created at another commit while the binaries were built.
+          bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A previous run can create the release and then fail while
+            # uploading. Re-running at the same commit replaces every
+            # generated asset instead of being permanently blocked by the tag.
+            echo "release $TAG exists; replacing its generated assets"
+            gh release upload "$TAG" dist/* --clobber
+          elif [ -f "$PKG/RELEASE.md" ]; then
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
               --notes-file "$PKG/RELEASE.md" dist/*
           else

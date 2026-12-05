@@ -102,7 +102,7 @@ final class Host: @unchecked Sendable {
     threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
     ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4,
     timers timerPool: Int = 4, timerShards: Int = 2, timersPerShard: Int? = nil,
-    portOwners: Bool = true, pollCPUs: Int = 0
+    portOwners: Bool = true, pollCPUs: Int = 0, channelTransfers: Bool = false
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -166,6 +166,7 @@ final class Host: @unchecked Sendable {
         channelPairs: slab(ChannelPair.self, pool), channelIndex: slab(Int.self, buckets),
         messages: messages, queueBytes: queueBytes, queueLengths: lengths, queueStorage: bytes,
         queueGrants: slab(ObjectGrant.self, pool * 2 * messages * 64),
+        queueTransfers: channelTransfers ? slab(UInt64.self, pool * 2 * messages) : nil,
         queueOwners: slab(UInt64.self, pool * 2 * messages),
         accounts: ChannelBufferAccounts(storage: slab(ChannelBufferAccount.self, processes * 2))!)!)
     var portBuckets = 1
@@ -666,6 +667,8 @@ func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UI
 final class HostSnapshotBox: @unchecked Sendable {
   var next: UInt64 = 1
   var snapshots: [UInt64: [UInt8]] = [:]
+  var events: [String] = []
+  var prepared: (address: UInt64, byteCount: Int, result: ChannelCaptureResult, consumed: Bool)?
 }
 
 struct HostSnapshotTransfers: ChannelPageTransfers {
@@ -677,7 +680,7 @@ struct HostSnapshotTransfers: ChannelPageTransfers {
   }
   var pageSize: UInt64 { 4096 }
 
-  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+  private mutating func captureNow(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     let upper = Host.userBase + UInt64(host.wordCount * 8)
     guard address >= Host.userBase, address <= upper, byteCount >= 0,
       UInt64(byteCount) <= upper - address
@@ -687,6 +690,34 @@ struct HostSnapshotTransfers: ChannelPageTransfers {
     box.next += 1
     box.snapshots[token] = Array(UnsafeRawBufferPointer(start: start, count: byteCount))
     return .captured(token)
+  }
+
+  mutating func prepareChannelCapture(address: UInt64, byteCount: Int) {
+    let result = captureNow(address: address, byteCount: byteCount)
+    box.prepared = (address, byteCount, result, false)
+    box.events.append("prepare")
+  }
+
+  mutating func finishChannelCapture() {
+    if let prepared = box.prepared, !prepared.consumed,
+      case .captured(let token) = prepared.result
+    {
+      box.snapshots.removeValue(forKey: token)
+    }
+    box.prepared = nil
+    box.events.append("finish")
+  }
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    box.events.append("capture")
+    if var prepared = box.prepared, !prepared.consumed,
+      prepared.address == address, prepared.byteCount == byteCount
+    {
+      prepared.consumed = true
+      box.prepared = prepared
+      return prepared.result
+    }
+    return captureNow(address: address, byteCount: byteCount)
   }
 
   mutating func readCopyOnWrite(

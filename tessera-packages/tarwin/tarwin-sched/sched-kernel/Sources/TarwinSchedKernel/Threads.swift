@@ -148,12 +148,14 @@ extension KernelScheduler {
       return .refused
     }
     unsafe record.pointee.sleepTimer = key
+    unsafe record.pointee.sleepDeadline = deadline
     unsafe record.pointee.sleepCPU = cpu
     settle(cpu)
     // Running again, perhaps on another processor. The timer is still armed
     // exactly when something else woke the thread.
     guard let armed = unsafe record.pointee.sleepTimer else { return .deadline }
     unsafe record.pointee.sleepTimer = nil
+    unsafe record.pointee.sleepDeadline = .max
     let armedOn = unsafe record.pointee.sleepCPU
     _ = unsafe timers(armedOn).pointee.cancel(armed)
     // This processor's timer no longer waits for it. Another processor's
@@ -222,6 +224,7 @@ extension KernelScheduler {
     Platform.workIntervalThreadExited(thread)
     if let armed = unsafe record.pointee.sleepTimer {
       unsafe record.pointee.sleepTimer = nil
+      unsafe record.pointee.sleepDeadline = .max
       _ = unsafe timers(record.pointee.sleepCPU).pointee.cancel(armed)
     }
     // A wait the thread was still in lends nothing from now on (section

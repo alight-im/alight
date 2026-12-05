@@ -58,6 +58,48 @@ final class KernelSchedulerTests: XCTestCase {
     }
   }
 
+  /// Section 12.11 with section 17.2: a timer that fires late is measured
+  /// from the deadline it owed the sleeper, not from the late interrupt.
+  func testSleepTimerWakeIsMeasuredFromItsDeadline() {
+    let world = HostWorld(cpus: 2)
+    struct Seen {
+      var end: KernelSleepEnd?
+      var deadline: UInt64 = 0
+      var measures: [SchedulerMeasure] = []
+    }
+    let result = Mutex<Seen?>(nil)
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      world.spawn(2, qos: SchedClass.normal) { world in
+        _ = scheduler.sleep(
+          until: scheduler.monotonic() + 2 * millisecond, tolerance: .strict)
+        // The machine loses time while thread 1 is asleep, as a stopped or
+        // stolen CPU does. Its timer interrupt is therefore drained long
+        // after the deadline it owed the sleeper.
+        world.loseTime(30 * millisecond)
+      }
+      world.clearSchedulerMeasures()
+      let deadline = scheduler.monotonic() + 20 * millisecond
+      let end = scheduler.sleep(until: deadline, tolerance: .strict)
+      result.withLock {
+        $0 = Seen(end: end, deadline: deadline, measures: world.schedulerMeasures)
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    guard let seen = result.withLock({ $0 }) else {
+      XCTFail("the sleeping thread did not run")
+      return
+    }
+    XCTAssertEqual(seen.end, .deadline)
+    let wakes = seen.measures.compactMap { measure -> UInt64? in
+      guard case .wakeToRunning(_, 1, SchedClass.interactive, let wokenAt, _) = measure
+      else { return nil }
+      return wokenAt
+    }
+    XCTAssertEqual(wakes, [seen.deadline])
+  }
+
   /// A thread woken before its deadline takes its timer back: the timer
   /// does not end a later sleep early.
   func testEarlyWakeCancelsTheSleepTimer() {
