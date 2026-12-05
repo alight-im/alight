@@ -18,10 +18,11 @@
 # The automation therefore creates or verifies refs/tags/<tag> through the
 # Git refs API first: creation fails when any ref already exists, while a
 # correct existing lightweight or annotated tag is accepted and a wrong one
-# is refused. The release is then created without assets and its target,
-# prerelease state and automation marker are verified before the first byte
-# is uploaded, so even a tag mutation inside GitHub's create window cannot
-# attach binaries to foreign state.
+# is refused. The release is then created without assets and its tag ref,
+# target, prerelease state and automation marker are verified through
+# validate_release_state.sh immediately before the first byte is uploaded, so
+# even a tag mutation inside GitHub's create window cannot attach binaries to
+# foreign state.
 #
 # Every automation-created release body carries an invisible HTML comment
 # naming the workflow run that created it. An existing release is resumable
@@ -60,6 +61,7 @@ tag=$1
 dist=$2
 target=$3
 notes_file=${4:-}
+scripts=$(cd "$(dirname "$0")" && pwd)
 
 if [ ! -d "$dist" ]; then
     echo "dist directory $dist does not exist" >&2
@@ -102,14 +104,12 @@ fi
 prepared_notes=$(mktemp "${TMPDIR:-/tmp}/tarwin-release-notes.XXXXXX")
 trap 'rm -f "$prepared_notes"' EXIT
 
-release_state() {
-    gh release view "$tag" \
-        --json isDraft,isPrerelease,targetCommitish \
-        --jq '"\(.isDraft) \(.isPrerelease) \(.targetCommitish)"'
+release_exists() {
+    gh release view "$tag" --json isDraft --jq .isDraft >/dev/null 2>&1
 }
 
-release_body() {
-    gh release view "$tag" --json body --jq .body
+validate_release_state() {
+    bash "$scripts/validate_release_state.sh" "$tag" "$target"
 }
 
 # Resolve a tag ref to the commit it ultimately names. Lightweight refs name
@@ -170,19 +170,6 @@ ensure_tag_ref() {
     return 1
 }
 
-# The ref itself is mutable, so the pre-create compare-and-create is not
-# enough evidence by the time assets are uploaded. Re-read it immediately
-# before the upload: a missing or unreadable ref is retried as environmental,
-# while a ref at another commit is foreign state and stops the binary upload.
-verify_tag_ref_before_upload() {
-    if existing=$(tag_ref_commit 2>/dev/null); then
-        require_tag_target "$existing"
-        return 0
-    fi
-    echo "could not verify that tag $tag still points at $target before upload" >&2
-    return 1
-}
-
 prepare_notes() {
     : > "$prepared_notes"
     if [ -n "$notes_file" ]; then
@@ -198,42 +185,9 @@ prepare_notes() {
     printf '\n%s\n' "$automation_marker" >> "$prepared_notes"
 }
 
-validate_release_shape() {
-    state=$1
-    read -r is_draft is_prerelease target_commitish <<<"$state"
-    if [ "$is_draft" != false ]; then
-        echo "release $tag is a draft; refusing to treat foreign unpublished state as a resumable release" >&2
-        exit 1
-    fi
-    if [ "$target_commitish" != "$target" ]; then
-        echo "release $tag targets $target_commitish, not $target; refusing to upload into foreign release state" >&2
-        exit 1
-    fi
-    if [ "$is_prerelease" != "$expected_prerelease" ]; then
-        echo "release $tag has prerelease=$is_prerelease, expected $expected_prerelease; refusing to upload into foreign release state" >&2
-        exit 1
-    fi
-    if ! body=$(release_body 2>/dev/null); then
-        echo "could not inspect the release notes for $tag" >&2
-        return 1
-    fi
-    current_run_marker=false
-    earlier_run_marker=false
-    if printf '%s\n' "$body" | grep -Fqx -- "$automation_marker"; then
-        current_run_marker=true
-    elif [ "$release_tag_state" = matching ] && printf '%s\n' "$body" | \
-            grep -Eqx '^<!-- tarwin-release-automation-run:[0-9]+ -->$'; then
-        earlier_run_marker=true
-    fi
-    if [ "$current_run_marker" != true ] && [ "$earlier_run_marker" != true ]; then
-        echo "release $tag does not carry a resumable automation marker; refusing to upload into foreign or same-tag race state" >&2
-        exit 1
-    fi
-}
-
 publish_release() {
-    if state=$(release_state 2>/dev/null); then
-        validate_release_shape "$state" || return
+    if release_exists; then
+        validate_release_state || return
         # A previous attempt can create the release and then fail while
         # uploading. Resuming replaces every generated asset instead of being
         # permanently blocked by the tag. The plan-time tag state is what
@@ -250,14 +204,9 @@ publish_release() {
             create_args+=(--prerelease)
         fi
         gh "${create_args[@]}" || return
-        if ! state=$(release_state 2>/dev/null); then
-            echo "could not inspect release $tag after creating it" >&2
-            return 1
-        fi
-        validate_release_shape "$state" || return
+        validate_release_state || return
         echo "created release $tag without assets; verified its target before uploading"
     fi
-    verify_tag_ref_before_upload || return
     gh release upload "$tag" "${assets[@]}" --clobber || return
 }
 

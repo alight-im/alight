@@ -11,7 +11,7 @@ import XCTest
 
 @testable import TarwinTaskLifecycle
 
-private struct AdmissionLock: KernelSleepLockBackend {
+struct AdmissionLock: KernelSleepLockBackend {
   func currentOwnerToken() -> UInt32? { 1 }
   func ownerCanSpin(_ ownerToken: UInt32) -> Bool { false }
   func spinPause() {}
@@ -20,17 +20,17 @@ private struct AdmissionLock: KernelSleepLockBackend {
   func wake(wordAddress: UInt, count: UInt32) -> UInt32 { 0 }
 }
 
-private struct AdmissionCopy: UserCopyPrimitive {
+struct AdmissionCopy: UserCopyPrimitive {
   func loadUserByte(from address: UInt64) -> UInt8? { nil }
   func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool { false }
 }
 
-private struct AdmissionWaitWord: PinnedWaitWord {
+struct AdmissionWaitWord: PinnedWaitWord {
   var physical: WaitAddress { WaitAddress(frame: 0, offset: 0) }
   func load() -> UInt64? { nil }
 }
 
-private final class AdmissionEpochProbe {
+final class AdmissionEpochProbe {
   let space: UnsafePointer<KernelObjectSpace>
   var finishInsideTerminated: Bool?
   private var ticket: UInt64?
@@ -101,7 +101,7 @@ private struct AdmissionMachine: CallMachine {
 /// these processes have no initial address space and pressure admission does
 /// not reclaim. Keeping the fixture narrow is what lets the test measure the
 /// lifecycle/job accounting edge rather than unrelated memory-manager work.
-private final class AdmissionFixture {
+final class AdmissionFixture {
   let koids: UnsafeMutablePointer<KoidSource>
   let objectSpace: UnsafeMutablePointer<KernelObjectSpace>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>

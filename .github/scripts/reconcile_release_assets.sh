@@ -7,23 +7,33 @@
 # GitHub nevertheless applied it, so that case is treated as success only
 # after a fresh read proves the asset is gone.
 #
-# Usage: reconcile_release_assets.sh <tag> <dist-dir>
-# Requires gh on PATH authenticated through GH_TOKEN. The retry backoff in
-# seconds is RELEASE_RETRY_BACKOFF (default 10).
+# Before any asset is listed for deletion the release itself must still be
+# the automation-owned release at this commit, validated through
+# validate_release_state.sh. Otherwise a moved tag or replaced release could
+# turn reconciliation into a mutation of foreign release state.
+#
+# Usage: reconcile_release_assets.sh <tag> <dist-dir> <target-sha>
+# Requires gh on PATH authenticated through GH_TOKEN. RELEASE_RUN_ID and
+# RELEASE_TAG_STATE are required by the release-state validation. The retry
+# backoff in seconds is RELEASE_RETRY_BACKOFF (default 10).
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: reconcile_release_assets.sh <tag> <dist-dir>" >&2
+if [ "$#" -ne 3 ]; then
+    echo "usage: reconcile_release_assets.sh <tag> <dist-dir> <target-sha>" >&2
     exit 2
 fi
 
 tag=$1
 dist=$2
+target=$3
+scripts=$(cd "$(dirname "$0")" && pwd)
 
 if [ ! -d "$dist" ]; then
     echo "dist directory $dist does not exist" >&2
     exit 2
 fi
+
+bash "$scripts/validate_release_state.sh" "$tag" "$target"
 
 assets=
 fetched=0
