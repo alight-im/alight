@@ -46,6 +46,86 @@
     }
   }
 
+  /// The supervisor shadow stack on x64 (Tarwin.md sections 8.3 and 25.2,
+  /// "Backward-edge integrity"). This port deliberately does not wrap the
+  /// architectural activation primitive in a returning call: activation
+  /// rewrites only the direct caller's return edge, so every frame above
+  /// that caller must be nonreturning. It instead supplies the two proof
+  /// halves a nonreturning boot frame composes around the primitive's
+  /// architectural entry point: `bootActivationOperands` proves the exact
+  /// preactivation machine state and produces the validated token and control
+  /// value, and `activatedShadowStackMatches` proves the exact postactivation
+  /// state in the same nonreturning frame.
+  ///
+  /// The boot CPU uses this pair once on its first thread storage. Secondary
+  /// CPUs activate their shadow stacks in the architecture's AP trampoline
+  /// before the first kernel-half jump; their kernel admission can use the
+  /// same postactivation proof because every frame it returns through was
+  /// entered after activation.
+  public struct X64SupervisorShadowStack<CPUs: ProtectedPortCPUs> {
+    private let cpus: CPUs
+    private let la57: Bool
+
+    /// Nil without proof that supervisor shadow stacks and indirect branch
+    /// tracking exist on every CPU. Both are mandatory for Tarwin's x64
+    /// machine admission, but keeping the evidence explicit prevents this
+    /// type from becoming a way to probe unsupported control state.
+    public init?(
+      cpus: CPUs, la57: Bool, shadowStackOnEveryCPU: Bool,
+      indirectBranchTrackingOnEveryCPU: Bool
+    ) {
+      guard shadowStackOnEveryCPU, indirectBranchTrackingOnEveryCPU else { return nil }
+      self.cpus = cpus
+      self.la57 = la57
+    }
+
+    /// The token and complete IA32_S_CET value the boot CPU's nonreturning
+    /// activation frame passes to `tarwin_x64_activate_shadow_stack`, or nil
+    /// when the machine is not in the exact preactivation state. Interrupts
+    /// must already be masked and must stay masked through activation; this
+    /// refuses an unmasked caller rather than creating a short mask/unmask
+    /// hole between proof and activation.
+    ///
+    /// The activation token is the upper end's final qword. That differs
+    /// from `X64KernelThreadStack.initialShadowTokenAddress`, which is the
+    /// continuation layout of a thread first entered through a later context
+    /// switch; boot-CPU activation instead abandons every frame above its
+    /// nonreturning continuation. `stack` carries the memory proof: its
+    /// ordinary stack and shadow extents are disjoint, contiguous and mapped
+    /// with the exact leaf forms before activation.
+    public func bootActivationOperands(for stack: X64KernelThreadStack)
+      -> (token: UInt64, supervisorCET: UInt64)?
+    {
+      guard cpus.currentCPU() != nil, stack.shadow.count >= 8 else { return nil }
+      let token = stack.shadow.upperBound - 8
+      guard !x64InterruptsUnmasked(),
+        !x64ShadowStackActive(rdsspResult: x64ReadShadowStackPointer()),
+        x64ReadControl4() & X64CR4.cet != 0,
+        x64MSR(X64ArchitecturalMSR.supervisorCET)
+          == X64SupervisorCET.indirectBranchTrackingEnable,
+        x64SupervisorShadowToken(address: token, la57: la57) != nil
+      else { return nil }
+      return (token, X64SupervisorCET.tarwinKernel)
+    }
+
+    /// Whether this CPU now runs on `stack`'s shadow storage under exactly
+    /// Tarwin's supervisor CET state. Call this only in the nonreturning
+    /// boot-CPU frame that invoked the activation primitive, or during a
+    /// secondary CPU's admission after its trampoline activation. False is
+    /// security-initialization failure, never permission to admit a degraded
+    /// CPU. Interrupts must still be masked so no interrupt can consume or
+    /// alter the control-flow state before the proof completes.
+    public func activatedShadowStackMatches(_ stack: X64KernelThreadStack) -> Bool {
+      guard cpus.currentCPU() != nil, !x64InterruptsUnmasked(),
+        x64ReadControl4() & X64CR4.cet != 0,
+        x64MSR(X64ArchitecturalMSR.supervisorCET) == X64SupervisorCET.tarwinKernel
+      else { return false }
+      let pointer = x64ReadShadowStackPointer()
+      return x64ShadowStackActive(rdsspResult: pointer)
+        && pointer >= stack.shadow.lowerBound && pointer <= stack.shadow.upperBound
+    }
+  }
+
   /// The supervisor protection key on x64 (Tarwin.md sections 25.2 and
   /// 25.2.1, "with PKS where present"). The memory manager maps the
   /// protected run writable under `key`, and every CPU's IA32_PKRS disables

@@ -84,8 +84,13 @@ private final class SerialTransportRig {
   init?(registerBytes: Int = 2) {
     guard let line = PolledSerial16550(registers: model, divisor: 1) else { return nil }
     self.line = line
+    // The two-register machine's fixed bytes make a whole-register-set read
+    // observable; a larger architecture-sized set starts zeroed beyond them.
+    var registers: [UInt8] = .init(repeating: 0, count: registerBytes)
+    if registerBytes > 0 { registers[0] = 0xab }
+    if registerBytes > 1 { registers[1] = 0xcd }
     machine = SerialTransportMachine(
-      registers: .init(repeating: 0, count: registerBytes), memory: .init(repeating: 0, count: 32))
+      registers: registers, memory: .init(repeating: 0, count: 32))
   }
 
   @discardableResult

@@ -56,8 +56,11 @@ name: CI
 #   keeps one hung compile or test from occupying a runner for the six-hour
 #   default and starving the uncancelled queue behind it. Detection enforces
 #   that structure on every run: a reintroduced concurrency key, an unbounded
-#   job or an implicit matrix fail-fast policy fails before validation can
-#   become a checkpoint, so the uncancelled queue contract cannot silently
+#   job, an implicit matrix fail-fast policy, a job-level continue-on-error
+#   (which rewrites a failed leg's result to success before the aggregate
+#   reads it) or an aggregate job that no longer runs unconditionally over
+#   every detection and matrix result fails before validation can become a
+#   checkpoint, so the uncancelled queue contract cannot silently
 #   regress while remaining green evidence for later ranges.
 # - The `ci` job aggregates every matrix into one stable check name — the
 #   matrix legs have dynamic names branch protection cannot require — and
@@ -342,6 +345,64 @@ jobs:
             END {
               if (in_strategy && !fail_fast_disabled) {
                 print "matrix strategy " strategy_count " does not disable fail-fast" > "/dev/stderr"
+                missing = 1
+              }
+              exit missing
+            }
+          ' "$workflow"
+          # Cancellation is not the only surface that can silently defeat a
+          # complete verdict. A `continue-on-error` key at job-property
+          # indentation rewrites that job's result to `success` no matter how
+          # its legs finished, so the aggregate's needs-result reads green
+          # over a red matrix; step-level uses on retried environmental
+          # operations sit deeper and stay legitimate. Job properties are the
+          # only lines in this workflow at exactly that indentation: every
+          # step and every block scalar sits deeper, so the indentation is
+          # the structural discriminator rather than a naming convention.
+          if grep -nE '^    continue-on-error:' "$workflow"; then
+            echo "a job-level continue-on-error rewrites a failed leg's" \
+              "result to success before the aggregate reads it" >&2
+            exit 1
+          fi
+          # The aggregate is the verdict branch protection requires, so its
+          # own wiring is part of the same contract. Without `if: always()` a
+          # failed or cancelled leg skips the aggregate instead of reporting
+          # the run's real outcome, and a detection or matrix job missing
+          # from its needs is invisible to the verdict no matter how that
+          # leg finishes. Validate the ci job block structurally: needs must
+          # cover detection and both matrix jobs as whole tokens rather than
+          # substrings, because `binaries-linux` itself contains `linux`.
+          awk '
+            /^jobs:[[:space:]]*$/ { in_jobs = 1; next }
+            !in_jobs { next }
+            /^  [A-Za-z0-9_-]+:/ {
+              job = $1
+              sub(/:$/, "", job)
+              in_ci = (job == "ci")
+              ci_seen = ci_seen || in_ci
+              next
+            }
+            in_ci && /^    if: always\(\)[[:space:]]*$/ { always = 1 }
+            in_ci && /^    needs:/ {
+              line = $0
+              if (line ~ /(^|[^A-Za-z0-9_-])detect([^A-Za-z0-9_-]|$)/ &&
+                  line ~ /(^|[^A-Za-z0-9_-])linux([^A-Za-z0-9_-]|$)/ &&
+                  line ~ /(^|[^A-Za-z0-9_-])binaries-linux([^A-Za-z0-9_-]|$)/) {
+                needs_full = 1
+              }
+            }
+            END {
+              missing = 0
+              if (!ci_seen) {
+                print "workflow has no ci aggregate job for branch protection to require" > "/dev/stderr"
+                missing = 1
+              }
+              if (ci_seen && !always) {
+                print "the ci aggregate job does not run unconditionally (if: always())" > "/dev/stderr"
+                missing = 1
+              }
+              if (ci_seen && !needs_full) {
+                print "the ci aggregate job does not need detection and both matrix jobs" > "/dev/stderr"
                 missing = 1
               }
               exit missing

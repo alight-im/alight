@@ -13,6 +13,7 @@
   stp x10, x11, [sp, #88]
   stp x12, x13, [sp, #104]
   stp x14, x15, [sp, #120]
+  str x17, [sp, #136]
   stp x18, x30, [sp, #144]
   mrs x9, nzcv
   mrs x10, fpcr
@@ -60,6 +61,7 @@
   msr fpcr, x10
   msr fpsr, x11
   ldp x18, x30, [sp, #144]
+  ldr x17, [sp, #136]
   ldp x14, x15, [sp, #120]
   ldp x12, x13, [sp, #104]
   ldp x10, x11, [sp, #88]

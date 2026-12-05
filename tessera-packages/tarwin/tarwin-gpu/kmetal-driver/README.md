@@ -452,3 +452,30 @@ A queue's shared event can be exported as a Tarwin fence (Tarwin.md section 22.9
 `KMetalBufferTable` is the buffers of one such space (Tarwin.md sections 22.5, 22.6 and 22.7; decision GP-066). A buffer is a linear byte range with the device's access to it (read, write, execute; never write and execute together) and a GPU address from the allocator. A command's range is validated as buffer, offset and length (`range(of:…)`) or as GPU address and length (`range(at:…)`): only a nonempty range inside one open buffer of the asking context's epoch, with access the buffer has, resolves. `close` ends the reference at once and answers `draining` until submitted work that names the buffer completed (`beginUse`/`endUse`), its CPU and DMA mappings drained and its translation left the device and the IOMMU; then the addresses return to the space. On Tarwin, hand the table the allocator with `KMetalTarwinAddressSpace.withAllocator`.
 
 Run `nice -n 10 swift test -j 2 --filter "KMetalBuffer|KMetalAddressAllocator"` here and `--filter KMetalTarwinAddressSpaceTests` in `tarwin-address/`.
+
+## Sparse resources
+
+`KMetalSparseResidency` is the driver contract's sparse-binding validation
+and lifetime state of one sparse resource of one context's epoch (Tarwin.md
+section 22.7 rules 4 and 5). The family states the trusted geometry — the
+fixed region granularity, the exact region count and the negotiated
+unbacked-read behavior — never the client's writable memory. Writes to an
+unbacked region always fault; an unbacked read answers the family's zero
+value only when zero-fill was negotiated. `bind` validates the live context
+and epoch, an unbound region, exact backing of whole regions inside one open
+buffer of the same context with the access the binding carries (read, write
+or both; never execute, since device programs enter only through the
+verified-program admission), and a backing GPU address aligned to the region
+granularity. The install and invalidate callbacks are the driver's atomicity
+boundary: publication happens only after an atomic device-visible
+installation, and a failed installation publishes nothing and holds nothing.
+The backing buffer counts one use for the binding's life, so its memory and
+GPU addresses cannot be released — nor its physical pages reused — while the
+region may still translate to them. Rebinding requires an explicit unbind
+first, so an old and a replacement page never mix inside one region while
+invalidation is uncertain; a failed invalidation preserves the binding and
+its hold. Unbind and drain need no context gate, since teardown and
+revocation must always reduce exposure; drain visits live regions only, in
+reverse publication order, so its cost does not depend on how many regions
+the resource has. Tests: `KMetalSparseTests`; the scale benchmark repeats
+bind/unbind pairs over a 4,096-region resource.

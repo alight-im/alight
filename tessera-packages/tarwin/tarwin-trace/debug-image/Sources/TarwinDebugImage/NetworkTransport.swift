@@ -64,6 +64,10 @@ public func receiveDebugNetworkTransportFrame(
   selectRunThread: (UInt64) -> Bool = { _ in true },
   textOffset: UInt64? = nil,
   dataOffset: UInt64? = nil,
+  memoryMapRegionCount: UInt64 = 0,
+  memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
+    _ in nil
+  },
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) -> Bool {
   var interruptRequested = false
@@ -101,6 +105,8 @@ public func receiveDebugNetworkTransportFrame(
         selectRunThread: selectRunThread,
         textOffset: textOffset,
         dataOffset: dataOffset,
+        memoryMapRegionCount: memoryMapRegionCount,
+        memoryMapRegion: memoryMapRegion,
         resumeAll: resumeAll,
         send: { output.write($0) })
       if case .some(.interrupted) = result { interruptRequested = true }

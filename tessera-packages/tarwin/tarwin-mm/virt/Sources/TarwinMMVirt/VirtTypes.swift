@@ -270,6 +270,12 @@ public enum VirtBackingMutation: UInt8, Equatable, Sendable {
   /// Clean file-cache eviction: the pager lease itself leaves memory-object
   /// ownership after every translation of the cache frame is revoked.
   case fileEviction = 14
+  /// Background LZ4-to-zstd recompression: one object owner leaves the old
+  /// compressed-block epoch for replacement storage. Clone sharers may keep
+  /// the source block alive, so completion is deliberately conservative
+  /// admission invalidation of the storage epoch rather than proof that the
+  /// block itself has no remaining memory-owner reference.
+  case recompression = 15
 }
 
 /// The backing mutation exactly corresponding to a memory protection. The
@@ -293,7 +299,7 @@ public func virtProtectionMutation(_ protection: MemoryProtection) -> VirtBackin
 public func virtBackingMutationHandsOffStorage(_ mutation: VirtBackingMutation) -> Bool {
   switch mutation {
   case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
-    .objectDestruction, .purge, .fileEviction:
+    .objectDestruction, .purge, .fileEviction, .recompression:
     return true
   case .fileWriteUpgrade, .cachePolicyChange, .protectToNone, .protectToRead,
     .protectToReadWrite, .protectToReadExecute:
@@ -313,7 +319,8 @@ public func virtBackingMutationRevocationScope(
 ) -> VirtRevocationScope {
   switch mutation {
   case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
-    .objectDestruction, .purge, .cachePolicyChange, .protectToNone, .fileEviction:
+    .objectDestruction, .purge, .cachePolicyChange, .protectToNone, .fileEviction,
+    .recompression:
     return .allConsumers
   case .fileWriteUpgrade, .protectToReadExecute:
     return .writableConsumers

@@ -139,6 +139,10 @@ public struct DebugTransport: ~Copyable {
     selectRunThread: (UInt64) -> Bool = { _ in true },
     textOffset: UInt64? = nil,
     dataOffset: UInt64? = nil,
+    memoryMapRegionCount: UInt64 = 0,
+    memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
+      _ in nil
+    },
     resumeAll: () -> Void,
     send: (UInt8) -> Void
   ) -> DebugPacketResult? {
@@ -180,6 +184,8 @@ public struct DebugTransport: ~Copyable {
         textOffset: textOffset,
         dataOffset: dataOffset,
         reliableTransport: reliableTransport,
+        memoryMapRegionCount: memoryMapRegionCount,
+        memoryMapRegion: memoryMapRegion,
         send: send)
       if case .startedNoAcknowledge = result { noAcknowledge = true }
       if case .detached = result { disconnect(resumeAll: resumeAll) }

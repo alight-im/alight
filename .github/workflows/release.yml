@@ -47,7 +47,11 @@ name: Release
 # - only a manual dispatch can enter the release path: the push and
 #   pull-request triggers above are automation validation only, while write
 #   permission is confined to the final publication job rather than being
-#   available to every compile and test step;
+#   available to every compile and test step. Every dynamic value — dispatch
+#   inputs, plan outputs and matrix entries — reaches shell through the
+#   environment rather than interpolation, so no malformed registry entry or
+#   invocation can ever become shell source, a rule the automation
+#   regression suite enforces structurally;
 # - stored release notes are validated before the matrix starts; Tarwin
 #   releases cite the exact train section named by the tag instead of using
 #   generated notes that omit the release record;
@@ -345,16 +349,24 @@ jobs:
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
+          MATRIX_PATH: ${{ matrix.bin.path }}
+          MATRIX_PRODUCT: ${{ matrix.bin.product }}
         run: |
+          # Matrix values are data, not shell source: the same environment
+          # passing the plan already uses for dispatch inputs keeps a
+          # metacharacter in a malformed registry entry from becoming part
+          # of this script.
           bash .github/scripts/verify_reproducible_build.sh \
-            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}" \
-            "out/${{ matrix.bin.product }}-macos-arm64"
+            "$MATRIX_PATH" "$MATRIX_PRODUCT" \
+            "out/$MATRIX_PRODUCT-macos-arm64"
       - name: Validate the staged binary
+        env:
+          MATRIX_PRODUCT: ${{ matrix.bin.product }}
         run: |
           bash .github/scripts/validate_binary.sh \
-            "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
+            "out/$MATRIX_PRODUCT-macos-arm64" macos-arm64
           bash .github/scripts/validate_runtime_dependencies.sh \
-            "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
+            "out/$MATRIX_PRODUCT-macos-arm64" macos-arm64
       # The upload is the leg's only network mutation. Retry it once after a
       # backoff; overwrite is already true, so a truncated artifact left by
       # a dropped first attempt cannot turn the retry into a collision.
@@ -404,18 +416,25 @@ jobs:
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
+          MATRIX_PATH: ${{ matrix.bin.path }}
+          MATRIX_PRODUCT: ${{ matrix.bin.product }}
+          MATRIX_ARCH: ${{ matrix.bin.arch }}
         run: |
+          # Same data-not-shell-source passing as the macOS build leg.
           bash .github/scripts/verify_reproducible_build.sh \
-            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}" \
-            "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}"
+            "$MATRIX_PATH" "$MATRIX_PRODUCT" \
+            "out/$MATRIX_PRODUCT-linux-$MATRIX_ARCH"
       - name: Validate the staged binary
+        env:
+          MATRIX_PRODUCT: ${{ matrix.bin.product }}
+          MATRIX_ARCH: ${{ matrix.bin.arch }}
         run: |
           bash .github/scripts/validate_binary.sh \
-            "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
-            "linux-${{ matrix.bin.arch }}"
+            "out/$MATRIX_PRODUCT-linux-$MATRIX_ARCH" \
+            "linux-$MATRIX_ARCH"
           bash .github/scripts/validate_runtime_dependencies.sh \
-            "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
-            "linux-${{ matrix.bin.arch }}"
+            "out/$MATRIX_PRODUCT-linux-$MATRIX_ARCH" \
+            "linux-$MATRIX_ARCH"
       # Same transient-outage isolation as the macOS artifact upload.
       - id: upload-first
         uses: actions/upload-artifact@v7

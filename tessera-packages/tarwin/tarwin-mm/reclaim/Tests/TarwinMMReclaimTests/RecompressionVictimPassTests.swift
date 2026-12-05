@@ -173,3 +173,40 @@ private func victimEvidence(
     }
   }
 }
+
+/// Coordination-blocked victims consume the serialized quantum even though
+/// they are not owner conversion attempts. Otherwise a virt-joined batch that
+/// spent its time revoking translations could be reselected inside the same
+/// maintenance pass and multiply the bounded revocation critical section.
+@Test func recompressionVictimPassTreatsBlockedVictimAsSpentQuantum() {
+  var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+  records.withUnsafeMutableBufferPointer { buffer in
+    var directory = CompressedPoolDirectory(records: buffer)
+    guard let victim = directory.register(capacity: 4096)
+    else { Issue.record("register"); return }
+    directory.noteStored(victim, liveBytes: 1000, pageCount: 1)
+    directory.noteColdestAge(victim, age: 1)
+    directory.noteColdestLZ4Age(victim, age: 1)
+
+    var calls = 0
+    let report = executeRecompressionVictimPass(
+      directory: &directory, thresholds: machineColdnessThresholds(), blocks: 4
+    ) { _, _, budget in
+      calls += 1
+      #expect(budget == 4)
+      var evidence = victimEvidence(
+        attempted: 0, recompressed: 0, exhausted: false,
+        liveBytes: 1000, pageCount: 1, coldestAge: 1, coldestLZ4Age: 1)
+      evidence.blocked = 1
+      return evidence
+    }
+
+    #expect(calls == 1)
+    #expect(report.victimsAttempted == 1)
+    #expect(report.attempted == 0)
+    #expect(report.blocked == 1)
+    #expect(!report.victimRepeated)
+    #expect(!report.exhaustedVictims)
+    #expect(!recompressionVictimPassWorkRemains(report, budget: 4))
+  }
+}
