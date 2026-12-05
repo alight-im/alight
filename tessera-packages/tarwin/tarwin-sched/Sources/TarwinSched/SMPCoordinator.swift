@@ -139,7 +139,7 @@ public enum SchedulerDeadlineRejection: Equatable, Sendable {
 
 public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
   case admitted(cpu: Int)
-  case reclassified(cpu: Int, transition: SchedulerSwitch)
+  case reclassified(cpu: Int)
   case removed(cpu: Int, transition: SchedulerSwitch)
   case rejected(SchedulerDeadlineRejection)
 }
@@ -786,7 +786,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
 
   /// Replace a deadline reservation with matching cluster-ledger accounting.
   /// Both queue admission and ledger replacement are preflighted before any
-  /// mutation. The job inputs exclude the reservation being replaced.
+  /// mutation. The job inputs exclude the reservation being replaced. Only
+  /// queue state changes here: the owning processor dispatches its own heart
+  /// after notification or local settlement, because machine register state is
+  /// never switched through another processor's heart.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is the
@@ -828,15 +831,15 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
       return deadlineRejection(.queueRejected)
     }
-    let transition = unsafe cpus[cpu].heart.pointee.dispatch(now: now)
-    return .reclassified(cpu: cpu, transition: transition)
+    return .reclassified(cpu: cpu)
   }
 
   /// Change a live thread's non-realtime base class, revoking any deadline
   /// reservation first. The queue repays the reservation before the cluster
-  /// ledger releases it, matching teardown order; the redispatch happens only
-  /// after both accounting records agree. Job-object release remains the
-  /// caller's cross-package transaction under the same composition lock.
+  /// ledger releases it, matching teardown order. Job-object release remains
+  /// the caller's cross-package transaction under the same composition lock.
+  /// Only queue state changes here; the owning processor performs any machine
+  /// dispatch itself after notification or local settlement.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is the
@@ -864,15 +867,15 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     if reservation != 0 {
       _ = unsafe ledger.release(reservation, from: cpus[cpu].cluster)
     }
-    let transition = unsafe cpus[cpu].heart.pointee.dispatch(now: now)
-    return .reclassified(cpu: cpu, transition: transition)
+    return .reclassified(cpu: cpu)
   }
 
   /// Change a live thread's relative priority and requested slice on the CPU
-  /// where it is resident, then redispatch that CPU. EEVDF service already
-  /// consumed is accounted under the old weight before the new one takes
-  /// effect; the exact fractional carry is part of the queue's migration
-  /// state, so the mutation survives later movement without drift.
+  /// where it is resident. EEVDF service already consumed is accounted under
+  /// the old weight before the new one takes effect; the exact fractional
+  /// carry is part of the queue's migration state, so the mutation survives
+  /// later movement without drift. Only queue state changes here; the owning
+  /// processor performs any machine dispatch itself.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is the
@@ -890,8 +893,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       unsafe cpus[cpu].heart.pointee.setPriorityAndSlice(
         thread, priority: priority, slice: slice, now: now)
     else { return deadlineRejection(.queueRejected) }
-    let transition = unsafe cpus[cpu].heart.pointee.dispatch(now: now)
-    return .reclassified(cpu: cpu, transition: transition)
+    return .reclassified(cpu: cpu)
   }
 
   /// Remove a thread and release its exact cluster reservation. Ledger

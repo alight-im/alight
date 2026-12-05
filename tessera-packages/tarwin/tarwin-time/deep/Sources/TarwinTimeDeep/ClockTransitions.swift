@@ -98,10 +98,32 @@ public enum DeepSleepClockTransition: Equatable, Sendable {
   case resumed(DeepLaneClockRefresh)
 }
 
+/// Republication of the external deadline projections one lane carries,
+/// performed inside a clock-refresh operation after the lane-owned queue
+/// publications and before the comparator replan. The closure receives the
+/// lane under refresh, the exact kernel clock snapshot and its counter
+/// sample, publishes every external source it owns (a UTC queue's projected
+/// Boot window is the normative case) and returns whether every projection
+/// is current. It runs inside the same clock snapshot as the lane's own
+/// republication, so no projection can be computed against a different
+/// clock state than the comparator program that depends on it.
+///
+/// This hook is not optional decoration: a UTC step, slew, leap smear or
+/// sleep resume changes the Boot projection of every wall-clock deadline
+/// without touching the lane's own Monotonic/Boot queues, and the lane
+/// cannot republish sources it does not own. A refresh that acknowledges
+/// completion while an external projection still carries its pre-transition
+/// window is completion evidence for timer state the machine does not have.
+@available(macOS 15, *)
+public typealias DeepClockRefreshRepublish = (inout DeepTimerLane, SystemClocks, UInt64) -> Bool
+
 /// Re-establish one lane after any awake clock publication has become
 /// visible to processes. The function deliberately reads the kernel snapshot
 /// through the time page owner rather than a separately cached clock copy:
 /// timer conversion and user-visible time are then the same clock state.
+/// `republishExternal` runs after the lane-owned queue publications and
+/// before the one comparator replan, inside the same snapshot; its result
+/// is part of `publicationsCurrent` exactly as the lane-owned half is.
 ///
 /// This helper is also the per-CPU half used for remote CPUs after a UTC
 /// step, slew or leap smear. Invoke it under the lane serialization on the
@@ -110,13 +132,15 @@ public enum DeepSleepClockTransition: Equatable, Sendable {
 @available(macOS 15, *)
 @_semantics("tarwin.context.any")
 public func deepRefreshLaneAfterClockPublication<Hardware: DeepDeadlineTimerHardware>(
-  clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane, hardware: inout Hardware
+  clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane, hardware: inout Hardware,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepLaneClockRefresh? {
   let counter = hardware.readCounter()
   return clock.withKernelClocks(counter: counter) { clocks, counter in
     let publications = lane.refreshPublications(clock: clocks, counter: counter)
+    let external = republishExternal(&lane, clocks, counter)
     let update = lane.replanComparator(clock: clocks, hardware: &hardware)
-    return DeepLaneClockRefresh(publicationsCurrent: publications, comparator: update)
+    return DeepLaneClockRefresh(publicationsCurrent: publications && external, comparator: update)
   }
 }
 
@@ -124,12 +148,13 @@ public func deepRefreshLaneAfterClockPublication<Hardware: DeepDeadlineTimerHard
 @_semantics("tarwin.context.any")
 private func deepApplyAwakeClockTransition<Hardware: DeepDeadlineTimerHardware>(
   _ change: ClockUpdate, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
-  hardware: inout Hardware, authorizedBy resource: UInt64
+  hardware: inout Hardware, authorizedBy resource: UInt64,
+  republishExternal: DeepClockRefreshRepublish
 ) -> DeepClockLaneTransition {
   let counter = hardware.readCounter()
   guard clock.update(change, counter: counter, authorizedBy: resource) else { return .rejected }
   guard let refresh = deepRefreshLaneAfterClockPublication(
-    clock: clock, lane: &lane, hardware: &hardware)
+    clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
   else { return .snapshotUnavailable }
   return .applied(refresh)
 }
@@ -143,11 +168,12 @@ private func deepApplyAwakeClockTransition<Hardware: DeepDeadlineTimerHardware>(
 @_semantics("tarwin.context.any")
 public func deepStepUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   to utc: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
-  hardware: inout Hardware, authorizedBy clockResource: UInt64
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepClockLaneTransition {
   deepApplyAwakeClockTransition(
     .stepUTC(utc), clock: &clock, lane: &lane, hardware: &hardware,
-    authorizedBy: clockResource)
+    authorizedBy: clockResource, republishExternal: republishExternal)
 }
 
 /// Apply a UTC slew and refresh the lane. The parent clock enforces the
@@ -158,11 +184,12 @@ public func deepStepUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
 @_semantics("tarwin.context.any")
 public func deepSlewUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   by ns: Int64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
-  hardware: inout Hardware, authorizedBy clockResource: UInt64
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepClockLaneTransition {
   deepApplyAwakeClockTransition(
     .slewUTC(ns), clock: &clock, lane: &lane, hardware: &hardware,
-    authorizedBy: clockResource)
+    authorizedBy: clockResource, republishExternal: republishExternal)
 }
 
 /// Schedule one leap-second smear and refresh the lane. Leap smears are a
@@ -172,11 +199,12 @@ public func deepSlewUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
 @_semantics("tarwin.context.any")
 public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   _ leap: LeapSecond, startingAtBoot start: UInt64, clock: inout DeepTimePageClock,
-  lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64
+  lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepClockLaneTransition {
   deepApplyAwakeClockTransition(
     .leap(leap, startingAtBoot: start), clock: &clock, lane: &lane, hardware: &hardware,
-    authorizedBy: clockResource)
+    authorizedBy: clockResource, republishExternal: republishExternal)
 }
 
 // Invariant: `targets` addresses initialized Int elements for its count; the
@@ -210,7 +238,8 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   hardware: inout Hardware, authorizedBy clockResource: UInt64,
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
-  kick: (Int, UInt64) -> Bool
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepMachineClockTransition {
   guard unsafe deepMachineTargetsIncludeInitiator(targets, initiatingCpu: initiatingCpu)
   else { return .invalid }
@@ -224,7 +253,7 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
     },
     refreshLocal: { _ in
       guard let refresh = deepRefreshLaneAfterClockPublication(
-        clock: clock, lane: &lane, hardware: &hardware)
+        clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
       else {
         localSnapshotUnavailable = true
         return false
@@ -260,12 +289,14 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   hardware: inout Hardware, authorizedBy clockResource: UInt64,
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
-  kick: (Int, UInt64) -> Bool
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepMachineClockTransition {
   unsafe deepApplyAwakeClockTransitionMachine(
     .stepUTC(utc), clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
-    initiatingCpu: initiatingCpu, targets: targets, kick: kick)
+    initiatingCpu: initiatingCpu, targets: targets, kick: kick,
+    republishExternal: republishExternal)
 }
 
 /// Machine-wide UTC slew form of `deepStepUTCAndRefreshMachine`.
@@ -276,12 +307,14 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   hardware: inout Hardware, authorizedBy clockResource: UInt64,
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
-  kick: (Int, UInt64) -> Bool
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepMachineClockTransition {
   unsafe deepApplyAwakeClockTransitionMachine(
     .slewUTC(ns), clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
-    initiatingCpu: initiatingCpu, targets: targets, kick: kick)
+    initiatingCpu: initiatingCpu, targets: targets, kick: kick,
+    republishExternal: republishExternal)
 }
 
 /// Machine-wide leap-smear form of `deepStepUTCAndRefreshMachine`.
@@ -292,12 +325,14 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
   lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64,
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
-  kick: (Int, UInt64) -> Bool
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepMachineClockTransition {
   unsafe deepApplyAwakeClockTransitionMachine(
     .leap(leap, startingAtBoot: start), clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
-    initiatingCpu: initiatingCpu, targets: targets, kick: kick)
+    initiatingCpu: initiatingCpu, targets: targets, kick: kick,
+    republishExternal: republishExternal)
 }
 
 /// Serve one target CPU's outstanding machine clock-refresh request. This is
@@ -316,16 +351,20 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
 /// serialization and the machine clock serialization `withKernelClocks`
 /// requires. `clock` is borrowed because the machine clock owner retains
 /// publication ownership while target CPUs consume the already-published
-/// snapshot.
+/// snapshot. `republishExternal` carries this CPU's external projection
+/// owners (normatively its UTC queue) into the refresh, so the acknowledged
+/// ticket never represents completion with a pre-transition wall-clock
+/// window still standing in the lane's center.
 @available(macOS 15, *)
 @_semantics("tarwin.context.any")
 public func deepServeClockRefresh<Hardware: DeepDeadlineTimerHardware>(
   on cpu: Int, clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane,
-  hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous
+  hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepClockRefreshOutcome {
   guard let ticket = rendezvous.requestedRefresh(on: cpu) else { return .none }
   guard let refresh = deepRefreshLaneAfterClockPublication(
-    clock: clock, lane: &lane, hardware: &hardware)
+    clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
   else { return .snapshotUnavailable(ticket: ticket) }
   guard rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket)
   else { return .superseded(ticket: ticket, refresh: refresh) }
@@ -360,14 +399,15 @@ public func deepSuspendClockAndLane<Hardware: DeepDeadlineTimerHardware>(
 @_semantics("tarwin.context.any")
 public func deepResumeClockAndLane<Hardware: DeepDeadlineTimerHardware>(
   sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
-  hardware: inout Hardware, authorizedBy powerResource: UInt64
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
 ) -> DeepSleepClockTransition {
   let counter = hardware.readCounter()
   guard clock.resume(counter: counter, sleptNS: sleptNS, authorizedBy: powerResource)
   else { return .rejected }
   lane.noteComparatorHardwareLost()
   guard let refresh = deepRefreshLaneAfterClockPublication(
-    clock: clock, lane: &lane, hardware: &hardware)
+    clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
   else { return .snapshotUnavailable }
   return .resumed(refresh)
 }
@@ -389,11 +429,13 @@ public func deepResumeClockAndLane<Hardware: DeepDeadlineTimerHardware>(
 @_semantics("tarwin.context.any")
 public func deepRefreshLaneAfterClockPublicationInterrupts<Hardware: DeepDeadlineTimerHardware>(
   clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane, hardware: inout Hardware,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepLaneClockRefresh? {
   let ticket = mask()
   defer { restore(ticket) }
-  return deepRefreshLaneAfterClockPublication(clock: clock, lane: &lane, hardware: &hardware)
+  return deepRefreshLaneAfterClockPublication(
+    clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
 }
 
 /// Interrupt-safe target-CPU clock-refresh service. Masking begins before
@@ -407,12 +449,14 @@ public func deepRefreshLaneAfterClockPublicationInterrupts<Hardware: DeepDeadlin
 public func deepServeClockRefreshInterrupts<Hardware: DeepDeadlineTimerHardware>(
   on cpu: Int, clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane,
   hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepClockRefreshOutcome {
   let interruptTicket = mask()
   defer { restore(interruptTicket) }
   return deepServeClockRefresh(
-    on: cpu, clock: clock, lane: &lane, hardware: &hardware, rendezvous: rendezvous)
+    on: cpu, clock: clock, lane: &lane, hardware: &hardware, rendezvous: rendezvous,
+    republishExternal: republishExternal)
 }
 
 /// Interrupt-safe UTC step composition. Publication of the step, every lane
@@ -423,12 +467,14 @@ public func deepServeClockRefreshInterrupts<Hardware: DeepDeadlineTimerHardware>
 public func deepStepUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
   to utc: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
   hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepClockLaneTransition {
   let ticket = mask()
   defer { restore(ticket) }
   return deepStepUTCAndRefreshLane(
-    to: utc, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: clockResource)
+    to: utc, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: clockResource,
+    republishExternal: republishExternal)
 }
 
 /// Interrupt-safe UTC slew composition with the same masking contract as
@@ -438,12 +484,14 @@ public func deepStepUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
 public func deepSlewUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
   by ns: Int64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
   hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepClockLaneTransition {
   let ticket = mask()
   defer { restore(ticket) }
   return deepSlewUTCAndRefreshLane(
-    by: ns, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: clockResource)
+    by: ns, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: clockResource,
+    republishExternal: republishExternal)
 }
 
 /// Interrupt-safe leap-smear composition with the same masking contract as
@@ -453,13 +501,14 @@ public func deepSlewUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
 public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
   _ leap: LeapSecond, startingAtBoot start: UInt64, clock: inout DeepTimePageClock,
   lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepClockLaneTransition {
   let ticket = mask()
   defer { restore(ticket) }
   return deepLeapUTCAndRefreshLane(
     leap, startingAtBoot: start, clock: &clock, lane: &lane,
-    hardware: &hardware, authorizedBy: clockResource)
+    hardware: &hardware, authorizedBy: clockResource, republishExternal: republishExternal)
 }
 
 /// Interrupt-safe machine transition composition. Masking covers the counter
@@ -479,6 +528,7 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
   kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepMachineClockTransition {
   let ticket = mask()
@@ -486,7 +536,8 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
   return unsafe deepApplyAwakeClockTransitionMachine(
     change, clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
-    initiatingCpu: initiatingCpu, targets: targets, kick: kick)
+    initiatingCpu: initiatingCpu, targets: targets, kick: kick,
+    republishExternal: republishExternal)
 }
 
 /// Interrupt-safe machine UTC step with the same masking contract as
@@ -499,13 +550,14 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
   kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepMachineClockTransition {
   unsafe deepApplyAwakeClockTransitionMachineInterrupts(
     .stepUTC(utc), clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
     initiatingCpu: initiatingCpu, targets: targets, kick: kick,
-    mask: mask, restore: restore)
+    republishExternal: republishExternal, mask: mask, restore: restore)
 }
 
 /// Interrupt-safe machine UTC slew with the same masking contract as
@@ -518,13 +570,14 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
   kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepMachineClockTransition {
   unsafe deepApplyAwakeClockTransitionMachineInterrupts(
     .slewUTC(ns), clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
     initiatingCpu: initiatingCpu, targets: targets, kick: kick,
-    mask: mask, restore: restore)
+    republishExternal: republishExternal, mask: mask, restore: restore)
 }
 
 /// Interrupt-safe machine leap-smear transition with the same masking
@@ -537,13 +590,14 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
   rendezvous: borrowing DeepClockRefreshRendezvous,
   initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
   kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepMachineClockTransition {
   unsafe deepApplyAwakeClockTransitionMachineInterrupts(
     .leap(leap, startingAtBoot: start), clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: clockResource, rendezvous: rendezvous,
     initiatingCpu: initiatingCpu, targets: targets, kick: kick,
-    mask: mask, restore: restore)
+    republishExternal: republishExternal, mask: mask, restore: restore)
 }
 
 /// Interrupt-safe suspend composition. The clock publication and comparator
@@ -570,11 +624,12 @@ public func deepSuspendClockAndLaneInterrupts<Hardware: DeepDeadlineTimerHardwar
 public func deepResumeClockAndLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
   sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
   hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
   mask: () -> UInt64, restore: (UInt64) -> Void
 ) -> DeepSleepClockTransition {
   let ticket = mask()
   defer { restore(ticket) }
   return deepResumeClockAndLane(
     sleptNS: sleptNS, clock: &clock, lane: &lane, hardware: &hardware,
-    authorizedBy: powerResource)
+    authorizedBy: powerResource, republishExternal: republishExternal)
 }

@@ -22,12 +22,15 @@ private enum SegmentClass: Int {
   case readOnly = 1
   case relocated = 2
   case data = 3
+  // Thread-local template storage is writable image data, but the template
+  // is one contiguous object of its own so PT_TLS can name exactly it.
+  case tls = 4
 
   var flags: UInt32 {
     switch self {
     case .code: return 5
     case .readOnly: return 4
-    case .relocated, .data: return 6
+    case .relocated, .data, .tls: return 6
     }
   }
 }
@@ -90,6 +93,15 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64, role: Image
     return type == 1 && protection == allocated | writable ? .data : nil
   case ".bss":
     return type == 8 && protection == allocated | writable ? .data : nil
+  case ".tdata":
+    // TLS sections carry SHF_TLS (0x400) in addition to their writable
+    // allocated protection. The kernel has no loader to establish thread
+    // blocks, so section 7.5 keeps TLS out of kernel images.
+    guard role != .kernel, flags & 0x400 != 0 else { return nil }
+    return type == 1 && protection == allocated | writable ? .tls : nil
+  case ".tbss":
+    guard role != .kernel, flags & 0x400 != 0 else { return nil }
+    return type == 8 && protection == allocated | writable ? .tls : nil
   default:
     return nil
   }
@@ -328,7 +340,7 @@ public func linkKernelImage(
       dropped.append(address..<(address + size))
       continue
     }
-    guard flags & 0x400 == 0, type != 7 else {
+    guard type != 7 else {
       throw .foreignSection(sectionName)
     }
     guard
@@ -339,14 +351,22 @@ public func linkKernelImage(
     if type != 8 {
       guard r.has(offset, size) else { throw .layout("section \(sectionName) outside the file") }
     }
+    let alignment = max(1, r.u64(at + 48))
+    if segment == .tls {
+      guard alignment & (alignment - 1) == 0 else {
+        throw .layout("TLS section \(sectionName) alignment is not a power of two")
+      }
+    }
     sections.append(
       InputSection(
-        name: sectionName, type: type, flags: flags & 7, address: address, offset: offset,
-        size: size, alignment: max(1, r.u64(at + 48)), segment: segment))
+        name: sectionName, type: type, flags: flags & 0x407, address: address, offset: offset,
+        size: size, alignment: alignment, segment: segment))
   }
   sections.sort { $0.address < $1.address }
 
   // One PT_LOAD per protection class, in class order, never sharing a page.
+  // TLS is writable data but a load object of its own: PT_TLS must name one
+  // contiguous template inside exactly one PT_LOAD.
   struct Load {
     var start: UInt64
     var fileEnd: UInt64
@@ -392,6 +412,27 @@ public func linkKernelImage(
     previousEnd = end
     previousClass = section.segment.rawValue
   }
+  let tlsSections = sections.filter { $0.segment == .tls }
+  var tlsAlignment: UInt64 = 1
+  if !tlsSections.isEmpty {
+    var sawZeroFillTLS = false
+    for section in tlsSections {
+      if section.name == ".tbss" { sawZeroFillTLS = true }
+      if section.name == ".tdata" {
+        guard !sawZeroFillTLS else {
+          throw .layout(".tdata follows .tbss in the TLS template")
+        }
+      }
+      guard section.address % section.alignment == 0 else {
+        throw .layout("TLS section \(section.name) is not aligned")
+      }
+      tlsAlignment = max(tlsAlignment, section.alignment)
+    }
+    guard let firstTLS = tlsSections.first, firstTLS.address % tlsAlignment == 0 else {
+      throw .layout("the TLS template does not start at its alignment")
+    }
+  }
+
   guard let code = loads[.code] else { throw .layout("the image has no code") }
   guard code.start >= page else {
     throw .layout("code must start above the first page, which holds no image content")
@@ -447,7 +488,7 @@ public func linkKernelImage(
   var slots: [UInt64] = []
   // File-backed relocatable data, shortened so a whole word always fits.
   var relocatable: [Range<UInt64>] = []
-  for segment in [SegmentClass.relocated, .data] {
+  for segment in [SegmentClass.relocated, .data, .tls] {
     if let load = loads[segment], load.fileEnd - load.start >= 8 {
       relocatable.append(load.start..<(load.fileEnd - 7))
     }
@@ -512,13 +553,23 @@ public func linkKernelImage(
     var alignment: UInt64
   }
   var programs: [Program] = []
-  for segment in [SegmentClass.code, .readOnly, .relocated, .data] {
+  for segment in [SegmentClass.code, .readOnly, .relocated, .data, .tls] {
     guard let load = loads[segment] else { continue }
     programs.append(
       Program(
         type: 1, flags: segment.flags, offset: load.start, address: load.start,
         fileBytes: load.fileEnd - load.start, memoryBytes: load.memoryEnd - load.start,
         alignment: page))
+  }
+  if let load = loads[.tls] {
+    // PT_TLS is a description of the template, not a second mapping of it;
+    // ELF convention and the Tessera fixtures use read-only flags here while
+    // the containing PT_LOAD supplies the writable image storage.
+    programs.append(
+      Program(
+        type: 7, flags: 4, offset: load.start, address: load.start,
+        fileBytes: load.fileEnd - load.start, memoryBytes: load.memoryEnd - load.start,
+        alignment: tlsAlignment))
   }
   if let load = loads[.relocated] {
     programs.append(
@@ -696,10 +747,15 @@ public func linkKernelImage(
     let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: count)
     defer { scratch.deallocate() }
     scratch.initialize(repeating: zeroChainingValue)
-    accepted =
-      inspectUnsignedArtifact(
-        raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
-        requiresEntry: metadata.role.hasEntry, scratch: scratch) != nil
+    if inspectUnsignedArtifact(
+      raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+      requiresEntry: metadata.role.hasEntry, scratch: scratch) != nil
+    {
+      // The loader's general ELF proof intentionally leaves PT_TLS to the
+      // consumer that reserves a thread block. This producer is that image's
+      // first consumer: a malformed or duplicate template never leaves it.
+      accepted = validImageTLSHeaders(raw)
+    }
   }
   guard accepted else { throw .rejectedByLoader }
   return LinkedKernelImage(

@@ -5,8 +5,8 @@ import TarwinDeviceKit
 // with a bulk pair, and the vendor's own control requests for the line.
 // Written from the chips' published interface descriptions: Silicon Labs
 // AN571 (CP210x), FTDI AN232B-05 and the D2XX request set (FT232B, FT232R,
-// FT232H, FT-X, FT2232C, FT2232H and FT4232H), and WCH's CH340/CH341
-// register description.
+// FT232H, FT-X, FT2232C, FT2232H, FT4232H, the FT232HP/FT2232HP generation
+// and the FT4232HA), and WCH's CH340/CH341 register description.
 //
 // The bytes travel exactly as an ACM function's do (`UsbSerialDriver`);
 // what differs is told here: which requests set the line, how the chip
@@ -21,11 +21,12 @@ public enum UsbSerialDialect: Equatable, Sendable {
   /// port of a multi-port chip is a function of its own.
   case cp210x
   /// FTDI's chips. `highSpeed` chips divide a 120 MHz clock. `channelled`
-  /// chips (the FT2232C, FT2232H, FT4232H and FT232H generation) address
-  /// every request to one port: the port's channel, one more than its
-  /// interface number, is the index's low byte and the divisor's high bits
-  /// move to the index's high byte. The older single-port chips have no
-  /// channels and take the divisor's bit 16 in the index's low bits.
+  /// chips (the FT2232C, FT2232H, FT4232H, FT232H, FT232HP/FT2232HP
+  /// generation and FT4232HA) address every request to one port: the port's
+  /// channel, one more than its interface number, is the index's low byte
+  /// and the divisor's high bits move to the index's high byte. The older
+  /// single-port chips have no channels and take the divisor's bit 16 in the
+  /// index's low bits.
   case ftdi(highSpeed: Bool, channelled: Bool)
   /// WCH CH340 and CH341 in serial mode.
   case ch34x
@@ -81,7 +82,11 @@ public struct UsbSerialBridge: Equatable, Sendable {
   /// the device node's and serves one serial port per vendor interface.
   /// The single-port FTDI identities share nothing of this.
   public var multiport: Bool {
-    family == .ftdi && (product == 0x6010 || product == 0x6011)
+    guard family == .ftdi else { return false }
+    switch product {
+    case 0x6010, 0x6011, 0x6040, 0x6041, 0x6042, 0x6043, 0x6048: return true
+    default: return false
+    }
   }
 
   /// The chips this driver knows, by the identities their makers gave
@@ -96,6 +101,13 @@ public struct UsbSerialBridge: Equatable, Sendable {
     UsbSerialBridge(vendor: 0x0403, product: 0x6011, family: .ftdi),  // FT4232H
     UsbSerialBridge(vendor: 0x0403, product: 0x6014, family: .ftdi),  // FT232H
     UsbSerialBridge(vendor: 0x0403, product: 0x6015, family: .ftdi),  // FT-X
+    UsbSerialBridge(vendor: 0x0403, product: 0x6040, family: .ftdi),  // FT2233HP
+    UsbSerialBridge(vendor: 0x0403, product: 0x6041, family: .ftdi),  // FT4233HP
+    UsbSerialBridge(vendor: 0x0403, product: 0x6042, family: .ftdi),  // FT2232HP
+    UsbSerialBridge(vendor: 0x0403, product: 0x6043, family: .ftdi),  // FT4232HP
+    UsbSerialBridge(vendor: 0x0403, product: 0x6044, family: .ftdi),  // FT233HP
+    UsbSerialBridge(vendor: 0x0403, product: 0x6045, family: .ftdi),  // FT232HP
+    UsbSerialBridge(vendor: 0x0403, product: 0x6048, family: .ftdi),  // FT4232HA
     UsbSerialBridge(vendor: 0x1a86, product: 0x7523, family: .ch34x),  // CH340
     UsbSerialBridge(vendor: 0x1a86, product: 0x7522, family: .ch34x),  // CH340K
     UsbSerialBridge(vendor: 0x1a86, product: 0x5523, family: .ch34x),  // CH341, serial mode
@@ -146,8 +158,10 @@ public struct UsbSerialBridge: Equatable, Sendable {
       // bcdDevice names the chip generation (AN232B-05 and the data
       // sheets): 4.00 FT232B, 6.00 FT232R, 9.00 FT232H, 10.00 FT-X, and
       // the channelled generations: 5.00 FT2232C, 7.00 FT2232H, 8.00
-      // FT4232H and the single-port 9.00 among them. The older FT8U232AM
-      // divides differently.
+      // FT4232H and the single-port 9.00 among them. The HP generation is
+      // 28.00 FT2233HP, 29.00 FT4233HP, 30.00 FT2232HP, 31.00 FT4232HP,
+      // 32.00 FT233HP and 33.00 FT232HP; 36.00 is the automotive FT4232HA.
+      // The older FT8U232AM divides differently.
       // On a channelled generation every request names its port in the
       // index's low byte, one more than the port's interface number: the
       // reference behaviour of these chips, which the single-port FT232H
@@ -158,6 +172,9 @@ public struct UsbSerialBridge: Equatable, Sendable {
       case 0x0500: return .ftdi(highSpeed: false, channelled: true)  // FT2232C
       case 0x0700, 0x0800: return .ftdi(highSpeed: true, channelled: true)  // FT2232H, FT4232H
       case 0x0900: return .ftdi(highSpeed: true, channelled: true)  // FT232H
+      case 0x2800, 0x2900, 0x3000, 0x3100, 0x3200, 0x3300, 0x3600:
+        // FT2233HP, FT4233HP, FT2232HP, FT4232HP, FT233HP, FT232HP, FT4232HA.
+        return .ftdi(highSpeed: true, channelled: true)
       default: return nil
       }
     }

@@ -449,6 +449,70 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
     }
   }
 
+  /// The machine evidence a UTC correction is required to carry: a remote
+  /// CPU's wall-clock deadline is reprogrammed for the post-step projection
+  /// before its acknowledgment can count toward completion. Serving without
+  /// the projection owners would reprogram the pre-transition window — the
+  /// hole the republication hook closes — so this test would observe
+  /// compare 100 where the corrected machine programs 50.
+  func testTargetServiceRepublishesUTCProjectionBeforeAcknowledging() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        var utcSlots = Array(repeating: TimerSlot(), count: 4)
+        try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
+          guard var queue = DeepUTCTimerQueue(storage: utcStorage, identity: 55, wakesSystem: true)
+          else {
+            XCTFail("UTC queue refused valid fixed storage")
+            return
+          }
+          XCTAssertTrue(clock.update(.stepUTC(10_000), counter: 0, authorizedBy: 7))
+          let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+          let clocks = try XCTUnwrap(snapshot)
+          _ = try XCTUnwrap(
+            queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
+              tolerance: .strict, cookie: 9))
+          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 9, domain: .boot))
+          XCTAssertTrue(queue.publish(into: &remoteLane, key: source, clock: clocks, counter: 0))
+
+          let targets = [0, 2]
+          let started = targets.withUnsafeBufferPointer { targetBuffer in
+            deepStepUTCAndRefreshMachine(
+              to: 10_050, clock: &clock, lane: &lane, hardware: &hardware,
+              authorizedBy: 7, rendezvous: rendezvous,
+              initiatingCpu: 0, targets: targetBuffer,
+              kick: { _, _ in true })
+          }
+          guard case .pending(let ticket, _) = started else {
+            XCTFail("machine step did not leave the remote target pending: \(started)")
+            return
+          }
+
+          var republished = false
+          let outcome = deepServeClockRefresh(
+            on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+            rendezvous: rendezvous,
+            republishExternal: { refreshingLane, snapshotClocks, snapshotCounter in
+              republished = true
+              return queue.publish(
+                into: &refreshingLane, key: source, clock: snapshotClocks,
+                counter: snapshotCounter)
+            })
+          XCTAssertTrue(republished)
+          XCTAssertEqual(
+            outcome,
+            .acknowledged(
+              ticket: ticket,
+              refresh: DeepLaneClockRefresh(
+                publicationsCurrent: true,
+                comparator: .armed(counter: 50, changed: true, uncertain: false))))
+          XCTAssertEqual(remoteHardware.programmed, 50)
+          XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+        }
+      }
+    }
+  }
+
   func testTargetClockRefreshServiceWithoutARequestDoesNotTouchTheLaneOrComparator() throws {
     try withClockLaneAndRendezvous { clock, _, _, rendezvous in
       try withRemoteClockLane { remoteLane in

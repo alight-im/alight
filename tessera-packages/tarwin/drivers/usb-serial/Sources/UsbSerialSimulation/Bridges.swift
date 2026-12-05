@@ -2,10 +2,10 @@ import TarwinDeviceKit
 import UsbSimulation
 
 // USB to serial bridge chips for tests: the Silicon Labs CP210x (AN571),
-// FTDI's FT232R and FT232H (AN232B-04, AN232B-05) and WCH's CH340, each
-// written from its maker's description of the requests and sharing nothing
-// with the driver. A chip works out for itself what line the host's
-// requests gave it, and records what the host did that the chip does not
+// FTDI's FT232R, FT232H and HP generation (AN232B-04, AN232B-05) and WCH's
+// CH340, each written from its maker's description of the requests and
+// sharing nothing with the driver. A chip works out for itself what line
+// the host's requests gave it, and records what the host did that the chip does not
 // allow in `protocolErrors`.
 
 /// What is common to the simulated chips: one UART and what a test does
@@ -231,7 +231,9 @@ public final class SimulatedCP210x: SimulatedSerialBridge {
   }
 }
 
-/// An FT232R (full speed) or FT232H (high speed).
+/// An FT232R (full speed), or an FT232H or HP-generation single-port chip
+/// (high speed). The HP chips' power-delivery function is outside the UART
+/// this model answers.
 public final class SimulatedFTDI: SimulatedSerialBridge {
   public let highSpeed: Bool
   /// bcdDevice, by which hosts tell the chips apart.
@@ -244,9 +246,12 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
   private var statusOwed = false
   private let packet: Int
 
-  public init(highSpeed: Bool = false) {
+  public init(
+    highSpeed: Bool = false, product requestedProduct: UInt16? = nil,
+    release requestedRelease: UInt16? = nil
+  ) {
     self.highSpeed = highSpeed
-    release = highSpeed ? 0x0900 : 0x0600
+    release = requestedRelease ?? (highSpeed ? 0x0900 : 0x0600)
     packet = highSpeed ? 512 : 64
     super.init(
       speed: highSpeed ? .high : .full,
@@ -261,7 +266,7 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
         ])
       ])
     vendor = 0x0403
-    product = highSpeed ? 0x6014 : 0x6001
+    product = requestedProduct ?? (highSpeed ? 0x6014 : 0x6001)
     // The UART runs from power-on.
     enabled = true
   }
@@ -769,11 +774,16 @@ public final class SimulatedFTDIMulti: SimulatedSerialBridge {
 
   /// A chip of `count` ports: two or four, the only counts the family
   /// sells. The full-speed two-port chip is the FT2232C; the high-speed
-  /// ones the FT2232H and the FT4232H.
-  public init(ports count: Int, highSpeed: Bool) {
+  /// ones the FT2232H, FT4232H, FT2232HP/FT2233HP, FT4232HP/FT4233HP and
+  /// FT4232HA. The HP chips' power-delivery function is outside the UARTs
+  /// this model answers.
+  public init(
+    ports count: Int, highSpeed: Bool, product requestedProduct: UInt16? = nil,
+    release requestedRelease: UInt16? = nil
+  ) {
     precondition(count == 2 || count == 4, "the family has chips of two and of four ports")
     self.highSpeed = highSpeed
-    release = highSpeed ? (count == 2 ? 0x0700 : 0x0800) : 0x0500
+    release = requestedRelease ?? (highSpeed ? (count == 2 ? 0x0700 : 0x0800) : 0x0500)
     packet = highSpeed ? 512 : 64
     ports = (0..<count).map { _ in Port() }
     var interfaces: [SimulatedInterface] = []
@@ -795,7 +805,7 @@ public final class SimulatedFTDIMulti: SimulatedSerialBridge {
       configurations: [SimulatedConfiguration(interfaces: interfaces)],
       usbVersion: highSpeed ? 0x0200 : 0x0110)
     vendor = 0x0403
-    product = count == 4 ? 0x6011 : 0x6010
+    product = requestedProduct ?? (count == 4 ? 0x6011 : 0x6010)
     // The UARTs run from power-on.
     enabled = true
   }

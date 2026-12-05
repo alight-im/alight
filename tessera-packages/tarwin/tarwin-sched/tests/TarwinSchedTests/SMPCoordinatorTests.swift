@@ -739,7 +739,7 @@ final class SMPCoordinatorTests: XCTestCase {
         let reclassified = coordinator.reclassifyDeadline(
           thread: 6, resident: fixture.resident(of: 6), budget: 2_000_000, period: 10_000_000, deadline: 6_000_000,
           now: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
-        XCTAssertEqual(reclassified, .reclassified(cpu: 0, transition: .remainedIdle))
+        XCTAssertEqual(reclassified, .reclassified(cpu: 0))
         XCTAssertEqual(ledger.usedPpb(of: 0), new)
         XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 6), new)
 
@@ -770,7 +770,7 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
-  func testDeadlineReclassifyRedispatchesRunningThread() {
+  func testDeadlineReclassifyChangesOnlyQueueStateBeforeLocalDispatch() {
     let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
     threeClusterLedger { ledger in
       fixture.withCoordinator { coordinator in
@@ -785,13 +785,49 @@ final class SMPCoordinatorTests: XCTestCase {
         let reclassified = coordinator.reclassifyDeadline(
           thread: 8, resident: fixture.resident(of: 8), budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
           now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
-        XCTAssertEqual(reclassified, .reclassified(cpu: 0, transition: .switched(from: 8, to: 1)))
+        XCTAssertEqual(reclassified, .reclassified(cpu: 0))
+        XCTAssertEqual(fixture.heart(0).pointee.running, 8)
+        XCTAssertEqual(fixture.heart(0).pointee.dispatch(now: 1_000_000), .switched(from: 8, to: 1))
         XCTAssertEqual(fixture.heart(0).pointee.running, 1)
       }
     }
   }
 
-  func testRealtimeRevocationReleasesClusterLedgerAndRedispatches() {
+  /// Cross-processor reclassification changes the resident queue under the
+  /// composition lock, but the machine switch belongs to the processor that
+  /// owns the heart. The coordinator reports the CPU to notify and leaves its
+  /// machine state untouched until that processor dispatches.
+  func testReclassificationDoesNotSwitchARemoteProcessorsMachine() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 0, energy: 20),
+    ])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        XCTAssertTrue(fixture.heart(1).pointee.create(id: 1, qos: SchedClass.interactive))
+        XCTAssertEqual(
+          coordinator.createDeadline(
+            thread: 8, cpu: 1, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger),
+          .admitted(cpu: 1))
+        XCTAssertEqual(fixture.heart(1).pointee.wake(1, now: 0), .leftIdle(to: 1))
+        XCTAssertEqual(fixture.heart(1).pointee.wake(8, now: 0), .switched(from: 1, to: 8))
+        fixture.heart(1).pointee.machine.recorded.removeAll()
+
+        XCTAssertEqual(
+          coordinator.reclassifyDeadline(
+            thread: 8, resident: 1, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
+            now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger),
+          .reclassified(cpu: 1))
+        XCTAssertTrue(fixture.heart(1).pointee.machine.recorded.isEmpty)
+        XCTAssertEqual(fixture.heart(1).pointee.running, 8)
+        XCTAssertEqual(fixture.heart(1).pointee.dispatch(now: 1_000_001), .switched(from: 8, to: 1))
+        XCTAssertEqual(fixture.heart(1).pointee.machine.recorded.count, 1)
+      }
+    }
+  }
+
+  func testRealtimeRevocationReleasesClusterLedgerBeforeLocalDispatch() {
     let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
     threeClusterLedger { ledger in
       fixture.withCoordinator { coordinator in
@@ -805,7 +841,7 @@ final class SMPCoordinatorTests: XCTestCase {
 
         let revoked = coordinator.reclassify(
           thread: 8, resident: fixture.resident(of: 8), qos: SchedClass.normal, now: 2_000_000, ledger: &ledger)
-        XCTAssertEqual(revoked, .reclassified(cpu: 0, transition: .unchanged(thread: 8)))
+        XCTAssertEqual(revoked, .reclassified(cpu: 0))
         XCTAssertEqual(ledger.usedPpb(of: 0), 0)
         XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 8), 0)
 

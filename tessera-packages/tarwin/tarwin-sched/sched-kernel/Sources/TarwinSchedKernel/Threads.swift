@@ -355,6 +355,19 @@ extension KernelScheduler {
     }
   }
 
+  /// Finish a queue-state reclassification. The resident processor is the
+  /// only one whose heart may switch machine state: a local mutation dispatches
+  /// here, while a remote one is left for that processor's reschedule interrupt.
+  // Invariant: as this file's header; `at` came from the coordinator and is a
+  // valid processor, and the scheduler lock is held on processor `here`.
+  @_semantics("tarwin.context.any")
+  func settleReclassification(at cpu: Int, from here: Int, now: UInt64) {
+    if cpu == here {
+      _ = unsafe heart(cpu).pointee.dispatch(now: now)
+    }
+    notify(cpu, from: here)
+  }
+
   /// Move a thread to another QoS class (section 12.2), releasing a
   /// deadline reservation it held.
   // Invariant: The storage, the processor indices and the thread's record
@@ -367,11 +380,12 @@ extension KernelScheduler {
       leave(mask)
       return .rejected(.unknownThread)
     }
+    let now = monotonic()
     let outcome = unsafe coordinator.pointee.reclassify(
-      thread: thread, resident: record.pointee.resident, qos: qos, now: monotonic(),
+      thread: thread, resident: record.pointee.resident, qos: qos, now: now,
       ledger: &ledger.pointee)
-    if case .reclassified(let at, _) = outcome {
-      notify(at, from: cpu)
+    if case .reclassified(let at) = outcome {
+      settleReclassification(at: at, from: cpu, now: now)
       classChanged(thread, here: cpu)
     }
     settle(cpu)
@@ -394,10 +408,11 @@ extension KernelScheduler {
       leave(mask)
       return .rejected(.unknownThread)
     }
+    let now = monotonic()
     let outcome = unsafe coordinator.pointee.setPriorityAndSlice(
       thread: thread, resident: record.pointee.resident, priority: priority, slice: slice,
-      now: monotonic())
-    if case .reclassified(let at, _) = outcome { notify(at, from: cpu) }
+      now: now)
+    if case .reclassified(let at) = outcome { settleReclassification(at: at, from: cpu, now: now) }
     settle(cpu)
     leave(mask)
     return outcome
@@ -418,12 +433,13 @@ extension KernelScheduler {
       return .rejected(.unknownThread)
     }
     let facts = Platform.placement(of: thread)
+    let now = monotonic()
     let outcome = unsafe coordinator.pointee.reclassifyDeadline(
       thread: thread, resident: record.pointee.resident, budget: budget, period: period,
-      deadline: deadline, now: monotonic(), jobUsedPpb: facts.jobUsedPpb,
+      deadline: deadline, now: now, jobUsedPpb: facts.jobUsedPpb,
       jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
-    if case .reclassified(let at, _) = outcome {
-      notify(at, from: cpu)
+    if case .reclassified(let at) = outcome {
+      settleReclassification(at: at, from: cpu, now: now)
       classChanged(thread, here: cpu)
     }
     settle(cpu)
