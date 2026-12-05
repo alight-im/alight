@@ -574,7 +574,7 @@ public func coordinatedFrequencyPoints(
 ) -> UnsafeBufferPointer<FrequencyPoint>? {
   guard domain.pointCount != 0, domain.pointOffset <= UInt32(points.count),
     UInt64(domain.pointOffset) + UInt64(domain.pointCount) <= UInt64(points.count),
-    let base = unsafe points.baseAddress
+    let base = points.baseAddress
   else { return nil }
   return unsafe UnsafeBufferPointer(
     start: base.advanced(by: Int(domain.pointOffset)), count: Int(domain.pointCount))
@@ -590,7 +590,7 @@ public func normalizedPerformanceStates(
 ) -> UnsafeBufferPointer<CPUPerformanceState>? {
   guard range.count != 0, range.offset <= UInt32(states.count),
     UInt64(range.offset) + UInt64(range.count) <= UInt64(states.count),
-    let base = unsafe states.baseAddress
+    let base = states.baseAddress
   else { return nil }
   return unsafe UnsafeBufferPointer(
     start: base.advanced(by: Int(range.offset)), count: Int(range.count))

@@ -307,8 +307,13 @@ controller tests nor signed boot, encrypted storage, physical I/O or W5 acceptan
 
 On a Metal-capable Mac, `sh conformance/check-metal-host.sh` builds and runs the hosted
 `metal-present-check` and requires its pixel-exact pass for both operations: the guest
-presentation encoder, TVMM and MosaicMetal against actual offscreen pixels. Missing Metal
-is a nonzero exit, not a pass. The package normally uses the device owner's `drivers/tvgpu`;
+presentation encoder, TVMM and MosaicMetal against actual offscreen pixels. The hosted pass
+also covers bounded failure recovery of the presentation channel: stale or foreign
+completion events release nothing, a compositor release ahead of the GPU completion fails
+the channel exactly once with its pin retained until the drain, an indeterminate submission
+fails in band rather than dropping silently, a command past its deadline pins nothing, a
+trusted GPU failure event fails the channel in order, and a drain timeout never unpins.
+Missing Metal is a nonzero exit, not a pass. The package normally uses the device owner's `drivers/tvgpu`;
 set `TVGPU_PACKAGE` to an absolute peer checkout when testing an offline stack.
 
 Run `sh conformance/check-metal-guest.sh` to link the Embedded guest-driver encoder into

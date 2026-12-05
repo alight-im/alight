@@ -1,4 +1,6 @@
+import Foundation
 import TarwinFAT
+import TarwinReadOnlyFS
 import TarwinTrainPublish
 import TarwinUpdate
 import Testing
@@ -46,8 +48,8 @@ import Testing
     return EspDisk(bytes)
   }
 
-  private func object(
-    in volume: FatFileSystem<EspDisk>, below root: UInt64, path: String
+  private func object<M: MutableVolumeMedia>(
+    in volume: FatFileSystem<M>, below root: UInt64, path: String
   ) -> UInt64? {
     var parent = root
     for part in path.split(separator: "/") {
@@ -59,8 +61,8 @@ import Testing
     return parent
   }
 
-  private func bytes(
-    in volume: FatFileSystem<EspDisk>, object id: UInt64, size: UInt64
+  private func bytes<M: MutableVolumeMedia>(
+    in volume: FatFileSystem<M>, object id: UInt64, size: UInt64
   ) throws -> [UInt8] {
     var found: [UInt8] = []
     while UInt64(found.count) < size {
@@ -72,8 +74,8 @@ import Testing
     return found
   }
 
-  private func expectObjects(
-    _ expected: [String: [UInt8]], in volume: FatFileSystem<EspDisk>, below root: UInt64
+  private func expectObjects<M: MutableVolumeMedia>(
+    _ expected: [String: [UInt8]], in volume: FatFileSystem<M>, below root: UInt64
   ) throws {
     for (path, objectBytes) in expected {
       let id = try #require(object(in: volume, below: root, path: path))
@@ -149,5 +151,60 @@ import Testing
     #expect(!outside)
     #expect(!deep)
     #expect(!foreign)
+  }
+
+  @Test func aFileBackedFatVolumePublishesThroughTheReleaseMedium() throws {
+    let world = ReleaseWorld()
+    guard case .published = world.publish() else {
+      Issue.record("memory publication was not published")
+      return
+    }
+    let expected = world.sink.objects
+    let blank = blankFat32Disk()
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    guard FileManager.default.createFile(atPath: output.path, contents: Data(blank.stable)) else {
+      Issue.record("could not create the FAT volume image")
+      return
+    }
+    defer { try? FileManager.default.removeItem(at: output) }
+
+    let medium = try #require(MutableVolumeImageFile(path: output.path))
+    var sink = try #require(makeFatTrainPublishSink(media: medium))
+    let publication = publishTrain(
+      world.release, system: world.targetDisk, bases: [world.baseDisk], signer: releaseSigner,
+      into: &sink)
+    guard case .published = publication else {
+      Issue.record("file-backed FAT publication was not published: \(publication)")
+      return
+    }
+
+    let checkMedium = try #require(MutableVolumeImageFile(path: output.path))
+    let checkVolume = try FatFileSystem(checkMedium)
+    let trainDirectory = try #require(
+      object(in: checkVolume, below: checkVolume.root, path: "EFI/TARWIN/TRAIN"))
+    let manifestID = try #require(object(in: checkVolume, below: trainDirectory, path: "TRAIN-B.MAN"))
+    let entry = try checkVolume.attributes(manifestID)
+    #expect(try bytes(in: checkVolume, object: manifestID, size: entry.size) == expected["TRAIN-B.MAN"])
+  }
+
+  @Test func mutableVolumeImageFileReadsAndWritesExactRanges() throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-volume-medium-\(UUID().uuidString)")
+    guard FileManager.default.createFile(
+      atPath: output.path, contents: Data([UInt8](repeating: 0, count: 1027)))
+    else {
+      Issue.record("could not create the volume image")
+      return
+    }
+    defer { try? FileManager.default.removeItem(at: output) }
+
+    let medium = try #require(MutableVolumeImageFile(path: output.path))
+    #expect(medium.write(at: 1023, bytes: [9, 8, 7, 6]))
+    #expect(!medium.write(at: 1026, bytes: [1, 2]))
+    #expect(medium.flush())
+    #expect(medium.read(at: 1020, count: 7) == [0, 0, 0, 9, 8, 7, 6])
+    #expect(medium.read(at: medium.byteCount, count: 0) == [])
+    #expect(medium.read(at: medium.byteCount, count: 1) == nil)
   }
 }

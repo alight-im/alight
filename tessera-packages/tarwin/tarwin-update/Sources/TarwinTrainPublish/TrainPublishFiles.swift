@@ -1,8 +1,10 @@
 import Foundation
+import TarwinReadOnlyFS
 import TarwinUpdate
 
 // The files a release publishes from and into: a system volume image as
-// sector media, and a directory as the sink of a publication.
+// sector media, a directory as the sink of a publication, and a raw FAT
+// volume image or device as writable volume media.
 
 /// A TRFS volume image in a file, read only. Sectors are read through a
 /// window of the file, so publishing reads an image front to back in large
@@ -50,6 +52,63 @@ public final class VolumeImageFile: SectorMedia {
   /// An image a release publishes from is never written.
   public func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool { false }
   public func flush() -> Bool { false }
+}
+
+/// A raw FAT volume image or device in a file, writable. Reads and writes
+/// are exact positional ranges of the file; the file itself supplies no
+/// partition or volume-format interpretation. One lock orders every use of
+/// the handle's file position, so sharing the medium cannot interleave a
+/// seek with another operation.
+public final class MutableVolumeImageFile: MutableVolumeMedia {
+  public let byteCount: UInt64
+  private let file: FileHandle
+  private let lock = NSLock()
+
+  /// Nil when the file cannot be opened for update or its end cannot be
+  /// found. The file is never created, truncated or formatted here: release
+  /// tooling chooses the existing recovery or removable volume it writes.
+  public init?(path: String) {
+    guard let file = FileHandle(forUpdatingAtPath: path),
+      let size = try? file.seekToEnd()
+    else { return nil }
+    self.file = file
+    byteCount = size
+  }
+
+  deinit { try? file.close() }
+
+  public func read(at: UInt64, count: Int) -> [UInt8]? {
+    guard count >= 0, at <= byteCount, UInt64(count) <= byteCount - at else { return nil }
+    if count == 0 { return [] }
+    lock.lock()
+    defer { lock.unlock() }
+    do {
+      try file.seek(toOffset: at)
+      guard let data = try file.read(upToCount: count), data.count == count else { return nil }
+      return [UInt8](data)
+    } catch { return nil }
+  }
+
+  public func write(at: UInt64, bytes: [UInt8]) -> Bool {
+    guard at <= byteCount, UInt64(bytes.count) <= byteCount - at else { return false }
+    if bytes.isEmpty { return true }
+    lock.lock()
+    defer { lock.unlock() }
+    do {
+      try file.seek(toOffset: at)
+      try file.write(contentsOf: Data(bytes))
+      return true
+    } catch { return false }
+  }
+
+  public func flush() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    do {
+      try file.synchronize()
+      return true
+    } catch { return false }
+  }
 }
 
 /// A directory as the sink of a publication. An object is written beside its

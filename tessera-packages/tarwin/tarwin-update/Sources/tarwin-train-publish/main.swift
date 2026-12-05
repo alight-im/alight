@@ -2,14 +2,15 @@
 // of slots A and B and the train's manifests with a platform key, and writes
 // the whole system image, a delta from each earlier system volume given, and
 // everything else a device downloads, into a directory a server serves or
-// carried media hold (decision UP-052).
+// directly into the train directory carried FAT media hold (decisions UP-052
+// and UP-068).
 //
-//   tarwin-train-publish --output <directory> --system <volume image>
+//   tarwin-train-publish --output <directory or FAT volume> --system <volume image>
 //       --boot-set-a <archive> --boot-set-b <archive> --key <seeds>
 //       --serial <hexadecimal> --valid-from <seconds> --valid-until <seconds>
 //       [--root-name <text>] [--signer-name <text>] [--release-key]
 //       [--base <volume image>]... [--previous <manifest>]
-//       [--boot-driver <member path>]... [--firmware] [--tarboot]
+//       [--boot-driver <member path>]... [--firmware] [--tarboot] [--fat-volume]
 //       [--changes <TARWIN-CHANGES.md>] [--instant <seconds>]
 //
 // The train is the newest one `TARWIN-CHANGES.md` records and the
@@ -18,7 +19,10 @@
 // Ed25519 signer and of the ML-DSA-65 signer. `--release-key` says the root
 // is enrolled as Tessera's release key rather than a user's platform key.
 // `--previous` is any manifest the previous train was published with.
-// Times are seconds since the Unix epoch.
+// Times are seconds since the Unix epoch. With `--fat-volume`, `--output`
+// is an existing raw FAT volume image or device rather than a directory;
+// the tool writes `\EFI\TARWIN\TRAIN` in place and neither creates,
+// partitions nor formats media.
 
 import Foundation
 import Tarboot
@@ -49,7 +53,7 @@ let valued: Set<String> = [
 ]
 while !arguments.isEmpty {
   let name = arguments.removeFirst()
-  if ["--release-key", "--firmware", "--tarboot"].contains(name) {
+  if ["--release-key", "--firmware", "--tarboot", "--fat-volume"].contains(name) {
     flags.insert(name)
     continue
   }
@@ -120,8 +124,21 @@ let release = TrainRelease(
   bootDrivers: drivers,
   instant: single["--instant"] == nil
     ? Int64(Date().timeIntervalSince1970) : seconds("--instant"))
-var directory = TrainDirectory(path: required("--output"))
-switch publishTrain(release, system: system, bases: baseImages, signer: signer, into: &directory) {
+let outputPath = required("--output")
+let publication: TrainPublication
+if flags.contains("--fat-volume") {
+  guard let medium = MutableVolumeImageFile(path: outputPath) else {
+    stop(1, "\(outputPath) is not a writable volume image or device")
+  }
+  guard var sink = makeFatTrainPublishSink(media: medium) else {
+    stop(1, "\(outputPath) is not a writable FAT volume whose train directory can be prepared")
+  }
+  publication = publishTrain(release, system: system, bases: baseImages, signer: signer, into: &sink)
+} else {
+  var directory = TrainDirectory(path: outputPath)
+  publication = publishTrain(release, system: system, bases: baseImages, signer: signer, into: &directory)
+}
+switch publication {
 case .published(let train):
   print("train \(text(train.train)), system image \(hex(train.systemRoot))")
   print("kernel or system-call table changed: \(train.kernelChanged ? "yes" : "no")")
@@ -146,6 +163,6 @@ case .refused(let refusal):
     stop(1, "the two boot sets differ in security version or kernel image")
   case .manifest: stop(1, "the manifest could not be signed")
   case .write(let path): stop(1, "cannot write \(path)")
-  case .withdraw: stop(1, "cannot withdraw the publication already in the output directory")
+  case .withdraw: stop(1, "cannot withdraw the publication already in the output")
   }
 }

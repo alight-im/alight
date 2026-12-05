@@ -59,12 +59,26 @@ name: CI
 #   common case while Cairn lands in bursts — therefore does not pay a second
 #   network round trip before dirty-package detection can start, while a deep
 #   or rewritten base still uses the retried fetch and deliberate fallback.
+#   Each fetch attempt is bounded so a wedged connection falls through to the
+#   retry and the fallback instead of hanging until the job timeout turns an
+#   environmental outage into a red verdict on the push.
+# - Push verdicts cover only what the push dirtied, so environmental drift in
+#   undisturbed packages — a mutable `swift:` container image update, a
+#   runner image change, a retired upstream dependency host — would otherwise
+#   surface weeks later against an innocent push. A weekly scheduled run has
+#   no event base, so detection treats every package as dirty and the whole
+#   matrix gets a verdict that belongs to no push.
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Monday 04:17 UTC: off the top of the hour, outside the mirror's burst
+    # windows, and infrequent enough that a full-matrix run costs little
+    # against the push traffic it protects.
+    - cron: '17 4 * * 1'
 
 permissions:
   contents: read
@@ -107,7 +121,12 @@ jobs:
           # fallback deliberately, and says so in the log.
           fetched=0
           for attempt in 1 2 3; do
-            if git fetch --depth 1 origin "$BEFORE"; then
+            # Bound each attempt: a wedged connection can otherwise hang
+            # inside git until the job timeout kills detection outright,
+            # turning an environmental outage into a red verdict on the
+            # push. Timed-out and failed attempts both retry; only a base
+            # that stays unfetchable reaches the deliberate fallback.
+            if timeout 120 git fetch --depth 1 origin "$BEFORE"; then
               fetched=1
               break
             fi
@@ -145,7 +164,17 @@ jobs:
             fi
             swift .github/scripts/detect_dirty.swift --changed-files "$files"
           else
-            swift .github/scripts/detect_dirty.swift --before "$BEFORE" --after "$AFTER"
+            case "$BEFORE" in
+              ''|0000000000000000000000000000000000000000)
+                # Scheduled and manually dispatched runs carry no base.
+                # Invoke detection without diff operands rather than hand it
+                # an empty sha it can only fail on: everything-dirty is the
+                # deliberate verdict, reached on the explicit path.
+                swift .github/scripts/detect_dirty.swift ;;
+              *)
+                swift .github/scripts/detect_dirty.swift \
+                  --before "$BEFORE" --after "$AFTER" ;;
+            esac
           fi
       - id: matrix
         name: Keep only packages this mirror can build

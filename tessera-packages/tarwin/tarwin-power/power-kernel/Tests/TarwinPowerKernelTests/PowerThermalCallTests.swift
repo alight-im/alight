@@ -5,6 +5,7 @@ import TarwinObject
 import TarwinPower
 import TarwinPowerKernel
 import TarwinSyscall
+import TarwinThermal
 import XCTest
 
 /// The thermal calls of the power service (Tarwin §26.4, decision PW-111)
@@ -203,6 +204,104 @@ final class PowerThermalCallTests: XCTestCase {
       XCTAssertEqual(enforcement?.frequencyEnforced, true)
     }
     XCTAssertEqual(state(&service).band, 2, "later evidence does not invent a thermal state")
+  }
+
+  /// The System-channel fan-out carries the same visible state that the
+  /// kernel stores and enforces. Publication happens after frequency
+  /// programming, delivery happens outside the thermal lock, and transitions
+  /// before delivery coalesce because pressure is state rather than a journal.
+  func testPressureFanoutPublishesTheEnforcedVisibleStateAndCoalesces() {
+    let host = Host(userWords: 512, thermalPressure: 4)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let first = host.thermal.pointee.registerThermalPressureSubscriber(
+      owner: service.client.koid, subscriber: 101)
+    let second = host.thermal.pointee.registerThermalPressureSubscriber(owner: 777, subscriber: 202)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(second, 0)
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+
+    XCTAssertEqual(poll(host).band, .nominal)
+    let nominal = host.thermal.pointee.pressurePublication
+    XCTAssertEqual(nominal?.changed, true)
+    XCTAssertEqual(nominal?.newlyPending, 2)
+    XCTAssertEqual(nominal?.sequence, 1)
+    XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 2_000_000_000)
+
+    XCTAssertEqual(sample(&service, zone, 85_000), 0)
+    XCTAssertEqual(poll(host).band, .serious)
+    let serious = host.thermal.pointee.pressurePublication
+    XCTAssertEqual(serious?.changed, true)
+    XCTAssertEqual(serious?.newlyPending, 0, "both subscribers were already pending")
+    XCTAssertEqual(serious?.sequence, 2)
+    XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 1_000_000_000)
+
+    var notices: [(subscriber: UInt64, notice: ThermalPressureNotice)] = []
+    let batch = host.thermal.pointee.drainThermalPressure(limit: 8) { subscriber, notice in
+      notices.append((subscriber, notice))
+      return .delivered
+    }
+    XCTAssertEqual(batch?.attempted, 2)
+    XCTAssertEqual(batch?.delivered, 2)
+    XCTAssertEqual(batch?.coalesced, 2)
+    XCTAssertEqual(batch?.remaining, 0)
+    XCTAssertEqual(Set(notices.map { $0.subscriber }), [101, 202])
+    for (_, notice) in notices {
+      XCTAssertEqual(notice.band, .serious)
+      XCTAssertEqual(notice.sequence, 2)
+      XCTAssertEqual(notice.evaluatedAt, host.read { $0.boot })
+      XCTAssertTrue(notice.complete)
+    }
+
+    _ = poll(host)
+    XCTAssertEqual(host.thermal.pointee.pressurePublication?.changed, false)
+    let empty = host.thermal.pointee.drainThermalPressure(limit: 8) { _, _ in .delivered }
+    XCTAssertEqual(empty?.attempted, 0)
+  }
+
+  /// Pressure subscriptions are fixed-capacity kernel state with exact owner
+  /// teardown. A waiting channel is retried without blocking other
+  /// subscribers, and a dead owner's subscription never receives a later
+  /// drain.
+  func testPressureSubscriptionsRetryTeardownAndUnregisterExactly() {
+    let host = Host(userWords: 512, thermalPressure: 2)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let first = host.thermal.pointee.registerThermalPressureSubscriber(owner: 11, subscriber: 101)
+    let second = host.thermal.pointee.registerThermalPressureSubscriber(owner: 22, subscriber: 202)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(second, 0)
+    XCTAssertEqual(
+      host.thermal.pointee.registerThermalPressureSubscriber(owner: 33, subscriber: 101), 0,
+      "a live subscriber cannot be registered twice")
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+    XCTAssertEqual(poll(host).band, .nominal)
+
+    var offered: [UInt64] = []
+    let firstBatch = host.thermal.pointee.drainThermalPressure(limit: 2) { subscriber, _ in
+      offered.append(subscriber)
+      return subscriber == 101 ? .waiting : .delivered
+    }
+    XCTAssertEqual(offered, [101, 202])
+    XCTAssertEqual(firstBatch?.waiting, 1)
+    XCTAssertEqual(firstBatch?.delivered, 1)
+    XCTAssertEqual(firstBatch?.remaining, 1)
+
+    host.thermal.pointee.processExited(11)
+    XCTAssertNil(host.thermal.pointee.thermalPressureSubscription(id: first))
+    XCTAssertNotNil(host.thermal.pointee.thermalPressureSubscription(id: second))
+    let afterExit = host.thermal.pointee.drainThermalPressure(limit: 2) { subscriber, _ in
+      offered.append(subscriber)
+      return .delivered
+    }
+    XCTAssertEqual(afterExit?.attempted, 0, "the dead owner's waiting subscription was retired")
+    XCTAssertEqual(offered, [101, 202])
+
+    XCTAssertFalse(host.thermal.pointee.unregisterThermalPressureSubscriber(owner: 11, id: second))
+    XCTAssertTrue(host.thermal.pointee.unregisterThermalPressureSubscriber(owner: 22, id: second))
+    XCTAssertNil(host.thermal.pointee.thermalPressureSubscription(id: second))
   }
 
   /// §26.4 rule 1's firmware half: a table polling period reaches the

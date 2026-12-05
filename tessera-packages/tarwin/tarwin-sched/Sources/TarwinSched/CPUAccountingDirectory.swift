@@ -2,7 +2,11 @@ import TarwinTime
 
 /// Caller-pinned binding record for one accounting subject. The pointers are
 /// kernel object storage owned by the caller; the directory never copies,
-/// allocates or extends their lifetime.
+/// allocates or extends their lifetime. Every member is private to the
+/// directory, which reaches the slots only through the pinned buffer its
+/// `@unsafe` initializer was vouched for, so the record type itself offers
+/// no unsafe operation.
+@safe
 public struct CPUAccountingBindingSlot {
   fileprivate var thread: UInt64 = 0
   fileprivate var process: UInt64 = 0

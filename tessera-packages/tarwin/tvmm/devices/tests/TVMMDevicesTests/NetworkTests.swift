@@ -25,19 +25,24 @@ final class NetworkTests: XCTestCase {
       bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(flags) + bytesLE16(next))
   }
 
-  private func device(pairs: Int = 2, mergeable: Bool = false) throws -> VirtioNetworkDevice {
+  private func device(
+    pairs: Int = 2, mergeable: Bool = false,
+    guestChecksum: Bool = true, guestTso4: Bool = false
+  ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
     try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
     var accepted = VirtioFeature.version1 | VirtioNetworkFeature.checksum
-      | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.mtu
+      | VirtioNetworkFeature.mtu
       | VirtioNetworkFeature.mac | VirtioNetworkFeature.status
       | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
       | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
       | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.multiQueue
       | VirtioNetworkFeature.controlMACAddress
+    if guestChecksum { accepted |= VirtioNetworkFeature.guestChecksum }
+    if guestTso4 { accepted |= VirtioNetworkFeature.guestTso4 }
     if mergeable { accepted |= VirtioNetworkFeature.mergeableReceiveBuffers }
     try device.selectFeatures(accepted)
     try device.writeStatus(
@@ -67,6 +72,71 @@ final class NetworkTests: XCTestCase {
   private func frame() -> [UInt8] {
     [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0]
       + [UInt8](repeating: 0x55, count: 46)
+  }
+
+  private func checksumSum(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+    var sum: UInt64 = 0
+    var index = bytes.startIndex
+    while index + 1 < bytes.endIndex {
+      sum += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
+      index += 2
+    }
+    if index < bytes.endIndex { sum += UInt64(bytes[index]) << 8 }
+    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+    return UInt32(sum)
+  }
+
+  private func putNetwork16(_ bytes: inout [UInt8], _ at: Int, _ value: UInt16) {
+    bytes[at] = UInt8(value >> 8)
+    bytes[at + 1] = UInt8(truncatingIfNeeded: value)
+  }
+
+  private func transportChecksumValid(_ frame: [UInt8]) -> Bool {
+    let internet = Int(frame[14] & 15) * 4
+    let transport = 14 + internet
+    let length = frame.count - transport
+    var sum = UInt64(checksumSum(frame[26..<34]))
+    sum += UInt64(6) + UInt64(length)
+    sum += UInt64(checksumSum(frame[transport...]))
+    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+    return sum == 0xffff
+  }
+
+  private func receiveBuffer(
+    _ memory: ByteMemory, layout: SplitVirtqueueLayout,
+    index: Int, address: UInt64, length: UInt32
+  ) throws {
+    try descriptor(memory, index: index, address: address, length: length, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(index), value: UInt16(index))
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: UInt16(index + 1))
+  }
+
+  /// A legal Ethernet/IPv4/TCP large receive packet. Its TCP checksum field has
+  /// only the pseudo-header sum, as virtio receive offload defines.
+  private func largeTcpPacket(payloadBytes: Int = 250, segmentSize: UInt16 = 100)
+    -> VirtioNetworkRxPacket
+  {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x00]
+    let total = 20 + 20 + payloadBytes
+    frame += [0x45, 0]
+    frame += [UInt8(total >> 8), UInt8(truncatingIfNeeded: total)]
+    frame += [0x12, 0x34, 0, 0, 64, 6, 0, 0]
+    frame += [10, 0, 2, 2, 10, 0, 2, 15]
+    frame += [0x30, 0x39, 0x00, 0x50]
+    frame += [0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0]
+    frame += [0x50, 0x18, 0x20, 0x00, 0, 0, 0, 0]
+    putNetwork16(&frame, 24, ~UInt16(checksumSum(frame[14..<34]) & 0xffff))
+    frame += (0..<payloadBytes).map { UInt8(truncatingIfNeeded: $0 * 37 + 11) }
+
+    // Fold the pseudo-header sum into the field without complementing it.
+    var pseudo = UInt64(10 << 8 | 0) + UInt64(2 << 8 | 2)
+    pseudo += UInt64(10 << 8 | 0) + UInt64(2 << 8 | 15)
+    pseudo += UInt64(6) + UInt64(20 + payloadBytes)
+    while pseudo > 0xffff { pseudo = (pseudo & 0xffff) + (pseudo >> 16) }
+    putNetwork16(&frame, 34 + 16, UInt16(pseudo))
+    return VirtioNetworkRxPacket(
+      frame: frame, checksumStart: 34, checksumOffset: 16,
+      headerLength: 54, segmentSize: segmentSize)
   }
 
   func testTransmitConsumesFrameAndCompletesChecksum() throws {
@@ -157,6 +227,77 @@ final class NetworkTests: XCTestCase {
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 24)
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(1) + 4), 32)
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(2) + 4), 16)
+  }
+
+  func testGuestTso4RequiresGuestChecksumNegotiation() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 1, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.guestTso4))
+  }
+
+  func testReceiveLargeTcpPacketUsesNegotiatedTsoHeader() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestTso4: true)
+    let packet = largeTcpPacket()
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let written = try memory.readBytes(at: 0x5000, count: 12 + packet.frame.count)
+    XCTAssertEqual(Array(written[0..<2]), [1, 1])
+    XCTAssertEqual(le16(written[2..<4]), 54)
+    XCTAssertEqual(le16(written[4..<6]), 100)
+    XCTAssertEqual(le16(written[6..<8]), 34)
+    XCTAssertEqual(le16(written[8..<10]), 16)
+    XCTAssertEqual(le16(written[10..<12]), 1)
+    XCTAssertEqual(Array(written.dropFirst(12)), packet.frame)
+  }
+
+  func testLargeTcpPacketDividesIntoChecksummedFramesWithoutGuestTso() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device()
+    let packet = largeTcpPacket()
+    device.enqueueReceive(packet, queuePair: 0)
+
+    var segments: [[UInt8]] = []
+    for index in 0..<3 {
+      try receiveBuffer(
+        memory, layout: layout, index: index,
+        address: 0x5000 + UInt64(index) * 0x800, length: 1600)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+      let count = Int(try memory.readUInt32(at: layout.usedRingAddress(index) + 4))
+      let written = try memory.readBytes(at: 0x5000 + UInt64(index) * 0x800, count: count)
+      XCTAssertEqual(written[0], 0)
+      XCTAssertEqual(written[1], 0)
+      segments.append(Array(written.dropFirst(12)))
+    }
+
+    XCTAssertEqual(segments.map(\.count), [154, 154, 104])
+    XCTAssertEqual(segments.map { Array($0[54...]) }.flatMap { $0 }, Array(packet.frame[54...]))
+    XCTAssertTrue(segments.allSatisfy(transportChecksumValid))
+    let sequences = segments.map {
+      UInt32($0[38]) << 24 | UInt32($0[39]) << 16 | UInt32($0[40]) << 8 | UInt32($0[41])
+    }
+    XCTAssertEqual(sequences, [0x0102_0304, 0x0102_0368, 0x0102_03cc])
+  }
+
+  func testPartialChecksumIsCompletedWhenGuestDidNotTakeChecksumOffload() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestChecksum: false)
+    var packet = largeTcpPacket(payloadBytes: 40, segmentSize: 100)
+    packet.segmentSize = 0
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let written = try memory.readBytes(at: 0x5000, count: 12 + packet.frame.count)
+    XCTAssertEqual(written[0], 0)
+    XCTAssertTrue(transportChecksumValid(Array(written.dropFirst(12))))
   }
 
   func testControlEnablesSecondQueuePairAndMacFilterDropsOtherUnicast() throws {

@@ -1988,6 +1988,38 @@ do {
   }
 }
 
+// The writable volume image file behind direct FAT publication (UP-068):
+// exact positional writes and reads at two operation sizes. The file is
+// synchronized once after each measured batch; the point is the adapter's
+// positioning and copying cost, not the host disk's durability flush.
+do {
+  for byteCount in [64, 16_384] {
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-update-bench-volume-\(UUID().uuidString)")
+    precondition(FileManager.default.createFile(
+      atPath: path.path, contents: Data([UInt8](repeating: 0, count: byteCount * 16))))
+    defer { try? FileManager.default.removeItem(at: path) }
+    let medium = MutableVolumeImageFile(path: path.path)!
+    let outgoing = [UInt8](repeating: 0x62, count: byteCount)
+    let operations = 200
+    measure(
+      "mutable volume image write and read, \(byteCount)-byte operations",
+      units: operations * 2, unit: "medium operation"
+    ) {
+      var total: UInt64 = 0
+      for i in 0..<operations {
+        let offset = UInt64((i & 15) * byteCount)
+        precondition(medium.write(at: offset, bytes: outgoing))
+        guard let incoming = medium.read(at: offset, count: byteCount), incoming.count == byteCount
+        else { preconditionFailure() }
+        total &+= UInt64(incoming[0])
+      }
+      precondition(medium.flush())
+      return total
+    }
+  }
+}
+
 // The endpoint train connection (§29.1 over LibTessera.md section 15): the
 // adapter's cost per asynchronous endpoint operation and per open/close. The
 // gate completes synchronously so the measurement is the connection's own

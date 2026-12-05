@@ -158,7 +158,7 @@ final class Host: @unchecked Sendable {
     threads: Int = 8, cpus: Int = 8, userWords: Int = 64, processes: Int = 8,
     policy: WakeLockPolicy = Host.policy(), zones zoneLimit: Int = 8,
     polls pollLimit: Int? = nil, clusters clusterCount: Int = 2, form: MachineForm = .desktop,
-    wakeSources sourceLimit: Int = 8, standby: Bool = false
+    wakeSources sourceLimit: Int = 8, standby: Bool = false, thermalPressure pressureLimit: Int = 0
   ) {
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -296,8 +296,29 @@ final class Host: @unchecked Sendable {
     }
     storage.append(UnsafeMutableRawPointer(thermalPropagation))
     thermalPropagation.initialize(to: propagation)
+    var pressurePointer: UnsafeMutablePointer<ThermalPressureBroadcaster>?
+    if pressureLimit > 0 {
+      let subscriberSlots = slab(ThermalSubscriberSlot.self, pressureLimit)
+      subscriberSlots.initialize(repeating: ThermalSubscriberSlot())
+      var pressureBucketCount = 1
+      while pressureBucketCount < pressureLimit { pressureBucketCount *= 2 }
+      let pressureOwners = slab(Int.self, pressureBucketCount)
+      pressureOwners.initialize(repeating: -1)
+      let pressureSubscribers = slab(Int.self, pressureBucketCount)
+      pressureSubscribers.initialize(repeating: -1)
+      guard
+        let broadcaster = ThermalPressureBroadcaster(
+          slots: subscriberSlots, ownerBuckets: pressureOwners,
+          subscriberBuckets: pressureSubscribers)
+      else { preconditionFailure("fresh thermal pressure slots were rejected") }
+      let pressure = UnsafeMutablePointer<ThermalPressureBroadcaster>.allocate(capacity: 1)
+      pressure.initialize(to: broadcaster)
+      storage.append(UnsafeMutableRawPointer(pressure))
+      pressurePointer = pressure
+    }
     thermal.initialize(
-      to: KernelThermalSpace(state: zones, form: form, propagation: thermalPropagation))
+      to: KernelThermalSpace(
+        state: zones, form: form, propagation: thermalPropagation, pressure: pressurePointer))
 
     let allowanceSlots = slab(PollingAllowanceSlot.self, cpus)
     allowanceSlots.initialize(repeating: PollingAllowanceSlot())

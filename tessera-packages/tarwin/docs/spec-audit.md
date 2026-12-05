@@ -1,4 +1,145 @@
 # Tarwin specification audit
+Round 123, first increment, at 16522: fold the Tarwin-affecting landed
+changes of 16464 to 16522. They are 16464 (the USB printer driver treating
+remote wake as immediate resumption: control, endpoint-recovery and transfer
+work cancelled or rejected while the printer was suspended goes back onto the
+bus in order, bytes that waited while it slept then follow in order, the node
+publishes wake capability when the configuration advertises it and the driver
+declares the printer wake event; sections 19 and 26), 16465 (the rv64
+user-entry probe executing a real syscall round trip with Zicfilp and Zicfiss
+enabled and proving the user trap frame, thread-pointer and shadow-stack
+transitions, exception-stack switch,
+syscall completion and exact integer, floating-point/control and vector state
+preservation; sections 10, 11 and 34), 16471 (the UFS driver zeroing blocks
+with WRITE SAME(16): Block Limits VPD evidence bounds one command, a zero
+reported bound is no bound rather than a refusal and requires Logical Block
+Provisioning or REPORT SUPPORTED OPERATION CODES evidence, the interoperable
+unbounded fallback is 65,535 blocks, NDOB sends no data-out bytes, requests
+beyond the proven cap never ring the doorbell and a read-only unit refuses
+zeroing at validation; section 20), 16473 (the aarch64 lazy-SVE first-use
+probe entering EL0 with only the ordinary vector unit admitted, taking the
+first SVE trap through the real exception entry, publishing the SVE pair in
+CPACR_EL1 exactly once, re-executing the same instruction and proving a
+second use does not trap and the upper scalable lanes are live; sections 12
+and 34), 16475 (a bounded sequence-lock fallback reader that shares a lock
+with interrupt context masking interrupts only around the mutually excluded
+terminal copy, never on the lock-free sequence fast path, recorded centrally
+as SY-037; section 15), 16476 (the hosted TRFS Linux folder watcher becoming
+truthfully recursive: one inotify watch per reachable directory, watches
+installed before scans, creation and move events ordered before their batch
+becomes visible, watches keyed by opened directory identity rather than stale
+paths, moved-out and removed subtrees retired and queue overflow rebuilding
+the watched set because events were lost; section 20), 16477 (CPU-offline
+evacuation scans bounded by caller storage: occupied thread identifiers copy
+only the resident prefix that fits with exact incomplete evidence, remaining
+timers come from the timer queue's occupancy count rather than an audit of
+every active timer, and the bounded copy's cost is independent of resident
+count; section 12), 16478 (kernel thermal propagation composed as one
+machine-wide round in `KernelThermalSpace`: cluster frequency programming is
+serialized before scheduler class enforcement, positive frequency evidence is
+refreshed through the space, later asynchronous evidence enters the same
+round and the former whole-machine unordered hook is removed rather than kept
+as a fallback, recorded centrally as PW-133; section 26), 16480 (usb-net
+speaking NCM NTB-32 as well as NTB-16: parameters carry both format bits,
+whole received blocks are validated before use in either width, NTB-16 stays
+the interoperable choice where present and NTB-32 is selected only for a
+function without it; sections 19 and 21), 16482 (device-tree interrupt
+translation generalized from the PCI special case to interrupt nexus nodes:
+child unit addresses and specifiers are masked before lookup, the first
+matching row wins, cascades carry parent unit addresses, explicit
+interrupt-parents win over nexus parents, malformed rows, missing addresses,
+wrong mask shapes and cycles produce no interrupt resource, and lookup cost
+follows matching rows rather than unrelated map entries; section 19), 16483
+(nested-control evidence classified exactly: aarch64 requires FEAT_NV2, x64
+admits VMX only with the architectural VMCS-shadowing control closure or SVM
+only with its required interception closure and treats evidence for both or
+neither as unclassified, and rv64 requires the complete Sha augmentation;
+sections 23 and 24), 16484 (process cleanup gaining an explicit exactly-once
+memory-release commit edge between handle-table drain and terminal
+publication, refusal leaving later effects untouched and retries never
+repeating the edge, recorded centrally as PT-004; section 11), 16485 (TCP
+flights moving to fixed slab storage of 128 records plus endpoint-budget
+bytes: first transmission is probed against the fixed rings before sequence
+space publishes, a full record ring is ordinary backpressure until
+acknowledgment and ordinary or TSO emission commits sequence space and flight
+records atomically; section 21), 16487 (the loader execution probe binding a
+signed CPU feature byte from trusted feature observations: the same snapshot
+drives dispatch selection and the byte, image bytes are never evidence, and
+an unknown or unavailable observation refuses binding; sections 7 and 34),
+16490 (release reproducibility proved from two independent exports of the
+tagged commit, exporting only the package's dependency closure, keeping
+untracked state and pre-existing build directories out of both passes and
+comparing the two release binary hashes so embedded checkout paths cannot
+pass undetected; section 29), 16493 (per-user keys enrolled and unlocked only
+through canonical TUK1 records and PBKDF2-HMAC-SHA-256 credential stretching
+with bounded iteration counts, ephemeral wrapping-key installation, malformed
+records rejected before stretching and wrong credentials indistinguishable
+from tampering, recorded centrally as SE-073; section 25), 16496
+(`EarlyBootComposition` threading real artifacts through the early-boot
+ordering proof: admitted handoff bytes are re-walked for usable memory,
+processor population and machine-security capability evidence must describe
+exactly the same machine, heap sizing derives from inventory evidence rather
+than a caller total and refused phase transitions change no state, recorded
+centrally as BO-110; sections 5, 6, 14 and 25), 16499 (the Mac power driver
+reading IOPS Current/Amperage and Voltage, carrying per-source measured
+milliwatts in widened 40-byte wire records with zero reserved bytes,
+publishing the selected battery or UPS draw rather than zero, clamping
+overflow and leaving throttle fields zero as honestly unmeasured; section
+26), 16500 (the source-compatible one-device firmware inventory initializer
+routed through the same interrupt-map translation as whole-inventory enumeration, with an
+unparseable topology yielding no interrupt resource rather than untranslated
+child-domain authority; section 19), 16504 (wire-format-v1 readers enforcing
+canonical zero fixed-field alignment padding and vector payload/end padding,
+with overflow-safe cursor arithmetic, so nonzero padding is malformed input
+rather than a second spelling of one message; section 31), 16508 (in-flight
+virtual-memory faults indexed by consumer hash chain: cancellation removes
+unstarted backing transactions, marks started ones and inspects the target
+consumer's chain rather than the whole fault-history table; section 13),
+16513 (platform tests probing whether the selected compiler can produce
+Embedded Swift for each freestanding target, caching that capability and
+reporting missing machine-local toolchain support as not run instead of a
+kernel failure; section 34), 16514 (the hosted security conformance suite
+gaining the production user-memory copy gate: kernel execution and direct
+access are refused outside the copy window, bounded read/write copies open
+only the validated user range, nested or off-CPU opens fail and faults still
+close the window and restore interrupts; sections 25 and 34), 16519 (the
+kernel entropy pool becoming an HMAC-DRBG over SHA-256 in the SP 800-90A
+shape, refusing output before 32 absorbed input bytes and over the per-request
+bound, rewriting state after every draw and seeding the hosted security
+service's pool from the platform cryptographic source, recorded centrally as
+SE-074; section 25), 16520 (the loader-memory Embedded Swift gate compiling
+concrete probes of its generic instance-data, mapping, load, launch, TLS, catalog-provider and
+installer compositions so allocation freedom is checked at real
+specializations rather than only in unspecialized generic bodies; sections 7
+and 8), 16521 (hosted NVMe conformance memory and IOMMU mappings made
+portable across host page sizes by granule-aligned contiguous allocations and
+contiguous mappings while preserving the dense 4 KiB test layout; section 34)
+and 16522 (production Thread.create copying the 64-byte initial thread
+control block once into kernel scratch and validating TVISA's invariant self
+and reserved words before creating resources, with copy faults refused and
+mutable runtime words left to their owners, recorded centrally as EX-212;
+section 11). Sequence 16479 is a merged repetition of the USB CCID
+negotiation work already folded at 16336; its rebased revision lists no
+remaining file change. Sequence 16515 is this audit's round-122 landing and
+has no implementation change. Sequences 16466, 16468, 16469, 16470, 16472,
+16474, 16481, 16486, 16488, 16489, 16491, 16492, 16494, 16495, 16497, 16498,
+16502, 16503, 16507, 16509, 16510, 16511, 16512, 16516, 16517 and 16518 are
+KiOS or swift-packages work with no Tarwin implementation change in their
+landed paths. Sequences 16467 and 16501 are repository mirror/CI metadata;
+16505 and 16506 are Cairn and ACS infrastructure. Sequences from 16523
+remain unaudited. Run here: nothing; every fold is read-only source evidence.
+No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: SY-037, PT-004, SE-073,
+SE-074 and EX-212 are copied from their package rows. PW-133 is copied with
+its rejected-alternative text folded into the reason column because the
+package row carries a fourth cell under a three-column header. The
+unnumbered tarwin-boot bullet for the early-boot composition is recorded
+centrally as BO-110. The tarwin-time TS numbering collision recorded in
+round 122 and distinct colliding identifiers AR-045, RC-014, SY-001 and
+SY-028 still require implementer renumbering.
+
 Round 122, first increment, at 16463: fold the Tarwin-affecting landed
 changes of 16424 to 16463. They are 16424 (virtio-vsock device conformance
 evidence: exact stream packet validation taking the header's length rather
