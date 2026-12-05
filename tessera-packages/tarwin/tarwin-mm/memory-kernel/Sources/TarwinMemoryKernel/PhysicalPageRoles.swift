@@ -60,27 +60,43 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     base >= regionBase && bytes <= regionBytes && base - regionBase <= regionBytes - bytes
   }
 
-  private func role(of ownership: ResidentFrameOwnership) -> PageRole? {
-    switch ownership.kind {
-    case .anonymous, .clone, .file:
-      // A resident frame in a file object is its private anonymous copy;
-      // shared file-cache leases are outside this frame space and unknown.
-      return .anonymous
-    case .contiguous:
-      // Contiguous RAM is ordinary writable data memory with a fixed DMA
-      // address. It is not MMIO merely because a driver may consume it.
-      return .anonymous
-    case .code:
-      return .signedImageCode
-    case .physical:
-      switch ownership.physicalUse {
+  /// Combine every backing owner of one frame into its single physical
+  /// role. A copy-on-write clone head does not make a shared code frame
+  /// writable data: while any owner is a code object, the frame remains
+  /// signed-image code for every owner. Ordinary anonymous, file-private,
+  /// clone and contiguous owners all carry the anonymous-data role. Physical
+  /// objects cannot be cloned, so a physical owner mixed with anything else
+  /// is inconsistent ownership and fails closed.
+  private func role(frame: Int) -> PageRole? {
+    var data = false
+    var code = false
+    var physical = false
+    var physicalUse: PhysicalMemoryUse?
+    var inconsistent = false
+    let valid = unsafe objects.pointee.forEachResidentFrameOwner(frame) { kind, use in
+      switch kind {
+      case .anonymous, .clone, .file, .contiguous:
+        data = true
+      case .code:
+        code = true
+      case .physical:
+        if physical, physicalUse != use { inconsistent = true }
+        physical = true
+        physicalUse = use
+      case .empty, .shared:
+        inconsistent = true
+      }
+    }
+    guard valid, !inconsistent else { return nil }
+    if physical {
+      guard !data, !code, let use = physicalUse else { return nil }
+      switch use {
       case .mmioRange: return .deviceMemory
       case .firmwareTable: return .kernelData
-      case nil: return nil
       }
-    case .empty, .shared:
-      return nil
     }
+    if code { return .signedImageCode }
+    return data ? .anonymous : nil
   }
 
   /// Answer the single role of exactly `[physicalAddress, +byteCount)`.
@@ -105,14 +121,10 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     let first = Int((physicalAddress - frameBase) / pageSize)
     let count = Int(byteCount / pageSize)
     guard first < frameCount, count <= frameCount - first else { return nil }
-    guard let firstOwnership = unsafe objects.pointee.residentFrameOwnership(first),
-      let answer = role(of: firstOwnership)
-    else { return nil }
+    guard let answer = role(frame: first) else { return nil }
     var frame = first + 1
     while frame < first + count {
-      guard let ownership = unsafe objects.pointee.residentFrameOwnership(frame),
-        role(of: ownership) == answer
-      else { return nil }
+      guard role(frame: frame) == answer else { return nil }
       frame += 1
     }
     return answer

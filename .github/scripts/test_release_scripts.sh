@@ -942,18 +942,43 @@ case $op in
     view)
         tag=$1; shift
         [ -d "$state/$tag" ] || exit 1
-        for a in "$@"; do
-            if [ "$a" = "--json" ]; then
-                ls "$state/$tag"
-                exit 0
-            fi
+        json_fields=
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --json) json_fields=$2; shift 2 ;;
+                *) shift ;;
+            esac
         done
-        exit 0
+        if [ "$json_fields" = assets ]; then
+            ls "$state/$tag"
+            exit 0
+        fi
+        draft=false
+        prerelease=false
+        [ -e "$state/$tag/.draft" ] && draft=true
+        [ -e "$state/$tag/.prerelease" ] && prerelease=true
+        target=$(cat "$state/$tag/.target" 2>/dev/null \
+            || printf '%s' "${GH_STUB_TARGET:-deadbeef}")
+        printf '%s %s %s\n' "$draft" "$prerelease" "$target"
         ;;
     create)
         tag=$1; shift
         mkdir -p "$state/$tag"
-        asset_args "$state/$tag" "$@"
+        create_args=("$@")
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --target)
+                    printf '%s\n' "$2" > "$state/$tag/.target"
+                    shift 2
+                    ;;
+                --prerelease)
+                    touch "$state/$tag/.prerelease"
+                    shift
+                    ;;
+                *) shift ;;
+            esac
+        done
+        asset_args "$state/$tag" "${create_args[@]}"
         if fired create-applied; then
             exit 1
         fi
@@ -1011,6 +1036,7 @@ export PATH="$ghbin:$PATH"
 pub_state="$work/gh-state"
 pub_dist="$work/pub-dist"
 pub_tag=pkg-26.1.0
+pre_tag=pkg-26.1.0-rc.1
 export GH_STUB_STATE="$pub_state"
 
 new_pub_fixture() {
@@ -1054,6 +1080,49 @@ check "existing release resumes through clobber upload" 0 \
     bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef "$work/pub-notes.md"
 check "resume replaced the stale asset" 0 \
     cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+touch "$pub_state/$pub_tag/.draft"
+check "draft release refused as foreign state" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "draft refusal says why" "is a draft"
+check "draft refusal uploaded nothing" 1 \
+    test -e "$pub_state/$pub_tag/tool-linux-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+echo cafebabe > "$pub_state/$pub_tag/.target"
+check "release at another target refused as foreign state" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "target refusal names the foreign target" "targets cafebabe"
+check "target refusal uploaded nothing" 1 \
+    test -e "$pub_state/$pub_tag/tool-linux-arm64"
+
+new_pub_fixture
+check "semver-suffixed tag creates a prerelease" 0 \
+    bash "$scripts/publish_release.sh" "$pre_tag" "$pub_dist" deadbeef
+check "created prerelease carries the prerelease flag" 0 \
+    test -e "$pub_state/$pre_tag/.prerelease"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pre_tag"
+touch "$pub_state/$pre_tag/.prerelease"
+check "matching prerelease resumes" 0 \
+    bash "$scripts/publish_release.sh" "$pre_tag" "$pub_dist" deadbeef
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+touch "$pub_state/$pub_tag/.prerelease"
+check "final tag refuses an existing prerelease" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "prerelease mismatch is named" "prerelease=true, expected false"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pre_tag"
+check "prerelease tag refuses an existing final release" 1 \
+    bash "$scripts/publish_release.sh" "$pre_tag" "$pub_dist" deadbeef
+expect_in "final mismatch is named" "prerelease=false, expected true"
 
 new_pub_fixture
 mkdir -p "$pub_state/$pub_tag"
@@ -1308,6 +1377,14 @@ top_contents=$(awk '
 ' "$release_workflow")
 if [ "$top_contents" != read ]; then
     structural_error "workflow default token is not read-only"
+fi
+
+# A workflow concurrency group has only one pending slot by default: a newer
+# dispatch replaces the older pending one even when cancel-in-progress is
+# false. Release publication must never lose an invocation that way; same-tag
+# races are already rejected by the pre- and post-build tag checks.
+if grep -Eq '^concurrency:' "$release_workflow"; then
+    structural_error "release.yml uses a workflow concurrency group that can cancel a pending dispatch"
 fi
 
 regression_counts=$(awk '

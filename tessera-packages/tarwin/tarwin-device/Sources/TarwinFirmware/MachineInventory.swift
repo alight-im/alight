@@ -286,11 +286,15 @@ public struct MachinePciRouting: Equatable, Sendable {
 /// host has no translation unit, so no function behind it may receive a
 /// slot. `map` is the host's validated scalar `iommu-map`; covered
 /// requesters arriving under one stream identifier are inseparable, and a
-/// requester the map does not translate has no DMA coverage.
+/// requester the map does not translate has no DMA coverage. `iort` is the
+/// ACPI equivalent: the machine's validated I/O remapping table, resolved
+/// per host segment, where the same stream-coincidence and coverage rules
+/// apply and a malformed table or root complex uncovers the whole host.
 public enum MachinePciIommu: Equatable, Sendable {
   case unspecified
   case none
   case map(FirmwareIommuNexus)
+  case iort(FirmwareIortSet)
 }
 
 /// One PCI host bridge: an ECAM segment window and what firmware says of it.
@@ -704,6 +708,21 @@ public func enumerateMachine<A: PciEnumerationAccess>(
         switch nexus.translation(for: UInt32(item.requester)) {
         case .stream(_, let controllerNode, let streamId):
           let key = MachinePciStreamKey(controllerNode: controllerNode, streamId: streamId)
+          if let first = firstStreamRequester[key] {
+            aliasPairs.append((evidence[first].requester, item.requester))
+          } else {
+            firstStreamRequester[key] = index
+          }
+        case .untranslated, .malformed:
+          directCoverage[index] = false
+        }
+      }
+    } else if case .iort(let table) = host.iommu {
+      var firstStreamRequester: [MachinePciStreamKey: Int] = [:]
+      for (index, item) in evidence.enumerated() {
+        switch table.translation(segment: host.segment, requester: UInt32(item.requester)) {
+        case .stream(let unit, let streamId):
+          let key = MachinePciStreamKey(controllerNode: unit, streamId: streamId)
           if let first = firstStreamRequester[key] {
             aliasPairs.append((evidence[first].requester, item.requester))
           } else {

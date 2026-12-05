@@ -1,0 +1,289 @@
+import TarwinArchHostedMachine
+import TarwinSched
+import TarwinSchedKernel
+import TarwinTime
+
+// The hosted machine as a processor boundary of the kernel scheduler
+// (Tarwin.md sections 12 and 17.2). The scheduler core is generic over
+// exactly this boundary; putting the conformance here makes the hosted
+// machine's real interrupt mask, deadline comparators, inter-processor
+// interrupt, context switch, frequency clusters and idle states the ones a
+// composed `KernelScheduler` uses, rather than another host-only model.
+
+/// The hosted machine's frequency and idle descriptions as pinned scheduler
+/// tables. `KernelFrequencyDomain` and the idle-governor boundary borrow
+/// buffer pointers, so boot cannot hand them the storage of a temporary Swift
+/// array. This value copies the machine's tables once into storage that stays
+/// at one address for the scheduler's lifetime.
+///
+/// Frequency capacities are normalized to parts per billion of each cluster's
+/// fastest point, as the cluster governor measures demand. Idle power is not
+/// a fact the hosted machine acts on, so the power composer passes one value
+/// per state of each CPU, exactly as it does from firmware on hardware.
+public final class HostedKernelSchedulerTables: @unchecked Sendable {
+  private let frequencyPointStorage: [UnsafeMutableBufferPointer<FrequencyPoint>]
+  private let idleStateStorage: [UnsafeMutableBufferPointer<IdleState>]
+
+  /// QoS boosts used in every frequency domain this machine has.
+  public let frequencyBoost: FrequencyBoostPolicy
+  /// Wake-up latency each scheduling class tolerates of an idle processor.
+  public let idleLatencyPolicy: IdleLatencyPolicy
+
+  /// Copies the machine's tables. Nil when `idlePower` does not have one row
+  /// per CPU, when a row does not have one value per idle state, or when a
+  /// cluster the machine installed has no valid frequency table.
+  public init?(
+    machine: HostedMachine, frequencyBoost: FrequencyBoostPolicy,
+    idlePower: [[UInt32]], idleLatencyPolicy: IdleLatencyPolicy
+  ) {
+    self.frequencyBoost = frequencyBoost
+    self.idleLatencyPolicy = idleLatencyPolicy
+    guard let copied = Self.copyTables(machine: machine, idlePower: idlePower) else {
+      frequencyPointStorage = []
+      idleStateStorage = []
+      return nil
+    }
+    frequencyPointStorage = copied.frequency
+    idleStateStorage = copied.idle
+  }
+
+  private static func copyTables(
+    machine: HostedMachine, idlePower: [[UInt32]]
+  ) -> (
+    frequency: [UnsafeMutableBufferPointer<FrequencyPoint>],
+    idle: [UnsafeMutableBufferPointer<IdleState>]
+  )? {
+    guard idlePower.count == machine.cpuCount else { return nil }
+    var frequencyBuffers: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
+    var idleBuffers: [UnsafeMutableBufferPointer<IdleState>] = []
+    var complete = false
+    defer {
+      if !complete {
+        for buffer in frequencyBuffers {
+          buffer.deinitialize()
+          buffer.deallocate()
+        }
+        for buffer in idleBuffers {
+          buffer.deinitialize()
+          buffer.deallocate()
+        }
+      }
+    }
+
+    func copy<Elem>(_ values: [Elem]) -> UnsafeMutableBufferPointer<Elem> {
+      let buffer = UnsafeMutableBufferPointer<Elem>.allocate(capacity: values.count)
+      for index in values.indices {
+        buffer.baseAddress!.advanced(by: index).initialize(to: values[index])
+      }
+      return buffer
+    }
+
+    frequencyBuffers.reserveCapacity(machine.clusterCount)
+    for cluster in 0..<machine.clusterCount {
+      guard let points = machine.schedulerNormalizedFrequencyPoints(cluster: cluster),
+        !points.isEmpty
+      else { return nil }
+      frequencyBuffers.append(copy(points))
+    }
+    idleBuffers.reserveCapacity(machine.cpuCount)
+    for cpu in 0..<machine.cpuCount {
+      guard let states = machine.schedulerIdleStates(cpu: cpu, power: idlePower[cpu]),
+        !states.isEmpty
+      else { return nil }
+      idleBuffers.append(copy(states))
+    }
+    complete = true
+    return (frequencyBuffers, idleBuffers)
+  }
+
+  deinit {
+    for buffer in frequencyPointStorage {
+      buffer.deinitialize()
+      buffer.deallocate()
+    }
+    for buffer in idleStateStorage {
+      buffer.deinitialize()
+      buffer.deallocate()
+    }
+  }
+
+  /// One cluster's pinned operating points and this composition's boost
+  /// policy, or nil for a cluster the machine does not have.
+  public func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? {
+    guard let index = Int(exactly: cluster), index >= 0, index < frequencyPointStorage.count
+    else { return nil }
+    return KernelFrequencyDomain(
+      points: UnsafeBufferPointer(frequencyPointStorage[index]), boost: frequencyBoost)
+  }
+
+  /// One CPU's pinned idle states. An invalid CPU is an empty table, the same
+  /// answer a uniprocessor machine with only its architectural wait gives.
+  public func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
+    guard cpu >= 0, cpu < idleStateStorage.count else {
+      return UnsafeBufferPointer(start: nil, count: 0)
+    }
+    return UnsafeBufferPointer(idleStateStorage[cpu])
+  }
+}
+
+/// The thread/object-owner half a kernel supplies under the hosted scheduler
+/// platform. The platform owns everything the machine can act on; the owner
+/// owns thread identity, placement facts, CPU-time objects, timer objects,
+/// tracing and direct-wait policy. Its operations are called with the same
+/// masking and locking rules as the corresponding `KernelSchedulerPlatform`
+/// operations.
+public protocol HostedKernelSchedulerOwner {
+  /// The machine the kernel is running on.
+  static var machine: HostedMachine { get }
+  /// The pinned frequency and idle tables boot made from that machine.
+  static var schedulerTables: HostedKernelSchedulerTables { get }
+
+  /// The scheduler's record in a thread, or nil for one that does not exist.
+  static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>?
+  /// What placement must know of a thread.
+  static func placement(of thread: UInt64) -> SchedulerThreadPlacement
+
+  /// The frequency thermal policy allows a cluster now.
+  static func thermalCeilingHz(cluster: UInt32) -> UInt64
+  /// What the work intervals with threads on a cluster demand of it now.
+  static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32
+  /// A thread left the scheduler for good.
+  static func workIntervalThreadExited(_ thread: UInt64)
+  /// A non-preemptible window ended.
+  static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int)
+  /// The earliest instant a timer object needs a processor at.
+  static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan
+  /// Fire a bounded batch of a processor's due timer objects.
+  static func fireTimerObjects(on cpu: Int, at now: SystemTime)
+  /// The processor's section 12.11 target meter, when it has one.
+  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter?
+  /// A direct wait's deadline passed; the wait owner ends it through `queue`.
+  static func directWaitExpired<Platform: KernelSchedulerPlatform>(
+    _ thread: UInt64, on queue: inout KernelDirectCPU<Platform>
+  )
+  /// Stop the kernel on a broken scheduler invariant.
+  static func fault(_ fault: KernelSchedulerFault) -> Never
+}
+
+/// `KernelSchedulerPlatform` over the hosted machine. `Owner` supplies the
+/// kernel object graph; this type supplies no policy of its own. Every method
+/// acts on the machine's real virtual CPU boundary: a deadline is the CPU's
+/// comparator, a reschedule is the machine's inter-processor interrupt, a
+/// switch is the context hand-off after the scheduler machine has saved and
+/// restored the exact register frames, a frequency request is the cluster
+/// actuator and an idle plan enters the selected hosted idle state.
+public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: KernelSchedulerPlatform {
+  public typealias Machine = HostedSchedulerMachine
+
+  private static var machine: HostedMachine { Owner.machine }
+
+  public static func counterTicks() -> UInt64 { machine.counter() }
+
+  public static func maskInterrupts() -> UInt64 { machine.maskInterrupts() }
+
+  public static func restoreInterrupts(_ state: UInt64) {
+    machine.restoreInterrupts(state)
+  }
+
+  public static func enableInterrupts() {
+    machine.restoreInterrupts(0)
+  }
+
+  public static func currentCPU() -> Int {
+    guard let cpu = machine.currentCPU else { Owner.fault(.processorMissing) }
+    return cpu
+  }
+
+  public static func setDeadline(_ monotonic: UInt64?) -> Bool {
+    if let monotonic { return machine.armDeadline(monotonic) }
+    return machine.disarmDeadline()
+  }
+
+  public static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {
+    guard machine.completeSwitch() else { Owner.fault(.contextSwitchRefused) }
+  }
+
+  public static func sendReschedule(to cpu: Int) -> Bool {
+    machine.sendReschedule(to: cpu)
+  }
+
+  public static func spinHint() { hostedSpinPause() }
+
+  public static func waitForInterrupt() { machine.waitForInterrupt() }
+
+  public static func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
+    Owner.schedulerTables.idleStates(on: cpu)
+  }
+
+  public static var idleLatencyPolicy: IdleLatencyPolicy {
+    Owner.schedulerTables.idleLatencyPolicy
+  }
+
+  public static func waitForInterrupt(plan: IdleGovernorPlan) {
+    guard let state = plan.state else {
+      machine.waitForInterrupt()
+      return
+    }
+    if case .refused = machine.enterIdleState(state) {
+      // The governor's table names this state, so a refusal is the machine's
+      // own entry constraint rather than a bad index. The architectural wait
+      // is always a shallower correct state.
+      machine.waitForInterrupt()
+    }
+  }
+
+  public static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? {
+    Owner.schedulerTables.frequencyDomain(cluster: cluster)
+  }
+
+  public static func thermalCeilingHz(cluster: UInt32) -> UInt64 {
+    Owner.thermalCeilingHz(cluster: cluster)
+  }
+
+  public static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 {
+    Owner.workIntervalDemandPpb(cluster: cluster, at: now)
+  }
+
+  public static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    guard let index = Int(exactly: cluster),
+      case .accepted(let effectiveAt) = machine.requestFrequency(cluster: index, hz: hz)
+    else { return nil }
+    return effectiveAt
+  }
+
+  public static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {
+    Owner.record(of: thread)
+  }
+
+  public static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
+    Owner.placement(of: thread)
+  }
+
+  public static func workIntervalThreadExited(_ thread: UInt64) {
+    Owner.workIntervalThreadExited(thread)
+  }
+
+  public static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {
+    Owner.preemptionWindowClosed(window, on: cpu)
+  }
+
+  public static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan {
+    Owner.timerObjectsWake(on: cpu, at: now)
+  }
+
+  public static func fireTimerObjects(on cpu: Int, at now: SystemTime) {
+    Owner.fireTimerObjects(on: cpu, at: now)
+  }
+
+  public static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
+    Owner.targetMeter(on: cpu)
+  }
+
+  public static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>) {
+    Owner.directWaitExpired(thread, on: &queue)
+  }
+
+  public static func fault(_ fault: KernelSchedulerFault) -> Never {
+    Owner.fault(fault)
+  }
+}

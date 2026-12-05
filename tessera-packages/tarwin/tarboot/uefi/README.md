@@ -70,10 +70,15 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   processor and the GIC distributor, redistributor region and translation
   service from the machine's own MADT, the SMMUv3 base and interrupts from
   the machine's own IORT, the fixed PCIe host bridge with its MSI and IOMMU
-  translation maps, the architectural timer, PSCI, the console UART and the
-  firmware configuration device — what a kernel composition reading its
-  interrupt controller, processors and PCI translation evidence from the
-  device tree needs of the machine it really runs on. What the machine
+  translation maps, the architectural timer, the performance monitor and
+  the GIC's virtual-interface maintenance interrupt, the real-time clock,
+  the GPIO power key, the platform bus with the machine's thirty-two
+  virtio-mmio transports, the flash banks, the fixed peripheral clock,
+  PSCI, the console UART and the firmware configuration device — what a
+  kernel composition reading its interrupt controller, processors and PCI
+  translation evidence from the device tree needs of the machine it really
+  runs on. The fixed devices carry the same values QEMU's own device tree
+  statement of `virt` carries for the machine `run.sh` starts. What the machine
   cannot tell leaves the tree the empty root node it was before, as it
   stays on x64 and rv64. `platform/check-tree.sh` compiles the same source
   on the host, builds the tree of a synthetic machine and requires the

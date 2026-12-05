@@ -530,6 +530,140 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
   }
 
+  // MARK: ACPI IORT coverage composition
+
+  /// One segment-zero host carrying the machine's validated IORT as its
+  /// translation evidence.
+  private func iortHost(_ make: ([Int]) -> [[UInt8]]) -> MachinePciHost {
+    let (table, _) = iortAssemble(make)
+    return MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255, iommu: .iort(FirmwareIortSet(table: table)))
+  }
+
+  /// The ACPI form of the device-tree stream rules: two requesters firmware
+  /// delivers as one stream are inseparable however their ACS evidence
+  /// looks, and a requester no ID mapping covers cannot receive a slot.
+  func testIortStreamsJoinGroupsAndUncoveredRequestersFailClosed() throws {
+    let host = iortHost { starts in
+      [
+        iortRootComplex(
+          segment: 0,
+          mappings: [
+            iortMapping(0, 0x10, 0x8000, starts[1]),
+            iortMapping(0x10, 0x10, 0x8000, starts[1]),
+          ]),
+        iortSmmuv3(),
+      ]
+    }
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 0, device: 2)
+    sim.add(endpoint(), bus: 0, device: 4)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let distinct = try XCTUnwrap(inventory.device(pci(0, 1)))
+    let shared = try XCTUnwrap(inventory.device(pci(0, 2)))
+    let uncovered = try XCTUnwrap(inventory.device(pci(0, 4)))
+    XCTAssertNotNil(first.group)
+    XCTAssertEqual(first.group, shared.group)
+    XCTAssertNotEqual(first.group, distinct.group)
+    XCTAssertNotNil(distinct.group)
+    XCTAssertNil(uncovered.group)
+  }
+
+  /// A stream number is scoped to its SMMU: identical numbers produced by
+  /// two units are distinct isolation identities, never aliases.
+  func testIortSameStreamNumberAtDifferentUnitsDoesNotJoinGroups() throws {
+    let host = iortHost { starts in
+      [
+        iortSmmuv3(),
+        iortSmmuv3(base: 0x0000_0002_b402_0000),
+        iortRootComplex(
+          segment: 0,
+          mappings: [
+            iortMapping(0, 8, 0x8000, starts[0]),
+            iortMapping(8, 8, 0x8000, starts[1]),
+          ]),
+      ]
+    }
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let second = try XCTUnwrap(inventory.device(pci(0, 1)))
+    XCTAssertNotNil(first.group)
+    XCTAssertNotNil(second.group)
+    XCTAssertNotEqual(first.group, second.group)
+  }
+
+  /// If one function of a multi-function device is outside every ID
+  /// mapping, the whole hardware group is uncovered rather than the
+  /// covered half receiving a slot it could use to reach the uncovered
+  /// function's traffic.
+  func testIortUncoveredMemberUncoversItsWholeInseparableGroup() throws {
+    let host = iortHost { starts in
+      [
+        iortRootComplex(
+          segment: 0,
+          mappings: [iortMapping(0, 1, 0x8000, starts[1])]),
+        iortSmmuv3(),
+      ]
+    }
+    var sim = SimMachine()
+    sim.add(endpoint().multifunction, bus: 0, device: 0, function: 0)
+    sim.add(endpoint(), bus: 0, device: 0, function: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 0))).group)
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 1))).group)
+  }
+
+  /// A table that fails validation is not partially trusted: every function
+  /// behind the host is uncovered, and enumeration still lists it.
+  func testMalformedIortRefusesEveryFunctionBehindTheHost() throws {
+    let (table, _) = iortAssemble { starts in
+      [
+        iortRootComplex(
+          segment: 0,
+          mappings: [iortMapping(0, 0x1_0000, 0, starts[1])]),
+        iortSmmuv3(),
+      ]
+    }
+    var bytes = table.bytes
+    bytes[20] ^= 0xff
+    let host = MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255,
+      iommu: .iort(FirmwareIortSet(table: IortTableBytes(bytes: bytes))))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let device = try XCTUnwrap(inventory.device(pci(0, 0)))
+    XCTAssertNil(device.group)
+  }
+
+  /// A segment the table never describes makes no isolation claim, so its
+  /// requesters are uncovered rather than translated by guesswork.
+  func testIortSegmentWithoutARootComplexIsUncovered() throws {
+    let host = iortHost { starts in
+      [
+        iortRootComplex(
+          segment: 1,
+          mappings: [iortMapping(0, 0x1_0000, 0, starts[1])]),
+        iortSmmuv3(),
+      ]
+    }
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
+  }
+
   func testGroupsFollowIsolationEvidence() throws {
     var sim = SimMachine()
     // Two endpoints behind ports that enforce ACS: each alone.

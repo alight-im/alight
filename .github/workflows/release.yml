@@ -15,6 +15,10 @@ name: Release
 # Reliability rules baked in here:
 # - every job carries a bounded timeout, so one hung compile or upload can
 #   never occupy a runner for the six-hour default (same rule as ci.yml);
+# - no concurrency group replaces one pending release dispatch with a newer
+#   one: every invocation gets an independent verdict, and same-tag races are
+#   resolved by the read-only tag checks before and after the build matrix
+#   rather than by cancelling a dispatch before it can start;
 # - the plan job refuses unknown packages, malformed tags and tags that
 #   conflict with another commit, so a bad invocation fails in seconds instead
 #   of after the whole build matrix has run;
@@ -87,7 +91,11 @@ name: Release
 #   upload response cannot strand the run behind an immutable artifact name.
 #   Publication itself is idempotent and retried once: a response lost after
 #   GitHub applied a create or upload resumes through the existing release
-#   and clobbering upload instead of hiding that partial success.
+#   and clobbering upload instead of hiding that partial success. Resumption
+#   accepts only the release state this automation would have created — not a
+#   draft, the same target commit and the prerelease flag implied by the tag —
+#   so a concurrent or hand-made release can never receive the binaries by
+#   mistake, and semver-suffixed tags publish as GitHub prereleases.
 
 on:
   workflow_dispatch:
@@ -113,9 +121,6 @@ on:
 # token stays read-only even while release compilation executes it.
 permissions:
   contents: read
-
-concurrency:
-  group: release-${{ github.event_name }}-${{ inputs.package || github.ref }}
 
 jobs:
   automation-test:

@@ -63,8 +63,8 @@ public func hostedSuites() -> [HostedSuite] {
     HostedSuite(
       name: HostedSuiteName.trace,
       cases: [
-        makePerCPUEventsCase(), makeUserRingCase(), makeTraceMonotonicCase(),
-        makePanicWarmResetCase(),
+        makeLogFilterRingCase(), makePerCPUEventsCase(), makeUserRingCase(),
+        makeTraceMonotonicCase(), makePanicWarmResetCase(),
       ]),
   ]
 }

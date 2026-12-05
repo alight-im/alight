@@ -52,24 +52,6 @@ public struct MemoryObjectHandle: Equatable, Sendable {
   }
 }
 
-/// Ownership evidence of one resident frame in the object space's frame
-/// memory. This is metadata for composition owners such as the validating
-/// page-table writer: it states which kind of Memory object currently owns
-/// the frame, not what a caller asks the frame to be. A frame with no
-/// resident owner has no such value.
-public struct ResidentFrameOwnership: Equatable, Sendable {
-  public let kind: MemoryObjectKind
-  public let physicalUse: PhysicalMemoryUse?
-  /// Whether more than one backing entry currently owns the frame.
-  public let shared: Bool
-
-  public init(kind: MemoryObjectKind, physicalUse: PhysicalMemoryUse?, shared: Bool) {
-    self.kind = kind
-    self.physicalUse = physicalUse
-    self.shared = shared
-  }
-}
-
 /// Opaque identity of one resident physical frame, valid only while an object
 /// entry continues to hold that frame. Equality lets a process integrator
 /// deduplicate clone/slice aliases before applying cross-process ownership.
@@ -5558,22 +5540,35 @@ public struct MemoryObjectSpace: ~Copyable {
   /// extent the object space can name to translation tables.
   public var frameCount: Int { pages.count }
 
-  /// Which kind of object currently owns resident frame `frame`, answered
-  /// from the frame's reverse ownership list rather than from the address
-  /// being validated. Nil means the frame is free, unknown, or its ownership
-  /// metadata is inconsistent; every caller must treat that as fail-closed
-  /// evidence, never as ordinary memory.
-  public borrowing func residentFrameOwnership(_ frame: Int) -> ResidentFrameOwnership? {
-    guard pages.indices.contains(frame), pages[frame].references != 0 else { return nil }
-    let head = pages[frame].frameShareHead
-    guard entries.indices.contains(head), entries[head].page == frame,
-      entries[head].aliasObject < 0, entries[head].frameShareLinked
-    else { return nil }
-    let owner = head / pageCapacity
-    guard objects.indices.contains(owner), objects[owner].kind != .empty else { return nil }
-    return ResidentFrameOwnership(
-      kind: objects[owner].kind, physicalUse: objects[owner].physicalUse,
-      shared: pages[frame].references != 1)
+  /// Visit every backing object kind that owns resident frame `frame`, in
+  /// reverse-share-list order. Shared copy-on-write frames have more than
+  /// one owner; callers that need one security role must combine every
+  /// visited owner rather than trusting whichever entry happens to be the
+  /// head. False means the frame is free, unknown, or its ownership metadata
+  /// is inconsistent; every caller must treat that as fail-closed evidence,
+  /// never as ordinary memory. The walk is exactly the frame's owner count,
+  /// never the object table or memory size.
+  public borrowing func forEachResidentFrameOwner(
+    _ frame: Int, _ visit: (MemoryObjectKind, PhysicalMemoryUse?) -> Void
+  ) -> Bool {
+    guard pages.indices.contains(frame), pages[frame].references != 0 else { return false }
+    var share = pages[frame].frameShareHead
+    var visited = 0
+    while share >= 0 {
+      // A valid list has exactly references entries. If corruption makes it
+      // cyclic or longer, stop at the first impossible extra entry and fail
+      // closed instead of walking it forever.
+      guard visited < pages[frame].references,
+        entries.indices.contains(share), entries[share].page == frame,
+        entries[share].aliasObject < 0, entries[share].frameShareLinked
+      else { return false }
+      let owner = share / pageCapacity
+      guard objects.indices.contains(owner), objects[owner].kind != .empty else { return false }
+      visit(objects[owner].kind, objects[owner].physicalUse)
+      visited += 1
+      share = entries[share].frameShareNext
+    }
+    return visited != 0 && visited == pages[frame].references
   }
 
   /// The frame a translation of one resolved page names (§13.5): what the
