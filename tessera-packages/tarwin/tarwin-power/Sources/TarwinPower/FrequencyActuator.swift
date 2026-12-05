@@ -287,6 +287,31 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     return points[cluster.pointStart + index - 1]
   }
 
+  /// The highest certified control-point frequency of `cluster` not above
+  /// `hertz`; nil for no such cluster, no such point or a zero ceiling.
+  /// Policy ceilings and thermal maxima are continuous constraints, while
+  /// the actuator can request only a certified point, so this binary search
+  /// is the single rounding rule every composition uses before programming.
+  public func controlPointFrequency(cluster: UInt32, notAbove hertz: UInt64) -> UInt64? {
+    guard hertz != 0, let clusterIndex = Int(exactly: cluster), clusterIndex < clusters.count
+    else { return nil }
+    let description = clusters[clusterIndex]
+    var low = 0
+    var high = description.pointCount
+    var answer: UInt64?
+    while low < high {
+      let middle = low + (high - low) / 2
+      let candidate = points[description.pointStart + middle].hz
+      if candidate <= hertz {
+        answer = candidate
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+    return answer
+  }
+
   /// Ask `cluster` for the control point at exactly `hz`.
   ///
   /// Nil, with nothing changed, for a cluster that does not exist or has
