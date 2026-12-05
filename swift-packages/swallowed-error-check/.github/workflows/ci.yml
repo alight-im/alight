@@ -44,6 +44,7 @@ jobs:
 
           let package = Package(
             name: "SwallowedErrorCheckDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
@@ -86,6 +87,7 @@ jobs:
 
           let package = Package(
             name: "SwallowedErrorCheckDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(

@@ -1,0 +1,466 @@
+import TarwinMM
+import TarwinMMReclaim
+import TarwinMMVirt
+import TarwinMMVirtReclaim
+import XCTest
+
+// End-to-end measured-pressure-pass evidence: the virt-joined pass
+// composition drives the real memory owner through aging, ladder ordering,
+// underproduction inheritance and swap write-out, and compressed-then-
+// swapped pages restore byte-exactly through the restoration handoff. The
+// fixtures use production memory-owner, pool, ledger, encryption and
+// coordination storage; only the backing bytes and the swap image are test
+// memory.
+
+/// Heap-pinned production storage of one pressure-pass fixture. Every
+/// buffer outlives the composition exactly as the kernel's pinned memory
+/// does, so the pass runs against the same ownership shape it has in the
+/// kernel rather than borrowed stack arrays.
+private final class PressurePassHarness {
+  static let objectCount = 3
+  static let pageCapacity = 8
+  static let frameCount = 16
+  static let pageSize = 4096
+  static let swapSlotCount = 8
+  static let swapStride = 4096
+
+  let objectRecords = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: objectCount)
+  let entryRecords = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(
+    capacity: objectCount * pageCapacity)
+  let pageRecords = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: frameCount)
+  let memoryBytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: frameCount * pageSize, alignment: pageSize)
+  let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
+
+  // A compressed segment is exactly one wired base page of storage, and its
+  // frame granularity is the shard size itself: a 4096-byte memory owner
+  // composes with 4096-byte segments exactly as the kernel's pool does,
+  // because the segment's store contract measures logical frames in units
+  // of its own shard storage.
+  let poolBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
+  let compressedSlots = UnsafeMutableBufferPointer<CompressedSlot>.allocate(capacity: 64)
+  let directoryRecords = UnsafeMutableBufferPointer<SegmentRecord>.allocate(capacity: 1)
+  let swapSlots = UnsafeMutableBufferPointer<SwapSlot>.allocate(capacity: swapSlotCount)
+  let swapImage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: swapSlotCount * swapStride, alignment: 16)
+  let keyBytes = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 32)
+  let frameScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096 + 512)
+  let compressedScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096)
+  let nonceScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 24)
+  let tableEntries = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 4096)
+  let backingScratch = UnsafeMutableBufferPointer<MemoryBackingIdentity?>.allocate(capacity: 8)
+
+  let shareRecords = UnsafeMutableBufferPointer<VirtShareRecord>.allocate(capacity: 64)
+  let shareState = UnsafeMutablePointer<VirtShareIndexState>.allocate(capacity: 1)
+  let handoffRecords = UnsafeMutableBufferPointer<VirtHandoffRecord>.allocate(capacity: 16)
+  let handoffState = UnsafeMutablePointer<VirtHandoffIndexState>.allocate(capacity: 1)
+  let transactionRecords = UnsafeMutableBufferPointer<VirtFaultTransactionRecord>.allocate(capacity: 4)
+  let transactionState = UnsafeMutablePointer<VirtFaultTransactionIndexState>.allocate(capacity: 1)
+
+  let poolPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+  let ledgerPointer = UnsafeMutablePointer<SwapLedger>.allocate(capacity: 1)
+  let keyPointer = UnsafeMutablePointer<BootSwapKey>.allocate(capacity: 1)
+  let tablePointer = UnsafeMutablePointer<PageMatchTable>.allocate(capacity: 1)
+  let workspacePointer = UnsafeMutablePointer<ZstdWorkspace>.allocate(capacity: 1)
+  let directoryPointer = UnsafeMutablePointer<CompressedPoolDirectory>.allocate(capacity: 1)
+  let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 1)
+  let internalObjects = UnsafeMutableBufferPointer<MemoryComposition.InternalObject>.allocate(capacity: 1)
+  let compositionPointer = UnsafeMutablePointer<MemoryComposition>.allocate(capacity: 1)
+
+  private(set) var poolSegment = -1
+
+  var memory: MemoryComposition {
+    _read { yield compositionPointer.pointee }
+  }
+
+  var space: MemoryObjectSpace {
+    _read { yield compositionPointer.pointee.objects }
+  }
+
+  init?() {
+    objectRecords.initialize(repeating: MemoryObjectRecord())
+    entryRecords.initialize(repeating: MemoryObjectPage())
+    pageRecords.initialize(repeating: MemoryPageSlot())
+    memoryBytes.initializeMemory(as: UInt8.self, repeating: 0)
+    memoryIndex.initialize(to: MemoryObjectSpaceIndex())
+    poolBytes.initializeMemory(as: UInt8.self, repeating: 0)
+    compressedSlots.initialize(repeating: CompressedSlot())
+    directoryRecords.initialize(repeating: SegmentRecord())
+    swapSlots.initialize(repeating: SwapSlot())
+    swapImage.initializeMemory(as: UInt8.self, repeating: 0)
+    keyBytes.initialize(repeating: 0x53)
+    frameScratch.initialize(repeating: 0)
+    compressedScratch.initialize(repeating: 0)
+    nonceScratch.initialize(repeating: 0)
+    tableEntries.initialize(repeating: 0)
+    backingScratch.initialize(repeating: nil)
+    shareRecords.initialize(repeating: VirtShareRecord())
+    shareState.initialize(to: VirtShareIndexState())
+    handoffRecords.initialize(repeating: VirtHandoffRecord())
+    handoffState.initialize(to: VirtHandoffIndexState())
+    transactionRecords.initialize(repeating: VirtFaultTransactionRecord())
+    transactionState.initialize(to: VirtFaultTransactionIndexState())
+    bindings.initialize(repeating: MemoryComposition.Binding())
+    internalObjects.initialize(repeating: MemoryComposition.InternalObject())
+
+    let poolStorage = UnsafeMutableBufferPointer(
+      start: poolBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: poolBytes.count)
+    guard let space = MemoryObjectSpace(
+      objects: objectRecords, entries: entryRecords, pages: pageRecords,
+      bytes: memoryBytes, index: memoryIndex,
+      pageCapacity: PressurePassHarness.pageCapacity, pageSize: PressurePassHarness.pageSize),
+      let pool = CompressedSegment(identity: 3101, storage: poolStorage, slots: compressedSlots),
+      let key = BootSwapKey(key: keyBytes),
+      let table = PageMatchTable(tableEntries)
+    else { return nil }
+    poolPointer.initialize(to: consume pool)
+    ledgerPointer.initialize(to: SwapLedger(slots: swapSlots))
+    keyPointer.initialize(to: consume key)
+    tablePointer.initialize(to: table)
+    workspacePointer.initialize(to: ZstdWorkspace())
+    var directory = CompressedPoolDirectory(records: directoryRecords)
+    guard let segment = directory.register(capacity: UInt32(poolBytes.count)) else { return nil }
+    poolSegment = segment
+    directoryPointer.initialize(to: consume directory)
+
+    let ledger = ledgerPointer
+    let image = swapImage
+    let stride = PressurePassHarness.swapStride
+    let slotCount = PressurePassHarness.swapSlotCount
+    let providers = MemoryBackingProviders(
+      compressedPool: poolPointer, swapLedger: ledgerPointer,
+      swapKey: UnsafePointer(keyPointer),
+      frameScratch: frameScratch, compressedScratch: compressedScratch,
+      nonceScratch: nonceScratch,
+      swapInput: { slot in
+        guard slot >= 0, slot < slotCount, let metadata = ledger.pointee.metadata(slot),
+          let base = image.baseAddress
+        else { return nil }
+        return UnsafeRawBufferPointer(
+          start: base + slot * stride, count: metadata.compressedBytes)
+      },
+      swapOutput: { slot in
+        guard slot >= 0, slot < slotCount, let base = image.baseAddress else { return nil }
+        return UnsafeMutableBufferPointer(
+          start: (base + slot * stride).assumingMemoryBound(to: UInt8.self), count: stride)
+      },
+      matchTable: tablePointer, zstdWorkspace: workspacePointer)
+    compositionPointer.initialize(to: MemoryComposition(
+      objects: consume space, bindings: bindings,
+      internalObjects: internalObjects, backingProviders: providers))
+  }
+
+  deinit {
+    compositionPointer.deinitialize(count: 1)
+    compositionPointer.deallocate()
+    internalObjects.deinitialize()
+    internalObjects.deallocate()
+    bindings.deinitialize()
+    bindings.deallocate()
+    directoryPointer.deinitialize(count: 1)
+    directoryPointer.deallocate()
+    workspacePointer.deinitialize(count: 1)
+    workspacePointer.deallocate()
+    tablePointer.deinitialize(count: 1)
+    tablePointer.deallocate()
+    keyPointer.deinitialize(count: 1)
+    keyPointer.deallocate()
+    ledgerPointer.deinitialize(count: 1)
+    ledgerPointer.deallocate()
+    poolPointer.deinitialize(count: 1)
+    poolPointer.deallocate()
+    transactionState.deinitialize(count: 1)
+    transactionState.deallocate()
+    transactionRecords.deinitialize()
+    transactionRecords.deallocate()
+    handoffState.deinitialize(count: 1)
+    handoffState.deallocate()
+    handoffRecords.deinitialize()
+    handoffRecords.deallocate()
+    shareState.deinitialize(count: 1)
+    shareState.deallocate()
+    shareRecords.deinitialize()
+    shareRecords.deallocate()
+    backingScratch.deinitialize()
+    backingScratch.deallocate()
+    tableEntries.deinitialize()
+    tableEntries.deallocate()
+    nonceScratch.deinitialize()
+    nonceScratch.deallocate()
+    compressedScratch.deinitialize()
+    compressedScratch.deallocate()
+    frameScratch.deinitialize()
+    frameScratch.deallocate()
+    keyBytes.deinitialize()
+    keyBytes.deallocate()
+    swapImage.deallocate()
+    swapSlots.deinitialize()
+    swapSlots.deallocate()
+    directoryRecords.deinitialize()
+    directoryRecords.deallocate()
+    compressedSlots.deinitialize()
+    compressedSlots.deallocate()
+    poolBytes.deallocate()
+    memoryIndex.deinitialize(count: 1)
+    memoryIndex.deallocate()
+    memoryBytes.deallocate()
+    pageRecords.deinitialize()
+    pageRecords.deallocate()
+    entryRecords.deinitialize()
+    entryRecords.deallocate()
+    objectRecords.deinitialize()
+    objectRecords.deallocate()
+  }
+
+  /// Sparse compressible content distinct per page: one marker byte every
+  /// 512 bytes, zero elsewhere, so compression always fits the pool while
+  /// the bytes remain exact evidence after a round trip.
+  func writePage(_ object: MemoryObjectHandle, page: Int, marker: UInt8) -> Bool {
+    let memory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer { memory.deallocate() }
+    for i in 0..<4096 { memory[i] = i % 512 == 0 ? marker : 0 }
+    return compositionPointer.pointee.objects.write(
+      object, offset: page * 4096,
+      from: UnsafeRawBufferPointer(start: memory, count: 4096))
+  }
+
+  /// Read one resident page and verify its marker pattern survived exactly.
+  func pageMatches(_ object: MemoryObjectHandle, page: Int, marker: UInt8) -> Bool {
+    let output = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer { output.deallocate() }
+    let read = compositionPointer.pointee.objects.read(
+      object, offset: page * 4096,
+      into: UnsafeMutableRawBufferPointer(start: output, count: 4096))
+    guard read else { return false }
+    for i in 0..<4096 {
+      let expected: UInt8 = i % 512 == 0 ? marker : 0
+      if output[i] != expected { return false }
+    }
+    return true
+  }
+
+  /// Run one measured pressure pass against this fixture's real memory owner.
+  /// No translations are ever published in these tests, so invalidation
+  /// trivially acknowledges every target the reverse index may hold.
+  func runPass(
+    clock: inout AgingClock,
+    freePages: UInt64,
+    watermarks: ReclaimWatermarks,
+    freePagesAfter: UInt64
+  ) -> ReclaimPassReport {
+    withDirectorResult { director in
+      executeVirtPressurePass(
+        clock: &clock, freePages: freePages, watermarks: watermarks,
+        swapEnabled: true,
+        space: compositionPointer.pointee.objects,
+        directory: &directoryPointer.pointee,
+        thresholds: machineColdnessThresholds(),
+        frameScratch: frameScratch,
+        compressedScratch: compressedScratch,
+        nonceScratch: nonceScratch,
+        table: &tablePointer.pointee,
+        ledger: &ledgerPointer.pointee,
+        key: keyPointer.pointee,
+        swapOutput: { slot in
+          guard slot >= 0, slot < PressurePassHarness.swapSlotCount,
+            let base = swapImage.baseAddress
+          else { return nil }
+          return UnsafeMutableBufferPointer(
+            start: (base + slot * PressurePassHarness.swapStride).assumingMemoryBound(to: UInt8.self),
+            count: PressurePassHarness.swapStride)
+        },
+        purgePool: &poolPointer.pointee,
+        purgePoolSegment: poolSegment,
+        backingScratch: backingScratch,
+        unpinFilePage: { _, _ in },
+        withPoolSegment: { index, body in
+          guard index == poolSegment else { return false }
+          body(&poolPointer.pointee)
+          return true
+        },
+        director: director,
+        invalidate: { _ in true },
+        measureFreePages: { freePagesAfter })
+    }
+  }
+
+  private func withDirectorResult<T>(_ body: (borrowing VirtFaultDirector) -> T) -> T {
+    let shares = VirtShareIndex(records: shareRecords, state: shareState)
+    let handoffs = VirtHandoffLedger(records: handoffRecords, state: handoffState)
+    let director = VirtFaultDirector(
+      transactions: transactionRecords, transactionState: transactionState,
+      shares: shares, handoffs: handoffs)
+    return body(director)
+  }
+}
+
+final class VirtPressurePassTests: XCTestCase {
+  private func passWatermarks() -> ReclaimWatermarks? {
+    ReclaimWatermarks(critical: 1, warning: 2, target: 10)
+  }
+
+  /// A critical pass compresses exactly the cold resident memory it owes:
+  /// aging runs before availability, compression is the first productive
+  /// rung with candidates, and production stops at the pass goal rather
+  /// than draining memory beyond it.
+  func testPressurePassCompressesColdMemoryUpToItsGoal() {
+    guard let harness = PressurePassHarness(), let marks = passWatermarks() else {
+      return XCTFail("fixture")
+    }
+    guard let object = harness.space.create(kind: .anonymous, pages: 8) else {
+      return XCTFail("create")
+    }
+    for page in 0..<8 {
+      XCTAssertTrue(harness.writePage(object, page: page, marker: UInt8(page + 1)))
+    }
+    for _ in 0..<5 { executeResidentAgingEpoch(space: harness.space) }
+    XCTAssertEqual(harness.space.compressionReclaimCandidateCount(), 8)
+
+    var clock = AgingClock()
+    let report = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10)
+
+    XCTAssertTrue(report.ranAgingEpoch)
+    XCTAssertEqual(report.plan.goal, 8)
+    XCTAssertEqual(report.outcome.compressed, 8)
+    XCTAssertEqual(report.outcome.purged, 0)
+    XCTAssertEqual(report.outcome.swapped, 0)
+    for page in 0..<8 {
+      XCTAssertEqual(harness.space.pageCompressed(object, page: page), true)
+    }
+    XCTAssertEqual(harness.space.compressionReclaimCandidateCount(), 0)
+    let record = harness.directoryPointer.pointee.record(harness.poolSegment)
+    XCTAssertEqual(record?.pageCount, 8)
+  }
+
+  /// Volatile purge is object-granular and opportunistic: the two pages of
+  /// one purgeable object are genuinely reclaimed first, and the deficit
+  /// they cannot cover inherits into compression inside the same serialized
+  /// pass rather than waiting for a replan.
+  func testPressurePassInheritsVolatileUnderproductionIntoCompression() {
+    guard let harness = PressurePassHarness(), let marks = passWatermarks() else {
+      return XCTFail("fixture")
+    }
+    guard let volatileObject = harness.space.create(kind: .anonymous, pages: 2),
+      let coldObject = harness.space.create(kind: .anonymous, pages: 6)
+    else { return XCTFail("create") }
+    for page in 0..<2 {
+      XCTAssertTrue(harness.writePage(volatileObject, page: page, marker: 0x71))
+    }
+    for page in 0..<6 {
+      XCTAssertTrue(harness.writePage(coldObject, page: page, marker: UInt8(page + 1)))
+    }
+    guard let marked = harness.space.markPurgeable(volatileObject, volatile: true) else {
+      return XCTFail("purgeable mark refused")
+    }
+    XCTAssertTrue(marked)
+    for _ in 0..<5 { executeResidentAgingEpoch(space: harness.space) }
+
+    var clock = AgingClock()
+    let report = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10)
+
+    XCTAssertEqual(report.plan.goal, 8)
+    XCTAssertEqual(report.outcome.purged, 2)
+    XCTAssertEqual(report.outcome.compressed, 6)
+    XCTAssertEqual(report.outcome.produced, 8)
+    // Ladder order held exactly: purge before compression, in one pass.
+    let purgeIndex = report.plan.assignment(0)?.rung
+    XCTAssertEqual(purgeIndex, .purgeVolatile)
+    XCTAssertEqual(report.plan.assignment(1)?.rung, .compressAnonymous)
+    for page in 0..<6 {
+      XCTAssertEqual(harness.space.pageCompressed(coldObject, page: page), true)
+    }
+  }
+
+  /// Compressed memory written out to swap through the pass restores
+  /// byte-exactly: the write-out retires the compressed backing under its
+  /// transfer edge, and the restoration handoff consumes exactly the swap
+  /// generation the fault admitted.
+  func testPressurePassSwapRoundTripRestoresByteExactPages() {
+    guard let harness = PressurePassHarness(), let marks = passWatermarks() else {
+      return XCTFail("fixture")
+    }
+    guard let object = harness.space.create(kind: .anonymous, pages: 4) else {
+      return XCTFail("create")
+    }
+    for page in 0..<4 {
+      XCTAssertTrue(harness.writePage(object, page: page, marker: UInt8(0x40 + page)))
+    }
+    for _ in 0..<5 { executeResidentAgingEpoch(space: harness.space) }
+
+    // First pass: compress every page.
+    var clock = AgingClock()
+    let compression = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10)
+    XCTAssertEqual(compression.outcome.compressed, 4)
+
+    // Age the compressed blocks into the coldest class, then verify the
+    // directory's swap candidacy is the exact four pages.
+    for _ in 0..<7 {
+      _ = executePoolAgingEpoch(
+        space: harness.space, directory: &harness.directoryPointer.pointee,
+        withPoolSegment: { index, body in
+          guard index == harness.poolSegment else { return false }
+          body(&harness.poolPointer.pointee)
+          return true
+        })
+    }
+    XCTAssertEqual(
+      harness.directoryPointer.pointee.swappablePages(thresholds: machineColdnessThresholds()), 4)
+
+    // Second pass: no resident compression candidates remain, so the whole
+    // goal inherits into swap write-out of the coldest pool memory.
+    let swap = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10)
+    XCTAssertEqual(swap.outcome.compressed, 0)
+    XCTAssertEqual(swap.outcome.swapped, 4)
+    for page in 0..<4 {
+      XCTAssertEqual(harness.space.faultBacking(object, page: page), .swapped)
+    }
+
+    // Restoration consumes each exact backing and returns the byte pattern
+    // the page carried before compression.
+    for page in 0..<4 {
+      guard let backing = harness.compositionPointer.pointee.objects.backingIdentity(
+        of: object, page: page)
+      else { return XCTFail("backing identity") }
+      let expected = virtBackingIdentity(of: backing, object: object, page: page)
+      XCTAssertEqual(expected.backing.kind, .swapSlot)
+      let completion = executeVirtRestoreCompletion(
+        composition: harness.compositionPointer.pointee, object: object, page: page,
+        expectedIdentity: expected, operation: .swapIn)
+      guard case .resolvedWithoutLease = completion else {
+        return XCTFail("swap restoration must resolve")
+      }
+      XCTAssertEqual(harness.space.faultBacking(object, page: page), .resident)
+      XCTAssertTrue(
+        harness.pageMatches(object, page: page, marker: UInt8(0x40 + page)),
+        "page \(page) bytes must survive compression and swap exactly")
+    }
+  }
+
+  /// An idle pass above the target owes nothing: no aging-independent work,
+  /// no mechanism invocation, no production.
+  func testIdlePassAboveTargetReclaimsNothing() {
+    guard let harness = PressurePassHarness(), let marks = passWatermarks() else {
+      return XCTFail("fixture")
+    }
+    guard let object = harness.space.create(kind: .anonymous, pages: 2) else {
+      return XCTFail("create")
+    }
+    for page in 0..<2 {
+      XCTAssertTrue(harness.writePage(object, page: page, marker: 0x21))
+    }
+    for _ in 0..<5 { executeResidentAgingEpoch(space: harness.space) }
+
+    var clock = AgingClock()
+    let report = harness.runPass(
+      clock: &clock, freePages: 10, watermarks: marks, freePagesAfter: 10)
+
+    XCTAssertEqual(report.plan.goal, 0)
+    XCTAssertEqual(report.plan.count, 0)
+    XCTAssertEqual(report.outcome.produced, 0)
+    XCTAssertEqual(harness.space.compressionReclaimCandidateCount(), 2)
+  }
+}

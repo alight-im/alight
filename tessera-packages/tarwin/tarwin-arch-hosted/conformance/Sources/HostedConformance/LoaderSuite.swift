@@ -126,12 +126,20 @@ private final class LoaderAllocationArena {
   }
 }
 
+/// The out-of-band root pin. Keeping the pin in a tiny reference cell lets
+/// the otherwise value-shaped judge record the first cryptographically
+/// verified root from inside admission without making every admission a
+/// mutation of the judge.
+private final class LoaderRootPin {
+  var root: [UInt8]?
+}
+
 /// Everything one admission needs besides the image under judgement, built
 /// from the pristine image the way a device holds evidence that predates
 /// any tampering. Buffers are individually allocated so no workspace ever
 /// overlaps the image, the feature set or the policy, as the production
 /// admission requires.
-private final class HostedLoaderJudge {
+private struct HostedLoaderJudge {
   let pristine: [UInt8]
   let inspected: InspectedImage
   let identifier: Range<Int>
@@ -145,6 +153,7 @@ private final class HostedLoaderJudge {
   let noRevocations: [UInt8]
 
   private let allocations: LoaderAllocationArena
+  private let rootPin: LoaderRootPin
   let signingMessage: UnsafeMutableRawBufferPointer
   let ed25519LeafCertificate: UnsafeMutableRawBufferPointer
   let mldsa65LeafCertificate: UnsafeMutableRawBufferPointer
@@ -160,7 +169,7 @@ private final class HostedLoaderJudge {
   /// The root certificate the first verified chain presented, pinned the
   /// way enrollment pins it out of band: the chain's own cryptographic
   /// verification is what makes these the right bytes.
-  private(set) var pinnedRoot: [UInt8]?
+  var pinnedRoot: [UInt8]? { rootPin.root }
 
   init?() {
     guard let bytes = loaderFixtureImageBytes() else { return nil }
@@ -200,7 +209,7 @@ private final class HostedLoaderJudge {
     noRevocations = loaderRevocationWire()
     let allocationArena = LoaderAllocationArena()
     allocations = allocationArena
-    pinnedRoot = nil
+    rootPin = LoaderRootPin()
 
     let sizing: (NativeImageAuthenticationBufferSizes?, Int?) = bytes.withUnsafeBytes { buffer in
       (
@@ -272,7 +281,7 @@ private final class HostedLoaderJudge {
               authenticationWorkspace: workspace
             ) { presented in
               if capture {
-                self.pinnedRoot = Array(presented)
+                self.rootPin.root = Array(presented)
                 return signer
               }
               guard let pin = root ?? self.pinnedRoot, presented.count == pin.count,

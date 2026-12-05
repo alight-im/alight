@@ -129,7 +129,8 @@ final class VirtTranslationReverseIndexTests: XCTestCase {
     let object = client.create(pages: 1).first
     XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
     guard let map = client.process.pointee.initialMap,
-      let slot = host.memory.pointee.slot(ofAddressSpace: map)
+      let slot = host.memory.pointee.slot(ofAddressSpace: map),
+      let mapped = host.memory.pointee.mappedPage(at: base, in: map)
     else { return XCTFail("the process has no live address space") }
 
     let completed: Bool? = withIndexedTranslations(host, records: 1) { indexed in
@@ -142,7 +143,7 @@ final class VirtTranslationReverseIndexTests: XCTestCase {
       // retry before publication was even attempted.
       let outcome = PageFaultOutcome.publish(
         PageFaultPublication(
-          pageBase: base, object: object, objectPage: 0,
+          pageBase: base, object: mapped.object, objectPage: mapped.page,
           writable: false, executable: false, cachePolicy: .writeBack, largePage: nil))
       for _ in 0..<2 {
         let disposition: PageFaultDisposition? = host.memory.pointee.serialized {

@@ -43,11 +43,16 @@ jobs:
 
           let package = Package(
             name: "KwiftLogDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
                 name: "Consumer",
-                dependencies: [.product(name: "KwiftLog", package: "$identity")]
+                dependencies: [
+                  .product(name: "KwiftLog", package: "$identity"),
+                  .product(name: "KwiftLogSwiftLog", package: "$identity"),
+                  .product(name: "KwiftLogShipping", package: "$identity"),
+                ]
               ),
             ],
             swiftLanguageModes: [.v6]
@@ -55,7 +60,12 @@ jobs:
           EOF
           cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
           import KwiftLog
+          import KwiftLogShipping
+          import KwiftLogSwiftLog
 
+          _ = TextLogBackend()
+          _ = KwiftLogHandler(label: "smoke")
+          _ = HTTPLogShipper.install(endpoint: nil, token: nil)
           print("KwiftLog dependency smoke passed")
           EOF
           swift build --package-path "$smoke"
@@ -139,11 +149,16 @@ jobs:
 
           let package = Package(
             name: "KwiftLogDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
                 name: "Consumer",
-                dependencies: [.product(name: "KwiftLog", package: "$identity")]
+                dependencies: [
+                  .product(name: "KwiftLog", package: "$identity"),
+                  .product(name: "KwiftLogSwiftLog", package: "$identity"),
+                  .product(name: "KwiftLogShipping", package: "$identity"),
+                ]
               ),
             ],
             swiftLanguageModes: [.v6]
@@ -151,7 +166,12 @@ jobs:
           EOF
           cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
           import KwiftLog
+          import KwiftLogShipping
+          import KwiftLogSwiftLog
 
+          _ = TextLogBackend()
+          _ = KwiftLogHandler(label: "smoke")
+          _ = HTTPLogShipper.install(endpoint: nil, token: nil)
           print("KwiftLog dependency smoke passed")
           EOF
           swift build --package-path "$smoke"

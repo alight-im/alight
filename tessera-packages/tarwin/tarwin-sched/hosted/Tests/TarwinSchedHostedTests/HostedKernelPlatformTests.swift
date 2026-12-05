@@ -673,10 +673,13 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNil(Composition(
       threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max, .max],
       efficiency: [false], clocks: clocks))
+    XCTAssertNil(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 0,
+      features: [.max, .max], efficiency: [false, false], clocks: clocks))
 
     let composition = try XCTUnwrap(Composition(
-      threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max, .max],
-      efficiency: [false, false], clocks: clocks))
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 1,
+      features: [.max, .max], efficiency: [false, false], clocks: clocks))
     XCTAssertEqual(composition.scheduler.cpuCount, 2)
     XCTAssertNotNil(composition.scheduler.processorCounts(0))
     XCTAssertNotNil(composition.scheduler.processorCounts(1))
@@ -684,8 +687,30 @@ final class HostedKernelPlatformTests: XCTestCase {
 
     let resident = try XCTUnwrap(fixture.machine.run(cpu: 0) {
       XCTAssertTrue(composition.scheduler.create(thread: 7, qos: SchedClass.interactive))
+      XCTAssertTrue(composition.scheduler.create(thread: 6, qos: SchedClass.utility))
       return try XCTUnwrap(composition.scheduler.resident(of: 7))
     })
     XCTAssertEqual(resident, 0)
+
+    // The composition carries the bounded scan storage hotplug needs. With a
+    // one-thread pass budget, two residents require exactly two passes, after
+    // which their scheduler records name the surviving CPU.
+    let evacuated = try XCTUnwrap(fixture.machine.run(cpu: 1) {
+      let first = try XCTUnwrap(composition.evacuateOffline(0))
+      let second = try XCTUnwrap(composition.evacuateOffline(0))
+      let firstResident = try XCTUnwrap(composition.scheduler.resident(of: 6))
+      let secondResident = try XCTUnwrap(composition.scheduler.resident(of: 7))
+      return (first, second, firstResident, secondResident)
+    })
+    XCTAssertEqual(evacuated.0.migratedThreads, 1)
+    XCTAssertEqual(evacuated.0.remainingThreads, 1)
+    XCTAssertNil(evacuated.0.firstFailure)
+    XCTAssertEqual(evacuated.1.migratedThreads, 1)
+    XCTAssertEqual(evacuated.1.remainingThreads, 0)
+    XCTAssertEqual(evacuated.1.remainingTimers, 0)
+    XCTAssertFalse(evacuated.1.scanIncomplete)
+    XCTAssertNil(evacuated.1.firstFailure)
+    XCTAssertEqual(evacuated.2, 1)
+    XCTAssertEqual(evacuated.3, 1)
   }
 }

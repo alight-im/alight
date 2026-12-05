@@ -78,24 +78,40 @@ public final class VolumeImageFile: TarwinUpdate.SectorMedia {
 /// are exact positional ranges of the file; the file itself supplies no
 /// partition or volume-format interpretation. One lock orders every use of
 /// the handle's file position, so sharing the medium cannot interleave a
-/// seek with another operation.
+/// seek with another operation. The file or device itself is locked
+/// exclusively for the medium's life: two release tools writing one volume
+/// image would interleave whole-file-system updates whose order each tool
+/// reasons about alone.
 public final class MutableVolumeImageFile: MutableVolumeMedia {
   public let byteCount: UInt64
   private let file: FileHandle
   private let lock = NSLock()
 
-  /// Nil when the file cannot be opened for update or its end cannot be
-  /// found. The file is never created, truncated or formatted here: release
-  /// tooling chooses the existing recovery or removable volume it writes.
+  /// Nil when the file cannot be opened for update, its end cannot be
+  /// found, or another hosted user already holds it. The file is never
+  /// created, truncated or formatted here: release tooling chooses the
+  /// existing recovery or removable volume it writes. The exclusion is
+  /// nonblocking rather than a wait, because a contested volume is a release
+  /// operator's conflict to resolve, not work this tool may interleave with.
   public init?(path: String) {
-    guard let file = FileHandle(forUpdatingAtPath: path),
-      let size = try? file.seekToEnd()
-    else { return nil }
+    guard let file = FileHandle(forUpdatingAtPath: path) else { return nil }
+    guard flock(file.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
+      try? file.close()
+      return nil
+    }
+    guard let size = try? file.seekToEnd() else {
+      _ = flock(file.fileDescriptor, LOCK_UN)
+      try? file.close()
+      return nil
+    }
     self.file = file
     byteCount = size
   }
 
-  deinit { try? file.close() }
+  deinit {
+    _ = flock(file.fileDescriptor, LOCK_UN)
+    try? file.close()
+  }
 
   public func read(at: UInt64, count: Int) -> [UInt8]? {
     guard count >= 0, at <= byteCount, UInt64(count) <= byteCount - at else { return nil }

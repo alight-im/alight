@@ -45,11 +45,15 @@ jobs:
 
           let package = Package(
             name: "AlightKeysDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
                 name: "Consumer",
-                dependencies: [.product(name: "AlightKeys", package: "$identity")]
+                dependencies: [
+                  .product(name: "AlightKeys", package: "$identity"),
+                  .product(name: "AlightKeysClient", package: "$identity"),
+                ]
               ),
             ],
             swiftLanguageModes: [.v6]
@@ -57,7 +61,12 @@ jobs:
           EOF
           cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
           import AlightKeys
+          import AlightKeysClient
 
+          let path = KeyHierarchy.Path([KeyHierarchy.Segment("customer", "smoke")])
+          _ = path
+          _ = KeyHierarchy.acceptanceWindow()
+          _ = URLSessionKeyTransport()
           print("AlightKeys dependency smoke passed")
           EOF
           swift build --package-path "$smoke"
@@ -143,11 +152,15 @@ jobs:
 
           let package = Package(
             name: "AlightKeysDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
                 name: "Consumer",
-                dependencies: [.product(name: "AlightKeys", package: "$identity")]
+                dependencies: [
+                  .product(name: "AlightKeys", package: "$identity"),
+                  .product(name: "AlightKeysClient", package: "$identity"),
+                ]
               ),
             ],
             swiftLanguageModes: [.v6]
@@ -155,7 +168,12 @@ jobs:
           EOF
           cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
           import AlightKeys
+          import AlightKeysClient
 
+          let path = KeyHierarchy.Path([KeyHierarchy.Segment("customer", "smoke")])
+          _ = path
+          _ = KeyHierarchy.acceptanceWindow()
+          _ = URLSessionKeyTransport()
           print("AlightKeys dependency smoke passed")
           EOF
           swift build --package-path "$smoke"
