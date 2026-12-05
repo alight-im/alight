@@ -16,9 +16,12 @@ cancelled; registering a receive right reserves its port-set membership.
 Readiness never consumes a Mach message or bytes from an fd. Tokens are
 queue-local, cancellation is idempotent, and concurrent waiters may split
 events between themselves. Timers take absolute nanoseconds in
-`HostClock.absoluteNanos()`'s epoch (not continuous time). Repeating timers
-remain anchored to the first deadline and are rearmed with absolute Mach
-deadlines on delivery. Missed intervals are counted in `data`, without drift.
+`HostClock.absoluteNanos()`'s epoch (not continuous time). A nanosecond
+deadline converts to the first host tick that does not start before it, so
+no timer fires ahead of its deadline whatever fraction of a tick the
+timebase leaves. Repeating timers remain anchored to the first deadline and
+are rearmed with absolute Mach deadlines on delivery. Missed intervals are
+counted in `data`, without drift.
 Registration, cancellation and readiness dispatch look up the registration
 (or the one descriptor's registrations) directly: their cost does not grow
 with the number of registrations the queue holds.

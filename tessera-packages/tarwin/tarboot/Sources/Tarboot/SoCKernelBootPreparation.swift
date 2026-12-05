@@ -164,17 +164,6 @@ private func spansIntersect(_ a: SoCMemorySpan, _ b: SoCMemorySpan) -> Bool {
   a.base < spanEnd(b) && b.base < spanEnd(a)
 }
 
-private func roundedOutward(
-  _ span: SoCMemorySpan, alignment: UInt64
-) -> SoCMemorySpan? {
-  guard isPowerOfTwo(alignment), alignment > 0 else { return nil }
-  let mask = alignment - 1
-  let base = span.base & ~mask
-  guard spanEnd(span) <= UInt64.max - mask else { return nil }
-  let end = (spanEnd(span) + mask) & ~mask
-  return SoCMemorySpan(base: base, length: end - base)
-}
-
 private func validSoCBootLayout(
   _ layout: SoCBootMemoryLayout, archiveBytes: UInt64
 ) -> Bool {
@@ -193,7 +182,7 @@ private func validSoCBootLayout(
     !spansIntersect(layout.deviceTree, layout.bootSet),
     !spansIntersect(layout.deviceTree, layout.bootInformation),
     !spansIntersect(layout.bootSet, layout.bootInformation),
-    let pinnedTree = roundedOutward(layout.deviceTree, alignment: layout.pageSize),
+    let pinnedTree = soCMemorySpanRoundedOutward(layout.deviceTree, alignment: layout.pageSize),
     !spansIntersect(pinnedTree, layout.bootSet),
     !spansIntersect(pinnedTree, layout.bootInformation),
     exclusionCovers(layout.pinned, pinnedTree),

@@ -15,6 +15,30 @@ public struct SoCMemorySpan: Equatable, Sendable {
   }
 }
 
+/// Expand one valid physical byte extent outward to whole units of
+/// `alignment`, or refuse when the alignment is not a power of two or the
+/// expanded end cannot be represented. This is the ownership form used for
+/// memory handed to the kernel: no arithmetic may wrap, because wraparound
+/// would turn the smallest page extent into ownership of the whole physical
+/// address space.
+public func soCMemorySpanRoundedOutward(
+  _ span: SoCMemorySpan, alignment: UInt64
+) -> SoCMemorySpan? {
+  guard validExtent(span.base, length: span.length), isPowerOfTwo(alignment)
+  else { return nil }
+  let mask = alignment - 1
+  let base = span.base & ~mask
+  let end = span.base + span.length
+  let roundedEnd: UInt64
+  if end & mask == 0 {
+    roundedEnd = end
+  } else {
+    guard end <= UInt64(0xffff_ffff_ffff_ffff) - mask else { return nil }
+    roundedEnd = (end + mask) & ~mask
+  }
+  return SoCMemorySpan(base: base, length: roundedEnd - base)
+}
+
 private func spanEnd(_ span: SoCMemorySpan) -> UInt64 {
   return span.base + span.length
 }

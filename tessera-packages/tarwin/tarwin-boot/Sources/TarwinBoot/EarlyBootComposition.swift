@@ -270,6 +270,19 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// architecture transaction failure does not prove its doorbell never
   /// reached the machine.
   case secondaryStartupAlreadyDriven
+  /// The secondary kernel entry presented to an aarch64 or rv64 startup
+  /// drive lies inside one admitted usable-memory-inventory region. Those
+  /// drives release the processor directly at the entry in kernel memory,
+  /// and kernel memory is never allocator-usable: the handoff covers the
+  /// kernel image outside the usable inventory, because memory the boot
+  /// allocator can hand out and overwrite cannot hold the entry code of a
+  /// processor that has not started yet. An entry inside usable memory is
+  /// therefore exact evidence that the address is not kernel memory at
+  /// all — caller substitution or corruption — rather than a valid entry
+  /// the composition cannot prove. The x64 drives have no such refusal
+  /// because their architectural entry is the copied trampoline, which
+  /// BO-139 requires inside exactly one usable region.
+  case startupEntryInUsableMemory(entryPoint: UInt64, regionIndex: Int)
   /// Heap establishment requires the admitted boot entropy evidence. The
   /// randomized allocator-range draw has no authority on a machine whose
   /// boot seed was never validated, because nothing proves the draw is not
@@ -1314,6 +1327,28 @@ public struct EarlyBootComposition {
     return validateStartupControllerAgainstInventory(controller)
   }
 
+  /// The composition refusal when a direct kernel-memory entry point lies
+  /// inside the admitted usable-memory inventory. This is the negative
+  /// ownership proof the composition can complete for aarch64 and rv64
+  /// entries: the positive proof — that the entry names kernel image
+  /// memory — needs the kernel extent the boot-information block does not
+  /// carry, but entry memory the allocator owns is never kernel memory
+  /// regardless. Pre-machine and consuming nothing, like every other
+  /// drive refusal.
+  private func startupEntryOverlapRefusal(
+    entryPoint: UInt64
+  ) -> EarlyBootCompositionFailure? {
+    guard let regions = usableMemoryRegions else { return nil }
+    for index in 0..<regions.count {
+      let region = regions[index]
+      guard region.length != 0, entryPoint >= region.base else { continue }
+      if entryPoint - region.base < region.length {
+        return .startupEntryInUsableMemory(entryPoint: entryPoint, regionIndex: index)
+      }
+    }
+    return nil
+  }
+
   /// Consume the one drive attempt and run the architecture drive after
   /// `secondaryStartupDriveRefusal` has proven the composition and controller.
   /// The consumption point is deliberately after every pre-machine refusal
@@ -1479,13 +1514,19 @@ public struct EarlyBootComposition {
   /// the composition itself constructs exactly one validated CPU_ON
   /// transaction per request, so a caller cannot validate the mechanism
   /// artifact and then doorbell through a substitute closure. The entry
-  /// point and context remain caller evidence because they name kernel
-  /// memory the boot composition does not own, exactly as the transaction
-  /// defines them; `invoke` is the architecture's SMC primitive taking x0
-  /// through x3 and returning the x0 result word, performing exactly one
-  /// secure monitor call per invocation. The evidence closures are the
-  /// same non-destructive per-processor publication readers the raw drive
-  /// consumes.
+  /// point is bound to the admitted usable-memory inventory before any
+  /// monitor call: CPU_ON releases the processor directly at the entry in
+  /// kernel memory, and kernel memory is never allocator-usable, so an
+  /// entry inside a usable region is exact pre-machine
+  /// `startupEntryInUsableMemory` evidence rather than a doorbell into
+  /// memory the allocator can hand out. Beyond that negative proof the
+  /// entry point and context remain caller evidence because they name
+  /// kernel memory the boot composition does not own, exactly as the
+  /// transaction defines them; `invoke` is the architecture's SMC
+  /// primitive taking x0 through x3 and returning the x0 result word,
+  /// performing exactly one secure monitor call per invocation. The
+  /// evidence closures are the same non-destructive per-processor
+  /// publication readers the raw drive consumes.
   @_semantics("tarwin.context.any")
   public mutating func driveAArch64PSCIStartup(
     controller: inout CPUStartupController,
@@ -1511,6 +1552,9 @@ public struct EarlyBootComposition {
     guard aarch64PSCIDiscovery != nil else {
       return .failure(.composition(.psciNotAdmitted))
     }
+    if let refusal = startupEntryOverlapRefusal(entryPoint: entryPoint) {
+      return .failure(.composition(refusal))
+    }
     return driveValidatedSecondaryStartup(
       controller: &controller,
       issue: { request -> Result<Void, AArch64PSCIStartFailure> in
@@ -1530,14 +1574,19 @@ public struct EarlyBootComposition {
   /// Unlike the raw drive, this surface has no issue closure: the
   /// composition itself constructs exactly one validated hart-start ECALL
   /// per request, so a caller cannot probe the mechanism present and then
-  /// doorbell through a substitute closure. The entry point and context
-  /// remain caller evidence because they name kernel memory the boot
-  /// composition does not own, exactly as the transaction defines them;
-  /// `invoke` is the architecture's ECALL primitive taking a0, a1, a2, a6
-  /// and a7 in that order and returning the a0 error word, performing
-  /// exactly one ECALL per invocation. The evidence closures are the same
-  /// non-destructive per-processor publication readers the raw drive
-  /// consumes.
+  /// doorbell through a substitute closure. The entry point is bound to
+  /// the admitted usable-memory inventory before any ECALL: `hart_start`
+  /// releases the hart directly at the entry in kernel memory, and kernel
+  /// memory is never allocator-usable, so an entry inside a usable region
+  /// is exact pre-machine `startupEntryInUsableMemory` evidence rather
+  /// than a doorbell into memory the allocator can hand out. Beyond that
+  /// negative proof the entry point and context remain caller evidence
+  /// because they name kernel memory the boot composition does not own,
+  /// exactly as the transaction defines them; `invoke` is the
+  /// architecture's ECALL primitive taking a0, a1, a2, a6 and a7 in that
+  /// order and returning the a0 error word, performing exactly one ECALL
+  /// per invocation. The evidence closures are the same non-destructive
+  /// per-processor publication readers the raw drive consumes.
   @_semantics("tarwin.context.any")
   public mutating func driveRV64SBIHartStartup(
     controller: inout CPUStartupController,
@@ -1562,6 +1611,9 @@ public struct EarlyBootComposition {
     }
     guard rv64SBIHSMAdmitted else {
       return .failure(.composition(.sbiHSMNotAdmitted))
+    }
+    if let refusal = startupEntryOverlapRefusal(entryPoint: entryPoint) {
+      return .failure(.composition(refusal))
     }
     return driveValidatedSecondaryStartup(
       controller: &controller,

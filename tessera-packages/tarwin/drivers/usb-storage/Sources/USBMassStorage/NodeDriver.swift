@@ -372,15 +372,22 @@ public final class USBMassStorageNodeDriver: Driver {
         guard let client = UsbDeviceRingClient(ring: memory.ring.words) else {
           return abandon()
         }
-        // The ring transport serves one session, so the composition
-        // serves the interface's first logical unit. Multi-unit UAS
-        // discovery (REPORT LUNS) and per-unit channels over one session
-        // are not written yet; units beyond the first are left alone.
+        // REPORT LUNS discovers the target's units over the shared ring
+        // transport. Every served unit then gets a logical channel of the
+        // one open session; the shared transport serializes the wire
+        // contract across them, as it does across Bulk-Only units.
         let transport = try UsbRingUASTransport(
           client: consume client, region: memory.region, device: usb.device,
           interfaceNumber: interface.number, lun: 0, pump: pump)
-        let disk = try USBDisk(ringUAS: transport)
-        units.append(try makeUnit(lun: 0, disk: disk))
+        var reporting: any SCSICommandTransport = transport
+        let scan = try USBMassStorageUnits.scanUAS(probe: &reporting) { lun in
+          transport.logicalUnit(lun)
+        }
+        guard !scan.diskLUNs.isEmpty else { throw StorageError.unsupported }
+        for lun in scan.diskLUNs {
+          let disk = try USBDisk(scsiTransport: transport.logicalUnit(lun))
+          units.append(try makeUnit(lun: lun, disk: disk))
+        }
       } else {
         guard let client = UsbDeviceRingClient(ring: memory.ring.words) else {
           return abandon()

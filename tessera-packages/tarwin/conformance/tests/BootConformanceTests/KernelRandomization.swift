@@ -44,7 +44,7 @@ private func physicalPlacement(
         cuts.withUnsafeMutableBufferPointer { scratch in
           chooseSoCPhysicalPlacement(
             memoryBanks: memory, reservations: reserved, pinned: pins,
-            bytes: bytes, alignment: page, randomWord: word, cuts: scratch)
+            pageSize: page, bytes: bytes, alignment: page, randomWord: word, cuts: scratch)
         }
       }
     }

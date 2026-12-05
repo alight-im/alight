@@ -24,7 +24,7 @@ public struct USBDisk: ~Copyable {
     try self.init(scsiTransport: transport)
   }
 
-  private init(scsiTransport initial: any SCSICommandTransport) throws {
+  init(scsiTransport initial: any SCSICommandTransport) throws {
     var t = initial
     let inquiry = try t.run([0x12, 0, 0, 0, 36, 0], .input(36))
     // Direct-access and optical units are served. An optical unit is

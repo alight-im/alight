@@ -1,5 +1,92 @@
 # Tarwin specification audit
 
+Documentation fold at 18509: fold the Tarwin-affecting landed changes of
+18487 to 18509. They are 18489 (rv64 IMSIC device MSI routing serializes
+every vector exactly: one contiguous identity run remains inside the
+interrupt file's implemented range, never uses the kernel IPI identities,
+requires power-of-two alignment for multi-message PCI MSI while accepting
+the single-vector MSI-X form, emits the target interrupt-file address with
+the vector's exact identity as message data, and reconstructs the same
+validated run when retargeted to another file index; sections 18, 19 and
+34), 18490 (hosted image creation treats directory-entry durability as part
+of creation: after the image and any journal or zone sidecar are durable,
+the parent directory — including `.` for a relative path — is synchronized,
+and failure removes the new files instead of reporting a disk whose names a
+power loss could drop; sections 20 and 34), 18492 (SY-048, copied centrally:
+sleeping-lock cancellation publishes inheritance evidence inside the same
+state gate as waiter removal. Mutex cancellation reports the sole owner's
+exact post-cancellation state; reader-writer cancellation activates readers
+admitted by a cancelled writer, publishes every active owner's exact final
+state and only then emits wake evidence, with `RwWake` carrying the new
+owner's inherited context and precedence. Readers in one atomic activation
+batch do not donate to one another, while readers still queued for owner-slot
+capacity do; sections 12, 15 and 34), 18493 (the virtual-memory restoration
+test fixture is corrected to own its composition, object records, memory and
+backing-provider state for the whole restoration operation rather than
+borrowing stack arrays across it — harness fidelity only, not production
+memory behavior; sections 13 and 34), 18494 (OB-127, copied centrally: x64
+performance-counter evidence is a bare-metal probe, not a model. The probe
+enters one QEMU q35 processor through PVH, drives the production
+`X64PmuProcessor` MSR/CPUID path and checks system and thread cycle and
+instruction counting, privilege filtering, thread-session stopping, one
+sample per counter period and a stopped counter staying still, reporting a
+trap separately from a wrong count. The probe is package-level evidence and
+is not yet wired into the root gate or host-suite registry; sections 5, 28
+and 34), 18496 (repository validation infrastructure degrades a
+checkpoint-evidence scan outage for a push to the event-local boundary the
+push already carries rather than amplifying one API outage into full
+matrices across the uncancelled fleet, while scheduled and manual batches
+retain the wider fallback; this is harness resilience rather than machine
+behavior evidence; section 34), 18497 (the aarch64 process counter grant is
+kept allocation-free by using the scalar OptionSet constant directly rather
+than an array literal, preserving the kernel-profile shape with no change to
+the architectural grant bits;
+sections 8, 17 and 34), 18498 (release publication and mirror trees are
+enumerated component by component in the portable archive namespace: nested
+directories receive `/` separators on every host, a literal backslash in a
+POSIX filename remains bytes in one component rather than becoming a false
+directory boundary, links and special objects remain non-regular refusals
+and archive-order comparisons stay sorted by UTF-8 bytes rather than host
+enumeration order; sections 34 and 36), 18499 (hosted realtime workers
+preserve Tarwin's three independent nanosecond values through XNU's
+time-constraint policy: computation, constraint and period no longer
+collapse constraint to period, the held policy can be read back in
+nanoseconds, invalid budgets and host refusals throw, leaving realtime
+restores standard scheduling, and Linux keeps the same validated shape while
+failing realtime scheduling and lookup closed as unsupported; sections 12,
+17 and 34), 18502 (loader page-in memory ownership is proved exactly: the
+page frame, witness scratch and immutable chaining values must be disjoint
+from the mutable instance bookkeeping and attachment table before the first
+witness or storage byte is produced, so population cannot rewrite the
+populated-page count or attachment links it is advancing; sections 7, 8 and
+34), 18503 (the restoration fixture's object handle becomes optional
+evidence established by construction rather than an invented invalid value,
+completing the harness ownership correction without changing production
+memory behavior; sections 13 and 34), 18505 (PW-157, copied centrally:
+`KernelFrequencyComposition` is the shared machine-facing frequency half of
+`Power.setFrequencyCeiling` and thermal propagation. Certified control
+points are binary-searched, service and thermal ceilings round down before
+policy and actuator use, unsatisfiable maxima refuse before any write,
+frequency evidence is positive only when the exact rounded request has
+converged without a current refusal, scheduler enforcement remains behind
+the composition's governor-serialization boundary, and the operation is
+measured level from 16 to 4,096 machine CPUs when only the same small
+cluster is driven. No x64 or rv64 platform kernel composition pins it yet;
+sections 12, 26 and 34), and 18509 (large-message benchmarks measure
+16 KiB copy-on-write write/read round trips through production
+channel-queue code and reject growth by a factor of four or more when
+outstanding captures rise from 16 to 512 or queue capacity rises from 4 to
+1,024 slots,
+while the precapture prepare/consume/release/finish cycle is likewise
+measured with 16 against 512 outstanding captures; these are host scale
+guards for the fixed-storage/no-scan contract, not the release performance
+gate; sections 16, 32 and 34).
+
+None of these changes moves the release state. The range strengthens exact
+host, hosted, emulator, packaging and harness evidence, but it is not native
+hardware acceptance, not completion of the section 34 suites or performance
+gates and not a W0-W12 milestone exit.
+
 Documentation fold at 18486: fold the Tarwin-affecting landed changes of
 18365 to 18486. They are 18367 (nested virtualization control admission is
 validated exactly: a control write outside the admitted shape is refused

@@ -12,7 +12,7 @@ public protocol USBStoragePipes: AnyObject {
 
 public enum StorageError: Error, Equatable {
   case interface, lun, notReady, unsupported, bounds, readOnly, shortTransfer
-  case commandFailed, invalidStatus, transport, detached
+  case commandFailed, invalidStatus, malformed, transport, detached
 }
 
 /// Parse the active alternate setting from the device's configuration descriptor.

@@ -84,6 +84,58 @@ public struct USBMassStorageUnits: Equatable, Sendable {
     return USBMassStorageUnits(maximumLUN: maximumLUN, units: scanned)
   }
 
+  /// Scan a UAS interface. REPORT LUNS is target discovery rather than a
+  /// guess at every possible unit number: only complete, unique peripheral
+  /// unit addresses in the interoperable `[0, unit, 0, 0, 0, 0, 0, 0]`
+  /// form are accepted. The reported units are then probed through
+  /// per-unit transports supplied by the caller; absent entries below the
+  /// highest reported unit keep the same shape as a Bulk-Only scan.
+  static func scanUAS(
+    probe probeTransport: inout any SCSICommandTransport,
+    makeTransport: (UInt8) throws -> any SCSICommandTransport
+  ) throws -> USBMassStorageUnits {
+    let reported = try reportLUNs(&probeTransport)
+    guard let maximum = reported.max() else { throw StorageError.malformed }
+    var scanned = [USBStorageUnitKind](repeating: .absent, count: Int(maximum) + 1)
+    for lun in reported {
+      var transport = try makeTransport(lun)
+      scanned[Int(lun)] = try probe(&transport)
+    }
+    return USBMassStorageUnits(maximumLUN: maximum, units: scanned)
+  }
+
+  /// REPORT LUNS over a serialized transport. The allocation covers every
+  /// peripheral-addressed unit the eight-byte form here can carry, so a
+  /// list that does not fit it is outside this driver's addressing model
+  /// rather than something to truncate. Unlike a block read, an underflow
+  /// is normal; the list length and the bytes actually transferred must
+  /// still agree exactly, because a partial list cannot be scanned safely.
+  static func reportLUNs(_ transport: inout any SCSICommandTransport) throws -> [UInt8] {
+    let allocation = min(8 + 256 * 8, transport.transferLimit)
+    guard allocation >= 16 else { throw StorageError.unsupported }
+    var cdb = [UInt8](repeating: 0, count: 12)
+    cdb[0] = 0xa0
+    cdb[6] = UInt8((allocation >> 24) & 0xff)
+    cdb[7] = UInt8((allocation >> 16) & 0xff)
+    cdb[8] = UInt8((allocation >> 8) & 0xff)
+    cdb[9] = UInt8(allocation & 0xff)
+    let data = try transport.run(cdb, .input(allocation))
+    guard data.count >= 8 else { throw StorageError.shortTransfer }
+    let length = data[0..<4].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+    guard length > 0, length % 8 == 0, length <= UInt64(allocation - 8),
+      data.count == 8 + Int(length), data[4..<8].allSatisfy({ $0 == 0 })
+    else { throw StorageError.malformed }
+    var units: [UInt8] = []
+    for offset in stride(from: 8, to: data.count, by: 8) {
+      let lun = data[offset + 1]
+      guard data[offset] == 0,
+        data[(offset + 2)..<(offset + 8)].allSatisfy({ $0 == 0 }), !units.contains(lun)
+      else { throw StorageError.malformed }
+      units.append(lun)
+    }
+    return units
+  }
+
   private init(maximumLUN: UInt8, units: [USBStorageUnitKind]) {
     self.maximumLUN = maximumLUN
     self.units = units

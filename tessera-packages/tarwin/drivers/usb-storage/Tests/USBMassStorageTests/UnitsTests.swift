@@ -7,6 +7,26 @@ import XCTest
 /// Logical-unit scanning through the real xHCI core: a multi-LUN Bulk-Only
 /// device, and the generic scan over per-unit UAS transports.
 final class UnitsTests: XCTestCase {
+  /// A transport that answers only REPORT LUNS, for the list parser's
+  /// hostile-input cases.
+  private struct ReportAnswer: SCSICommandTransport {
+    let answer: [UInt8]
+    var transferLimit: Int { 2048 }
+    var automaticSense: [UInt8]? { nil }
+    mutating func run(_ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
+      guard cdb[0] == 0xa0 else { throw StorageError.unsupported }
+      return answer
+    }
+  }
+
+  private func reportAnswer(_ units: [UInt8]) -> [UInt8] {
+    var answer = [UInt8](repeating: 0, count: 8)
+    let length = units.count * 8
+    for index in 0..<4 { answer[index] = UInt8(truncatingIfNeeded: length >> ((3 - index) * 8)) }
+    for unit in units { answer += [0, unit, 0, 0, 0, 0, 0, 0] }
+    return answer
+  }
+
   private func machine(
     units: [SimulatedStorageUnit]
   ) throws -> (
@@ -132,5 +152,24 @@ final class UnitsTests: XCTestCase {
     XCTAssertEqual(scan.directAccessLUNs, [0])
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  func testReportLUNsAcceptsSparseUniqueUnits() throws {
+    var transport: any SCSICommandTransport = ReportAnswer(answer: reportAnswer([0, 2, 255]))
+    XCTAssertEqual(try USBMassStorageUnits.reportLUNs(&transport), [0, 2, 255])
+  }
+
+  func testReportLUNsRejectsListsThatCannotBeScannedSafely() throws {
+    var duplicate: any SCSICommandTransport = ReportAnswer(answer: reportAnswer([0, 0]))
+    XCTAssertThrowsError(try USBMassStorageUnits.reportLUNs(&duplicate)) {
+      XCTAssertEqual($0 as? StorageError, .malformed)
+    }
+
+    var truncated = reportAnswer([0, 2])
+    truncated.removeLast()
+    var partial: any SCSICommandTransport = ReportAnswer(answer: truncated)
+    XCTAssertThrowsError(try USBMassStorageUnits.reportLUNs(&partial)) {
+      XCTAssertEqual($0 as? StorageError, .malformed)
+    }
   }
 }

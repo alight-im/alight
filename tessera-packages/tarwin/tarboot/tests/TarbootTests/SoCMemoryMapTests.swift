@@ -929,3 +929,21 @@ private func framebufferTree(
   #expect(graphicsOutputPixelFormat(2, red: 0xff, green: 0xff_0000, blue: 0xff00) == nil)
   #expect(graphicsOutputPixelFormat(3, red: 0xff, green: 0xff00, blue: 0xff_0000) == nil)
 }
+
+@Test func outwardRoundingCannotWrapHandoffOwnership() {
+  #expect(
+    soCMemorySpanRoundedOutward(SoCMemorySpan(base: 0x1234, length: 1), alignment: 4096)
+      == SoCMemorySpan(base: 0x1000, length: 4096))
+  #expect(
+    soCMemorySpanRoundedOutward(SoCMemorySpan(base: 0x1001, length: 4096), alignment: 4096)
+      == SoCMemorySpan(base: 0x1000, length: 8192))
+  // A valid extent near the end of the address space cannot claim bytes the
+  // half-open rounded end cannot represent.
+  #expect(
+    soCMemorySpanRoundedOutward(
+      SoCMemorySpan(base: 0xffff_ffff_ffff_e000, length: 4097), alignment: 4096) == nil)
+  #expect(
+    soCMemorySpanRoundedOutward(SoCMemorySpan(base: 0x1000, length: 0), alignment: 4096) == nil)
+  #expect(
+    soCMemorySpanRoundedOutward(SoCMemorySpan(base: 0x1000, length: 1), alignment: 24) == nil)
+}

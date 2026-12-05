@@ -3228,3 +3228,136 @@ private func admitCompositionDeviceTreeInventoryFamily(
   }
   #expect(report?.enteredSecondaryCount == 1)
 }
+
+@Test func psciDriveRefusesAnEntryInsideUsableMemoryBeforeAnyMonitorCall() throws {
+  // Kernel memory is never allocator-usable: 0x58000 is inside the low
+  // usable region, so it cannot be the kernel entry CPU_ON releases the
+  // processor at, however instruction-aligned it is.
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .arm64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x58000,
+      contextID: 0,
+      invoke: { _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(.startupEntryInUsableMemory(entryPoint: 0x58000, regionIndex: 0))
+      && calls == 0 && composition.secondaryStartupReport == nil)
+
+  // The refusal is pre-machine and consumes nothing: the corrected
+  // non-usable kernel entry still reaches the one drive attempt.
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _ in 0 },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
+}
+
+@Test func psciDriveAcceptsAnEntryAtTheExactEndOfUsableMemory() throws {
+  // 0x60000 is the exact end of the low usable region: half-open
+  // containment means the first byte outside the inventory is not
+  // allocator memory, so no refusal can be manufactured there.
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .arm64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x60000,
+      contextID: 0,
+      invoke: { _, _, _, _ in 0 },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
+}
+
+@Test func sbiHartDriveRefusesAnEntryInsideUsableMemoryBeforeAnyECALL() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .rv64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+  guard case .success = composition.admitRV64SBIHSM(invoke: { _, _, _ in
+    (error: 0, value: 1)
+  }) else {
+    Issue.record("HSM probe admission refused on a present machine")
+    return
+  }
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>?
+  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveRV64SBIHartStartup(
+      controller: &controller,
+      entryPoint: 0x100000,
+      contextID: 0,
+      invoke: { _, _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(.startupEntryInUsableMemory(entryPoint: 0x100000, regionIndex: 1))
+      && calls == 0 && composition.secondaryStartupReport == nil)
+
+  // The refusal is pre-machine and consumes nothing: the corrected
+  // non-usable kernel entry still reaches the one drive attempt.
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveRV64SBIHartStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _, _ in 0 },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
+}
