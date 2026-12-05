@@ -15,7 +15,12 @@ file descriptors must remain valid until their event registrations are
 cancelled; registering a receive right reserves its port-set membership.
 Readiness never consumes a Mach message or bytes from an fd. Tokens are
 queue-local, cancellation is idempotent, and concurrent waiters may split
-events between themselves. Timers take absolute nanoseconds in
+events between themselves. A user event is the manual completion edge beneath
+hosted kernel work: signalling it wakes a waiter without carrying a message,
+signals already pending coalesce because the waiter drains every completion
+that became ready, delivery resets the edge, and a cancelled or non-user token
+is refused. Linux provides the same edge through an eventfd rather than
+leaving the portable gate surface macOS-only. Timers take absolute nanoseconds in
 `HostClock.absoluteNanos()`'s epoch (not continuous time). A nanosecond
 deadline converts to the first host tick that does not start before it, so
 no timer fires ahead of its deadline whatever fraction of a tick the
@@ -209,8 +214,9 @@ Run `swift build` and `swift test`. The exception tests run an isolated helper
 process with a thread-level exception port, deliberately fault at address
 0x1000, check decoded registers/address, then test both resumption and task
 termination. No fault is deliberately raised in the XCTest process.
-`HostEventQueueBenchmarks` prints the cost of timer and Mach port
-registration and cancellation, readiness dispatch and one gate-shape combined
+`HostEventQueueBenchmarks` prints the cost of timer, user-event and Mach port
+registration and cancellation, user-event signal and delivery, descriptor
+readiness dispatch and one gate-shape combined
 send and receive at a small and a large size: the first three are the
 evidence that registration, cancellation and dispatch do not follow the
 number of registrations the queue holds, and the round trip is the hosted

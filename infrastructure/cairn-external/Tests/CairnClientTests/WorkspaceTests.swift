@@ -1046,8 +1046,8 @@ func testSymlinkedDirectoryIsNeverScannedThrough() async throws {
   let scratch = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
   defer { try? FileManager.default.removeItem(at: scratch) }
-  // A real directory in the base tree, scanned once, enters `populated` —
-  // the persisted scan queue.
+  // The projection has filled these base directories. They are on the
+  // persisted scan queue before the link replaces one of them.
   let api = StatusWorkspaceApi(files: [
     "skills/tool/file.txt": Data("original".utf8),
     "skills/tool/agents/openai.yaml": Data("agents".utf8),
@@ -1055,9 +1055,10 @@ func testSymlinkedDirectoryIsNeverScannedThrough() async throws {
   let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
   try writeFile(Data("original".utf8), at: root.appendingPathComponent("skills/tool/file.txt"))
   try writeFile(Data("agents".utf8), at: root.appendingPathComponent("skills/tool/agents/openai.yaml"))
-  _ = try await workspace.status()
-  #expect(await workspace.state().populated.contains("skills/tool"))
-  #expect(await workspace.state().populated.contains("skills/tool/agents"))
+  for path in ["skills", "skills/tool", "skills/tool/agents"] {
+    await workspace.markPopulated(path)
+  }
+  #expect(try await workspace.status().changes.isEmpty)
 
   // Replace the directory with a symlink to an unrelated real directory.
   // A scan that follows the link re-creates the target's tree as phantom
@@ -1091,7 +1092,7 @@ func testSymlinkedDirectoryIsNeverScannedThrough() async throws {
 }
 
 @Test
-func testRealBaseFoldersFoundDuringAScanAreScannedAndMarkedPopulated() async throws {
+func testRealBaseFoldersAreScannedWithoutMarkingThemProjectionFilled() async throws {
   let scratch = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
   defer { try? FileManager.default.removeItem(at: scratch) }
@@ -1101,8 +1102,8 @@ func testRealBaseFoldersFoundDuringAScanAreScannedAndMarkedPopulated() async thr
 
   let status = try await workspace.status()
   #expect(status.changes == [.modified(path: "dir/child/file.txt", blob: blobId(of: Data("after".utf8)))])
-  #expect(await workspace.state().populated.contains("dir"))
-  #expect(await workspace.state().populated.contains("dir/child"))
+  #expect(!(await workspace.state().populated.contains("dir")))
+  #expect(!(await workspace.state().populated.contains("dir/child")))
 }
 
 @Test

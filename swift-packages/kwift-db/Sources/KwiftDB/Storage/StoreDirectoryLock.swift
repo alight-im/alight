@@ -1,5 +1,9 @@
 import Foundation
 
+#if os(Linux) || os(Android)
+import CKwiftDBFileLock
+#endif
+
 #if os(Windows)
 import WinSDK
 #elseif canImport(Darwin)
@@ -221,13 +225,7 @@ internal final class StoreDirectoryLock {
         // in the same process would not conflict with the first. `flock` locks
         // one open file description instead, which is the exclusion the store
         // documents and the behaviour `O_EXLOCK` has on Darwin.
-        #if canImport(Glibc)
-          return Glibc.flock(descriptor, operation)
-        #elseif canImport(Musl)
-          return Musl.flock(descriptor, operation)
-        #elseif canImport(Bionic)
-          return Bionic.flock(descriptor, operation)
-        #endif
+        return kwiftdb_file_lock(descriptor, operation)
       }
     #endif
 

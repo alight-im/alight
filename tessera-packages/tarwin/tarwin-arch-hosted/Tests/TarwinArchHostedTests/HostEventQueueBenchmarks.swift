@@ -79,6 +79,38 @@ final class HostEventQueueBenchmarks: XCTestCase {
     XCTAssertLessThan(large, small * 8 + 10_000, "readiness dispatch grows with registration count")
   }
 
+  /// Manual completion edges are the gate worker's alternative to polling:
+  /// registration, cancellation, signal and delivery must stay direct however
+  /// many other registrations the queue holds.
+  func testUserEventCostDoesNotGrowWithRegistrationCount() throws {
+    func measure(existingCount: Int) throws -> (registrationPair: Double, signalDelivery: Double) {
+      let queue = try HostEventQueue()
+      var existing: [HostEventToken] = []
+      for _ in 0..<existingCount { existing.append(try queue.registerUserEvent()) }
+      defer { cancelAll(queue, existing) }
+      let registrationPair = try nanosPerOperation(200) {
+        let token = try queue.registerUserEvent()
+        try queue.cancel(token)
+      }
+      let token = try queue.registerUserEvent()
+      defer { try? queue.cancel(token) }
+      let signalDelivery = try nanosPerOperation(200) {
+        try queue.signalUserEvent(token)
+        let events = try queue.wait(timeoutNanos: 1_000_000)
+        if events.isEmpty { XCTFail("a signalled user event produced no event") }
+      }
+      return (registrationPair, signalDelivery)
+    }
+    let small = try measure(existingCount: 8)
+    let large = try measure(existingCount: 512)
+    print("benchmark user event register+cancel: small \(Int(small.registrationPair)) ns/op, large \(Int(large.registrationPair)) ns/op")
+    print("benchmark user event signal+delivery: small \(Int(small.signalDelivery)) ns/op, large \(Int(large.signalDelivery)) ns/op")
+    XCTAssertLessThan(large.registrationPair, small.registrationPair * 8 + 10_000,
+      "user event registration grows with registration count")
+    XCTAssertLessThan(large.signalDelivery, small.signalDelivery * 8 + 10_000,
+      "user event delivery grows with registration count")
+  }
+
   func testMachPortRegistrationAndCancellationDoNotGrowWithRegistrationCount() throws {
     func measure(existingCount: Int) throws -> Double {
       let queue = try HostEventQueue()

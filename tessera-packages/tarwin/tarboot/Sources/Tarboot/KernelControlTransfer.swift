@@ -30,7 +30,13 @@ private func validKernelTransferHandoff(
   _ handoff: PreparedMeasuredKernelHandoff, machine: UInt16
 ) -> Bool {
   let installed = handoff.installed
+  // The evidence gate is the construction invariant of the proof token made
+  // explicit at the last gate before control transfer: the kernel's early
+  // composition cannot admit a handoff without the nonzero boot-entropy seed
+  // and nonempty measured-boot event log, so no control transfer may run on
+  // one however the token was produced.
   guard installed.machine == machine, validBootInfo(handoff.bootInfo),
+    bootHandoffMachineEvidencePresent(handoff.bootInfo),
     handoff.tbibPhysical & 4095 == 0, handoff.bootInformation.length >= 4096,
     validExtent(handoff.bootInformation.base, length: handoff.bootInformation.length),
     validExtent(installed.physicalBase, length: installed.reservationBytes),

@@ -1,3 +1,5 @@
+import TarwinSyscallExact
+
 /// One decoded Tessera service error body. The fields intentionally keep the
 /// wire subsystem and flags: Channel.call copies the service's own error into
 /// its completion rather than reclassifying it as a kernel error.
@@ -36,9 +38,11 @@ private func littleEndian64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> 
 /// Decode the service error carried by a well-formed error reply. The kernel
 /// is deliberately strict only at the boundary where it copies the error into
 /// a completion: RESPONSE and ERROR must both be set, the body must be exactly
-/// one 16-byte Error after the 24-byte wire header, and the error code must be
-/// nonzero. A malformed ERROR-tagged message is not rewritten by the kernel;
-/// it remains response payload for client-side wire validation.
+/// one 16-byte Error after the 24-byte wire header, and the structured error
+/// must satisfy the exact wire contract (known ownership, exact implied flags
+/// and the detail shape its code defines). A malformed ERROR-tagged message is
+/// not rewritten by the kernel; it remains response payload for client-side
+/// wire validation.
 public func serviceResponseError(_ bytes: UnsafeRawBufferPointer) -> ServiceWireError? {
   // The strict shape is 24 bytes of MessageHeader plus exactly one 16-byte
   // Error body. serviceResponseTransaction independently rejects a zero
@@ -48,11 +52,16 @@ public func serviceResponseError(_ bytes: UnsafeRawBufferPointer) -> ServiceWire
   guard messageFlags & 2 != 0 else { return nil }
   let code = unsafe littleEndian32(bytes, at: 24)
   guard code != 0 else { return nil }
+  let subsystem = unsafe littleEndian16(bytes, at: 28)
+  let flags = unsafe littleEndian16(bytes, at: 30)
+  let detail = unsafe littleEndian64(bytes, at: 32)
+  let packed = UInt64(code) | UInt64(subsystem) << 32 | UInt64(flags) << 48
+  guard errorWireExactnessIssue(packed: packed, detail: detail) == nil else { return nil }
   return ServiceWireError(
     code: code,
-    subsystem: unsafe littleEndian16(bytes, at: 28),
-    flags: unsafe littleEndian16(bytes, at: 30),
-    detail: unsafe littleEndian64(bytes, at: 32))
+    subsystem: subsystem,
+    flags: flags,
+    detail: detail)
 }
 
 /// Fill the error/result fields of a Channel.call completion for a response

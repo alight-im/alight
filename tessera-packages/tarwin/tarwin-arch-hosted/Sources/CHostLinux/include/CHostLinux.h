@@ -20,6 +20,8 @@ int thl_epoll_add(int epoll_fd, int fd, uint32_t events, uint64_t user);
 int thl_epoll_modify(int epoll_fd, int fd, uint32_t events, uint64_t user);
 int thl_epoll_delete(int epoll_fd, int fd);
 int thl_epoll_wait(int epoll_fd, thl_event *events, int capacity, int timeout_ms);
+int thl_eventfd_create(void);
+int thl_eventfd_signal(int fd);
 int thl_timerfd_create(void);
 int thl_timerfd_set_absolute(int fd, uint64_t deadline_ns, uint64_t interval_ns);
 int thl_pidfd_open(int pid);

@@ -63,7 +63,11 @@ private func archiveWordLE(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 
 }
 
 /// The signed initial process of the interoperability boot set the fixture
-/// archive carries, extracted by the archive's own index format.
+/// archive carries, extracted by the archive's own index format. The archive
+/// is a byte-for-byte copy of the loader package's signed W0/W1
+/// interoperability fixture (`tarwin-loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR`),
+/// duplicated as a resource because SwiftPM resources cannot cross package
+/// boundaries and a hosted capture must carry the exact bytes it judges.
 private func loaderFixtureImageBytes() -> [UInt8]? {
   guard let url = Bundle.module.url(forResource: "loader-test-only", withExtension: "tir"),
     let archive = try? [UInt8](Data(contentsOf: url)), archive.count >= 24
@@ -96,6 +100,32 @@ private func loaderLE(_ buffer: UnsafeRawBufferPointer, _ at: Int, _ width: Int)
   return value
 }
 
+/// Allocation owner for the judge's exactly sized workspaces. Keeping the
+/// arena outside the judge's initialization state lets a failable initializer
+/// size and allocate every buffer without calling instance methods before all
+/// stored properties exist; failed construction returns the arena normally.
+private final class LoaderAllocationArena {
+  private var blocks: [UnsafeMutableRawBufferPointer] = []
+
+  func block(_ count: Int) -> UnsafeMutableRawBufferPointer {
+    let memory = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: max(count, 1), alignment: 64)
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    blocks.append(memory)
+    return UnsafeMutableRawBufferPointer(rebasing: memory[0..<count])
+  }
+
+  func values<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
+    let raw = block(count &* MemoryLayout<T>.stride)
+    return UnsafeMutableBufferPointer(
+      start: raw.baseAddress?.bindMemory(to: T.self, capacity: count), count: count)
+  }
+
+  deinit {
+    for memory in blocks { memory.deallocate() }
+  }
+}
+
 /// Everything one admission needs besides the image under judgement, built
 /// from the pristine image the way a device holds evidence that predates
 /// any tampering. Buffers are individually allocated so no workspace ever
@@ -114,7 +144,7 @@ private final class HostedLoaderJudge {
   let policy: [UInt8]
   let noRevocations: [UInt8]
 
-  private var arena: [UnsafeMutableRawBufferPointer] = []
+  private let allocations: LoaderAllocationArena
   let signingMessage: UnsafeMutableRawBufferPointer
   let ed25519LeafCertificate: UnsafeMutableRawBufferPointer
   let mldsa65LeafCertificate: UnsafeMutableRawBufferPointer
@@ -131,20 +161,6 @@ private final class HostedLoaderJudge {
   /// way enrollment pins it out of band: the chain's own cryptographic
   /// verification is what makes these the right bytes.
   private(set) var pinnedRoot: [UInt8]?
-
-  private func block(_ count: Int) -> UnsafeMutableRawBufferPointer {
-    let memory = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: max(count, 1), alignment: 64)
-    memory.initializeMemory(as: UInt8.self, repeating: 0, count: max(count, 1))
-    arena.append(memory)
-    return UnsafeMutableRawBufferPointer(rebasing: memory[0..<count])
-  }
-
-  private func values<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
-    let raw = block(count &* MemoryLayout<T>.stride)
-    return UnsafeMutableBufferPointer(
-      start: raw.baseAddress?.bindMemory(to: T.self, capacity: count), count: count)
-  }
 
   init?() {
     guard let bytes = loaderFixtureImageBytes() else { return nil }
@@ -182,6 +198,9 @@ private final class HostedLoaderJudge {
     policy = Array(bytes[entitlements])
     featureWire = loaderFeatureSetWire(loaderFixtureFeatures)
     noRevocations = loaderRevocationWire()
+    let allocationArena = LoaderAllocationArena()
+    allocations = allocationArena
+    pinnedRoot = nil
 
     let sizing: (NativeImageAuthenticationBufferSizes?, Int?) = bytes.withUnsafeBytes { buffer in
       (
@@ -192,21 +211,17 @@ private final class HostedLoaderJudge {
       )
     }
     guard let sizes = sizing.0, let scratchCount = sizing.1 else { return nil }
-    signingMessage = block(sizes.signingMessageBytes)
-    ed25519LeafCertificate = block(sizes.ed25519LeafCertificateBytes)
-    mldsa65LeafCertificate = block(sizes.mldsa65LeafCertificateBytes)
-    rootCertificate = block(sizes.rootCertificateBytes)
-    ed25519LeafSubject = block(sizes.ed25519LeafSubjectBytes)
-    mldsa65LeafSubject = block(sizes.mldsa65LeafSubjectBytes)
-    chainWorkA = block(sizes.chainWorkBytes)
-    chainWorkB = block(sizes.chainWorkBytes)
-    mldsaWork = values(Int32.self, 2048)
-    identityScratch = values(BlakeCv.self, 54)
-    scratch = values(BlakeCv.self, scratchCount)
-  }
-
-  deinit {
-    for memory in arena { memory.deallocate() }
+    signingMessage = allocationArena.block(sizes.signingMessageBytes)
+    ed25519LeafCertificate = allocationArena.block(sizes.ed25519LeafCertificateBytes)
+    mldsa65LeafCertificate = allocationArena.block(sizes.mldsa65LeafCertificateBytes)
+    rootCertificate = allocationArena.block(sizes.rootCertificateBytes)
+    ed25519LeafSubject = allocationArena.block(sizes.ed25519LeafSubjectBytes)
+    mldsa65LeafSubject = allocationArena.block(sizes.mldsa65LeafSubjectBytes)
+    chainWorkA = allocationArena.block(sizes.chainWorkBytes)
+    chainWorkB = allocationArena.block(sizes.chainWorkBytes)
+    mldsaWork = allocationArena.values(Int32.self, 2048)
+    identityScratch = allocationArena.values(BlakeCv.self, 54)
+    scratch = allocationArena.values(BlakeCv.self, scratchCount)
   }
 
   /// Complete execution admission of `image`, the way process start runs
@@ -529,7 +544,7 @@ private final class LoaderCaseStorage {
 
   func bytes(_ count: Int) -> UnsafeMutableRawBufferPointer {
     let block = UnsafeMutableRawBufferPointer.allocate(byteCount: max(count, 1), alignment: 64)
-    block.initializeMemory(as: UInt8.self, repeating: 0, count: max(count, 1))
+    block.initializeMemory(as: UInt8.self, repeating: 0)
     blocks.append(block)
     return UnsafeMutableRawBufferPointer(rebasing: block[0..<count])
   }

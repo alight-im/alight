@@ -11,10 +11,16 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../tarwin-object"), .package(path: "../tarwin-syscall"),
+    .package(name: "TarwinSyscallEdge", path: "../tarwin-syscall/edge"),
     .package(path: "../tarwin-sched"), .package(path: "../tarwin-time"),
   ],
   targets: [
-    .target(name: "TarwinIPC", swiftSettings: [.strictMemorySafety()]),
+    .target(
+      name: "TarwinIPC",
+      dependencies: [
+        .product(name: "TarwinSyscallExact", package: "TarwinSyscallEdge")
+      ],
+      swiftSettings: [.strictMemorySafety()]),
     // The section 34.2 round-trip workload: user code, on no kernel table.
     .target(name: "TarwinIPCRoundTrip", swiftSettings: [.strictMemorySafety()]),
     .target(

@@ -59,6 +59,28 @@ final class LinuxHostedTests: XCTestCase {
     XCTAssertThrowsError(try queue.registerTimer(deadlineNanos: 0, repeatingNanos: 0))
   }
 
+  /// The Linux eventfd-backed edge has the same completion-edge contract as
+  /// the macOS kqueue user event: coalesced signals, one resetting delivery,
+  /// and refusal after cancellation.
+  func testUserEventSignalCoalescesAndResets() throws {
+    let queue = try HostEventQueue()
+    let token = try queue.registerUserEvent()
+    let timer = try queue.registerTimer(deadlineNanos: HostClock().absoluteNanos() + 3_600_000_000_000)
+    defer { try? queue.cancel(timer) }
+    XCTAssertThrowsError(try queue.signalUserEvent(timer))
+    XCTAssertTrue(try queue.wait(timeoutNanos: 0).isEmpty)
+    try queue.signalUserEvent(token)
+    try queue.signalUserEvent(token)
+    let events = try queue.wait(timeoutNanos: 1_000_000_000)
+    XCTAssertEqual(events.filter { $0.token == token }.count, 1)
+    XCTAssertEqual(events.first?.token, token)
+    XCTAssertEqual(events.first?.kind, .user)
+    XCTAssertEqual(events.first?.data, 0)
+    XCTAssertTrue(try queue.wait(timeoutNanos: 20_000_000).isEmpty)
+    try queue.cancel(token)
+    XCTAssertThrowsError(try queue.signalUserEvent(token))
+  }
+
   func testPipeReadWriteAndErrors() throws {
     var fds: [Int32] = [0, 0]
     XCTAssertEqual(pipe(&fds), 0)
@@ -125,6 +147,37 @@ final class LinuxHostedTests: XCTestCase {
       "descriptor registration+cancellation",
       small: small.registrationPair, large: large.registrationPair)
     assertFlat("ready descriptor wait", small: small.readyWait, large: large.readyWait)
+  }
+
+  /// Manual completion edges are the gate worker's alternative to polling:
+  /// registration, cancellation, signal and delivery stay direct however many
+  /// other registrations the queue holds.
+  func testUserEventCostDoesNotGrowWithRegistrationCount() throws {
+    func measure(count: Int) throws -> (registrationPair: Double, signalDelivery: Double) {
+      let queue = try HostEventQueue()
+      var existing: [HostEventToken] = []
+      defer { for token in existing { try? queue.cancel(token) } }
+      for _ in 0..<count { existing.append(try queue.registerUserEvent()) }
+      let registrationPair = nanosPerOperation(1_000) {
+        let token = try! queue.registerUserEvent()
+        try! queue.cancel(token)
+      }
+      let token = try queue.registerUserEvent()
+      defer { try? queue.cancel(token) }
+      let signalDelivery = nanosPerOperation(1_000) {
+        try! queue.signalUserEvent(token)
+        if try! queue.wait(timeoutNanos: 1_000_000).isEmpty {
+          XCTFail("a signalled user event produced no event")
+        }
+      }
+      return (registrationPair, signalDelivery)
+    }
+    let small = try measure(count: 8)
+    let large = try measure(count: 2_048)
+    assertFlat(
+      "user event registration+cancellation",
+      small: small.registrationPair, large: large.registrationPair)
+    assertFlat("user event signal+delivery", small: small.signalDelivery, large: large.signalDelivery)
   }
 
   func testProcessExit() throws {
