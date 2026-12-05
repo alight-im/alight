@@ -50,6 +50,22 @@ mode is never negotiated with, as the mode forbids it.
 - Readers that take protocol units get T=0 commands (GET RESPONSE and the
   corrected length are the driver's) or T=1 blocks (chaining, repeats of
   lost blocks, waiting time extensions, resynchronization).
+- Readers that take single characters know no protocol at all: the same
+  T=0 commands and T=1 blocks are the driver's own work at the
+  characters (`UsbCcidCharacterExchange`), as ISO/IEC 7816-3 has the
+  terminal do it. The command's header goes first; the card's procedure
+  byte says whether the data follows or the answer begins, byte at a
+  time when the complement form asks; NULL bytes pass the card's time
+  and the status words end the exchange. A T=1 block is framed by its
+  own length byte, and the negotiation of protocol, speed and block
+  size at power-on is the host's as at every other level, the selection
+  answered with its echo. Such a reader has nothing to ask or set: it
+  is not spoken to with GetParameters or SetParameters, because the
+  parameters are of a protocol it does not carry. A card that speaks
+  out of turn, with a procedure byte the rules do not name or a frame
+  that cannot be counted, ends its exchange rather than being guessed
+  at; T=0 has no error recovery, and a length byte that cannot be
+  trusted leaves nothing to resynchronize against.
 
 One command is with the reader at a time, whichever slot it is for; slots
 take turns. A command the reader does not answer within
@@ -95,12 +111,12 @@ with nothing to do cost an exchange nothing.
 
 ## Not written
 
-- Readers that leave the card's single characters to the host (exchange
-  level "character").
 - Escape, Mechanical, the clock and data rate commands, and memory cards
   that speak no ISO/IEC 7816-3 protocol. The simulated reader's keypad
   is carried at the APDU levels only; a reader of protocol units does
   the PIN exchange with the card itself, which the simulation does not
-  reproduce.
+  reproduce. PIN entry is refused on readers of single characters, as
+  the structure's operations past modification are theirs and no such
+  reader with a keypad is known.
 - APDUs of the extended lengths over T=0 (the card's ENVELOPE command is
   its client's to use).

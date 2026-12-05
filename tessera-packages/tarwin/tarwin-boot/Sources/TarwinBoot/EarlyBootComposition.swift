@@ -270,6 +270,18 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// architecture transaction failure does not prove its doorbell never
   /// reached the machine.
   case secondaryStartupAlreadyDriven
+  /// Publication of a population with secondary processors was requested
+  /// without any startup drive through the composition. The controller's
+  /// all-or-nothing entry evidence can only prove what its state scratch
+  /// records, not how those transitions were driven: the raw drive outside
+  /// the composition, or a substitute issue closure, writes the same
+  /// one-shot states without any of the composition's mechanism,
+  /// trampoline or entry-point proofs. A population of one has no
+  /// secondaries to drive, so a boot-processor-only machine publishes
+  /// without the drive. A drive that was consumed and failed does not
+  /// reach this evidence: its unentered secondaries are the controller's
+  /// own all-or-nothing publication refusal instead.
+  case secondaryStartupNotDriven
   /// The secondary kernel entry presented to an aarch64 or rv64 startup
   /// drive lies inside one admitted usable-memory-inventory region. Those
   /// drives release the processor directly at the entry in kernel memory,
@@ -1162,10 +1174,15 @@ public struct EarlyBootComposition {
   /// output is then bound against the immutable handoff and composition
   /// artifact memory before the controller's own pre-write validation, so a
   /// publication scratch that would destroy the evidence being published is
-  /// exact refusal evidence rather than a partially overwritten boot. The
-  /// count the composition records remains the controller's own publication
-  /// evidence, so a partially entered machine cannot reach machine-security
-  /// activation through this composition at all.
+  /// exact refusal evidence rather than a partially overwritten boot. A
+  /// population with secondary processors must have been started through
+  /// the composition's own drive: the controller's entry evidence records
+  /// transitions without proving they were driven inside the composition's
+  /// mechanism, trampoline and entry-point proofs, so publication without
+  /// the drive is exact refusal evidence even when every state reads
+  /// entered. The count the composition records remains the controller's
+  /// own publication evidence, so a partially entered machine cannot reach
+  /// machine-security activation through this composition at all.
   @unsafe public mutating func publishProcessorPopulation(
     controller: CPUStartupController,
     into publication: UnsafeMutableBufferPointer<PublishedCPU>
@@ -1184,6 +1201,23 @@ public struct EarlyBootComposition {
       publication, processorCount: controller.processorCount)
     {
       return .failure(refusal)
+    }
+    // The drive artifact is the composition's own evidence and therefore
+    // follows every corruption and substitution proof: a controller whose
+    // inventory, state or publication memory already disagrees with the
+    // machine has more exact evidence to report than the missing drive.
+    // The controller the drive ran on is not compared here because the
+    // inventory validation above already proves the presented controller
+    // describes this machine exactly; what the drive artifact adds is that
+    // its kernel-entry transitions were driven inside the composition's
+    // mechanism, trampoline and entry-point proofs rather than outside
+    // them. The check is pre-write either way and changes no state.
+    // Consumption rather than the report is the evidence: a drive that
+    // consumed its attempt and failed leaves at least one secondary
+    // unentered, so the controller's own all-or-nothing publication
+    // refusal below names that machine more exactly than this gate can.
+    if controller.processorCount > 1, !startupDriveConsumed {
+      return .failure(.secondaryStartupNotDriven)
     }
     switch controller.publishKernelEnteredCPUs(into: publication) {
     case .failure(let failure):

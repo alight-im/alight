@@ -361,8 +361,8 @@ internal final class SortedTable: @unchecked Sendable {
     return readPins == 0
   }
 
-  /// Closes the table's read handle after it leaves the manifest. The store
-  /// closes only idle tables; pinned tables stay open until a later close pass.
+  /// Invalidates the cached read handle after the table leaves the manifest
+  /// and all readers have released their pins.
   func close() throws { try file?.close() }
 
   /// The first data block that can hold `key` or anything after it.

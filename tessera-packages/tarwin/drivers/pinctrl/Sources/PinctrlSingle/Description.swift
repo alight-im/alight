@@ -63,6 +63,28 @@ public struct PinctrlSingleState: Equatable, Sendable {
   }
 }
 
+/// One GPIO range of the controller: pins `pinBase` through
+/// `pinBase + pinCount - 1` become GPIO lines when their function selector is
+/// `gpioFunction`. `handle` is the phandle of the range's own node below the
+/// controller, which a GPIO controller uses in its `gpio-ranges` binding.
+public struct PinctrlSingleGPIORange: Equatable, Sendable {
+  public var handle: UInt32
+  public var nodeName: String
+  public var pinBase: UInt32
+  public var pinCount: UInt32
+  public var gpioFunction: UInt32
+
+  public init(
+    handle: UInt32, nodeName: String, pinBase: UInt32, pinCount: UInt32, gpioFunction: UInt32
+  ) {
+    self.handle = handle
+    self.nodeName = nodeName
+    self.pinBase = pinBase
+    self.pinCount = pinCount
+    self.gpioFunction = gpioFunction
+  }
+}
+
 public struct PinctrlSingleDescription: Equatable, Sendable {
   /// 8, 16 or 32.
   public var registerWidth: UInt32
@@ -76,10 +98,13 @@ public struct PinctrlSingleDescription: Equatable, Sendable {
   /// The controller is a `pinconf-single`: states carry configuration.
   public var configurable: Bool
   public var states: [PinctrlSingleState]
+  /// The pin intervals the controller can mux to GPIO, in firmware order.
+  public var gpioRanges: [PinctrlSingleGPIORange]
 
   public init(
     registerWidth: UInt32, functionMask: UInt32, functionOff: UInt32? = nil,
-    bitPerMux: Bool = false, configurable: Bool = false, states: [PinctrlSingleState] = []
+    bitPerMux: Bool = false, configurable: Bool = false, states: [PinctrlSingleState] = [],
+    gpioRanges: [PinctrlSingleGPIORange] = []
   ) {
     self.registerWidth = registerWidth
     self.functionMask = functionMask
@@ -87,6 +112,7 @@ public struct PinctrlSingleDescription: Equatable, Sendable {
     self.bitPerMux = bitPerMux
     self.configurable = configurable
     self.states = states
+    self.gpioRanges = gpioRanges
   }
 }
 
@@ -157,6 +183,8 @@ public func pinctrlSingleDescription(
     var off: UInt32?
     var bits = false
     var cells: UInt32?
+    var gpioRanges: [UInt32]?
+    var badGPIORanges = false
   }
   /// A node below the controller: what it says, kept raw until the
   /// controller's own properties are all known.
@@ -167,6 +195,7 @@ public func pinctrlSingleDescription(
     var bits: [UInt32]?
     var switches: [Int: [UInt32]] = [:]
     var fields: [Int: [UInt32]] = [:]
+    var gpioRangeCells: UInt32?
   }
 
   var controller = Controller()
@@ -239,6 +268,12 @@ public func pinctrlSingleDescription(
           controller.bits = true
         } else if isProperty(nameOffset, "#pinctrl-cells") {
           controller.cells = one()
+        } else if isProperty(nameOffset, "pinctrl-single,gpio-range") {
+          if let values = cells(start, count) {
+            controller.gpioRanges = values
+          } else {
+            controller.badGPIORanges = true
+          }
         }
         continue
       }
@@ -250,6 +285,8 @@ public func pinctrlSingleDescription(
       ]
       if isProperty(nameOffset, "phandle") || isProperty(nameOffset, "linux,phandle") {
         below[current].phandle = one()
+      } else if isProperty(nameOffset, "#pinctrl-single,gpio-range-cells") {
+        below[current].gpioRangeCells = one()
       } else if isProperty(nameOffset, "pinctrl-single,pins") {
         guard let values = cells(start, count) else {
           return .failure(.badState(below[current].name, "pinctrl-single,pins"))
@@ -288,9 +325,50 @@ public func pinctrlSingleDescription(
   guard let mask = controller.mask else {
     return .failure(.notAController("no pinctrl-single,function-mask"))
   }
+  var gpioRanges: [PinctrlSingleGPIORange] = []
+  if controller.badGPIORanges {
+    return .failure(.notAController("pinctrl-single,gpio-range is not whole cells"))
+  }
+  if let rawRanges = controller.gpioRanges {
+    // Every tuple starts with the phandle of its own direct child node; that
+    // node's `#pinctrl-single,gpio-range-cells` is how many arguments follow.
+    // Firmware order is significant because overlapping ranges resolve in
+    // that order for the GPIO user.
+    var nodes: [UInt32: (name: String, cells: UInt32)] = [:]
+    for node in below where !node.name.contains("/") {
+      if let handle = node.phandle, let cells = node.gpioRangeCells {
+        nodes[handle] = (node.name, cells)
+      }
+    }
+    var at = 0
+    while at < rawRanges.count {
+      let handle = rawRanges[at]
+      guard let node = nodes[handle], node.cells >= 3 else {
+        return .failure(.notAController("pinctrl-single,gpio-range names no range node"))
+      }
+      let cells = Int(node.cells)
+      at += 1
+      guard rawRanges.count - at >= cells else {
+        return .failure(.notAController("pinctrl-single,gpio-range is cut short"))
+      }
+      let base = rawRanges[at]
+      let count = rawRanges[at + 1]
+      let function = rawRanges[at + 2]
+      at += cells
+      guard count != 0, base <= UInt32.max - (count - 1) else {
+        return .failure(.notAController("pinctrl-single,gpio-range is outside the controller"))
+      }
+      gpioRanges.append(
+        PinctrlSingleGPIORange(
+          handle: handle, nodeName: node.name, pinBase: base, pinCount: count,
+          gpioFunction: function))
+    }
+  }
+
   var description = PinctrlSingleDescription(
     registerWidth: width, functionMask: mask, functionOff: controller.off,
-    bitPerMux: controller.bits, configurable: controller.compatible.contains(configurable))
+    bitPerMux: controller.bits, configurable: controller.compatible.contains(configurable),
+    gpioRanges: gpioRanges)
 
   for node in below {
     guard node.pins != nil || node.bits != nil else { continue }

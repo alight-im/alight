@@ -131,23 +131,6 @@ public func x64WalkIndex(_ va: UInt64, levelFromLeaf: UInt8, la57: Bool) -> UInt
   return (va >> (12 + UInt64(levelFromLeaf) * 9)) & 511
 }
 
-/// First canonical address in the x64 kernel half. In both four- and
-/// five-level paging this boundary is also the first address whose top-level
-/// index is 256, so upper-half root indices can be shared without touching a
-/// user-half index.
-@_semantics("tarwin.context.any")
-public func x64KernelHalfBase(la57: Bool) -> UInt64 {
-  let bits: UInt64 = la57 ? 56 : 47
-  return ~((UInt64(1) << bits) - 1)
-}
-
-/// Whether `address` is canonical in the x64 kernel half for the selected
-/// paging mode. The canonical upper half is contiguous through UInt64.max.
-@_semantics("tarwin.context.any")
-public func x64CanonicalKernelAddress(_ address: UInt64, la57: Bool) -> Bool {
-  address >= x64KernelHalfBase(la57: la57)
-}
-
 /// A kernel 4 KiB leaf. User is clear and W^X is enforced. `global` is an
 /// explicit composition choice: it is appropriate only for translations with
 /// identical meaning on every CPU and never for per-CPU windows.

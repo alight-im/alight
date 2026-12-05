@@ -33,15 +33,18 @@ func byte(_ address: UInt64) -> UInt8 {
 }
 
 func little16(_ address: UInt64) -> UInt16 {
-  UInt16(byte(address)) | UInt16(byte(address + 1)) << 8
+  let pointer = unsafe UnsafeRawPointer(bitPattern: UInt(address))!
+  return unsafe UInt16(littleEndian: pointer.loadUnaligned(as: UInt16.self))
 }
 
 func little32(_ address: UInt64) -> UInt32 {
-  UInt32(little16(address)) | UInt32(little16(address + 2)) << 16
+  let pointer = unsafe UnsafeRawPointer(bitPattern: UInt(address))!
+  return unsafe UInt32(littleEndian: pointer.loadUnaligned(as: UInt32.self))
 }
 
 func little64(_ address: UInt64) -> UInt64 {
-  UInt64(little32(address)) | UInt64(little32(address + 4)) << 32
+  let pointer = unsafe UnsafeRawPointer(bitPattern: UInt(address))!
+  return unsafe UInt64(littleEndian: pointer.loadUnaligned(as: UInt64.self))
 }
 
 func bytesAre(

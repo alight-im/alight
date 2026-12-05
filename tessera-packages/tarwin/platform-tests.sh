@@ -1167,6 +1167,11 @@ if have nice; then
     run_embedded_script "$root/tarwin-power/power-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-trace/counters/session-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-update/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    # Task lifecycle is kernel-image composition code rather than a host-only
+    # package: its gate compiles the lifecycle layer with the launch, memory,
+    # security, scheduling, IPC and syscall kernel modules it joins, as
+    # allocation-free Embedded Swift for every kernel target.
+    run_embedded_script "$root/tarwin-task/lifecycle/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-block/qos/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     # The block layer's kernel completion-port provider joins the block
     # scheduler's port boundary to the native kernel's real port objects:
@@ -1292,6 +1297,13 @@ else
 fi
 run_embedded_script "$root/tarwin-arch-x64/tests/check-embedded.sh" x86_64-unknown-none-elf
 run_embedded_script "$root/tarwin-arch-rv64/tests/check-embedded.sh" riscv64-none-none-eabi
+# The rv64 probes share one compile-queue shim layer. Prove that boundary
+# itself with fake toolchain commands before the probes below depend on it:
+# direct compile-pipeline admissions, reuse of the driver's selected tool in
+# build children, no nested admission inside an already queued gate and no
+# silent unqueued fallback when swiftq is absent. The gate runs no real
+# compiler, so it needs neither the embedded toolchain nor a host queue.
+run_script "$root/tarwin-arch-rv64/tests/check-compile-queue.sh"
 run_embedded_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh" aarch64-none-none-elf
 run_compile_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh" aarch64-none-none-elf

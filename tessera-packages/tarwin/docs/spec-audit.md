@@ -1,5 +1,233 @@
 # Tarwin specification audit
 
+Documentation fold at 18648: fold the Tarwin-affecting landed changes of
+18573 to 18648. They are 18577 (PW-158, copied centrally: devicetree
+operating points preserve an optional one-cell `opp-level`, and
+`deviceTreeFrequencyControlPoints` converts one CPU's strictly ascending
+points into actuator control points using exactly that firmware performance
+level as control and `clock-latency-ns` as transition latency. Conversion is
+validate-then-write, refuses missing levels, unordered or zero frequencies
+and insufficient storage, and leaves malformed or duplicated `opp-level`
+properties as malformed devicetree evidence; control conversion is measured
+at 256 and 4,096 points. This is firmware-table composition evidence, not
+performance-hardware acceptance; sections 12, 26 and 34), 18578 (device page
+requests that need an ordinary frame now use the same reclamation wait as
+processor faults. The backing-frame predicate is shared by processor and
+device fault service; while restoration needs a frame and none is free the
+device context publishes nothing, the servicing thread waits outside the
+memory lock, the pressure thread reclaims, and the request is retried as a
+fresh fault against current backing. Exhausted or interrupted reclamation is
+the same exception the unwaiting service returned, and nil still means the
+caller may not sleep; sections 13, 14 and 34), 18579 (closure loading gains
+explicit finish-refusal rollback evidence: once every image of a batch is
+bound and sealed, failure to publish the process-wide late-TLS surplus rolls
+back the whole closure. Installed placements come out newest first, bindings
+are withdrawn, images close exactly once, no surplus is published and the
+same process accepts the same closure after room exists. This is a new proof
+of TVISA.md section 19.2's completion-rule ownership edge rather than a new
+loader surface; sections 7, 31 and 34), 18582 (root-gate selection moves ahead of
+expensive harness probes. The operator's comma-separated selectors are
+normalized once with marginal whitespace removed and internal spaces
+preserved; composite gate groups record every member deselected without
+running their shared probe when none is selected, and a conservative scan
+prevents host-suite-only selections from paying embedded compiler discovery.
+This is validation-cost infrastructure with no machine behavior change;
+section 34), 18583 (USB boot storage scans multi-LUN UAS devices through
+REPORT LUNS. Sparse units below the highest report are absent, each direct
+access or optical unit is served through a logical-unit channel sharing the
+one synchronous boot transport's endpoints, stream inventory, tags and
+recovery, and the SCSI contract remains serialized across the interface.
+Bulk-Only keeps GET MAX LUN discovery and its exact unit-zero/refusal rules;
+concurrent multi-command queueing remains outside the boot transport. Host,
+ring-host, xHCI-model and QEMU evidence only, not a physical USB or native
+DeviceKit launch; sections 19, 20 and 34), 18584 (TS-192, copied centrally:
+remote deep UTC timer mutation is serialized through the same
+`AndRemoteNeed` boundary as lane-owned timers. A foreign CPU's arm, rearm,
+cancellation or wake-mark mutation validates live Boot center registration
+before touching the queue, publishes the exact post-mutation UTC-to-Boot
+projection and returns serialized `DeepRemoteComparatorNeed`; pre-mutation
+refusal returns no evidence, cancellation can publish explicit clock
+uncertainty and wake-mark mutation remains awake-comparator-neutral without
+hiding uncertainty or an unprogrammed owner; sections 17 and 34), 18585
+(SCMI gains the performance protocol in versions 1.0 through 4.0: domain
+level tables and costs, current level and limits cross the synchronous
+channel, protocol-version-4 position encoding is translated inside the
+family, zero on the limits wire means no limit, unknown levels are refused
+before the platform is asked and duplicate table entries are benign only
+when both copies agree. Fast channels, statistics and notifications remain
+outside; model evidence, not platform-firmware acceptance; sections 19, 26
+and 34), 18587 (Linux release automation now validates the active toolchain
+as Swift 6.4.2 targeting Linux before validation or build evidence is
+produced, while the workflow's container references are pinned and the
+automation suite checks acceptance, wrong-version, wrong-target, malformed
+and unusable-toolchain refusals; validation supply-chain infrastructure for
+section 36 rather than machine behavior), 18589 (CI checkpoint scanning uses
+the artifact list's embedded run branch and head ordering as hints so
+unreachable candidates are rejected before detail lookups, while the owning
+run's branch, workflow, event and green conclusion remain the evidence.
+This reduces API cost without weakening checkpoint semantics; validation
+infrastructure, section 34), 18591 (tarboot's boot-image and probe scripts
+source one queue helper and submit Swift, Clang, linker and SwiftPM compile
+or build invocations through `swiftq`; a missing queue is an explicit harness
+error rather than silent unqueued compilation. No boot image behavior
+changes; sections 6 and 34), 18592 (the device-fault memory-wait implementation
+is compile-repaired, restoring the 18578 evidence rather than changing its
+contract; sections 13, 14 and 34), 18594 (the hosted machine registry gains
+exact process-resource boundary rows: 4,096 processors through kernel-stack
+machine-width admission, the 2^52-byte physical-memory ceiling through
+memory-map validation, 1,048,576 processes through job-tree population, the
+8,192-thread default and 65,536-thread creator-selected per-process maximum
+through production job-width resolution and process thread admission. The
+rows require exact boundary acceptance, one-beyond or over-wide refusal
+before publication, quota refusal without slot consumption, rollback and
+generation readmission, process-exit teardown and simultaneous use on
+separate hosted processors. This is hosted macOS development evidence, not
+native acceptance of the section 32 machine limits; sections 31, 32 and
+34), 18600 (the loader execution probe's late-TLS evidence now crosses the
+real dependency closure: the signed ProbeLib framework carries its own
+distinct PT_TLS template in a small writable data segment, the late image
+receives a distinct signed TP-relative offset after the executable layout's
+surplus closes, both existing thread blocks initialize from the framework's
+relocated bytes and overlapping thread blocks are refused before any write;
+sections 7, 31 and 34), 18601 (TVISA hosted/nested parity now covers
+interrupt delivery shape: several pending list registers vector in
+architectural scan order, wait-for-interrupt with a pending interrupt is a
+no-op before the interrupt vectors, interrupts do not nest inside a handler,
+no maintenance exit forms while list registers remain active or pending, a
+masked pending interrupt never vectors and `enterGuest` without nested
+virtualization is the undefined-instruction exception. This is instruction
+parity evidence inside the hosted/nested harness, not physical interrupt
+acceptance; sections 23 and 34), 18603 (TRFS server staging closes an
+unpublished grant leak: when the output grant is refused after the input
+stage was granted, the volume withdraws the input grant before ending,
+no request reaches the server and the server retains no stage access that
+no outstanding request owns; sections 20 and 34), 18606 (NET-124, copied
+centrally: the multipath pipe send scheduler runs over fixed memory rather
+than a growing scheduler wrapper. One plain-stream-sized send byte ring,
+1,024 issued-mapping chunks, coupled state for 32 subflows and a bounded
+early-backup index are fixed at pipe creation; excessive session SendBuffer
+growth is refused when set, a full chunk list is backpressure rather than
+loss, pending first transmissions hold stable ring views and TFO adoption
+failure rewinds its never-observed tail; sections 21, 32 and 34), 18610
+(hosted block loopbacks construct their schedulers from the serving driver's
+canonical control-plane registration. Media geometry and feature truth come
+from the same validated limits the driver enforces, so a read-only image
+refuses write-shaped work in scheduler admission before a request occupies
+the wire while reads remain valid; sections 20 and 34), 18611 (the
+`tarwin-image-stage` command is now exercised as the release-facing process
+boundary against a verified boot-set file. The output sparse memory image
+must decode its boot block, copy the exact archive bytes, keep padding zero,
+replay the measured-boot log against the archive and canonical configuration
+digests, end at the exact kernel extent and remain inside the requested RAM;
+sections 6, 25, 34 and 36), 18612 (CI detection stays on the hosted Ubuntu
+image instead of paying a Swift-container pull for a job that only runs
+scripts and git queries; compile matrices retain the pinned Swift container.
+This lowers fixed validation-queue cost without changing compile evidence;
+validation infrastructure, section 34), 18613 (the hosted I/O preflight now
+damages both anchor slots of a committed data image after proving warm
+remount persistence and requires the next boot to refuse it without writing
+the volume. A damaged data disk fails closed, the zeroed anchors remain
+untouched and absent or damaged system images still fail preflight; hosted
+macOS development evidence, not physical storage acceptance; sections 20,
+31 and 34), 18614 (PN-073, copied centrally: `tarwin-panic-inspect` renders
+only whole evidence validated by `readPanicEvidence`, in one canonical
+line-oriented reader-order report: fixed cause and length, exact per-CPU
+register bytes and backtrace PCs, then complete kernel-log entries and
+non-placeholder trace items as hexadecimal payloads or raw subject/value
+words. Invalid evidence produces no partial diagnosis; sections 28, 30 and
+34), 18616 (release workflow action references are pinned to immutable
+full-length commits and the automation suite machine-checks that shape, so
+a retargeted major-version tag cannot replace checkout or artifact-transfer
+code beneath a release; validation supply-chain infrastructure for sections
+34 and 36), 18618 (aarch64 translation configuration enables FEAT_S1POE
+when machine-wide evidence supports both the overlay and TCR2. Ordinary
+kernel leaves carry overlay index zero, whose permission is programmed
+unrestricted before translation starts, nonzero protected indices start
+closed for the gated writer, inconsistent feature evidence keeps the overlay
+off, E0POE remains user-overlay policy and root-switch witnesses compare the
+live registers exactly; sections 13, 25 and 34), 18621 (the panic inspector's
+optional binding is compile-corrected so the renderer introduced at 18614
+builds without changing its evidence contract; harness repair for sections
+28 and 34), 18628 (hosted event-queue benchmarks now measure timer and Mach
+port registration/cancellation, readiness dispatch and a gate-shaped
+round trip at small and large populations. Registration, cancellation and
+dispatch are checked for growth with unrelated registrations, while the
+round trip is measured beside unrelated queued Mach traffic as evidence
+bearing on the hosted gate budget; these printed measurements and scan
+bounds are development scale evidence, not acceptance of the release
+performance gate. Sections 31, 32 and 34), 18630 (DV-163, copied centrally:
+`HardwareRemovalBatchExecution` supplies the interleaving policy for one
+reconciliation batch. Independent provider-plane subtrees start together in
+deterministic plan order while each keeps one-call serialization,
+overlapping root or node ownership is rejected, one nonzero generation
+space spans the batch, completion and retry are indexed rather than
+rescanned, unfinished subtrees are counted incrementally, late retry answers
+are stale, foreign answers are inert, exact bounded failures are recorded in
+answer order without vetoing mandatory removal, and `.finished` is the
+barrier before registry mutation. Completion cost is benchmarked flat beside
+2,048 unrelated live removal subtrees; sections 19, 32 and 34), 18634 (a
+root-gate selection reaching no gate is now a failing vacuous-selection
+verdict: the harness records when any selector reaches a real gate, reports
+the mistyped or renamed selection explicitly and exits nonzero rather than
+letting an empty scoped run look green; validation infrastructure, section
+34), 18635 (the hosted gate transport gains split-phase `GateClient.send`
+and `GateClient.receive`: a successful send owes exactly one later reply on
+the same send-once edge and independent receive keeps the combined call's
+reply validation and timeout ownership. Split-phase transport and kernel-gate
+benchmarks measure round trips and authorize+dispatch cost across port-set
+and outstanding-authorization populations for scan regressions; hosted
+development evidence, sections 31, 32 and 34), 18636 (the removal-batch test
+mutability correction restores compilable evidence for DV-163 without
+changing production behavior; sections 19 and 34), 18638 (hosted secondary
+CPU startup is composed through firmware-exact asynchronous machinery. The
+kernel entry is declared before any start, each secondary start is one
+asynchronous firmware call whose success is only acceptance, every accepted
+CPU is expected in the kernel-memory rendezvous, arriving CPUs write exact
+arrival order themselves and boot's deadline wait reports arrival order,
+missing accepted CPUs and expiry rather than treating firmware success or
+power state as arrival. The boot CPU is never started through this path;
+hosted-machine evidence for section 6.7 rather than physical CPU acceptance;
+sections 6, 12, 31 and 34), 18639 (SE-098, copied centrally: every caller
+byte interval of a kernel-keyring operation is isolated from pinned keyring
+backing before copying, erasure, cryptographic or scratch-writing use.
+Installation overlapping backing is refused without erasing it, inputs and
+outputs of authentication, Ed25519, ML-DSA-65, sealed storage, device and
+volume-derivation operations are pairwise isolated where required,
+end-to-start intervals remain valid, composite operations prove isolation
+before their own failure cleanup, and every overlap is a write-nothing
+refusal; sections 25 and 34), 18640 (rv64 conformance, embedded and probe
+compiler/linker invocations go through the machine-wide queue, with an
+explicit missing-queue refusal rather than unqueued fallback; validation
+infrastructure, sections 5 and 34), 18641 (TA-023, copied centrally:
+`lifecycle/check-embedded.sh` compiles `TarwinTaskLifecycle` and its joined
+kernel dependency chain as freestanding Embedded Swift with heap allocation
+disabled for aarch64, x64 and rv64, closing the layer's target-package
+compile hole. This does not link or boot a kernel; sections 8, 15, 31 and
+34), 18643 (BO-144, copied centrally: the device-mapping planner reserves
+the unconditional guard page beneath the lowest device mapping before any
+length comparison, so a mapping cannot sit adjacent to the heap end and
+`allocatorRangeExhausted` reports only the space that can actually be
+placed. Placement order, downward descent and inter-mapping guards are
+unchanged; sections 6, 14 and 34), 18644 (CI action references are pinned
+to immutable full-length commits and the workflow checks that shape itself,
+extending the release supply-chain rule to validation checkout, cache and
+artifact upload; validation infrastructure, section 34), and 18648
+(packaging outputs are durability ordered. Single artifacts and staged
+trees are written below private temporary siblings, complete tree bytes and
+directory entries are synchronized children before parents before the root
+rename, the output directory chain is synchronized upward after rename,
+macOS uses its full power-cut barrier where available and any barrier
+failure fails the operation. The cost is proportional to published objects
+and path depth rather than mirror or release history; sections 34 and 36).
+
+None of these changes moves the release state. The range strengthens exact
+memory restoration, loader rollback, device removal, storage, power-firmware,
+timer-mutation, multipath-memory, security-aliasing, panic-evidence,
+processor-startup, embedded-compile, validation-supply-chain and packaging
+durability evidence, but it is not native hardware acceptance, not completion
+of the section 34 suites or performance gates and not a W0-W12 milestone
+exit.
+
 Documentation fold at 18572: fold the Tarwin-affecting landed changes of
 18540 to 18572. They are 18544 (Adreno closed-buffer DMA retirement is
 tracked as its own work list rather than scanned out of the live buffer

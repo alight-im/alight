@@ -36,10 +36,13 @@ LDEOF
 
 ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/instruction-meter-probe.elf"
 
+# QEMU implements the architected instruction-retirement event only when its
+# precise instruction counter is enabled; a numeric shift selects that mode,
+# while shift=auto selects QEMU's adaptive mode and leaves the event absent.
 set +e
 timeout 30s "$qemu" \
   -machine virt,gic-version=3,secure=off,virtualization=on \
-  -cpu max -accel tcg -smp 1 -m 128M -nodefaults -nographic \
+  -cpu max -accel tcg -icount shift=0 -smp 1 -m 128M -nodefaults -nographic \
   -serial none -monitor none -kernel "$out/instruction-meter-probe.elf" \
   -semihosting-config enable=on,target=native \
   >"$out/qemu.log" 2>&1
