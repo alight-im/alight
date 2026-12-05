@@ -78,12 +78,17 @@ public struct HostedCase: Sendable {
   /// whose behavior is a real suspend, wake or latency interaction names the
   /// host counter explicitly.
   public let counter: HostedCounterKind
+  /// Bytes of reset-reserved memory the machine's reset domain is booted
+  /// with. Zero, the default, is the runner's ordinary domainless boot; a
+  /// case whose evidence crosses a warm reset (the panic record of section
+  /// 28.4) names the region the record must fit in.
+  public let reservedBytes: Int
   public let body: @Sendable (HostedCaseContext) -> HostedCaseOutcome
 
   public init(
     key: String, suite: String, title: String, cpuCount: Int = 1,
     lineCount: Int = 0, messageVectorCount: Int = 0,
-    counter: HostedCounterKind = .manual(start: 1_000),
+    counter: HostedCounterKind = .manual(start: 1_000), reservedBytes: Int = 0,
     body: @escaping @Sendable (HostedCaseContext) -> HostedCaseOutcome
   ) {
     self.key = key
@@ -93,6 +98,7 @@ public struct HostedCase: Sendable {
     self.lineCount = lineCount
     self.messageVectorCount = messageVectorCount
     self.counter = counter
+    self.reservedBytes = reservedBytes
     self.body = body
   }
 }

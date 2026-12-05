@@ -20,7 +20,8 @@ let package = Package(
     .target(
       name: "PlatformGPIO",
       dependencies: [
-        "PlatformDevices", .product(name: "DesignWareGPIO", package: "gpio"),
+        "PlatformDevices", .product(name: "GPIOBus", package: "gpio"),
+        .product(name: "DesignWareGPIO", package: "gpio"),
       ]),
     .target(
       name: "PlatformClocks",

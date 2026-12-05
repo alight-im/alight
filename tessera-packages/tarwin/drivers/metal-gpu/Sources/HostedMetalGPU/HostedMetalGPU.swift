@@ -242,6 +242,13 @@ public final class HostedMetalGPU {
     return true
   }
 
+  /// The generation at which a replacement host output object must start.
+  /// Output generation state intentionally survives removal so a reattached
+  /// output identity cannot replay an older generation or stale frame.
+  public func requiredInitialGeneration(output id: UInt64) -> UInt64 {
+    outputs[id]?.generation ?? 0
+  }
+
   public func configure(_ mode: HostedOutputMode, compositor: UInt64) -> Bool {
     guard compositor != 0 else { return false }
     let output = outputs[mode.output] ?? Output()

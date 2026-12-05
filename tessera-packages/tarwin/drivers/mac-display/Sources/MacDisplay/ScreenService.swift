@@ -33,6 +33,7 @@ public final class MacDisplayScreenService {
   private let screenProvider: MacDisplayScreenProvider
   private let windowFactory: MacDisplayWindowFactory
   private var screenObserver: NSObjectProtocol?
+  private var retiredGenerations: [UInt64: UInt64] = [:]
 
   public convenience init(
     device: any MTLDevice,
@@ -153,8 +154,12 @@ public final class MacDisplayScreenService {
       }
       if outputs[id] != nil || windows[id] != nil { retireOutput(id) }
 
+      let transportGeneration = (transport as? MacDisplayOutputGenerationSource)?
+        .requiredInitialGeneration(forOutput: id) ?? 0
+      let initialGeneration = max(retiredGenerations[id] ?? 0, transportGeneration)
       guard let transport,
-        let output = MacDisplayOutput(id: id, device: device, transport: transport),
+        let output = MacDisplayOutput(
+          id: id, device: device, transport: transport, initialGeneration: initialGeneration),
         let window = windowFactory(screen)
       else { continue }
       window.isReleasedWhenClosed = false
@@ -172,6 +177,9 @@ public final class MacDisplayScreenService {
   private func retireOutput(_ id: UInt64) {
     let output = outputs.removeValue(forKey: id)
     let window = windows.removeValue(forKey: id)
+    if let output, output.generation > (retiredGenerations[id] ?? 0) {
+      retiredGenerations[id] = output.generation
+    }
     output?.stop()
     window?.orderOut(nil)
     window?.close()

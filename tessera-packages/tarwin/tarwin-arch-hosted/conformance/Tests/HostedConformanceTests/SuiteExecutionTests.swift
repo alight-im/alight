@@ -504,4 +504,18 @@ final class SuiteExecutionTests: XCTestCase {
         $0 == "trace-behavior\tproducer-refuses-older-record\tcompleted-passed"
       })
   }
+
+  func testTracePanicWarmResetHolds() {
+    let result = run("trace.panic-warm-reset")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "panic warm reset wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "panic-warm-reset\tdual-source-collection\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tpanic-warm-reset\tcompleted-passed"
+      })
+  }
 }

@@ -176,6 +176,31 @@ final class EvacuationTests: XCTestCase {
     XCTAssertEqual(migrated, timerCount)
   }
 
+  /// Cancelling a timer whose queue belongs to another processor tells
+  /// exactly that processor to replan its tickless comparator. A second
+  /// cancellation of the same key finds no live timer and sends nothing.
+  func testRemoteSleepTimerCancellationReschedulesOnlyTheTimerOwner() {
+    let scheduler = filled(threads: 8)
+    let cpu = sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 500_000_000)
+    let caller = (cpu + 1) % cpus
+    FlatPlatform.state.cpu = caller
+    guard let key = FlatPlatform.state.records![1].sleepTimer else {
+      return XCTFail("the sleeper has no timer")
+    }
+    for index in FlatPlatform.state.pending.indices { FlatPlatform.state.pending[index] = false }
+
+    let mask = scheduler.enter()
+    scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller)
+    scheduler.leave(mask)
+    XCTAssertEqual(FlatPlatform.state.pending, (0..<cpus).map { $0 == cpu })
+
+    for index in FlatPlatform.state.pending.indices { FlatPlatform.state.pending[index] = false }
+    let second = scheduler.enter()
+    scheduler.cancelArmedSleepTimer(key, on: cpu, from: caller)
+    scheduler.leave(second)
+    XCTAssertEqual(FlatPlatform.state.pending, [Bool](repeating: false, count: cpus))
+  }
+
   /// A second evacuation pass over the scan storage of one continues
   /// exactly until nothing is left: storage of one thread migrates a whole
   /// processor's population in repeated passes inside one operation.

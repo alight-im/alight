@@ -243,7 +243,8 @@ final class I2CDescriptionTests: XCTestCase {
           name: "gpio@9000000",
           properties: [
             ("compatible", TreeNode.strings(["acme,gpio"])), ("phandle", TreeNode.cells([5])),
-            ("#interrupt-cells", TreeNode.cells([2])), ("reg", TreeNode.cells([0, 0x900_0000, 0, 0x1000])),
+            ("gpio-controller", []), ("#interrupt-cells", TreeNode.cells([2])),
+            ("reg", TreeNode.cells([0, 0x900_0000, 0, 0x1000])),
           ]),
         TreeNode(
           name: "i2c@a000000",
@@ -315,7 +316,8 @@ final class I2CDescriptionTests: XCTestCase {
       pad.resources,
       [
         .i2c(controller: controller, address: 0x2c, tenBit: false, hertz: 400_000),
-        .interruptCells(parent: 5, cells: [17, 8]),
+        .gpioInterrupt(
+          controller: "/gpio@9000000", pin: 17, trigger: .level, activeLow: true, shared: false),
       ])
     XCTAssertEqual(pad.hidDescriptorRegister, 0x20)
     XCTAssertEqual(pad.parentPath, controller)

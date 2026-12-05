@@ -30,7 +30,11 @@ with device loss. The raw Metal event is not a capability handed to clients.
 
 `pollRenders()` returns driver receipts. `collect(output:)` only returns
 compositor release receipts after GPU copy completion; a returned frame owns
-private output storage, not producer memory. Each output generation keeps at
+private output storage, not producer memory. Output generation state survives
+removal so a reattached output identity cannot replay stale frames;
+`requiredInitialGeneration(output:)` is the authoritative seed a replacement
+host output object must use before publishing its first new mode. Each output
+generation keeps at
 most two private backings: one may be latched for scanout while the other is
 copied or offered. A backing is reused only after the state that retained it
 drains: presentation discard, replacement by the next successful latch, or

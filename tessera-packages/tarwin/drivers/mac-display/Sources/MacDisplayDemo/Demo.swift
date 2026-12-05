@@ -30,11 +30,11 @@ private final class DemoFence: HostedFenceSink {
 
 @MainActor
 @main
-private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
+private final class Demo: NSObject, NSApplicationDelegate {
   private let gpu: HostedMetalGPU
+  private let transport: MacDisplayGPUTransport
   private var output: MacDisplayOutput?
   private var window: NSWindow?
-  private var mode: HostedOutputMode?
   private var sceneGeneration: UInt64 = 0
   private var active: UInt64?
   private var placements: [HostedPlacement] = []
@@ -44,19 +44,28 @@ private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
 
   static func main() {
     guard let device = MTLCreateSystemDefaultDevice(),
-      let gpu = HostedMetalGPU(device: device, accounting: DemoAccounting())
+      let gpu = HostedMetalGPU(device: device, accounting: DemoAccounting()),
+      let transport = MacDisplayGPUTransport(gpu: gpu, compositor: 7)
     else { print("A Metal device is required"); return }
     let app = NSApplication.shared
-    let demo = Demo(gpu: gpu)
+    let demo = Demo(gpu: gpu, transport: transport)
     app.setActivationPolicy(.regular)
     app.delegate = demo
     withExtendedLifetime(demo) { app.run() }
   }
 
-  init(gpu: HostedMetalGPU) { self.gpu = gpu }
+  init(gpu: HostedMetalGPU, transport: MacDisplayGPUTransport) {
+    self.gpu = gpu
+    self.transport = transport
+    super.init()
+    transport.timingHandler = { [weak self] update in self?.timing(update) }
+    transport.presentationHandler = { [weak self] result, accepted in
+      self?.presentationFinished(result, accepted: accepted)
+    }
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    guard let output = MacDisplayOutput(id: 1, device: gpu.device, transport: self) else { return }
+    guard let output = transport.makeOutput(id: 1) else { return }
     self.output = output
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 720, height: 450),
@@ -72,36 +81,24 @@ private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-  func modeChanged(_ mode: HostedOutputMode) {
-    if gpu.configure(mode, compositor: 7) { self.mode = mode }
-  }
-
-  func outputRemoved(_ output: UInt64, generation: UInt64) {
-    gpu.removeOutput(output, generation: generation)
-    mode = nil
-  }
-
-  func presentationFinished(_ result: HostedPresentation) {
-    if gpu.finishPresentation(result), case .presented(let id, let time) = result {
+  private func presentationFinished(_ result: HostedPresentation, accepted: Bool) {
+    if accepted, case .presented(let id, let time) = result {
       print("Presented generation \(id.generation), frame \(id.serial) at \(time)")
       sceneGeneration = id.generation
     }
     active = nil
   }
 
-  func timing(_ update: MacDisplayTiming) {
+  private func timing(_ update: MacDisplayTiming) {
     ready += gpu.pollRenders().filter { $0.phase == .rendered }.count
     if copying {
-      guard let result = gpu.collect(output: update.output) else { return }
+      guard let result = transport.offerCompletedFrame(output: update.output) else { return }
       copying = false
-      if let frame = result.frame {
-        _ = output?.receive(frame)
-      } else {
-        active = nil
-      }
+      if result.frame == nil { active = nil }
       return
     }
-    guard let mode, mode.generation == update.generation, mode.generation != sceneGeneration
+    guard let mode = transport.mode(forOutput: update.output),
+      mode.generation == update.generation, mode.generation != sceneGeneration
     else { return }
     if let generation = active {
       guard !placements.isEmpty, ready >= placements.count else { return }

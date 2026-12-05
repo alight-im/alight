@@ -63,25 +63,11 @@ public struct LargeIPCCalls<
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    guard !destination.isEmpty else { return true }
-    guard destination.count <= Int(UInt64.max / 8), address & 7 == 0 else { return false }
-    let byteCount = UInt64(destination.count) * 8
     var memory = bytes.write.memory
-    guard syscallTailInRange(
-      address, byteCount, memory.userRange.lowerBound, memory.userRange.upperBound)
-    else { return false }
-    let range = address..<(address + byteCount)
-    var copied = false
-    let captured = unsafe memory.withCaptured(names: range, bytes: nil) { words, _ in
-      guard words.count == destination.count else {
-        return CallResult(status: syscallStatus(1, 1))
-      }
-      for index in destination.indices { unsafe destination[index] = words[index] }
-      copied = true
-      return CallResult()
-    }
+    let copied = unsafe memory.copyUserWordsThroughImmutableInput(
+      from: address, into: destination)
     bytes.write.memory = memory
-    return captured != nil && copied
+    return copied
   }
 
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {

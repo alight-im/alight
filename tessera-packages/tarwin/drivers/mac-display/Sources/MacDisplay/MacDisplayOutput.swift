@@ -16,6 +16,10 @@ public protocol MacDisplayTransport: AnyObject {
   func presentationFinished(_ result: HostedPresentation)
 }
 
+enum MacDisplayFrameReception {
+  case accepted, duplicate, rejected
+}
+
 /// Metal invokes schedule-time presentation callbacks off the caller's actor,
 /// so drawable implementations already have to tolerate cross-thread `present`
 /// calls. This box makes that externally imposed invariant explicit when the
@@ -37,21 +41,28 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
   private lazy var presentation = PresentationTracker { [weak self] result in
     self?.transport?.presentationFinished(result)
   }
-  private var generation: UInt64 = 0
+  public private(set) var generation: UInt64
   private var highestSerial: UInt64 = 0
   private weak var hostedView: OutputView?
 
-  public init?(id: UInt64, device: any MTLDevice, transport: any MacDisplayTransport) {
+  public init?(
+    id: UInt64, device: any MTLDevice, transport: any MacDisplayTransport,
+    initialGeneration: UInt64 = 0
+  ) {
     guard id > 0, let queue = device.makeCommandQueue() else { return nil }
     self.id = id
     self.queue = queue
     self.transport = transport
+    generation = initialGeneration
     layer = CAMetalLayer()
     layer.device = device
     layer.pixelFormat = .bgra8Unorm
     layer.framebufferOnly = false
     layer.isOpaque = true
     super.init()
+    if let transport = self.transport, let registry = transport as? MacDisplayOutputRegistry {
+      registry.registerOutput(self)
+    }
   }
 
   public func makeView() -> NSView {
@@ -101,21 +112,24 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     return true
   }
 
-  @discardableResult
-  public func receive(_ frame: HostedOutputFrame) -> Bool {
-    if pending?.id == frame.id || presentation.inFlight == frame.id { return false }
+  func receiveForTransport(_ frame: HostedOutputFrame) -> MacDisplayFrameReception {
+    if pending?.id == frame.id || presentation.inFlight == frame.id { return .duplicate }
     guard let mode, frame.id.output == id, frame.id.generation == mode.generation,
       frame.id.serial > highestSerial, pending == nil, presentation.inFlight == nil,
       frame.surface.width == mode.width, frame.surface.height == mode.height,
       frame.surface.pixelFormat == 0x42475241, frame.surface.planeCount == 0,
       frame.surface.bytesPerElement == 4
-    else {
-      transport?.presentationFinished(.discarded(frame.id))
-      return false
-    }
+    else { return .rejected }
     highestSerial = frame.id.serial
     pending = frame
-    return true
+    return .accepted
+  }
+
+  @discardableResult
+  public func receive(_ frame: HostedOutputFrame) -> Bool {
+    let reception = receiveForTransport(frame)
+    if reception == .rejected { transport?.presentationFinished(.discarded(frame.id)) }
+    return reception == .accepted
   }
 
   public func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {

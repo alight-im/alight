@@ -87,6 +87,14 @@ let asidRecordStorage: UInt64 = 0x8710_0000
 let asidContexts: UInt64 = 0x8720_0000
 let frameA: UInt64 = 0x8600_0000
 let frameB: UInt64 = 0x8600_1000
+// A naturally aligned 64 KiB frame extent, clear of every table, ASID word
+// and base-page frame above. It is the physical half of the Svnapot probe.
+let napotFrame: UInt64 = 0x8640_0000
+// The first 64 KiB-aligned virtual block after the ordinary user page. For
+// both probe addresses this remains inside the same final-level table, so
+// NAPOT insertion replicates sixteen entries without consuming another
+// table page.
+let userNapotVA: UInt64 = (userVA + 0x1_0000) & 0xffff_ffff_ffff_0000
 let userASID: UInt16 = 1
 
 // scause of the three page faults.
@@ -184,6 +192,8 @@ public func probeBoot() -> UInt64 {
       backing: UnsafeMutableRawBufferPointer(start: userBase, count: userTablePages * 4096),
       physical: userTables, sv57: translationSv57),
     user.insert(virtual: userVA, physical: frameA, write: true, execute: false),
+    user.insertNapot64KiB(
+      virtual: userNapotVA, physical: napotFrame, write: true, execute: false),
     user.usedPages == (translationSv57 ? 5 : 4), user.importKernelHalf(kernel),
     user.finish() != nil
   else { return 12 }
@@ -322,6 +332,29 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   guard unsafe activateRv64UserRoot(rootPhysical: userTables, asid: userASID, sv57: translationSv57),
     rv64Satp() == satpForRoot(rootPhysical: userTables, asid: userASID)
   else { return 28 }
+
+  // The Svnapot translation is exactly sixteen replicated final-level PTEs.
+  // Prove that encoding before the walker's accessed/dirty updates, then make
+  // every one of the sixteen 4 KiB virtual pages reach its own physical page.
+  // The distinct pattern in each page catches an implementation that uses the
+  // replicated PTE as one small-page frame number rather than substituting
+  // the virtual page number's low bits as Svnapot requires.
+  let napotLeaf = rvUserNapot64KiBPage(napotFrame, write: true, execute: false)
+  let napotTable = directMapOffset + userTables + userLeafTablePage * 4096
+  let napotIndex = rvWalkIndex(userNapotVA, levelFromLeaf: 0, sv57: translationSv57)
+  guard napotLeaf != 0, napotIndex & 15 == 0 else { return 36 }
+  var napotPage: UInt64 = 0
+  while napotPage < 16 {
+    guard read(napotTable + (napotIndex + napotPage) * 8) == napotLeaf else { return 36 }
+    let pattern = 0x4e41_5000_0000_0000 | napotPage
+    let physicalWord = directMapOffset + napotFrame + napotPage * 4096
+    let virtualWord = userNapotVA + napotPage * 4096
+    guard tryWrite(physicalWord, pattern) == 1, read(virtualWord) == pattern,
+      tryWrite(virtualWord, ~pattern) == 1, read(physicalWord) == ~pattern
+    else { return 37 }
+    napotPage += 1
+  }
+
   // The leaf is in the last table of the allocated walk chain, reached
   // through the direct map.
   let entry = userLeafEntry(userTables)

@@ -91,6 +91,40 @@ public enum ImageCodePopulation: Equatable {
   /// The complete object could not be sealed or mapped (no mapping record,
   /// or the reservation does not cover the code).
   case mapFailed
+  /// The pinned page frame, witness scratch or page-index storage overlap.
+  /// Nothing was read or written.
+  case invalid
+}
+
+private func pageInExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+/// Whether the three memory extents page-in uses are exactly separate. The
+/// frame receives storage bytes, witness scratch receives rebuilt sibling
+/// chaining values, and the nodes are the immutable page-index evidence both
+/// reads consume. Overlap is not a verification failure of one page: it is a
+/// caller memory-ownership violation, because writing one output can rewrite
+/// the evidence or the other output before it is consumed.
+func imagePageInMemoryOwnership(
+  frame: UnsafeMutableBufferPointer<UInt8>,
+  witnessScratch: UnsafeMutableRawBufferPointer,
+  nodes: UnsafeBufferPointer<BlakeCv>
+) -> Bool {
+  guard nodes.count <= Int.max / MemoryLayout<BlakeCv>.stride,
+    let frameExtent = pageInExtent(UnsafeRawPointer(frame.baseAddress), frame.count),
+    let witnessExtent = pageInExtent(witnessScratch.baseAddress, witnessScratch.count),
+    let nodesExtent = pageInExtent(
+      UnsafeRawPointer(nodes.baseAddress), nodes.count * MemoryLayout<BlakeCv>.stride)
+  else { return false }
+  return !frameExtent.overlaps(witnessExtent)
+    && !frameExtent.overlaps(nodesExtent)
+    && !witnessExtent.overlaps(nodesExtent)
 }
 
 /// `ImageInstanceMemory` for one attached process, over the memory manager.
@@ -109,6 +143,9 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   public let codePages: UInt64
   public let pageSize: UInt64
   public var machine: Machine
+
+  /// The pinned page-in scratch whose ownership `populateImageCode` proves.
+  var pageFrame: UnsafeMutableBufferPointer<UInt8> { frame }
 
   /// Nil when the geometry disagrees: the page size of the segment, the
   /// object space, the address space and the scratch frame must be one, and
@@ -220,7 +257,11 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
     pageRVA: UInt64, frame: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool {
     let populated = state.pointee.populatedPages
+    // Only the exact pinned frame `readCodePage` filled may become a code
+    // object page. A same-sized buffer at another address has not been the
+    // input of the proof that authorized this publication.
     guard !state.pointee.sealed, populated < codePages, frame.count == Int(pageSize),
+      frame.baseAddress == self.frame.baseAddress,
       pageRVA == codeRVA + populated * pageSize, codePages <= UInt64(Int.max) / pageSize
     else { return false }
     let object: MemoryObjectHandle
@@ -243,6 +284,10 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
 
   public mutating func discardCodePage(_ frame: UnsafeMutableBufferPointer<UInt8>) {
     // The scratch frame held bytes that did not prove; they leave with it.
+    // No other extent is cleared: a caller mistake must not turn page-in
+    // rollback into a write to memory the mapping does not own.
+    guard frame.count == self.frame.count, frame.baseAddress == self.frame.baseAddress
+    else { return }
     for i in frame.indices { frame[i] = 0 }
   }
 
@@ -395,6 +440,13 @@ extension KernelProtectedData {
     nodes: UnsafeBufferPointer<BlakeCv>, witnessScratch: UnsafeMutableRawBufferPointer,
     pageBudget: Int, memory: inout ImageInstanceMapping<Machine>
   ) -> ImageCodePopulation {
+    // Prove scratch ownership before the first witness is emitted or storage
+    // is read. Otherwise witness generation can overwrite part of the page
+    // frame, or storage read back over the immutable chaining values, before
+    // verification consumes them.
+    guard imagePageInMemoryOwnership(
+      frame: memory.pageFrame, witnessScratch: witnessScratch, nodes: nodes)
+    else { return .invalid }
     var budget = pageBudget
     while let pageRVA = memory.nextPageRVA {
       guard budget > 0 else { return .more }

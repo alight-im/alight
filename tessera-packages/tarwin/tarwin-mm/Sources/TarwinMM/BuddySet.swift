@@ -17,6 +17,28 @@ public func bootContiguousReserveLeafCount(arenaCount: Int) -> Int {
   return max(1, arenaCount / 16)
 }
 
+/// Validate the boot arena table as an ordered, disjoint physical-memory
+/// sequence. `carvePhysicalMemoryArenas` produces that sequence from the
+/// validated memory map; the boot assignment below refuses input in any
+/// other order rather than guessing at ownership overlap.
+private func validBootArenaSequence(_ arenas: borrowing RecordTable<PageArena>) -> Bool {
+  var previousEnd: UInt64 = 0
+  for index in arenas.indices {
+    let arena = arenas[index]
+    let pageSize = arena.pageSize
+    guard pageSize == 4096 || pageSize == 16384, arena.usable != 0 else { return false }
+    let span = pageSize * 64
+    guard alignedTo(arena.base, alignment: span), validExtent(arena.base, length: span)
+    else { return false }
+    let end = arena.base + span
+    if index != 0 {
+      guard arena.base >= previousEnd else { return false }
+    }
+    previousEnd = end
+  }
+  return true
+}
+
 public struct ArenaAssignment {
   fileprivate var cpu = 0
   fileprivate var use = ArenaUse.ordinary
@@ -234,6 +256,29 @@ public struct PerCPUBuddySet: ~Copyable {
         unlinkArena(arena, order: order)
       }
     }
+  }
+
+  /// Boot-time composition of the whole validated arena table. Ordinary
+  /// leaves keep their per-CPU round-robin ownership; the highest-address
+  /// suffix of exactly `bootContiguousReserveLeafCount` leaves becomes the
+  /// contiguous reserve (MM-237). The input must be the ordered, disjoint
+  /// sequence produced from the boot memory map, with no leaf already
+  /// assigned. Those rules are all proved before the first assignment, so a
+  /// refusal publishes no partial allocator ownership. True means every leaf
+  /// was assigned; false means none was.
+  @discardableResult
+  public mutating func assignBoot() -> Bool {
+    guard validBootArenaSequence(arenas) else { return false }
+    for index in assignments.indices {
+      guard !assignments[index].assigned else { return false }
+    }
+    let reserveCount = bootContiguousReserveLeafCount(arenaCount: arenas.count)
+    let firstReserve = arenas.count - reserveCount
+    for arena in arenas.indices {
+      let use: ArenaUse = arena >= firstReserve ? .contiguousReserve : .ordinary
+      guard assign(arena, cpu: arena % cpuCount, use: use) else { return false }
+    }
+    return true
   }
 
   /// Boot-time composition of one leaf. CPU ownership and reserve use are
