@@ -146,10 +146,15 @@ Files at the top:
   as does the large-object throughput benchmark. Its plan refuses any local
   dependency in the release export closure that the allow list does not
   publish, even when a private monorepo checkout can resolve it, so
-  unpublished code cannot be compiled into a public binary. Remote
-  dependencies and computed local dependency paths are refused outright
-  because their bytes are not statically carried by the
-  tagged export. Before either reproducibility export is extracted, the
+  unpublished code cannot be compiled into a public binary. Remote package
+  dependencies and remote binary targets are refused outright because their
+  bytes are not statically carried by the tagged export. Computed local
+  dependency or binary-target paths, binary targets outside their package,
+  system-library or pkg-config inputs and unvetted unsafe build flags are
+  refused as well: they resolve against the build host or inject inputs the
+  static export cannot enumerate. Only the vetted input-free unsafe flags
+  `-enable-builtin-module` and `-O` are accepted. Before either
+  reproducibility export is extracted, the
   automation inspects every committed object in that closure and refuses
   symbolic links, submodules and other non-regular objects: a link can reach
   runner state outside the export, and a submodule does not carry its source

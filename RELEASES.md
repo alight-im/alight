@@ -361,11 +361,21 @@ plan also classifies every package in the release export closure against
 `GITHUB_MIRROR_ALLOW_LIST.txt` and refuses any dependency the mirror does
 not publish. An unmirrored dependency therefore cannot be compiled into a
 public binary merely because it was resolvable where the release was
-planned. The provenance boundary is stricter than path resolution: a remote
-package dependency fetches bytes outside the tagged export at build time and
-a computed local dependency path cannot be statically exported or checked
-against the mirror boundary, so either one refuses the plan before any
-builder starts. Registered Tarwin packages run their release validation
+planned. The provenance boundary is stricter than path resolution. A remote
+package dependency or remote binary target fetches bytes outside the tagged
+export at build time. A computed local dependency or binary-target path
+cannot be statically exported or checked against the mirror boundary; an
+absolute or package-escaping binary-target path likewise is not carried
+inside the package's exported tree. A system-library target or pkg-config
+entry resolves against the build host, and an unsafe build flag can inject a
+search path, library, linker object or toolchain detail the static export
+cannot enumerate. Each refuses the plan before any builder starts. The only
+accepted unsafe flags are the explicitly vetted input-free
+`-enable-builtin-module`, used by Tarwin's kernel-oriented sources for the
+compiler's builtin module, and `-O`, KwiftDB's deterministic optimisation
+override in debug validation builds; a target using any other unsafe flag,
+or an empty unsafe-flag list, is not release-exportable. Registered Tarwin
+packages run their release validation
 suites on Linux and macOS before the build matrix starts. Tarwin packaging
 registers its complete `TarwinPackagingTests` target rather than enumerating
 suites, so every publication, recovery-media, archive and metadata contract

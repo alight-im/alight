@@ -53,7 +53,9 @@ import Testing
               let invalidProcess = table.bind(device: 9, pasid: 4, process: 0)
               let invalidDevice = table.bind(device: 0, pasid: 4, process: 77)
               #expect(invalidProcess == nil && invalidDevice == nil)
-              guard let binding = table.bind(device: 9, pasid: 4, process: 77) else {
+              guard let binding = table.bind(device: 9, pasid: 4, process: 77),
+                let epoch = table.pageTableEpoch(device: 9, pasid: 4, process: 77)
+              else {
                 Issue.record("bind")
                 return
               }
@@ -64,17 +66,17 @@ import Testing
               let dataRead = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                  address: base + 17, write: false, execute: false),
+                  address: base + 17, write: false, execute: false, pageTableEpoch: epoch),
                 space: user)
               let dataWrite = table.service(
                 DevicePageRequest(
                   kind: .addressTranslationServices, device: 9, pasid: 4, process: 77,
-                  address: base + 17, write: true, execute: false),
+                  address: base + 17, write: true, execute: false, pageTableEpoch: epoch),
                 space: user)
               let dataExecute = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                  address: base + 17, write: false, execute: true),
+                  address: base + 17, write: false, execute: true, pageTableEpoch: epoch),
                 space: user)
               #expect(dataRead != nil && dataWrite != nil)
               #expect(dataExecute == nil)
@@ -82,19 +84,19 @@ import Testing
               let codeExecute = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                  address: base + 4096, write: false, execute: true),
+                  address: base + 4096, write: false, execute: true, pageTableEpoch: epoch),
                 space: user)
               let codeWrite = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                  address: base + 4096, write: true, execute: false),
+                  address: base + 4096, write: true, execute: false, pageTableEpoch: epoch),
                 space: user)
               #expect(codeExecute != nil)
               #expect(codeWrite == nil)
               let wrongPasid = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 5, process: 77,
-                  address: base, write: false, execute: false),
+                  address: base, write: false, execute: false, pageTableEpoch: epoch),
                 space: user)
               #expect(wrongPasid == nil)
 
@@ -107,7 +109,7 @@ import Testing
               let stillBound = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                  address: base, write: false, execute: false),
+                  address: base, write: false, execute: false, pageTableEpoch: epoch),
                 space: user)
               #expect(!failedUnbind && stillBound != nil)
               let unbound = table.unbind(binding) { device, pasid, process in
@@ -118,11 +120,40 @@ import Testing
               let afterUnbind = table.service(
                 DevicePageRequest(
                   kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                  address: base, write: false, execute: false),
+                  address: base, write: false, execute: false, pageTableEpoch: epoch),
                 space: user)
               let staleUnbind = table.unbind(binding) { _, _, _ in true }
               #expect(unbound && afterUnbind == nil && !staleUnbind)
               #expect(invalidations == 2)
+
+              // Rebinding the same tuple is a new translation context. A
+              // request stamped with the retired epoch, or one with no
+              // snapshot at all, is never serviced for the replacement.
+              guard let rebound = table.bind(device: 9, pasid: 4, process: 77),
+                let reboundEpoch = table.pageTableEpoch(device: 9, pasid: 4, process: 77)
+              else {
+                Issue.record("rebind")
+                return
+              }
+              #expect(rebound != binding)
+              #expect(reboundEpoch != epoch)
+              let retiredEpoch = table.service(
+                DevicePageRequest(
+                  kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
+                  address: base, write: false, execute: false, pageTableEpoch: epoch),
+                space: user)
+              let unauthenticated = table.service(
+                DevicePageRequest(
+                  kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
+                  address: base, write: false, execute: false),
+                space: user)
+              let current = table.service(
+                DevicePageRequest(
+                  kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
+                  address: base, write: false, execute: false, pageTableEpoch: reboundEpoch),
+                space: user)
+              #expect(retiredEpoch == nil && unauthenticated == nil)
+              #expect(current != nil)
             }
           }
         }
@@ -130,6 +161,33 @@ import Testing
     }
   }
 }
+
+@Test func sharedVirtualBindingEpochsDoNotRepeatAcrossRecordReuse() {
+  var bindingSlots = [SharedVirtualBinding](repeating: SharedVirtualBinding(), count: 2)
+  bindingSlots.withUnsafeMutableBufferPointer { bindings in
+    var sharedIndex = SharedVirtualAddressingIndex()
+    let table = SharedVirtualAddressingTable(bindings: bindings, index: &sharedIndex)
+    guard let first = table.bind(device: 9, pasid: 4, process: 77),
+      let firstEpoch = table.pageTableEpoch(device: 9, pasid: 4, process: 77),
+      let second = table.bind(device: 9, pasid: 5, process: 78)
+    else {
+      Issue.record("initial bindings")
+      return
+    }
+    #expect(table.unbind(first) { _, _, _ in true })
+    #expect(table.unbind(second) { _, _, _ in true })
+    // The rebind takes the most recently freed record, not the first
+    // binding's own record. Its epoch must still never repeat.
+    guard table.bind(device: 9, pasid: 4, process: 77) != nil,
+      let replacementEpoch = table.pageTableEpoch(device: 9, pasid: 4, process: 77)
+    else {
+      Issue.record("replacement binding")
+      return
+    }
+    #expect(replacementEpoch != firstEpoch)
+  }
+}
+
 @Test func devicePageRequestsRestoreCompressedBackingLikeCpuFaults() {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
@@ -218,7 +276,9 @@ import Testing
                       fixedBase: nil, dynamicBase: base, protection: .readWrite,
                       writeRight: true, executeRight: false)
                     #expect(mapped == base)
-                    guard table.bind(device: 9, pasid: 4, process: 77) != nil else {
+                    guard table.bind(device: 9, pasid: 4, process: 77) != nil,
+                      let epoch = table.pageTableEpoch(device: 9, pasid: 4, process: 77)
+                    else {
                       Issue.record("bind")
                       return
                     }
@@ -229,7 +289,7 @@ import Testing
                     let deviceRead = table.serviceFault(
                       DevicePageRequest(
                         kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                        address: base + 64, write: false, execute: false),
+                        address: base + 64, write: false, execute: false, pageTableEpoch: epoch),
                       userSpace: user, space: memory,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey, swapInput: source,
@@ -242,7 +302,7 @@ import Testing
                     let deviceWrite = table.serviceFault(
                       DevicePageRequest(
                         kind: .addressTranslationServices, device: 9, pasid: 4, process: 77,
-                        address: base + 64, write: true, execute: false),
+                        address: base + 64, write: true, execute: false, pageTableEpoch: epoch),
                       userSpace: user, space: memory,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey, swapInput: source,
@@ -254,7 +314,7 @@ import Testing
                     let wrongProcess = table.serviceFault(
                       DevicePageRequest(
                         kind: .pageRequestInterface, device: 9, pasid: 4, process: 78,
-                        address: base, write: false, execute: false),
+                        address: base, write: false, execute: false, pageTableEpoch: epoch),
                       userSpace: user, space: memory,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey, swapInput: source,
@@ -262,7 +322,7 @@ import Testing
                     let unbound = table.serviceFault(
                       DevicePageRequest(
                         kind: .pageRequestInterface, device: 3, pasid: 4, process: 77,
-                        address: base, write: false, execute: false),
+                        address: base, write: false, execute: false, pageTableEpoch: epoch),
                       userSpace: user, space: memory,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey, swapInput: source,
@@ -384,7 +444,8 @@ import Testing
                       space: memory, object: data, objectOffset: 0, size: 4096,
                       fixedBase: nil, dynamicBase: base, protection: .readWrite,
                       writeRight: true, executeRight: false)
-                    guard mapped == base, table.bind(device: 9, pasid: 4, process: 77) != nil
+                    guard mapped == base, table.bind(device: 9, pasid: 4, process: 77) != nil,
+                      let epoch = table.pageTableEpoch(device: 9, pasid: 4, process: 77)
                     else {
                       Issue.record("map or bind")
                       return
@@ -395,7 +456,7 @@ import Testing
                     let deviceWrite = table.serviceFault(
                       DevicePageRequest(
                         kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
-                        address: base + 128, write: true, execute: false),
+                        address: base + 128, write: true, execute: false, pageTableEpoch: epoch),
                       userSpace: user, space: memory,
                       frameScratch: scratch, compressedPool: &pool,
                       ledger: &ledger, key: swapKey, swapInput: source,
@@ -446,6 +507,8 @@ import Testing
     #expect(sharedIndex.activeCount == 159)
     let tupleProbes = table.tupleLookupProbeCount(device: 7, pasid: 80)
     let processProbes = table.processLookupProbeCount(device: 7, process: 1080)
+    #expect(table.pageTableEpoch(device: 7, pasid: 80, process: 1080) != nil)
+    #expect(table.pageTableEpoch(device: 7, pasid: 80, process: 9999) == nil)
     // A table scan would inspect most of the 159 live bindings. Exact-match
     // mixed buckets keep even these deterministic sequential identities in
     // short chains; the bound is intentionally loose enough to avoid baking in

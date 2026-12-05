@@ -4,12 +4,13 @@ import TarwinImage
 import TarwinUpdate
 
 // Train release catalogs (TRC1): the small discovery record release
-// automation publishes at a mirror root when more than one train or kernel
-// architecture is available. A catalog entry names one release prefix. The
-// prefix is a layout contract: `<prefix>train.trm` is the canonical TRM1
-// metadata whose bytes the entry binds, and `<prefix>objects/` is the exact
-// train object tree `mirrorstage` produces and a device uses as its
-// `HttpTrainSource` prefix. A client can therefore select an entry for its
+// automation publishes as `catalog.trc` at a mirror root when more than one
+// train or kernel architecture is available. A catalog entry names one
+// release prefix. The prefix is a layout contract: `<prefix>train.trm` is
+// the canonical TRM1 metadata whose bytes the entry binds, and
+// `<prefix>objects/` is the exact train object tree `mirrorstage` produces;
+// a device uses that object-tree prefix as its `HttpTrainSource` prefix. A
+// client can therefore select an entry for its
 // architecture and security rules, fetch the small metadata record, make an
 // update decision and only then download train objects.
 //
@@ -44,9 +45,12 @@ import TarwinUpdate
 // architecture and train may appear once, every architecture's security
 // version is nonincreasing as entries get older, and one train carries the
 // same security version on every
-// architecture. Input order is therefore irrelevant to emission, while the
-// resulting bytes are reproducible on every host. The catalog ends with a
-// 32-byte SHA-256 trailer over every preceding byte.
+// architecture. Release prefixes are disjoint document namespaces: one
+// prefix may not nest inside another, because each prefix carries the fixed
+// `train.trm` and `objects/` namespace and overlap would make foreign-object
+// validation ambiguous. Input order is therefore irrelevant to emission,
+// while the resulting bytes are reproducible on every host. The catalog ends
+// with a 32-byte SHA-256 trailer over every preceding byte.
 //
 // A catalog is discovery evidence, not installation authentication. Its
 // metadata digests bind the exact TRM1 bytes, and TRM1 binds package bytes;
@@ -58,6 +62,8 @@ public let trainReleaseCatalogFixedRecordBytes = 132
 public let trainReleaseCatalogTrailerBytes = 32
 public let trainReleaseCatalogMaximumEntries = 1024
 public let trainReleaseCatalogMaximumPrefixBytes = 512
+/// The fixed name of the discovery catalog at a mirror's document root.
+public let trainReleaseCatalogObjectName = "catalog.trc"
 
 /// The first way catalog emission or validation fails its contract.
 public enum TrainReleaseCatalogError: Error, Equatable, CustomStringConvertible {
@@ -67,6 +73,7 @@ public enum TrainReleaseCatalogError: Error, Equatable, CustomStringConvertible 
   case invalidReleasePrefix(String)
   case duplicateRelease(String)
   case duplicateReleasePrefix(String)
+  case nestedReleasePrefix(String)
   case securityRegression(String)
   case trainInconsistent(String)
   case unreadable(String)
@@ -81,6 +88,7 @@ public enum TrainReleaseCatalogError: Error, Equatable, CustomStringConvertible 
     case .invalidReleasePrefix(let prefix): return "invalid train release prefix: \(prefix)"
     case .duplicateRelease(let detail): return "duplicate train release catalog entry: \(detail)"
     case .duplicateReleasePrefix(let prefix): return "duplicate train release prefix: \(prefix)"
+    case .nestedReleasePrefix(let prefix): return "nested train release prefix: \(prefix)"
     case .securityRegression(let detail): return "train release catalog security regression: \(detail)"
     case .trainInconsistent(let detail): return "train release catalog train inconsistency: \(detail)"
     case .unreadable(let path): return "cannot read \(path)"
@@ -198,7 +206,7 @@ private func trainPrecedesCatalog(_ lhs: TarwinTrainVersion, _ rhs: TarwinTrainV
   return lhs.week < rhs.week
 }
 
-private func validCatalogPrefix(_ prefix: String) -> Bool {
+func validCatalogPrefix(_ prefix: String) -> Bool {
   let bytes = Array(prefix.utf8)
   guard bytes.count >= 1, bytes.count <= trainReleaseCatalogMaximumPrefixBytes,
     bytes.first == 0x2f, bytes.last == 0x2f
@@ -273,6 +281,11 @@ private func validateCatalogEntries(_ entries: [TrainReleaseCatalogEntry]) throw
     guard seen.insert(key).inserted else {
       throw TrainReleaseCatalogError.duplicateRelease(catalogReleaseName(entry))
     }
+  }
+  let orderedPrefixes = entries.map(\.releasePrefix).sorted()
+  for index in 1..<orderedPrefixes.count
+  where orderedPrefixes[index].hasPrefix(orderedPrefixes[index - 1]) {
+    throw TrainReleaseCatalogError.nestedReleasePrefix(orderedPrefixes[index - 1])
   }
   for index in 1..<entries.count {
     guard catalogEntryOrdered(entries[index - 1], entries[index]) else {

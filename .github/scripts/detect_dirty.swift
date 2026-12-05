@@ -123,6 +123,14 @@ let releaseValidationFilters: [String: [String]] = [
     "tessera-packages/tarwin/packaging": ["TarwinPackagingTests"],
 ]
 
+// Unsafe flags are not inherently external input, but only the flags vetted
+// here are known not to inject a search path, library, linker object or other
+// host-dependent input. `-enable-builtin-module` exposes the compiler's own
+// builtin module to Tarwin's kernel-oriented sources; `-O` is KwiftDB's
+// deterministic optimisation override in debug validation builds. Anything
+// else must be vetted here before a release closure may use it.
+let inputFreeUnsafeBuildFlags: Set<String> = ["-enable-builtin-module", "-O"]
+
 let linuxRunners: [[String: String]] = [
     ["runner": "ubuntu-24.04", "arch": "x86_64"],
     ["runner": "ubuntu-24.04-arm", "arch": "aarch64"],
@@ -229,6 +237,18 @@ func dependentsClosure(_ changed: Set<String>,
 }
 
 func resolvePath(_ package: String, _ relative: String) -> String {
+    // Never reinterpret an absolute manifest path as one below the package:
+    // split(separator:) drops the leading empty component of `/…`, and a
+    // Windows drive or UNC path is absolute even when the release planner is
+    // running on a POSIX host. Keeping the input visibly absolute makes the
+    // caller's checkout/package containment check refuse it.
+    let characters = Array(relative)
+    let windowsDriveAbsolute = characters.count >= 3 &&
+        characters[0].isLetter && characters[1] == ":" &&
+        (characters[2] == "/" || characters[2] == "\\")
+    if relative.hasPrefix("/") || relative.hasPrefix("\\") || windowsDriveAbsolute {
+        return relative
+    }
     var parts: [String] = []
     for component in (package + "/" + relative).split(separator: "/") {
         switch component {
@@ -449,13 +469,18 @@ for (package, manifest) in manifests {
     for block in packageDependencyBlocks(in: manifest) {
         let declaresLocalPath = !groups("path\\s*:", in: block).isEmpty
         if declaresLocalPath {
-            if let relative = groups("path\\s*:\\s*\"([^\"]+)\"", in: block).first,
-               !relative.contains("\\(") {
-                let resolved = resolvePath(package, relative)
-                if known.contains(resolved) {
-                    packageDeps.insert(resolved)
+            if let relative = groups("path\\s*:\\s*\"([^\"]+)\"",
+                                     in: block).first {
+                if relative.contains("\\") {
+                    nonExportable.insert(
+                        "dynamic local dependency path \(relative)")
                 } else {
-                    missing.insert(resolved)
+                    let resolved = resolvePath(package, relative)
+                    if known.contains(resolved) {
+                        packageDeps.insert(resolved)
+                    } else {
+                        missing.insert(resolved)
+                    }
                 }
             } else {
                 // SwiftPM evaluates computed manifest paths when it runs the
@@ -467,6 +492,49 @@ for (package, manifest) in manifests {
             let identity = groups("(?:url|id)\\s*:\\s*\"([^\"]+)\"", in: block).first
                 ?? "an external dependency with no literal identity"
             nonExportable.insert(identity)
+        }
+    }
+    // Package dependencies are not the only manifest inputs whose bytes can
+    // come from outside the tagged export. A remote binary target is fetched
+    // when the build runs; a computed or package-escaping binary path cannot
+    // be exported or mirror-checked statically. A literal binary-target path
+    // inside its own package is already part of that package's exported tree.
+    for block in callBlocks(named: ".binaryTarget", in: manifest) {
+        if let url = groups("url\\s*:\\s*\"([^\"]+)\"", in: block).first {
+            nonExportable.insert("remote binary target \(url)")
+        } else if let relative = groups("path\\s*:\\s*\"([^\"]+)\"",
+                                        in: block).first {
+            if relative.contains("\\") {
+                nonExportable.insert("a dynamic binary target path")
+            } else {
+                let resolved = resolvePath(package, relative)
+                if relative.hasPrefix("/") ||
+                    (resolved != package && !resolved.hasPrefix(package + "/")) {
+                    nonExportable.insert(
+                        "binary target path \(relative) outside its package")
+                }
+            }
+        } else {
+            nonExportable.insert("a binary target without a static local path")
+        }
+    }
+    // System-library targets and pkg-config entries resolve against the build
+    // host rather than the tagged commit, while unsafe flags can inject search
+    // paths or linker inputs the static export cannot enumerate. A release
+    // closure must be source-contained and statically inspectable, so these
+    // inputs fail planning before any builder starts.
+    if !callBlocks(named: ".systemLibrary", in: manifest).isEmpty ||
+        !groups("pkgConfig\\s*:", in: manifest).isEmpty {
+        nonExportable.insert("a system-library or pkg-config build input")
+    }
+    // Unsafe flags need the explicit input-free vetting above: every other
+    // flag can inject a search path, library, linker object or toolchain
+    // detail the tagged export does not carry.
+    for block in callBlocks(named: ".unsafeFlags", in: manifest) {
+        let flags = groups("\"([^\"]*)\"", in: block)
+        if flags.isEmpty ||
+            flags.contains(where: { !inputFreeUnsafeBuildFlags.contains($0) }) {
+            nonExportable.insert("unvetted unsafe build flags")
         }
     }
     deps[package] = packageDeps
@@ -536,13 +604,15 @@ if let releaseInfo = releaseInfoPath {
             "this checkout: " + missingReleaseDeps.sorted().joined(separator: ", "))
     }
     // A release must be reproducible from the tagged commit alone. Remote
-    // package dependencies fetch bytes outside that commit at build time,
-    // while computed local paths cannot be statically exported or checked
-    // against the mirror boundary. Either provenance hole would make the
-    // artifact depend on state the release does not carry, so planning fails
-    // before any builder starts.
+    // package dependencies and binary targets fetch bytes outside that commit
+    // at build time; computed local paths cannot be statically exported or
+    // checked against the mirror boundary; system-library/pkg-config inputs
+    // resolve against the build host; and unsafe flags can name inputs the
+    // static export cannot enumerate. Any one would make the artifact depend
+    // on state the release does not carry, so planning fails before any
+    // builder starts.
     if !nonExportableReleaseDeps.isEmpty {
-        releaseError("\(releaseInfo) has package dependencies outside the " +
+        releaseError("\(releaseInfo) has build inputs outside the " +
             "exported tagged commit: " +
             nonExportableReleaseDeps.sorted().joined(separator: ", "))
     }

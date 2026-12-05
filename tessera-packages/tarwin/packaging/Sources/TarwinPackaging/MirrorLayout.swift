@@ -79,7 +79,7 @@ private func regularDirectory(_ url: URL) -> Bool {
   return values.isDirectory == true && values.isSymbolicLink != true
 }
 
-private struct MirrorTreeInventory {
+struct MirrorTreeInventory {
   var files: Set<String>
   var directories: Set<String>
 }
@@ -87,7 +87,7 @@ private struct MirrorTreeInventory {
 /// Enumerate a tree in host order but return only its namespace. Callers sort
 /// object paths before comparing, so filesystem enumeration order never
 /// decides which contract violation is reported.
-private func mirrorTreeInventory(_ root: URL) throws -> MirrorTreeInventory {
+func mirrorTreeInventory(_ root: URL) throws -> MirrorTreeInventory {
   guard let enumerator = FileManager.default.enumerator(atPath: root.path) else {
     throw TrainMirrorLayoutError.unreadable(root.path)
   }
@@ -182,7 +182,7 @@ private func compareLayoutObject(
 /// the tree as a namespace, not merely the objects a device happens to ask
 /// for first. Object paths are sorted by UTF-8 bytes for deterministic
 /// failure reporting independent of host enumeration order.
-private func compareMirrorLayout(
+func compareMirrorLayout(
   extraction: URL, mirror: String
 ) throws -> (objects: Int, bytes: UInt64) {
   let mirrorRoot = URL(fileURLWithPath: mirror, isDirectory: true)
