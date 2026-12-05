@@ -1,0 +1,393 @@
+import TarwinTime
+import TarwinTimeDeep
+import XCTest
+
+private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
+  var counter: UInt64 = 0
+  var programmed: UInt64? = nil
+
+  mutating func readCounter() -> UInt64 { counter }
+
+  mutating func programDeadline(_ counter: UInt64) -> Bool {
+    programmed = counter
+    return true
+  }
+
+  mutating func cancelDeadline() {
+    programmed = nil
+  }
+}
+
+final class DeepClockRefreshRendezvousTests: XCTestCase {
+  private func withRendezvous<Result>(
+    cpuCount: Int = 4,
+    _ body: (borrowing DeepClockRefreshRendezvous) throws -> Result
+  ) throws -> Result {
+    let states = UnsafeMutableBufferPointer<DeepClockRefreshCpuState>.allocate(capacity: cpuCount)
+    for index in states.indices {
+      states.initializeElement(at: index, to: DeepClockRefreshCpuState())
+    }
+    defer {
+      states.deinitialize()
+      states.deallocate()
+    }
+    var references: [DeepClockRefreshCpuReference] = []
+    references.reserveCapacity(cpuCount)
+    for index in states.indices {
+      references.append(DeepClockRefreshCpuReference(UnsafePointer(states.baseAddress! + index)))
+    }
+    var scratch = Array(repeating: 0, count: cpuCount)
+    return try references.withUnsafeBufferPointer { cpuBuffer in
+      try scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+        guard let rendezvous = DeepClockRefreshRendezvous(
+          cpus: cpuBuffer, targetScratch: scratchBuffer)
+        else {
+          XCTFail("rendezvous refused valid fixed storage")
+          throw XCTSkip("rendezvous construction failed")
+        }
+        return try body(rendezvous)
+      }
+    }
+  }
+
+  func testPublicationPrecedesRefreshAndCompletionWaitsForExactTickets() throws {
+    try withRendezvous { rendezvous in
+      var events: [String] = []
+      let targets = [0, 2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: {
+            events.append("publish")
+            return true
+          },
+          refreshLocal: { ticket in
+            events.append("local(\(ticket))")
+            return true
+          },
+          kick: { cpu, ticket in
+            events.append("kick(\(cpu),\(ticket))")
+            return true
+          })
+      }
+      XCTAssertEqual(result, .pending(1))
+      XCTAssertEqual(events, ["publish", "local(1)", "kick(2,1)"])
+      XCTAssertEqual(rendezvous.requestedRefresh(on: 2), 1)
+      XCTAssertEqual(rendezvous.completion(), .pending(1))
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 2, ticket: 1))
+      XCTAssertNil(rendezvous.requestedRefresh(on: 2))
+      XCTAssertEqual(rendezvous.completion(), .complete(1))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testRejectedPublicationRequestsNoCpuAndSkipsNoTicketEvidence() throws {
+    try withRendezvous { rendezvous in
+      let targets = [0]
+      var result = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { false }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(result, .rejected)
+      XCTAssertNil(rendezvous.requestedRefresh(on: 0))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+
+      result = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(result, .complete(3))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testBusyInvalidAndZeroTargetOutcomesAreExact() throws {
+    try withRendezvous { rendezvous in
+      let targets = [1]
+      let pending = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(pending, .pending(1))
+      let busy = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(busy, .busy)
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 1, ticket: 1))
+      XCTAssertEqual(rendezvous.completion(), .complete(1))
+
+      let invalidTargets = [0, 9]
+      XCTAssertEqual(
+        invalidTargets.withUnsafeBufferPointer { targetBuffer in
+          rendezvous.beginAfterPublication(
+            initiatingCpu: 0, targets: targetBuffer,
+            publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+        }, .invalid)
+      XCTAssertEqual(
+        targets.withUnsafeBufferPointer { targetBuffer in
+          rendezvous.beginAfterPublication(
+            initiatingCpu: -1, targets: targetBuffer,
+            publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+        }, .invalid)
+
+      let empty: [Int] = []
+      var published = false
+      let zero = empty.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: {
+            published = true
+            return true
+          },
+          refreshLocal: { _ in
+            XCTFail("no target may run the local refresh")
+            return false
+          },
+          kick: { _, _ in
+            XCTFail("no target may be kicked")
+            return false
+          })
+      }
+      XCTAssertTrue(published)
+      XCTAssertEqual(zero, .complete(3))
+    }
+  }
+
+  func testKickFailureIsExplicitAndStaleTicketsCannotCompleteRetry() throws {
+    try withRendezvous { rendezvous in
+      let targets = [1, 2]
+      var kickCalls: [String] = []
+      let failed = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true },
+          refreshLocal: { _ in true },
+          kick: { cpu, ticket in
+            kickCalls.append("\(cpu):\(ticket)")
+            return cpu != 2
+          })
+      }
+      XCTAssertEqual(failed, .failed)
+      XCTAssertEqual(kickCalls, ["1:1", "2:1"])
+      XCTAssertEqual(rendezvous.completion(), .idle)
+      XCTAssertEqual(rendezvous.requestedRefresh(on: 1), 1)
+
+      let retry = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(retry, .pending(3))
+      XCTAssertEqual(rendezvous.requestedRefresh(on: 1), 3)
+      XCTAssertFalse(rendezvous.acknowledgeRefresh(on: 1, ticket: 1))
+      XCTAssertEqual(rendezvous.completion(), .pending(3))
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 1, ticket: 3))
+      XCTAssertEqual(rendezvous.completion(), .pending(3))
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 2, ticket: 3))
+      XCTAssertEqual(rendezvous.completion(), .complete(3))
+    }
+  }
+
+  func testLocalRefreshRefusalHappensBeforeAnyRemoteKick() throws {
+    try withRendezvous { rendezvous in
+      let targets = [0, 1]
+      var kicked = false
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true },
+          refreshLocal: { _ in false },
+          kick: { _, _ in
+            kicked = true
+            return true
+          })
+      }
+      XCTAssertEqual(result, .failed)
+      XCTAssertFalse(kicked)
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  private func withClockLaneAndRendezvous<Result>(
+    _ body: (
+      inout DeepTimePageClock, inout DeepTimerLane, inout RendezvousTransitionHardware,
+      borrowing DeepClockRefreshRendezvous
+    ) throws -> Result
+  ) throws -> Result {
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { bytes.deallocate() }
+    let start = DeepClockStart(
+      calibration: CalibratedCounter(frequency: 1_000_000_000, evidence: .reported),
+      reference: nil, originCounter: 0)
+    guard let start,
+      var clock = DeepTimePageClock(
+        freshPage: bytes, start: start, clockResource: 7, powerResource: 9,
+        verificationCounter: 0)
+    else {
+      XCTFail("time page clock refused valid storage")
+      throw XCTSkip("clock construction failed")
+    }
+
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 8)
+    var bootSlots = Array(repeating: TimerSlot(), count: 8)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 4)
+    return try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+      try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+        try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
+          guard let identities = DeepTimerLaneIdentities(
+            monotonicQueue: 101, bootQueue: 202, center: 303),
+            var lane = DeepTimerLane(
+              monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+              centerStorage: centerStorage, identities: identities, wakesSystem: true)
+          else {
+            XCTFail("lane refused valid storage")
+            throw XCTSkip("lane construction failed")
+          }
+          var hardware = RendezvousTransitionHardware()
+          return try withRendezvous { rendezvous in
+            try body(&clock, &lane, &hardware, rendezvous)
+          }
+        }
+      }
+    }
+  }
+
+  func testMachineUTCStepPublishesOnceRefreshesLocalAndWaitsForRemote() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 44))
+      var kicks: [String] = []
+      let targets = [0, 2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepStepUTCAndRefreshMachine(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 7, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { cpu, ticket in
+            kicks.append("\(cpu):\(ticket)")
+            return true
+          })
+      }
+      guard case .pending(let ticket, let local) = result else {
+        XCTFail("machine step did not leave exact remote evidence pending: \(result)")
+        return
+      }
+      XCTAssertEqual(ticket, 1)
+      XCTAssertEqual(
+        local,
+        DeepLaneClockRefresh(
+          publicationsCurrent: true,
+          comparator: .armed(counter: 100, changed: true, uncertain: false)))
+      XCTAssertEqual(kicks, ["2:1"])
+      XCTAssertEqual(hardware.programmed, 100)
+      XCTAssertEqual(clock.read(counter: { 0 })?.utc, 10_000)
+      XCTAssertEqual(rendezvous.completion(), .pending(ticket))
+      XCTAssertEqual(rendezvous.requestedRefresh(on: 2), ticket)
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 2, ticket: ticket))
+      XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+    }
+  }
+
+  func testMachineCompositionRejectsAnInitiatorOutsideTheTargetSetBeforePublishing() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let targets = [2]
+      var kicked = false
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepStepUTCAndRefreshMachine(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 7, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in
+            kicked = true
+            return true
+          })
+      }
+      XCTAssertEqual(result, .invalid)
+      XCTAssertFalse(kicked)
+      XCTAssertNil(clock.read(counter: { 0 })?.utc)
+      XCTAssertNil(hardware.programmed)
+    }
+  }
+
+  func testMachineKickFailureCarriesLocalEvidenceAndPublicationIsNotHidden() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let targets = [0, 2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepStepUTCAndRefreshMachine(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 7, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in false })
+      }
+      XCTAssertEqual(
+        result,
+        .failed(local: DeepLaneClockRefresh(
+          publicationsCurrent: true,
+          comparator: .idle(cancelled: false, uncertain: false))))
+      XCTAssertEqual(clock.read(counter: { 0 })?.utc, 10_000)
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testMachineInterruptFormRestoresItsExactTokenOnRejection() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let targets = [0]
+      var events: [String] = []
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepStepUTCAndRefreshMachineInterrupts(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 9, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in true },
+          mask: {
+            events.append("mask")
+            return 91
+          },
+          restore: { ticket in
+            events.append("restore(\(ticket))")
+          })
+      }
+      XCTAssertEqual(result, .rejected)
+      XCTAssertEqual(events, ["mask", "restore(91)"])
+      XCTAssertNil(clock.read(counter: { 0 })?.utc)
+    }
+  }
+
+  /// Completion evidence is a captured-target scan. Even with a machine-sized
+  /// CPU table, polling a sparse 128-CPU transition does not scan the other
+  /// 1,920 CPUs. This benchmark keeps that complexity contract executable.
+  func testClockRefreshCompletionBenchmarkScansOnlyCapturedTargets() throws {
+    try withRendezvous(cpuCount: 2_048) { rendezvous in
+      var targets: [Int] = []
+      for position in 0..<128 { targets.append(position * 16) }
+      XCTAssertEqual(targets.first, 0)
+      let started = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      guard case .pending(let ticket) = started else {
+        XCTFail("sparse rendezvous did not start pending: \(started)")
+        return
+      }
+      for cpu in targets.dropFirst().dropLast() {
+        XCTAssertTrue(rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket))
+      }
+      withUnsafePointer(to: rendezvous) { rendezvousPointer in
+        measure {
+          for _ in 0..<128 {
+            XCTAssertEqual(rendezvousPointer.pointee.completion(), .pending(ticket))
+          }
+        }
+      }
+    }
+  }
+}

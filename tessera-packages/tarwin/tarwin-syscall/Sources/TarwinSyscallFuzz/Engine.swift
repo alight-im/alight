@@ -185,7 +185,9 @@ private func decode(_ input: SyscallFuzzInput) -> DecodedCase {
     number = TarwinCall.handleClose
     responds = true
   case 1:
-    number = TarwinCall.processExit
+    // Both terminal exit calls share the dispatcher's stop path. The input's
+    // call-number population chooses which one reaches it.
+    number = control(input, 9, 10) & 1 == 0 ? TarwinCall.processExit : TarwinCall.threadExit
     responds = true
   case 2:
     number = TarwinCall.eventCreate
@@ -423,11 +425,17 @@ public func evaluateSyscallFuzzInput(_ input: SyscallFuzzInput) -> SyscallFuzzEv
       counterexample = true
     }
   }
-  if decoded.number == TarwinCall.processExit && provider.invoked,
-    let status = resultStatus, status == 0, outcome != .stopped
-  {
-    counterexample = true
+  let terminalExit =
+    decoded.number == TarwinCall.processExit || decoded.number == TarwinCall.threadExit
+  let successfulExit = decoded.outcome == .success || decoded.outcome == .values
+  if terminalExit && provider.invoked {
+    if successfulExit {
+      if outcome != .stopped { counterexample = true }
+    } else if outcome == .stopped {
+      counterexample = true
+    }
   }
+  if !terminalExit && outcome == .stopped { counterexample = true }
 
   var failures: Set<String> = []
   if memoryCorruption || registerCorruption {
@@ -442,6 +450,8 @@ public func evaluateSyscallFuzzInput(_ input: SyscallFuzzInput) -> SyscallFuzzEv
     edges.insert("number.unassigned")
   } else if decoded.providerResponds {
     edges.insert("number.provider")
+    if decoded.number == TarwinCall.processExit { edges.insert("number.process-exit") }
+    if decoded.number == TarwinCall.threadExit { edges.insert("number.thread-exit") }
   } else {
     edges.insert("number.no-provider")
   }
@@ -540,7 +550,10 @@ public struct SyscallFuzzEngine {
           // Keep the control mixers zero in the structural seeds. The mutation
           // regions still carry deterministic nonzero register and user-memory
           // payload below their first bytes.
+          // Terminal-exit seeds choose both calls while every other number
+          // shape keeps the control byte zero.
           bytes[8] = 0
+          bytes[9] = number == 1 ? UInt8((isa + tail) & 1) : 0
           bytes[16] = 0
           bytes[17] = 0
           bytes[18] = 0
