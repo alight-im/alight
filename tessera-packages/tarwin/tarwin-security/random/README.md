@@ -37,6 +37,18 @@ independently enforced non-restorable launch. Only the latter may pass
 entropy. A fixed generator cannot switch ID or mode, even by reseeding.
 Certified mode never accepts a fixed generation or credits swtpm or virtio-rng.
 
+Hardware entropy collection is portable rather than reimplemented by each
+architecture. `fillHardwareEntropyWords` bounds every attempt count, applies
+the continuous repetition health test across samples, and returns either a
+complete word vector or volatile-zeroed storage; `fillHardwareEntropySample32`
+uses it for the generator's canonical 32-byte sample as four little-endian
+words. A transiently busy source may be retried within the caller's budget,
+while a repeated word or source failure is latched for the source's life.
+`SecureElementHardwareEntropy` is the secure-element form of the same sample
+contract: one bounded entropy command supplies exactly 32 bytes, its words
+join the same continuous health test, and command, transport or entropy
+failure closes the source rather than being retried as transient.
+
 Use `word(generation:)` as the input to the W1 placement sampler. This
 library does not detect hardware, furnish a generation witness or schedule
 the entropy service. Without those platform contracts it does not authorize

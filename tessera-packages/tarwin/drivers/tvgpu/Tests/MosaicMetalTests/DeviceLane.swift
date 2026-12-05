@@ -1,4 +1,5 @@
 #if canImport(Metal)
+import Darwin
 import Metal
 import MosaicMetal
 import TvGpuGuest
@@ -226,6 +227,106 @@ final class MetalDeviceLaneTests: XCTestCase {
       rig.lane.publishRelease(by: 9, epoch: 7, serial: blit.serial, interrupt: &interrupt), .published)
     XCTAssertEqual(rig.channel.pollEvent(), .released(blit))
     XCTAssertTrue(rig.channel.reusable)
+  }
+
+  func testRingTransportPublishesExactPixelsIntoRegisteredMemoryBacking() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    let width = 64
+    let height = 48
+    let pixelBytes = width * height * 4
+    let pageBytes = Int(getpagesize())
+    let backingBytes = ((pixelBytes + pageBytes - 1) / pageBytes) * pageBytes
+    let targetPointer = UnsafeMutableRawPointer.allocate(byteCount: backingBytes, alignment: pageBytes)
+    let sourcePointer = UnsafeMutableRawPointer.allocate(byteCount: backingBytes, alignment: pageBytes)
+    defer {
+      targetPointer.deallocate()
+      sourcePointer.deallocate()
+    }
+    targetPointer.initializeMemory(as: UInt8.self, repeating: 0xa5, count: backingBytes)
+    sourcePointer.initializeMemory(as: UInt8.self, repeating: 0x5a, count: backingBytes)
+    let targetBacking = UnsafeMutableRawBufferPointer(start: targetPointer, count: backingBytes)
+    let sourceBacking = UnsafeMutableRawBufferPointer(start: sourcePointer, count: backingBytes)
+    guard let targetImage = MosaicMetalMemoryImage(
+      device: gpu, image: 19, client: 5, context: 44, epoch: 7,
+      backing: targetBacking, width: 64, height: 48),
+      let sourceImage = MosaicMetalMemoryImage(
+        device: gpu, image: 73, client: 5, context: 44, epoch: 7,
+        backing: sourceBacking, width: 64, height: 48),
+      let fixture = LaneRingFixture.make(),
+      let negotiation = laneTestNegotiation(),
+      let guest = TvGpuGuestEndpoint.initialize(
+        commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: negotiation),
+      let deviceEndpoint = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: negotiation),
+      let memoryDevice = MetalSurfaceDevice(
+        grant: grant, queue: queue, target: targetImage.texture,
+        memoryImage: targetImage),
+      var channel = TvGpuPresentationChannel(
+        grant: grant, endpoint: guest,
+        commandScratch: fixture.guestCommandScratch,
+        receiptScratch: fixture.guestReceiptScratch),
+      var lane = MosaicMetalDeviceLane(
+        device: memoryDevice, endpoint: deviceEndpoint,
+        identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+        commandScratch: fixture.laneCommandScratch,
+        completionScratch: fixture.laneCompletionScratch,
+        executionClock: { 0 })
+    else {
+      XCTFail("memory-backed ring rig rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+
+    let clear = try XCTUnwrap(
+      channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff80_4020),
+        canRead: { _ in false }))
+    var interrupt = CountingInterrupt()
+    XCTAssertEqual(
+      lane.pollCommand(resolveRead: { _ in nil }, interrupt: &interrupt), .accepted)
+    XCTAssertEqual(pumpRendered(&lane), .published)
+    XCTAssertEqual(channel.pollEvent(), .rendered(clear))
+    let observedClear = Array(UnsafeBufferPointer(
+      start: targetPointer.assumingMemoryBound(to: UInt8.self), count: pixelBytes))
+    let expectedClear = (0..<(width * height)).flatMap { _ in
+      [0x20, 0x40, 0x80, 0xff] as [UInt8]
+    }
+    XCTAssertEqual(observedClear, expectedClear)
+    XCTAssertEqual(
+      lane.publishRelease(by: 9, epoch: 7, serial: clear.serial, interrupt: &interrupt),
+      .published)
+    XCTAssertEqual(channel.pollEvent(), .released(clear))
+
+    let original = (0..<pixelBytes).map { UInt8(truncatingIfNeeded: $0 &* 37) }
+    original.withUnsafeBytes { bytes in
+      sourcePointer.copyMemory(from: bytes.baseAddress!, byteCount: pixelBytes)
+    }
+    let blit = try XCTUnwrap(
+      channel.present(
+        by: 5, epoch: 7, now: 2, deadline: .max - 1, operation: .blit(73),
+        canRead: { $0 == 73 }))
+    XCTAssertNil(sourceImage.sourceGrant(destination: sourceImage))
+    XCTAssertEqual(
+      lane.pollCommand(
+        resolveRead: { $0 == 73 ? sourceImage.sourceGrant(destination: targetImage) : nil },
+        interrupt: &interrupt),
+      .accepted)
+    XCTAssertEqual(pumpRendered(&lane), .published)
+    XCTAssertEqual(channel.pollEvent(), .rendered(blit))
+    let observedBlit = Array(UnsafeBufferPointer(
+      start: targetPointer.assumingMemoryBound(to: UInt8.self), count: pixelBytes))
+    XCTAssertEqual(observedBlit, original)
+    let padding = Array(UnsafeBufferPointer(
+      start: targetPointer.advanced(by: pixelBytes).assumingMemoryBound(to: UInt8.self),
+      count: backingBytes - pixelBytes))
+    XCTAssertEqual(padding, [UInt8](repeating: 0xa5, count: backingBytes - pixelBytes))
+    XCTAssertEqual(
+      lane.publishRelease(by: 9, epoch: 7, serial: blit.serial, interrupt: &interrupt),
+      .published)
+    XCTAssertEqual(channel.pollEvent(), .released(blit))
   }
 
   func testExpiredDeadlineIsExactlyFailedWithoutWritingPixels() throws {
