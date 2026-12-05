@@ -2,12 +2,13 @@ import LibTesseraTarwin
 import TarwinABI
 
 // The power service's own calls (Tarwin.md sections 9.4 and 26, decisions
-// PW-110 to PW-117): the eighteen train-private calls of the banks at
-// 0x10900 through 0x10970. Applications see only `Power.read`,
+// PW-110 to PW-117 and PW-135): the nineteen train-private calls of the banks
+// at 0x10900 through 0x10980. Applications see only `Power.read`,
 // `WakeLock.acquire` and `Power.scheduleWake` (`Power.swift`); these methods
 // are how the service holding the `Power` resource inspects and governs the
 // kernel's wake locks, thermal zones, polling-CPU policy, frequency ceilings,
-// wake sources and process-energy accounts. Like every entry they leave from
+// wake sources, process-energy accounts and PowerInfo baseline publication.
+// Like every entry they leave from
 // LibTessera's code (section 10.1).
 
 /// A thermal zone's role in the machine's policy.
@@ -65,6 +66,60 @@ public enum PowerSleepOutcome: UInt64, Sendable {
   /// A refusal's rollback or drain has not finished. The machine is degraded
   /// until the composition's recovery machinery completes it.
   case recovering = 8
+}
+
+/// The battery state the power service publishes.
+public enum PowerBatteryState: UInt32, Sendable {
+  case unknown = 0
+  case discharging = 1
+  case charging = 2
+  case full = 3
+  case notCharging = 4
+}
+
+/// The external supply the power service publishes.
+public enum PowerExternalPower: UInt32, Sendable {
+  case none = 0
+  case usb = 1
+  case wireless = 2
+  case dock = 3
+  case mains = 4
+}
+
+/// The PowerInfo facts the power service owns and publishes. The thermal
+/// band, CPU throttle and update stamp are deliberately absent: the kernel
+/// owns them and preserves or stamps them itself when it publishes this
+/// baseline.
+public struct PowerInfoPublication: Equatable, Sendable {
+  /// Zero to 100, or `PowerInfo.noBattery` on a machine without a battery.
+  public var batteryPercent: UInt32
+  public var batteryState: PowerBatteryState
+  public var externalPower: PowerExternalPower
+  public var lowPowerMode: Bool
+  public var timeToEmpty, timeToFull: UInt64
+  public var powerDrawMilliwatts: UInt32
+  public var gpuThrottlePercent: UInt32
+
+  public init(
+    batteryPercent: UInt32, batteryState: PowerBatteryState,
+    externalPower: PowerExternalPower, lowPowerMode: Bool,
+    timeToEmpty: UInt64, timeToFull: UInt64,
+    powerDrawMilliwatts: UInt32, gpuThrottlePercent: UInt32
+  ) {
+    self.batteryPercent = batteryPercent
+    self.batteryState = batteryState
+    self.externalPower = externalPower
+    self.lowPowerMode = lowPowerMode
+    self.timeToEmpty = timeToEmpty
+    self.timeToFull = timeToFull
+    self.powerDrawMilliwatts = powerDrawMilliwatts
+    self.gpuThrottlePercent = gpuThrottlePercent
+  }
+
+  var isPublishable: Bool {
+    (batteryPercent <= 100 || batteryPercent == PowerInfo.noBattery)
+      && gpuThrottlePercent <= 100
+  }
 }
 
 /// The thermal state the kernel is enforcing.
@@ -523,6 +578,25 @@ extension LibTessera {
       throw TesseraError(.badState)
     }
     return outcome
+  }
+
+  /// Train-private: publish the service-owned baseline facts of the shared
+  /// PowerInfo record. The kernel substitutes them into the page in one
+  /// serialized write, preserving its thermal band and CPU throttle and
+  /// stamping the publication's Boot-clock instant itself.
+  public mutating func powerPublishInfo(
+    _ power: Handle, _ publication: PowerInfoPublication
+  ) throws(TesseraError) {
+    guard publication.isPublishable else { throw TesseraError(.invalidArgument) }
+    let state = UInt64(publication.batteryPercent)
+      | (UInt64(publication.batteryState.rawValue) << 32)
+    let supply = UInt64(publication.externalPower.rawValue)
+      | ((publication.lowPowerMode ? UInt64(1) : 0) << 32)
+    let rates = UInt64(publication.powerDrawMilliwatts)
+      | (UInt64(publication.gpuThrottlePercent) << 32)
+    _ = try call(
+      TarwinCall.powerPublishInfo, power.raw, state, supply,
+      publication.timeToEmpty, publication.timeToFull, rates)
   }
 
   /// Train-private: one page of the open process-energy accounts, oldest

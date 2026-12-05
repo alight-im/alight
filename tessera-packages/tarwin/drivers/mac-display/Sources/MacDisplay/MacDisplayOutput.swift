@@ -415,6 +415,10 @@ final class OutputView: NSView {
     if !forward(event) { super.smartMagnify(with: event) }
   }
 
+  override func pressureChange(with event: NSEvent) {
+    if !forward(event) { super.pressureChange(with: event) }
+  }
+
   override func tabletPoint(with event: NSEvent) {
     if !forward(event) { super.tabletPoint(with: event) }
   }

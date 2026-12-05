@@ -6,7 +6,7 @@ import TarwinPowerKernel
 import TarwinSyscall
 import Testing
 
-// The power service's train-private calls (PW-110 to PW-115) from
+// The power service's train-private calls (PW-110 to PW-115 and PW-135) from
 // LibTessera's methods through the kernel's own `PowerServiceCalls` decoder,
 // on each instruction set's calling convention. The context is the machine
 // side the kernel leaves to a composition; it records what the decoder
@@ -182,6 +182,23 @@ private struct PowerServiceTestContext: PowerServiceContext {
     return model.sleepOutcome
   }
 
+  mutating func publishInfo(
+    resource: UInt64, percent: UInt32, state: UInt32, external: UInt32, lowPower: Bool,
+    timeToEmpty: UInt64, timeToFull: UInt64, drawMilliwatts: UInt32, gpuThrottle: UInt32
+  ) -> PowerServiceOutcome {
+    model.record(
+      TarwinCall.powerPublishInfo,
+      [
+        resource,
+        UInt64(percent) | (UInt64(state) << 32),
+        UInt64(external) | ((lowPower ? UInt64(1) : 0) << 32),
+        timeToEmpty,
+        timeToFull,
+        UInt64(drawMilliwatts) | (UInt64(gpuThrottle) << 32),
+      ])
+    return .done(first: 0, second: 0)
+  }
+
   mutating func energyAccounts(resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64)
     -> PowerServiceOutcome
   {
@@ -335,6 +352,27 @@ private func eachPowerService(
   }
 }
 
+@Test func powerPublishInfoPacksTheBaselineForTheKernelDecoder() throws {
+  try eachPowerService { tessera, model in
+    let power = Handle(raw: 0x1044)
+    let publication = PowerInfoPublication(
+      batteryPercent: PowerInfo.noBattery, batteryState: .notCharging,
+      externalPower: .mains, lowPowerMode: true,
+      timeToEmpty: 0x1_0000_0001, timeToFull: 0xffff_ffff_ffff_fffe,
+      powerDrawMilliwatts: 0xf000_0001, gpuThrottlePercent: 100)
+    try tessera.powerPublishInfo(power, publication)
+    #expect(
+      model.words(TarwinCall.powerPublishInfo) == [
+        power.raw,
+        UInt64(PowerInfo.noBattery) | (UInt64(PowerBatteryState.notCharging.rawValue) << 32),
+        UInt64(PowerExternalPower.mains.rawValue) | (UInt64(1) << 32),
+        0x1_0000_0001,
+        0xffff_ffff_ffff_fffe,
+        UInt64(0xf000_0001) | (UInt64(100) << 32),
+      ])
+  }
+}
+
 @Test func powerSleepReachesTheKernelDecoderWithEveryOutcome() throws {
   try eachPowerService { tessera, model in
     let power = Handle(raw: 0x1043)
@@ -378,6 +416,17 @@ private func eachPowerService(
       _ = try tessera.powerRegisterWakeSource(power, owner: 1, device: 1, kind: .networkPattern)
     } == .invalidArgument)
     #expect(refusal { try tessera.powerSelectWakeSource(power, source: 0, selected: true) }
+      == .invalidArgument)
+    var publication = PowerInfoPublication(
+      batteryPercent: 50, batteryState: .discharging, externalPower: .usb,
+      lowPowerMode: false, timeToEmpty: 1, timeToFull: 2,
+      powerDrawMilliwatts: 3, gpuThrottlePercent: 4)
+    publication.batteryPercent = 101
+    #expect(refusal { try tessera.powerPublishInfo(power, publication) }
+      == .invalidArgument)
+    publication.batteryPercent = 50
+    publication.gpuThrottlePercent = 101
+    #expect(refusal { try tessera.powerPublishInfo(power, publication) }
       == .invalidArgument)
     #expect(model.calls.count == before)
   }

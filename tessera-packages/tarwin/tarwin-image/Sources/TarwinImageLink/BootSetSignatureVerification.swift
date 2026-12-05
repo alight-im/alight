@@ -1,4 +1,5 @@
 import Tarboot
+import TarwinImage
 import TarwinSecurity
 
 // Hosted composition of tarboot's detached boot-set signature proof
@@ -153,6 +154,153 @@ public func verifyBootSetDetachedSignature(
 
   switch outcome {
   case .malformedEnvelope: throw .malformedEnvelope
+  case .malformedRevocationList: throw .malformedRevocationList
+  case .authenticationRefused: throw .authenticationRefused
+  case .authenticated(let signer): return signer
+  }
+}
+
+/// Why boot kernel-image authentication cannot report a signer.
+public enum BootKernelSignatureVerificationRejection: Error, Equatable, Sendable {
+  /// Authentication without installation trust evidence is never a valid
+  /// unsigned or self-enrolling fallback.
+  case noEnrolledRoots
+  /// An enrolled root credential is empty.
+  case emptyEnrolledRoot
+  /// The same root cannot carry two signer-class assignments in one trust
+  /// store view.
+  case duplicateEnrolledRoot
+  /// The TIRA bytes do not carry one uncompressed kernel member whose extent
+  /// the archive itself bounds.
+  case kernelMemberUnavailable
+  /// The kernel member is not a structurally signed kernel image of the
+  /// required architecture, or its note 2 workspace shape is malformed.
+  case malformedKernelImage
+  /// The revocation member is not one canonical TRV1 wire list.
+  case malformedRevocationList
+  /// The kernel image's build identifier, certificate chains, trusted
+  /// instant, revocations, enrollment or either hybrid signature does not
+  /// authenticate this exact image. tarboot exposes that whole refusal as
+  /// nil evidence; this boundary preserves the fail-closed shape.
+  case authenticationRefused
+}
+
+private enum BootKernelAuthenticationOutcome {
+  case kernelMemberUnavailable
+  case malformedKernelImage
+  case malformedRevocationList
+  case authenticationRefused
+  case authenticated(BootSignerClass)
+}
+
+/// Authenticate the kernel member of one boot-set archive exactly as tarboot
+/// does before installing it (decision BO-052).
+///
+/// This is not a second archive-structure verifier: the archive must already
+/// have authenticated through `verifyBootSetDetachedSignature`, so its bytes
+/// are immutable installation evidence. The member lookup still validates
+/// the complete TIRA shape before trusting an offset, because a malformed
+/// later entry invalidates every earlier match. The returned class is the
+/// enrolled class of the chain that signed the exact kernel image; tarboot
+/// boots only when it is the class that signed the boot set. `at` is the
+/// caller's independently trusted Unix instant and `revocations` the train's
+/// canonical immutable TRV1 member.
+public func verifyBootKernelImageSignature(
+  archive: [UInt8], architecture: KernelImageArchitecture,
+  revocations: [UInt8], at: Int64,
+  enrolledRoots: [BootSetEnrolledRoot]
+) throws(BootKernelSignatureVerificationRejection) -> BootSignerClass {
+  guard !enrolledRoots.isEmpty else { throw .noEnrolledRoots }
+  guard enrolledRoots.allSatisfy({ !$0.certificate.isEmpty }) else {
+    throw .emptyEnrolledRoot
+  }
+  var distinctRoots = Set<[UInt8]>()
+  for enrolledRoot in enrolledRoots {
+    guard distinctRoots.insert(enrolledRoot.certificate).inserted else {
+      throw .duplicateEnrolledRoot
+    }
+  }
+
+  func scratch(_ count: Int) -> UnsafeMutableRawBufferPointer {
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 8)
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    return memory
+  }
+
+  let outcome = archive.withUnsafeBytes { archiveBytes in
+    let member = Array("kernel".utf8).withUnsafeBytes { name in
+      findBootMember(
+        BootSetBytes(bytes: archiveBytes), name: BootSetBytes(bytes: name))
+    }
+    guard member.validArchive, member.found, member.compression == 0,
+      member.offset <= UInt64(Int.max), member.size <= UInt64(Int.max),
+      member.offset <= UInt64(archive.count), member.size <= UInt64(archive.count) - member.offset
+    else { return BootKernelAuthenticationOutcome.kernelMemberUnavailable }
+    let lower = Int(member.offset)
+    let upper = lower + Int(member.size)
+    let kernel = UnsafeRawBufferPointer(rebasing: archiveBytes[lower..<upper])
+    guard
+      let image = Tarboot.inspectELF(
+        kernel, target: architecture.machine, addressLimit: kernelImageByteLimit,
+        finalized: false, requiresEntry: true, requiresLoaderRecords: true),
+      let transcriptBytes = bootKernelSigningTranscriptBytes(kernel: kernel, notes: image.notes),
+      let sizes = bootKernelAuthenticationBufferSizes(kernel: kernel, notes: image.notes)
+    else { return BootKernelAuthenticationOutcome.malformedKernelImage }
+
+    let buffers = [
+      sizes.ed25519LeafCertificateBytes,
+      sizes.mldsa65LeafCertificateBytes,
+      sizes.rootCertificateBytes,
+      sizes.ed25519LeafSubjectBytes,
+      sizes.mldsa65LeafSubjectBytes,
+      sizes.chainWorkBytes,
+      sizes.chainWorkBytes,
+      transcriptBytes,
+    ].map(scratch)
+    let mldsaWork = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2048)
+    mldsaWork.initialize(repeating: 0)
+    defer {
+      for buffer in buffers { buffer.deallocate() }
+      mldsaWork.deallocate()
+    }
+
+    return revocations.withUnsafeBytes { revocationBytes in
+      guard let revocationList = RevocationWireList(revocationBytes) else {
+        return BootKernelAuthenticationOutcome.malformedRevocationList
+      }
+      var digestScratch = BootBlake3Scratch()
+      guard
+        let signer = authenticateBootKernelImage(
+          kernel: kernel,
+          notes: image.notes,
+          revocations: revocationList,
+          at: at,
+          transcriptScratch: buffers[7],
+          digestScratch: &digestScratch,
+          workspace: BootSignatureAuthenticationWorkspace(
+            ed25519LeafCertificate: buffers[0],
+            mldsa65LeafCertificate: buffers[1],
+            rootCertificate: buffers[2],
+            ed25519LeafSubject: buffers[3],
+            mldsa65LeafSubject: buffers[4],
+            chainWorkA: buffers[5],
+            chainWorkB: buffers[6],
+            mldsaWork: mldsaWork),
+          trustStore: { root in
+            for enrolledRoot in enrolledRoots
+            where enrolledRootMatches(root, enrolledRoot.certificate) {
+              return enrolledRoot.signerClass
+            }
+            return nil
+          })
+      else { return BootKernelAuthenticationOutcome.authenticationRefused }
+      return BootKernelAuthenticationOutcome.authenticated(signer)
+    }
+  }
+
+  switch outcome {
+  case .kernelMemberUnavailable: throw .kernelMemberUnavailable
+  case .malformedKernelImage: throw .malformedKernelImage
   case .malformedRevocationList: throw .malformedRevocationList
   case .authenticationRefused: throw .authenticationRefused
   case .authenticated(let signer): return signer

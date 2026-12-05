@@ -64,7 +64,11 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     let flag = { (bit: UInt64) in packedConfiguration & (1 << bit) != 0 }
     switch mode {
     case 1:
-      guard packedConfiguration >> 29 == 0 else { return nil }
+      // Bits 19 and 20 are reserved on aarch64 and the granule shift alone
+      // owns bits 21...28; silently ignoring either reserved bit would admit
+      // malformed control that no architectural configuration encodes.
+      let armNamedBits = (UInt64(1) << 19) - 1 | UInt64(0xff) << 21
+      guard packedConfiguration & ~armNamedBits == 0 else { return nil }
       let configuration = ArmStageOneConfiguration(
         virtualBits: first, physicalBits: physical,
         granuleShift: UInt8(truncatingIfNeeded: packedConfiguration >> 21),

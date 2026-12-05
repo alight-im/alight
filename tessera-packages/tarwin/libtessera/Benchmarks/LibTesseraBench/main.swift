@@ -451,6 +451,14 @@ measure("owner lock + unlock, uncontended", iterations: iterations) { _ in
 }
 word.deallocate()
 
+let baseline = PowerInfoPublication(
+  batteryPercent: 84, batteryState: .charging, externalPower: .mains,
+  lowPowerMode: true, timeToEmpty: 7_200, timeToFull: 0,
+  powerDrawMilliwatts: 5_100, gpuThrottlePercent: 0)
+measure("power service baseline publication call", iterations: iterations) { _ in
+  try? tessera.powerPublishInfo(Handle(raw: 0x51), baseline)
+}
+
 let powerPage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
 powerPage.initializeMemory(as: UInt8.self, repeating: 0)
 powerPage.storeBytes(of: UInt32(50).littleEndian, toByteOffset: 0, as: UInt32.self)

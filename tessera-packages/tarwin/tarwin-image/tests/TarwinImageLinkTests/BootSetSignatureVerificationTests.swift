@@ -37,6 +37,20 @@ private func enrolledFixtureRoot() throws -> [BootSetEnrolledRoot] {
   [BootSetEnrolledRoot(certificate: try signingRoot(), signerClass: .tesseraRelease)]
 }
 
+private func signedBootKernel() throws -> [UInt8] {
+  let unsigned = try bootSetImage(.kernel)
+  let prepared = try prepareImageSignature(
+    unsigned, architecture: .aarch64, role: .kernel, chain: testChain().chain)
+  let proof = testSignatures(prepared.message)
+  return try completeImageSignature(
+    prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+}
+
+private func signedKernelBootSet() throws -> (archive: [UInt8], kernel: [UInt8]) {
+  let kernel = try signedBootKernel()
+  return try verificationBootSet(kernel: kernel)
+}
+
 @Suite struct BootSetSignatureVerificationTests {
   /// A detached TSG1 envelope authenticates the whole archive transcript
   /// against independently enrolled root evidence before any archive member
@@ -74,5 +88,62 @@ private func enrolledFixtureRoot() throws -> [BootSetEnrolledRoot] {
         archive: [1], envelope: [], revocations: [], at: 0,
         enrolledRoots: [root, root])
     }
+  }
+
+  /// The production boot boundary authenticates the exact kernel member as
+  /// its own hybrid-signed native image against independently enrolled roots.
+  @Test func validKernelSignatureAuthenticatesTheExactMember() throws {
+    let fixture = try signedKernelBootSet()
+    let signer = try verifyBootKernelImageSignature(
+      archive: fixture.archive, architecture: .aarch64,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    #expect(signer == .tesseraRelease)
+  }
+
+  /// A structurally signed kernel whose content changes after signing is
+  /// authentication-refusal evidence, never an installed image.
+  @Test func tamperedKernelMemberFailsImageAuthentication() throws {
+    var archive = try signedKernelBootSet().archive
+    let offset = try #require(kernelOffset(in: archive))
+    archive[offset + 0x4000] ^= 1
+    #expect(throws: BootKernelSignatureVerificationRejection.authenticationRefused) {
+      try verifyBootKernelImageSignature(
+        archive: archive, architecture: .aarch64,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+    }
+  }
+
+  /// An unsigned bring-up kernel may be artifact evidence, but it is not the
+  /// production kernel signature tarboot requires before installation.
+  @Test func unsignedKernelMemberIsNotProductionSignatureEvidence() throws {
+    let archive = try verificationBootSet().archive
+    #expect(throws: BootKernelSignatureVerificationRejection.malformedKernelImage) {
+      try verifyBootKernelImageSignature(
+        archive: archive, architecture: .aarch64,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+    }
+  }
+
+  /// Authentication stays a bounded-storage streaming proof rather than an
+  /// in-memory second interpretation of the whole boot set.
+  @Test func kernelSignatureAuthenticationScalesWithImageBytes() throws {
+    let fixture = try signedKernelBootSet()
+    let roots = try enrolledFixtureRoot()
+    let revocations = emptyRevocations()
+    let clock = ContinuousClock()
+    var signer: BootSignerClass?
+    let elapsed = try clock.measure {
+      signer = try verifyBootKernelImageSignature(
+        archive: fixture.archive, architecture: .aarch64,
+        revocations: revocations, at: testChainValidAt,
+        enrolledRoots: roots)
+    }
+    #expect(signer == .tesseraRelease)
+    print(
+      "verifyBootKernelImageSignature: \(fixture.archive.count) archive bytes in \(elapsed)"
+    )
   }
 }

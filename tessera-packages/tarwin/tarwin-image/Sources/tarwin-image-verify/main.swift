@@ -20,7 +20,9 @@ import TarwinImageLink
 // --signature, tarboot's detached TSG1 authentication runs first over the
 // complete archive digest; the enrolled roots, revocation member and trusted
 // instant are independent command-line evidence, never derived from the
-// artifact. The authenticated signer class then bounds the boot
+// artifact. The kernel member's own section 7.1 signature is then
+// authenticated through tarboot's production kernel boundary and must carry
+// the same enrolled signer class as the archive. That class bounds the boot
 // configuration's flag and option admission exactly as tarboot's does.
 // Signer policy, train admission and CPU admission remain the consumer's
 // platform decisions.
@@ -156,14 +158,31 @@ if bootSetMode {
       enrolledRoots.append(
         BootSetEnrolledRoot(certificate: readFile(path), signerClass: signerClass))
     }
+    let archiveSigner: BootSignerClass
+    let revocationBytes = readFile(revocationsPath)
     do {
-      authenticatedSigner = try verifyBootSetDetachedSignature(
+      archiveSigner = try verifyBootSetDetachedSignature(
         archive: artifact, envelope: readFile(signaturePath),
-        revocations: readFile(revocationsPath), at: authenticationTime,
+        revocations: revocationBytes, at: authenticationTime,
         enrolledRoots: enrolledRoots)
     } catch let rejection {
       fail("boot-set detached signature does not authenticate: \(rejection)")
     }
+    let kernelSigner: BootSignerClass
+    do {
+      kernelSigner = try verifyBootKernelImageSignature(
+        archive: artifact, architecture: architecture,
+        revocations: revocationBytes, at: authenticationTime,
+        enrolledRoots: enrolledRoots)
+    } catch let rejection {
+      fail("kernel image signature does not authenticate: \(rejection)")
+    }
+    guard kernelSigner == archiveSigner else {
+      fail(
+        "kernel image signer \(signerName(kernelSigner)) is not the boot-set signer \(signerName(archiveSigner))"
+      )
+    }
+    authenticatedSigner = archiveSigner
   } else {
     guard revocationsPath == nil, authenticationTimeText == nil, enrolledRootArguments.isEmpty
     else { fail("--enrolled-root, --revocations and --at need --signature") }
@@ -191,6 +210,8 @@ if bootSetMode {
   if let authenticatedSigner {
     lines.append("archive-signature=detached-tsg1-authenticated")
     lines.append("archive-signer=\(signerName(authenticatedSigner))")
+    lines.append("kernel-signature=native-image-authenticated")
+    lines.append("kernel-signer=\(signerName(authenticatedSigner))")
   } else {
     lines.append("archive-signature=external-policy-required")
   }

@@ -158,6 +158,15 @@ public enum HIDKeycodes {
         Wire.write(UInt64(event.phase.rawValue), to: p, at: 9, width: 4)
         Wire.write(UInt64(event.momentumPhase.rawValue), to: p, at: 13, width: 4)
       }
+    case .pressure:
+      // Force Touch pressure gestures carry magnitude, the fractional approach
+      // toward the next stage, and the integer stage; momentum has no meaning.
+      emit(HIDKind.gesture, size: 17, time: time) { p in
+        p[0] = 5
+        Wire.write(fixed(Double(event.pressure)), to: p, at: 1, width: 4)
+        Wire.write(fixed(Double(event.stageTransition)), to: p, at: 5, width: 4)
+        Wire.write(UInt64(UInt32(clamping: event.stage)), to: p, at: 9, width: 4)
+      }
     case .tabletPoint, .tabletProximity:
       if event.type == .tabletProximity { tabletInRange = event.isEnteringProximity }
       else { tabletInRange = true }

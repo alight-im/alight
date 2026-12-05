@@ -519,4 +519,76 @@ final class WalkerTests: XCTestCase {
       .fault(.stage1Reserved(va)))
   }
 
+  func testStageOnePackedDescriptionsRoundTripAndRejectReservedBits() {
+    let armConfiguration = ArmStageOneConfiguration(
+      virtualBits: 48, physicalBits: 48, granuleShift: 14,
+      accessFlagUpdate: true, dirtyBitManagement: true, writeExecuteNever: true)
+    let arm = NestedStageOneDescription.arm(
+      configuration: armConfiguration, rootIntermediateAddress: 0x10000)
+    XCTAssertEqual(
+      NestedStageOneDescription(
+        mode: arm.mode, packedConfiguration: arm.packedConfiguration,
+        rootIntermediateAddress: arm.rootIntermediateAddress),
+      arm)
+    for bit in [UInt64(19), 20, 29, 63] {
+      XCTAssertNil(
+        NestedStageOneDescription(
+          mode: arm.mode, packedConfiguration: arm.packedConfiguration | 1 << bit,
+          rootIntermediateAddress: arm.rootIntermediateAddress),
+        "aarch64 configuration bit \(bit) is reserved")
+    }
+
+    let x64Configuration = X64StageOneConfiguration(
+      levels: 5, physicalBits: 52, nxe: true, writeProtect: true,
+      smep: true, smap: true, accessAndDirtyBits: true)
+    let x64 = NestedStageOneDescription.x64(
+      configuration: x64Configuration, rootIntermediateAddress: 0x11000)
+    XCTAssertEqual(
+      NestedStageOneDescription(
+        mode: x64.mode, packedConfiguration: x64.packedConfiguration,
+        rootIntermediateAddress: x64.rootIntermediateAddress),
+      x64)
+    XCTAssertNil(
+      NestedStageOneDescription(
+        mode: x64.mode, packedConfiguration: x64.packedConfiguration | 1 << 21,
+        rootIntermediateAddress: x64.rootIntermediateAddress))
+
+    let rvConfiguration = RVStageOneConfiguration(
+      levels: 4, physicalBits: 56,
+      supervisorUserMemoryAccess: true, accessAndDirtyBits: true)
+    let rv = NestedStageOneDescription.rv64(
+      configuration: rvConfiguration, rootIntermediateAddress: 0x12000)
+    XCTAssertEqual(
+      NestedStageOneDescription(
+        mode: rv.mode, packedConfiguration: rv.packedConfiguration,
+        rootIntermediateAddress: rv.rootIntermediateAddress),
+      rv)
+    XCTAssertNil(
+      NestedStageOneDescription(
+        mode: rv.mode, packedConfiguration: rv.packedConfiguration | 1 << 18,
+        rootIntermediateAddress: rv.rootIntermediateAddress))
+    XCTAssertNil(
+      NestedStageOneDescription(
+        mode: 0, packedConfiguration: 0, rootIntermediateAddress: 0x1000))
+  }
+
+  func testRVPBMTMetadataDoesNotBecomePhysicalAddressOrFaultTranslation() {
+    for pbmt in [UInt64(1), 2] {
+      let (memory, stage2) = makeIdentityMachine()
+      let data: UInt64 = 0x20000
+      let va: UInt64 = 0x678
+      let leaf = rvLeaf(data, flags: 1 << 1 | 1 << 2 | 1 << 4) | pbmt << 61
+      let table = makeRVTables(memory, leaf: leaf, va: va)
+      let walker = RVStageOneWalker(
+        configuration: RVStageOneConfiguration(levels: 3, physicalBits: 56))
+
+      XCTAssertEqual(
+        walker.translate(
+          virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+          privilege: .user, stage2: stage2, memory: memory),
+        .translated(hostAddress: data + va, intermediateAddress: data + va, permissions: [.read, .write]),
+        "PBMT \(pbmt) is cache metadata, not a high physical-address bit")
+    }
+  }
+
 }

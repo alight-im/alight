@@ -213,6 +213,16 @@ final class HIDTests: XCTestCase {
       XCTAssertEqual(report.bytes[0], 3); XCTAssertEqual(report.timestampNs, 123)
       send(kind, Array(payload.dropLast())); XCTAssertNil(ring.pop())
     }
+    // A force-pressure gesture frame keeps its subtype and signed 16.16 values
+    // byte-exact through the driver's generic report copy.
+    var pressure = [UInt8](repeating: 0, count: 17)
+    pressure[0] = 5
+    pressure[1] = 0x00; pressure[2] = 0x80; pressure[3] = 0xff; pressure[4] = 0xff
+    pressure[5] = 0x00; pressure[6] = 0x40; pressure[9] = 2
+    send(4, pressure)
+    let pressureReport = ring.pop()!
+    XCTAssertEqual(pressureReport.bytes[0], 5)
+    for i in 1..<10 { XCTAssertEqual(pressureReport.bytes[i], pressure[i]) }
     withExtendedLifetime(driver) {}
   }
   func testDescriptorSizes() {

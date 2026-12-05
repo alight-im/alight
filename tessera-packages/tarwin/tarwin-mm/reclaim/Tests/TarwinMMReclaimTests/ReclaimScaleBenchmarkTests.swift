@@ -1106,4 +1106,152 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Drain a whole ladder assignment through `executePoolCompressionRung`
+  /// and answer nanoseconds per bounded batch inside it. The runner's own
+  /// repetition is the operation under test: its cost may follow the batches
+  /// it executes, never the compressed or resident population already
+  /// present outside those batches. Geometry is identical at both sizes.
+  private func measureCompressionRungDrain(population: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      let shards = 64
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      var elapsed: UInt64?
+      var batchCount: UInt64 = 0
+      var compressed: UInt64 = 0
+      let result: Bool?? = storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                withColdObjectSpace(population: population) { space in
+                  guard var pool = CompressedSegment(
+                    identity: 9970 + UInt64(population), storage: storageBuffer,
+                    slots: slotBuffer, shards: shardBuffer,
+                    shardPositions: positionBuffer)
+                  else {
+                    XCTFail("compression rung pool refused fixed storage")
+                    return false
+                  }
+                  var directory = CompressedPoolDirectory(records: directoryBuffer)
+                  guard let poolIndex = directory.register(capacity: UInt32(shards * 4096))
+                  else {
+                    XCTFail("compression rung directory refused registration")
+                    return false
+                  }
+                  let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+                  defer { scratchMemory.deallocate() }
+                  let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+                  var table = ReclaimTestTable()
+                  let start = Self.nanoseconds()
+                  let report = executePoolCompressionRung(
+                    space: space, directory: &directory,
+                    coldThreshold: machineColdnessThresholds().cold,
+                    pages: UInt64(population), frameScratch: scratch, table: &table,
+                    withPoolSegment: { index, body in
+                      guard index == poolIndex else { return false }
+                      body(&pool)
+                      return true
+                    },
+                    revokeTranslations: { _, _ in true })
+                  elapsed = Self.nanoseconds() - start
+                  batchCount = report.batches
+                  compressed = report.compressed
+                  if !report.complete || report.failed || report.poolCapacityExhausted
+                    || report.segmentMissing
+                  {
+                    XCTFail("compression rung stopped before producing its assignment")
+                    return false
+                  }
+                  return true
+                }
+              }
+            }
+          }
+        }
+      }
+      guard result == true, let elapsed, batchCount != 0,
+        compressed == UInt64(population)
+      else { return .infinity }
+      best = min(best, elapsed / batchCount)
+    }
+    return Double(best)
+  }
+
+  func testCompressionRungBatchCostDoesNotGrowWithResidentPopulation() {
+    _ = measureCompressionRungDrain(population: 96)
+    let small = measureCompressionRungDrain(population: 96)
+    let large = measureCompressionRungDrain(population: 768)
+    print(
+      "compression rung batch of 32 pages: \(small) ns among 96 resident, "
+        + "\(large) ns among 768")
+    XCTAssertLessThan(large, small * 6)
+  }
+
+  /// Measure the swap victim runner itself with a constant-time victim batch
+  /// port. The real owner-aware conversion mechanism has its own scale
+  /// evidence above; here the port converts exactly the quantum it is given
+  /// so any per-pass growth is repetition or accounting retained by the
+  /// rung runner rather than mechanism work. Repeating the drain also keeps
+  /// timer noise from dwarfing one fixed-directory composition step.
+  private func measureSwapVictimRungDrain(assignment: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      var elapsed: UInt64?
+      var passCount: UInt64 = 0
+      var complete = false
+      records.withUnsafeMutableBufferPointer { buffer in
+        var directory = CompressedPoolDirectory(records: buffer)
+        guard let victim = directory.register(capacity: 4096) else {
+          XCTFail("swap victim rung directory refused registration")
+          return
+        }
+        directory.noteStored(victim, liveBytes: 128, pageCount: 1)
+        directory.noteColdestAge(victim, age: 0)
+        let iterations = 128
+        let start = Self.nanoseconds()
+        for _ in 0..<iterations {
+          let report = executeSwapVictimRung(
+            directory: &directory, thresholds: machineColdnessThresholds(),
+            pages: UInt64(assignment),
+            step: { _, _, budget in
+              var batch = ObjectSwapBatchReport()
+              batch.attempted = budget
+              batch.swapped = budget
+              return SwapVictimBatchEvidence(
+                report: batch, liveBytes: 128, pageCount: 1, coldestAge: 0)
+            })
+          passCount += report.passes
+          if !report.complete || report.failed != 0 || report.victimRepeated
+            || report.victimMissing
+          {
+            XCTFail("swap victim rung stopped before producing its assignment")
+            return
+          }
+        }
+        elapsed = Self.nanoseconds() - start
+        complete = true
+      }
+      guard let elapsed, passCount != 0, complete else { return .infinity }
+      best = min(best, elapsed / passCount)
+    }
+    return Double(best)
+  }
+
+  func testSwapVictimRungPassCostDoesNotGrowWithAssignmentSize() {
+    _ = measureSwapVictimRungDrain(assignment: 96)
+    let small = measureSwapVictimRungDrain(assignment: 96)
+    let large = measureSwapVictimRungDrain(assignment: 768)
+    print(
+      "swap victim rung pass of 32 pages: \(small) ns for assignment 96, "
+        + "\(large) ns for assignment 768")
+    XCTAssertLessThan(large, small * 6)
+  }
+
 }
