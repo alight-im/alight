@@ -49,6 +49,8 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   words.withUnsafeBufferPointer { RvProcessorFeatures($0) }
 }
 
+private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredDomain: true)
+
 @Test func discoveryBitNumbersAreFixed() {
   // These positions are the port's snapshot contract. They are deliberately
   // literal here so a careless edit of the public constants fails loudly.
@@ -64,7 +66,7 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
 
 @Test func mandatoryCompleteRequiresEveryFact() {
   let snapshot = rvFeatureSnapshot()
-  #expect(read(snapshot)?.mandatoryComplete == true)
+  #expect(read(snapshot)?.mandatoryComplete(interrupts: completeInterrupts) == true)
   #expect(read(snapshot)?.profileBaseline == true)
   #expect(read(snapshot)?.supervisorProfile == true)
   #expect(read(snapshot)?.sv57 == false)
@@ -73,7 +75,7 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   for bit in rva23UserBits + rva23SupervisorBits + [RvExtensionBit.ssaia] {
     var lacking = snapshot
     lacking[1 + Int(bit / 64)] ^= UInt64(1) << (bit % 64)
-    #expect(read(lacking)?.mandatoryComplete == false)
+    #expect(read(lacking)?.mandatoryComplete(interrupts: completeInterrupts) == false)
   }
 
   // In particular, the vector and pointer-masking parts of RVA23 cannot be
@@ -89,24 +91,24 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   // sv48 missing from the mmu-type mask fails completion.
   var noSv48 = snapshot
   noSv48[5] = 0
-  #expect(read(noSv48)?.mandatoryComplete == false)
+  #expect(read(noSv48)?.mandatoryComplete(interrupts: completeInterrupts) == false)
 
   // Zero or non-power-of-two vector lengths cannot size a machine context.
   var noVectorLength = snapshot
   noVectorLength[6] = 0
-  #expect(read(noVectorLength)?.mandatoryComplete == false)
+  #expect(read(noVectorLength)?.mandatoryComplete(interrupts: completeInterrupts) == false)
   var badVectorLength = snapshot
   badVectorLength[6] = 24
-  #expect(read(badVectorLength)?.mandatoryComplete == false)
+  #expect(read(badVectorLength)?.mandatoryComplete(interrupts: completeInterrupts) == false)
   #expect(read(snapshot)?.vectorLengthBytes == 16)
 
   // SBI 1.x or a missing version fails completion.
   var sbi1 = snapshot
   sbi1[4] = 1 << 24
-  #expect(read(sbi1)?.mandatoryComplete == false)
+  #expect(read(sbi1)?.mandatoryComplete(interrupts: completeInterrupts) == false)
   var sbi0 = snapshot
   sbi0[4] = 0
-  #expect(read(sbi0)?.mandatoryComplete == false)
+  #expect(read(sbi0)?.mandatoryComplete(interrupts: completeInterrupts) == false)
 }
 
 @Test func snapshotFormatIsExact() {
@@ -134,7 +136,7 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   #expect(features?.svvptc == true)
   #expect(features?.smmtt == true)
   #expect(features?.sv57 == true)
-  #expect(features?.mandatoryComplete == true)
+  #expect(features?.mandatoryComplete(interrupts: completeInterrupts) == true)
 
   // Every rv64.zvk delta is required before the target fact is true.
   for bit in zvkTargetBits {
@@ -146,8 +148,34 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   // Optional bits never substitute for mandatory ones.
   var lacking = snapshot
   lacking[1] &= ~(UInt64(1) << RvExtensionBit.h)
-  #expect(read(lacking)?.mandatoryComplete == false)
+  #expect(read(lacking)?.mandatoryComplete(interrupts: completeInterrupts) == false)
   #expect(read(lacking)?.sv57 == true)
+}
+
+@Test func interruptEvidenceCannotHaveAWiredDomainWithoutAnInterruptFile() {
+  #expect(!RvInterruptEvidence(interruptFile: false, wiredDomain: true).wiredDomain)
+}
+
+@Test func aiaIsaEvidenceAloneDoesNotCompleteAdmission() {
+  #expect(read(rvFeatureSnapshot())?.mandatoryComplete(interrupts: .none) == false)
+}
+
+@Test func aiaAdmissionNeedsAWiredDomainBesideTheInterruptFile() {
+  let fileOnly = RvInterruptEvidence(interruptFile: true, wiredDomain: false)
+  #expect(read(rvFeatureSnapshot())?.mandatoryComplete(interrupts: fileOnly) == false)
+}
+
+@Test func machineAdmissionRefusesOneHartWithIncompleteInterruptEvidence() {
+  guard let admitted = read(rvFeatureSnapshot()) else {
+    Issue.record("missing feature snapshot")
+    return
+  }
+  var machine = RvProcessorSetFeatures()
+  machine.insert(admitted, interrupts: completeInterrupts)
+  machine.insert(
+    admitted,
+    interrupts: RvInterruptEvidence(interruptFile: true, wiredDomain: false))
+  #expect(!machine.supportsTarwin)
 }
 
 @Test func machineWideAdmissionIntersectsOptionalFactsAndRequiresOneVectorLength() {
@@ -167,9 +195,9 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   let first = features(optionalBits: [zkr], vectorLength: 16)
   let second = features(optionalBits: [], vectorLength: 16)
   var machine = RvProcessorSetFeatures()
-  machine.insert(first)
+  machine.insert(first, interrupts: completeInterrupts)
   #expect(machine.featureIsMachineWide(.hardwareEntropy))
-  machine.insert(second)
+  machine.insert(second, interrupts: completeInterrupts)
 
   #expect(machine.hartCount == 2)
   #expect(machine.supportsTarwin)
@@ -177,14 +205,16 @@ private func read(_ words: [UInt64]) -> RvProcessorFeatures? {
   #expect(machine.uniformVectorLengthBytes == 16)
 
   var heterogeneous = RvProcessorSetFeatures()
-  heterogeneous.insert(first)
-  heterogeneous.insert(features(optionalBits: [zkr], vectorLength: 32))
+  heterogeneous.insert(first, interrupts: completeInterrupts)
+  heterogeneous.insert(features(optionalBits: [zkr], vectorLength: 32), interrupts: completeInterrupts)
   #expect(!heterogeneous.supportsTarwin)
   #expect(heterogeneous.uniformVectorLengthBytes == nil)
 
   var missingMandatory = RvProcessorSetFeatures()
-  missingMandatory.insert(first)
-  missingMandatory.insert(features(optionalBits: [zkr], vectorLength: 16, dropMandatory: RvExtensionBit.h))
+  missingMandatory.insert(first, interrupts: completeInterrupts)
+  missingMandatory.insert(
+    features(optionalBits: [zkr], vectorLength: 16, dropMandatory: RvExtensionBit.h),
+    interrupts: completeInterrupts)
   #expect(!missingMandatory.supportsTarwin)
   #expect(RvProcessorSetFeatures().supportsTarwin == false)
 }

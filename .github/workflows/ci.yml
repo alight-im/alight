@@ -45,6 +45,9 @@ name: CI
 #   resolution failure — a missing or renamed dependency — fails the
 #   retry exactly as it failed the first attempt, so the retry can never
 #   turn a red verdict green; it only absorbs the outage.
+# - Checkout, cache and artifact upload use the current Node 24 action
+#   generation rather than deprecated node20 releases, so GitHub's node20
+#   retirement cannot fail a run before the first compile.
 
 on:
   push:
@@ -65,7 +68,7 @@ jobs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fetch the base of the push
         env:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
@@ -279,12 +282,12 @@ jobs:
       matrix:
         pkg: ${{ fromJSON(needs.detect.outputs.linux) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: toolchain
         run: |
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ matrix.pkg.path }}/.build
           key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
@@ -357,12 +360,12 @@ jobs:
       matrix:
         bin: ${{ fromJSON(needs.detect.outputs.binaries-linux) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: toolchain
         run: |
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ matrix.bin.path }}/.build
           key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
@@ -411,7 +414,7 @@ jobs:
         run: |
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}" "linux-${{ matrix.bin.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
           path: out/

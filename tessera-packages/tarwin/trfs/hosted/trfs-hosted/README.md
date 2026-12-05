@@ -44,6 +44,26 @@ public API.
   watcher here yet — the volume answers `unsupported` once, exactly what
   the wire reserves for a server with nothing outside the kernel's
   mediation to report.
+- Shared-folder scale behavior: node numbers live in a table indexed by
+  parent and child, so removing or renaming one subtree — including the
+  node-table half of an exchange — visits that subtree rather than every
+  node the volume ever minted, and a node is in the table exactly when
+  its ancestors are. Enumeration reads the host directory once and
+  answers later offset steps from the cached sorted listing; the wire's
+  offset-indexed enumeration carries no snapshot isolation across steps,
+  so a cached listing is exactly as truthful as a fresh scan provided it
+  is dropped at every signal the host supplies. Server-originated
+  mutations drop the affected directory's entry eagerly, and the
+  watcher's batch count advancing — never consumed by this validation —
+  drops it for any outside change; a batch arriving during the scan
+  itself poisons it, so the answer is served but nothing cached. Where
+  the host cannot watch the folder there is no truthful invalidation and
+  every step scans. `HostFolderScaleTests` counts host directory scans
+  and table entries visited: a full pass over 1,500 names scans once,
+  an unchanged pass scans never, a server-made creation is served at the
+  very next step, an outside change reaches enumeration through the
+  batch count, and a rename or remove in an 800-node table visits only
+  the subtree it changes.
 - Shared-folder handoff (agreed with H1 and H7): Tessera.app keeps the
   bookmark, opens the folder (`HostFolderGrant.directoryFD()`) and sends the
   descriptor over XPC to `Tarwind.shareFolder(name:directoryFD:readOnly:)`;

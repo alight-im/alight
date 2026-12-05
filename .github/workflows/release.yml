@@ -40,7 +40,11 @@ name: Release
 # - after publication the asset set is reconciled to exactly what the plan
 #   promised (stale assets from a superseded attempt are deleted) and every
 #   published asset is downloaded back and compared byte-for-byte with the
-#   build, so a partial or corrupted upload can never pass for a release.
+#   build, so a partial or corrupted upload can never pass for a release;
+# - every release binary is built twice from scratch in the same checkout
+#   and the hashes must match, so a release artifact is always reproducible
+#   from its tag rather than depending on object ordering, embedded
+#   timestamps or other nondeterminism nobody checked.
 
 on:
   workflow_dispatch:
@@ -126,9 +130,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
-      - name: Build ${{ matrix.bin.product }}
-        working-directory: ${{ matrix.bin.path }}
-        run: swift build -c release --product "${{ matrix.bin.product }}"
+      - name: Build ${{ matrix.bin.product }} reproducibly
+        run: |
+          bash .github/scripts/verify_reproducible_build.sh \
+            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}"
       - name: Stage the binary
         run: |
           set -euo pipefail
@@ -152,16 +157,17 @@ jobs:
     if: needs.plan.outputs.linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         bin: ${{ fromJSON(needs.plan.outputs.linux) }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build ${{ matrix.bin.product }}
-        working-directory: ${{ matrix.bin.path }}
-        run: swift build -c release --product "${{ matrix.bin.product }}"
+      - name: Build ${{ matrix.bin.product }} reproducibly
+        run: |
+          bash .github/scripts/verify_reproducible_build.sh \
+            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}"
       - name: Stage the binary
         run: |
           set -euo pipefail

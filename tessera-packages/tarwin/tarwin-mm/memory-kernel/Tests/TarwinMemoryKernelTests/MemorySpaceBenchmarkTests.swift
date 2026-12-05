@@ -393,4 +393,23 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
     // told: the change costs a small constant for each of them.
     XCTAssertLessThan((shared - alone) / 1024, alone + 1000)
   }
+
+  func testAccessAgingVisitsLiveAddressSpacesNotFreeCapacity() {
+    let host = Host(processes: 1024, shares: 8, mappingsPerSpace: 2, tableFrames: 16)
+    var first = Client(host)
+    _ = first.create(pages: 1)
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+    XCTAssertEqual(host.memory.pointee.lastAccessCollectionSlotProbes, 1)
+
+    let second = Client(host)
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+    XCTAssertEqual(host.memory.pointee.lastAccessCollectionSlotProbes, 2)
+
+    XCTAssertTrue(host.memory.pointee.releaseAddressSpace(second.process.pointee.initialMap ?? 0))
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+    XCTAssertEqual(host.memory.pointee.lastAccessCollectionSlotProbes, 2)
+    host.tick()
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+    XCTAssertEqual(host.memory.pointee.lastAccessCollectionSlotProbes, 1)
+  }
 }
