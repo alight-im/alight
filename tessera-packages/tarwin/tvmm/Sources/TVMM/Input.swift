@@ -370,6 +370,7 @@ private final class InputBackend: VirtioPCIBackend {
   // What a guest can observe of the device: where its queues stand, the
   // configuration selectors, and the input its host holds for it.
   func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function) else { return nil }
     var out = StateWriter()
     out.put(counted: encodeQueues([pumps[0], pumps[1]], master: master))
     out.put(UInt64(configuration.selectors.select), 1)
@@ -384,7 +385,8 @@ private final class InputBackend: VirtioPCIBackend {
     let subsel = UInt8(input.take(1))
     let held = input.counted()
     guard input.finished, pumps.isEmpty,
-      let state = decodeQueues(positions, count: 2, layouts: queues)
+      let state = decodeQueues(positions, count: 2, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
     else { return false }
     for (queue, position) in state.queues.enumerated() {
       guard let position else { continue }

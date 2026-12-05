@@ -543,6 +543,7 @@ private final class RTCBackend: VirtioPCIBackend {
   /// expiration. Host timer ownership is recreated from those exact facts on
   /// restore; it is not a second, divergent copy of the alarm state.
   func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function) else { return nil }
     guard hasAlarmClocks else { return encodeQueues([pumps[0]], master: master) }
     var out = StateWriter()
     out.put(counted: encodeQueues([pumps[0], pumps[1]], master: master))
@@ -558,7 +559,9 @@ private final class RTCBackend: VirtioPCIBackend {
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     guard pumps.isEmpty else { return false }
     if !hasAlarmClocks {
-      guard let decoded = decodeQueues(bytes, count: 1, layouts: queues) else { return false }
+      guard let decoded = decodeQueues(bytes, count: 1, layouts: queues),
+        stoppedMasterMatches(decoded.master, function: function)
+      else { return false }
       transportStateDidChange()
       if let position = decoded.queues[0] {
         guard pin(queue: 0, layout: queues[0]) else {
@@ -587,7 +590,8 @@ private final class RTCBackend: VirtioPCIBackend {
       recorded.append(VirtioRTCAlarmState(time: time, enabled: enabled, expirationPending: pending))
     }
     guard input.finished, clockCount == state.clocks.count,
-      let decoded = decodeQueues(positions, count: 2, layouts: queues)
+      let decoded = decodeQueues(positions, count: 2, layouts: queues),
+        stoppedMasterMatches(decoded.master, function: function)
     else { return false }
     for index in state.clocks.indices {
       if !state.clocks[index].alarm {

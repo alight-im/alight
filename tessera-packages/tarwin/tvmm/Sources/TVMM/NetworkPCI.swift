@@ -895,6 +895,7 @@ private final class NetBackend: VirtioPCIBackend {
   // frames or the steering table: the frames are lost as on any link, and a
   // flow is steered again by the next frame the guest sends on it.
   func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function) else { return nil }
     var out = StateWriter()
     out.put(counted: encodeQueues((0...controlQueue).map { pumps[$0] }, master: master))
     out.put(UInt64(activePairs), 2)
@@ -913,7 +914,8 @@ private final class NetBackend: VirtioPCIBackend {
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     var input = StateReader(bytes)
     guard
-      let state = decodeQueues(input.counted(), count: controlQueue + 1, layouts: queues)
+      let state = decodeQueues(input.counted(), count: controlQueue + 1, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
     else { return false }
     let pairs = Int(input.take(2))
     var station: [UInt8] = []

@@ -838,8 +838,10 @@ private final class IommuBackend: VirtioPCIBackend {
   /// machine-composition facts and are re-derived and compared here, so a
   /// record cannot smuggle a different authority set onto another machine.
   func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function) else { return nil }
     var out = StateWriter()
     out.put(counted: encodeQueues([requestPump, eventPump], master: master))
+    out.put(UInt64(configuration[36]), 1)
     out.put(UInt64(machine.domains.count), 1)
     for domain in machine.domains {
       out.put(UInt64(domain.translations.id), 4)
@@ -927,8 +929,11 @@ private final class IommuBackend: VirtioPCIBackend {
     // that could never have produced it.
     transportStateDidChange()
     var input = StateReader(bytes)
-    guard let queueState = decodeQueues(input.counted(), count: 2, layouts: queues)
+    guard let queueState = decodeQueues(input.counted(), count: 2, layouts: queues),
+      stoppedMasterMatches(queueState.master, function: function)
     else { return false }
+    let bypassConfiguration = input.flag()
+    guard !bypassConfiguration || bypassConfigNegotiated else { return false }
 
     let domainCount = Int(input.take(1))
     guard domainCount <= 64, !input.failed else { return false }
@@ -1018,6 +1023,7 @@ private final class IommuBackend: VirtioPCIBackend {
 
     machine.domains = restoredDomains
     pendingFaults = restoredFaults
+    configuration[36] = bypassConfiguration ? 1 : 0
     // Which queues exist depends on what the driver negotiated.
     transportStateDidChange()
     for (queue, position) in queueState.queues.enumerated() {

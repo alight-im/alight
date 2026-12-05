@@ -76,6 +76,14 @@ func encodeQueues(_ pumps: [QueuePump?], master: Bool) -> [UInt8] {
   return out.bytes
 }
 
+/// The bus-master bit exists both in PCI configuration space and in the
+/// host-facing device model. A stopped state is reachable only when both
+/// copies agree; when a model is used outside a function there is no second
+/// copy to check.
+func stoppedMasterMatches(_ master: Bool, function: VirtioPCIFunction?) -> Bool {
+  function.map { $0.master == master } ?? true
+}
+
 /// Nil unless the record is whole and names exactly `count` queues, each
 /// pinned exactly when the transport has it enabled.
 func decodeQueues(_ bytes: [UInt8], count: Int, layouts: [SplitQueueLayout])

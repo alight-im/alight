@@ -159,4 +159,43 @@ final class RevocationPerformanceTests: XCTestCase {
       XCTAssertEqual(drained % UInt64(capacity), 0)
     }
   }
+  /// Edge routing uses the exact handle's collision chain. Thousands of live
+  /// routes for unrelated handles stay installed while one route is admitted
+  /// and closed per iteration; the edge never scans objects or route storage.
+  func testExactHandleRouteBenchmarkAtScale() {
+    let capacity = 4096
+    let routes = UnsafeMutableBufferPointer<ObjectRevocationRoute>.allocate(capacity: capacity)
+    let buckets = UnsafeMutableBufferPointer<ObjectRevocationRouteBucket>.allocate(capacity: 256)
+    let state = UnsafeMutablePointer<ObjectRevocationRouterState>.allocate(capacity: 1)
+    state.initialize(to: ObjectRevocationRouterState())
+    let router = ObjectRevocationRouter(routes: routes, buckets: buckets, state: state)!
+    for i in 0..<(capacity - 1) {
+      guard case .admitted = router.begin(
+        owner: 70, handle: UInt64(i) + 1, objectKoid: 500)
+      else { return XCTFail("route benchmark setup filled early") }
+    }
+    XCTAssertEqual(router.activeRouteCount, capacity - 1)
+
+    var closed: UInt64 = 0
+    measure {
+      for iteration in 0..<512 {
+        let handle = (UInt64(1) << 61) + UInt64(iteration)
+        guard case .admitted = router.begin(owner: 77, handle: handle, objectKoid: 900)
+        else { return XCTFail("route benchmark admission failed") }
+        guard case .withdrawn = router.close(owner: 77, handle: handle)
+        else { return XCTFail("route benchmark close failed") }
+        closed &+= 1
+      }
+    }
+    XCTAssertEqual(closed % 512, 0)
+    XCTAssertEqual(router.activeRouteCount, capacity - 1)
+
+    state.deinitialize(count: 1)
+    state.deallocate()
+    routes.deinitialize()
+    routes.deallocate()
+    buckets.deinitialize()
+    buckets.deallocate()
+  }
+
 }

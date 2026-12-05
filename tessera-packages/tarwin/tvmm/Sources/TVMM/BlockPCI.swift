@@ -351,10 +351,13 @@ private final class BlockBackend: VirtioPCIBackend {
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
   func stoppedState() -> [UInt8]? {
-    encodeQueues((0..<queueCount).map { pumps[$0] }, master: master)
+    guard stoppedMasterMatches(master, function: function) else { return nil }
+    return encodeQueues((0..<queueCount).map { pumps[$0] }, master: master)
   }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
-    guard let state = decodeQueues(bytes, count: queueCount, layouts: queues) else { return false }
+    guard let state = decodeQueues(bytes, count: queueCount, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
+    else { return false }
     // Which queues exist depends on what the driver negotiated.
     transportStateDidChange()
     for (queue, position) in state.queues.enumerated() {

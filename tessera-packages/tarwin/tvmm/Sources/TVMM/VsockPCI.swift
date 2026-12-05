@@ -334,11 +334,13 @@ private final class VsockBackend: VirtioPCIBackend {
   // machine tells the guest of a transport reset (virtio 1.3 §5.10.6.6)
   // and the guest closes them.
   func stoppedState() -> [UInt8]? {
-    encodeQueues((0..<VirtioVsock.queueCount).map { pumps[$0] }, master: master)
+    guard stoppedMasterMatches(master, function: function) else { return nil }
+    return encodeQueues((0..<VirtioVsock.queueCount).map { pumps[$0] }, master: master)
   }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     guard pumps.isEmpty,
-      let state = decodeQueues(bytes, count: VirtioVsock.queueCount, layouts: queues)
+      let state = decodeQueues(bytes, count: VirtioVsock.queueCount, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
     else { return false }
     for (queue, position) in state.queues.enumerated() {
       guard let position else { continue }

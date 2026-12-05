@@ -354,11 +354,13 @@ public struct ObjectRightsRevocationSet: ~Copyable {
   /// different process are independent capabilities and are not touched.
   /// Cancellation follows registration order among matching operations.
   @_semantics("tarwin.context.any")
+  @discardableResult
   public func closeHandle(
     owner: UInt64, handle: UInt64,
     post: (ObjectRightsOperationCompletion) -> Void
-  ) {
-    guard owner != 0, handle != 0 else { return }
+  ) -> Int {
+    guard owner != 0, handle != 0 else { return 0 }
+    var cancelled = 0
     let bucket = handleBucketIndex(owner, handle)
     var slot = handleBuckets[bucket].first
     while slot != -1 {
@@ -366,9 +368,11 @@ public struct ObjectRightsRevocationSet: ~Copyable {
       if operations[slot].handleOwner == owner, operations[slot].handle == handle {
         post(completion(slot, end: .handleClosed))
         unlink(slot)
+        cancelled += 1
       }
       slot = next
     }
+    return cancelled
   }
 
   /// Propagate a replacement downgrade. Only operations whose recorded
@@ -377,13 +381,15 @@ public struct ObjectRightsRevocationSet: ~Copyable {
   /// replacement capability remains in the same process. Bits outside the
   /// defined rights space are ignored rather than widening the revocation.
   @_semantics("tarwin.context.any")
+  @discardableResult
   public func downgradeHandle(
     owner: UInt64, handle: UInt64, revokedRights: UInt64,
     post: (ObjectRightsOperationCompletion) -> Void
-  ) {
-    guard owner != 0, handle != 0 else { return }
+  ) -> Int {
+    guard owner != 0, handle != 0 else { return 0 }
     let revoked = revokedRights & TarwinRights.validMask
-    guard revoked != 0 else { return }
+    guard revoked != 0 else { return 0 }
+    var cancelled = 0
     let bucket = handleBucketIndex(owner, handle)
     var slot = handleBuckets[bucket].first
     while slot != -1 {
@@ -393,23 +399,29 @@ public struct ObjectRightsRevocationSet: ~Copyable {
       {
         post(completion(slot, end: .rightsDowngraded))
         unlink(slot)
+        cancelled += 1
       }
       slot = next
     }
+    return cancelled
   }
 
   /// Object destruction cancellation. Operations publish Cancelled in
   /// registration order. The object must already be unreachable for new
   /// admissions; the same object lock makes that ordering exact.
   @_semantics("tarwin.context.any")
-  public func drain(post: (ObjectRightsOperationCompletion) -> Void) {
+  @discardableResult
+  public func drain(post: (ObjectRightsOperationCompletion) -> Void) -> Int {
+    var cancelled = 0
     var slot = state.pointee.head
     while slot != -1 {
       let next = operations[slot].next
       post(completion(slot, end: .objectDestroyed))
       unlink(slot)
+      cancelled += 1
       slot = next
     }
+    return cancelled
   }
 
   /// Diagnostic/test visibility only; this population walk is not a kernel

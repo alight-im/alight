@@ -21,13 +21,15 @@ public enum Path {
       if singleComponent { throw TesseraError(.invalidPath, detail: 0) }
       return
     }
+    if let invalid = wireInvalidUTF8Offset(path) {
+      throw TesseraError(.invalidPath, detail: UInt64(invalid))
+    }
     var start = 0
     for i in 0...path.count {
       if i < path.count {
         let byte = path[i]
-        guard byte >= 0x20, byte != 0x7F else {
-          throw TesseraError(.invalidPath, detail: UInt64(i))
-        }
+        // U+0000 through U+001F are the controls section 13.2 excludes.
+        guard byte >= 0x20 else { throw TesseraError(.invalidPath, detail: UInt64(i)) }
         if byte != UInt8(ascii: "/") { continue }
         guard !singleComponent else { throw TesseraError(.invalidPath, detail: UInt64(i)) }
       }
@@ -38,7 +40,9 @@ public enum Path {
       }
       guard length <= maximumComponentBytes else { throw TesseraError(.nameTooLong) }
       let dot = UInt8(ascii: ".")
-      if path[start] == dot, length == 1 || (length == 2 && path[start + 1] == dot) {
+      if (length == 1 && path[start] == dot)
+        || (length == 2 && path[start] == dot && path[start + 1] == dot)
+      {
         throw TesseraError(.invalidPath, detail: UInt64(start))
       }
       start = i + 1

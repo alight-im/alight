@@ -3,7 +3,12 @@ import TarwinObject
 /// The lifecycle boundary a process table needs to propagate object-rights
 /// revocation. Implementations run inside the caller's table mutation lane;
 /// they may take the affected object's operation lock but must not sleep,
-/// allocate or re-enter this table.
+/// allocate or re-enter this table. An implementation using an
+/// `ObjectRevocationRouter` shard takes that bounded shard lock only to read
+/// the route, releases it, and only then waits for the object's operation
+/// lock. Route withdrawal or completion settlement may retake the shard lock
+/// beneath that object lock; it never inverts that order while still holding
+/// the shard.
 public protocol ObjectRevocationLifecycle {
   /// Enqueue final object destruction; storage is reclaimed after the read
   /// epoch by the composition, never here.

@@ -414,13 +414,14 @@ private final class SoundBackend: VirtioPCIBackend {
   }
 
   func stoppedState() -> [UInt8]? {
-    guard streamsAreIdle else { return nil }
+    guard streamsAreIdle, stoppedMasterMatches(master, function: function) else { return nil }
     return encodeQueues(pumps, master: master)
   }
 
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     guard streamsAreIdle, pumps.allSatisfy({ $0 == nil }),
-      let decoded = decodeQueues(bytes, count: 4, layouts: queues)
+      let decoded = decodeQueues(bytes, count: 4, layouts: queues),
+      stoppedMasterMatches(decoded.master, function: function)
     else { return false }
     transportStateDidChange()
     for (queue, position) in decoded.queues.enumerated() {

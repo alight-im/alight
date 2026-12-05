@@ -85,7 +85,11 @@ public final class VirtioPCIFunction {
   private(set) var base: UInt32 = 0
   private var command: UInt16 = 0
   var decodes: Bool { command & 2 != 0 }
-  private var master: Bool { command & 4 != 0 }
+  /// Whether the PCI command register's bus-master bit is set. Device model
+  /// stopped state carries the host-facing half of the same fact; restore
+  /// checks the two copies agree rather than accepting a driver-unreachable
+  /// combination from input.
+  var master: Bool { command & 4 != 0 }
   private var isr: UInt8 = 0
   private var config = [UInt8](repeating: 0, count: 256)
   private var msix: GuestMSIX

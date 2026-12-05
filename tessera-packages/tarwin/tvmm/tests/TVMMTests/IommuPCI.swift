@@ -985,11 +985,12 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
   try #require(bridge.configWrite(offset: 16, width: 4, value: base))
   try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
   try #require(put(20, 1, 1) && put(20, 1, 3))
-  try #require(put(8, 4, 0) && put(12, 4, 1 | 2 | 4 | 32))
+  try #require(put(8, 4, 0) && put(12, 4, 1 | 2 | 4 | 32 | 64))
   try #require(put(8, 4, 1) && put(12, 4, 1))
   try #require(put(20, 1, 11))
   try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
   try #require(put(28, 2, 1) && put(20, 1, 15))
+  try #require(put(256 + 36, 1, 1))
 
   func descriptor(_ index: UInt64, _ address: UInt64, _ length: UInt64, _ flags: UInt64, _ next: UInt64) {
     let at = index * 16
@@ -1031,6 +1032,39 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
       pageSize: 4096, maxMappingsPerDomain: 8))
   #expect(!unauthorized.function.restoreStoppedState(record))
   #expect(unauthorizedHost.installed.isEmpty)
+
+  // Truncation and an architecturally impossible fault reason are input, not
+  // state: neither reaches the host translation boundary.
+  for variant in [Array(record.dropLast()), record.enumerated().map {
+    $0.offset == record.count - 24 ? 3 : $0.element
+  }] {
+    let rejectedHost = IommuQueuePort()
+    rejectedHost.apertures = [aperture]
+    let rejected = try #require(
+      VirtioIOMMU(
+        queueSize: 4, vectors: 4, host: rejectedHost,
+        inputStart: 0, inputEnd: 0xffff_ffff,
+        domainStart: 1, domainEnd: 64,
+        pageSize: 4096, maxMappingsPerDomain: 8))
+    #expect(!rejected.function.restoreStoppedState(variant))
+    #expect(rejectedHost.installed.isEmpty)
+  }
+
+  // The transport copy and device-model copy of PCI bus mastering are one
+  // reachable fact. A record that separates them is refused before any host
+  // translation installation.
+  var splitMaster = record
+  splitMaster[1] &= ~4
+  let splitHost = IommuQueuePort()
+  splitHost.apertures = [aperture]
+  let split = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: splitHost,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  #expect(!split.function.restoreStoppedState(splitMaster))
+  #expect(splitHost.installed.isEmpty)
 
   let restoredHost = IommuQueuePort()
   restoredHost.apertures = [aperture]

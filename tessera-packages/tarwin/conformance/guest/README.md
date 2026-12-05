@@ -449,13 +449,27 @@ and enabled only around each PACIA or AUTIA, so the rest of the image runs
 unsigned.
 
 
-The Security cases run `TarwinSecurity` (§25) on the machine. The first is
-`security.capability-only`: every ambient-authority form is denied before the
-object check, a live handle of the required family with the required rights is
-admitted, and a malformed request, missing or unresolved capability, rights
-escape, wrong object family or missing right is refused. This is evidence for
-the kernel's capability-only admission predicate, not for page-table or
-control-flow enforcement.
+The Security cases run `TarwinSecurity` (§25) on the machine.
+`security.capability-only` proves that every ambient-authority form is denied
+before the object check, that a live handle of the required family with the
+required rights is admitted, and that a malformed request, missing or
+unresolved capability, rights escape, wrong object family or missing right is
+refused. `security.cpu-admission` admits exactly the complete aarch64, x64 and
+rv64 feature inventories, including x64's either-of-VMX/SVM rule, and refuses
+every missing mandatory feature, a CPU inventory of another architecture, an
+empty machine and one unsupported CPU in an SMP machine.
+`security.speculation-cpu-model` uses the train-versioned CPU mitigation table:
+known QEMU/reference models on all three architectures are admitted only with
+their required active mitigations, unknown or wrong-architecture models, a
+stale train table, an empty machine, missing index masking, a threaded core
+without core scheduling and one incomplete CPU in a machine are refused, while
+process predictor barriers and sibling placement follow the model's exact
+hazard rules. `security.key-isolation` runs the kernel key object's lifecycle:
+sealed boot keys unseal only against the complete measurement state plus the
+backend's proof for the opaque reference, user keys unlock and relock only
+through proofs for their exact reference, operations never run while sealed,
+locked or retired, malformed key objects do not exist, and retirement erases
+or retires through the backend exactly once even when destruction is uncertain.
  Its capture carries the controller's `tarwin-security-health` prefix: the
 binding rows and one `security-behavior` row before the terminator, then the
 raw observations. `completed-passed` means the finite admission sequence

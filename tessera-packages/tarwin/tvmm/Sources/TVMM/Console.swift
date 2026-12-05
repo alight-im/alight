@@ -114,9 +114,14 @@ private final class ConsoleBackend: VirtioPCIBackend {
   func readConfig(offset: Int, width: Int) -> UInt64? { nil }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
-  func stoppedState() -> [UInt8]? { encodeQueues(pumps, master: master) }
+  func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function) else { return nil }
+    return encodeQueues(pumps, master: master)
+  }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
-    guard let state = decodeQueues(bytes, count: pumps.count, layouts: queues) else { return false }
+    guard let state = decodeQueues(bytes, count: pumps.count, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
+    else { return false }
     for (queue, position) in state.queues.enumerated() {
       guard let position else { continue }
       guard pin(queue: queue, layout: queues[queue]) else {
