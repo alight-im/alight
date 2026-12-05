@@ -75,6 +75,18 @@ then publishes independent write and FUA commands on two legacy slots before
 the first poll, checks both keyed completions and compares the entire backing
 file and the untouched second disk after shutdown.
 
+Replace `--ufs` with `--ufs-provisioning` to enable backend unmap and trace
+QEMU's SCSI disk model. The fixture requires bounded UNMAP and WRITE SAME
+support at startup, issues one-block WRITE SAME(16) zeroing with NDOB and a
+two-block UNMAP whose parameter list never leaves the driver's private
+command page, compares both exact command-page byte strings and matches both
+decoded SCSI command traces. The WRITE SAME trace must have transfer length
+zero, proving the NDOB command carried no data-out. QEMU 11.1's scsi-hd model decodes that command but completes the
+zero-length emulation path without writing media, so the fixture does not
+claim backend zeroing there. Because discard is a hint, backing bytes inside
+the unmapped range are not interpreted; every byte outside it is checked
+against the original or deliberately written contents.
+
 Replace `--ufs` with `--ufs-vtd` for q35's VT-d model. Before enabling bus
 mastering, the harness binds the UFS requester from PCI enumeration to a
 private domain identified through firmware DMAR. The controller uses

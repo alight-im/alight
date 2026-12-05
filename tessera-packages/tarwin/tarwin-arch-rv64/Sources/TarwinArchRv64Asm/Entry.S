@@ -1242,14 +1242,44 @@ tarwin_rv64_sinval_vma:
 1:  sinval.vma a0, zero
 2:  sfence.inval.ir
     ret
-/* hfence_gvma(gpa >> 2, vmid): a zero first operand is every guest
-   physical address of the VMID. */
+/* The hypervisor fences select "every address" and "every context" by
+   naming register x0, exactly as SFENCE.VMA does: a general register that
+   holds zero still makes rs1 or rs2 nonzero in the instruction operand
+   encoding, so it names page zero, ASID zero or VMID zero rather than the
+   architectural wildcard. Each routine therefore selects among the four
+   instruction forms before it executes.
+
+   hfence_gvma(gpa >> 2, vmid): the first operand is already in the
+   architecture's right-shifted guest-physical form. Zero means every guest
+   physical address; zero VMID means every VM.
+   hfence_vvma(va, asid): the first operand is the unshifted guest virtual
+   address. Zero means every such address of the VMID installed in hgatp;
+   zero ASID means every guest ASID. */
 .globl tarwin_rv64_hfence_gvma
 tarwin_rv64_hfence_gvma:
     beqz a0, 1f
+    beqz a1, 2f
     hfence.gvma a0, a1
     ret
-1:  hfence.gvma zero, a1
+2:  hfence.gvma a0, zero
+    ret
+1:  beqz a1, 3f
+    hfence.gvma zero, a1
+    ret
+3:  hfence.gvma zero, zero
+    ret
+.globl tarwin_rv64_hfence_vvma
+tarwin_rv64_hfence_vvma:
+    beqz a0, 1f
+    beqz a1, 2f
+    hfence.vvma a0, a1
+    ret
+2:  hfence.vvma a0, zero
+    ret
+1:  beqz a1, 3f
+    hfence.vvma zero, a1
+    ret
+3:  hfence.vvma zero, zero
     ret
 .globl tarwin_rv64_read_satp
 tarwin_rv64_read_satp:

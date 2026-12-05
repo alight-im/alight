@@ -142,7 +142,7 @@ import Testing
 @Test func hfenceGvmaOperands() {
   let gpa: UInt64 = 1 << 20
   let ops = rvHfenceGvmaOperands(gpa: gpa, vmid: 3)
-  #expect(ops?.rs1 == gpa && ops?.rs2 == 3)
+  #expect(ops?.rs1 == gpa >> 2 && ops?.rs2 == 3)
   let all = rvHfenceGvmaOperands(gpa: 0, vmid: 0)
   #expect(all?.rs1 == 0 && all?.rs2 == 0)
   #expect(rvHfenceGvmaOperands(gpa: gpa + 1, vmid: 3) == nil)

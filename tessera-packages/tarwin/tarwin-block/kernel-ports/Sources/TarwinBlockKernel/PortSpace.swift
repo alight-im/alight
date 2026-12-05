@@ -71,15 +71,17 @@ public struct BlockKernelPorts<
   /// storage. The storage is initialized here, must stay pinned for the
   /// adapter, and is never reallocated. One slot is needed for each
   /// simultaneous unresolved block operation port; bucket count is the fixed
-  /// hash width. The port space is borrowed, not moved: the IPC, timer and
-  /// observer owners keep using the same kernel object.
+  /// hash width and must at least equal slot count so a full directory cannot
+  /// collapse into one long chain. The port space is borrowed, not moved: the
+  /// IPC, timer and observer owners keep using the same kernel object.
   // Invariant: `space` is pinned kernel storage that outlives this adapter.
   public init?(
     space: UnsafePointer<Space>, machine: consuming Machine,
     slots: UnsafeMutableBufferPointer<BlockKernelPortSlot>,
     buckets: UnsafeMutableBufferPointer<Int32>
   ) {
-    guard !slots.isEmpty, slots.count <= Int(Int32.max), !buckets.isEmpty else { return nil }
+    guard !slots.isEmpty, slots.count <= Int(Int32.max), buckets.count >= slots.count
+    else { return nil }
     unsafe self.space = space
     self.machine = machine
     unsafe self.slots = slots

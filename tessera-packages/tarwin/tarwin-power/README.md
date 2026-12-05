@@ -935,8 +935,11 @@ every call level from 24 to 4,096 registry slots. Nothing composes the space int
 The energy call (§26.5, bank `0x10950`, PW-115) is over
 `KernelEnergySpace`, the kernel's owner of the pinned `EnergyLedger` and
 of the parallel fixed table that fixes each open account's attribution to
-the koid it was opened with. The composition opens an account for a
-created process with its process-table slot (`openProcess`; a slot of 2^24
+the koid it was opened with. `KernelEnergyState` refuses a table whose
+capacity is not exactly the ledger's account capacity, so a valid account
+slot can never index outside attribution storage (PW-155). The composition
+opens an account for a created process with its process-table slot
+(`openProcess`; a slot of 2^24
 or more is refused because the paging cursor packs a slot in 24 bits),
 closes it when the process's threads have left the CPUs (`closeProcess`,
 whose final summary it archives before recycling the slot), and charges

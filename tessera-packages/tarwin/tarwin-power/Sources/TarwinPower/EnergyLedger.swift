@@ -100,6 +100,8 @@ public struct EnergyLedger: ~Copyable {
     counters: UnsafeMutableBufferPointer<EnergyCounterSlot>
   private var activeHead: Int = -1, activeTail: Int = -1
   public private(set) var activeAccountCount: Int = 0
+  /// How many process accounts the pinned table can hold.
+  public var accountCapacity: Int { accounts.count }
   /// Where the CPUs add run time when the dispatch path does not go
   /// through this book's serialization.
   private let runs: EnergyRunBook?

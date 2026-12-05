@@ -304,12 +304,16 @@ public final class HostedPCIFunction: @unchecked Sendable {
   var pinAsserted = false
   var lineDriven = false
   var hotPlugLevel = false
-  /// The counter instant at which the slot's current command completes;
-  /// nil when none is outstanding or the port does not report completion.
+  /// The counter instant at which the slot's current command finishes
+  /// executing; nil when none is outstanding. Completion reporting is a
+  /// separate capability of the slot.
   var slotCommandCompletionAt: UInt64?
   /// When the current card's link started training; nil while the slot is
   /// empty or power is not applied.
   var slotLinkStartedAt: UInt64?
+  /// The power controller's output before an outside fault is accounted
+  /// for. Slots begin powered, as firmware left them.
+  var slotPowerOutput = true
   /// Power faulting hardware keeps the slot off until the test clears it.
   var slotPowerFaulted = false
   var decoded: [PCIDecodeKey] = []
@@ -538,9 +542,14 @@ public final class HostedPCIFunction: @unchecked Sendable {
   }
   var tableMasked: Bool { config[PCIOffset.messageTableControl + 1] & 0x40 != 0 }
   var secondaryInReset: Bool { config[PCIOffset.bridgeControl] & 0x40 != 0 }
-  var slotPowered: Bool {
-    (!powerController || config[PCIOffset.slotControl + 1] & 0x04 == 0) && !slotPowerFaulted
+  /// What software last asked the power controller for. The output is
+  /// separate: it changes when the slot command finishes, not when the
+  /// control register's bits are written.
+  var slotPowerRequested: Bool {
+    !powerController || config[PCIOffset.slotControl + 1] & 0x04 == 0
   }
+  /// Whether power is reaching the slot at this instant.
+  var slotPowered: Bool { slotPowerOutput && !slotPowerFaulted }
   var linkUp: Bool { config[PCIOffset.linkStatus + 1] & 0x20 != 0 }
 
   /// The bus the function is on, which is the bus the port above it was
@@ -1064,23 +1073,23 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
     bus: UInt8, device: UInt8, function: UInt8, register: Int, width: Int
   ) -> UInt64? {
     let now = now()
-    lock.lock()
-    defer { lock.unlock() }
-    guard width == 1 || width == 2 || width == 4,
-      let target = find(bus: bus, device: device, function: function, now: now)
-    else {
-      unclaimed &+= 1
-      return nil
+    return locked {
+      guard width == 1 || width == 2 || width == 4,
+        let target = find(bus: bus, device: device, function: function, now: now)
+      else {
+        unclaimed &+= 1
+        return nil
+      }
+      if target.kind.hasSlot { refreshHotPlug(target, now: now) }
+      guard now >= target.readyAt else {
+        premature &+= 1
+        return nil
+      }
+      guard register + width <= target.config.count else { return 0 }
+      var value: UInt64 = 0
+      for index in 0..<width { value |= UInt64(target.config[register + index]) << (8 * UInt64(index)) }
+      return value
     }
-    if target.kind.hasSlot { refreshHotPlug(target, now: now) }
-    guard now >= target.readyAt else {
-      premature &+= 1
-      return nil
-    }
-    guard register + width <= target.config.count else { return 0 }
-    var value: UInt64 = 0
-    for index in 0..<width { value |= UInt64(target.config[register + index]) << (8 * UInt64(index)) }
-    return value
   }
 
   func configurationLoad(
@@ -1115,7 +1124,7 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         register < PCIOffset.slotControl + 2 && PCIOffset.slotControl < register + width
       let before = (
         command: target.config[PCIOffset.command], power: target.powerState,
-        inReset: target.secondaryInReset, powered: target.slotPowered
+        inReset: target.secondaryInReset
       )
       var changed = false
       var startReset = false
@@ -1147,7 +1156,7 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
   /// What a store sets in motion.
   private func settle(
     _ target: HostedPCIFunction, register: Int, width: Int,
-    before: (command: UInt8, power: UInt8, inReset: Bool, powered: Bool),
+    before: (command: UInt8, power: UInt8, inReset: Bool),
     now: UInt64
   ) {
     func touches(_ offset: Int, _ count: Int) -> Bool {
@@ -1178,26 +1187,12 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         }
       }
       if target.kind.hasSlot {
-        if touches(PCIOffset.slotControl, 2), target.hotPlug,
-          !target.slotFeatures.noCommandCompleted
-        {
+        if touches(PCIOffset.slotControl, 2), target.hotPlug || target.powerController {
           target.slotCommandCompletionAt = now &+ timing.slotCommandTicks
           if timing.slotCommandTicks == 0 {
-            target.config[PCIOffset.slotStatus] |= 0x10
             target.slotCommandCompletionAt = nil
+            completeSlotCommand(target, now: now)
           }
-        }
-        if target.slotPowered != before.powered {
-          if target.slotPowered {
-            target.slotLinkStartedAt = target.children.isEmpty ? nil : now
-            for child in target.children.values {
-              setReady(child, at: now &+ timing.resetRecoveryTicks)
-            }
-          } else {
-            target.slotLinkStartedAt = nil
-            for child in target.children.values { resetTree(child, kind: .cold, now: now) }
-          }
-          refreshLink(target, now: now)
         }
         refreshHotPlug(target, now: now)
       }
@@ -1224,6 +1219,9 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         // The card is where it was; the reset itself starts the link over.
         function.config[PCIOffset.slotStatus] = slotStatus & 0x40
         function.slotCommandCompletionAt = nil
+        // The control register returns to its power-on reset state with
+        // the rest of the port; the controller's output follows it.
+        function.slotPowerOutput = true
         function.slotLinkStartedAt =
           function.children.isEmpty || !function.slotPowered ? nil : now
         refreshLink(function, now: now)
@@ -1253,11 +1251,37 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
   /// touched, so a configuration access never scans the hierarchy.
   private func refreshHotPlug(_ port: HostedPCIFunction, now: UInt64) {
     if let completion = port.slotCommandCompletionAt, now >= completion {
-      port.config[PCIOffset.slotStatus] |= 0x10
       port.slotCommandCompletionAt = nil
+      completeSlotCommand(port, now: now)
     }
     refreshLink(port, now: now)
     updateHotPlugInterrupt(port)
+  }
+
+  /// Finishes a slot-control command: reports completion when the slot
+  /// does so, then actuates the power state the control register now
+  /// asks for. Indicator and event-enable fields already live in the
+  /// register; power is the physical output whose actuation the command
+  /// time covers.
+  private func completeSlotCommand(_ port: HostedPCIFunction, now: UInt64) {
+    if port.hotPlug, !port.slotFeatures.noCommandCompleted {
+      port.config[PCIOffset.slotStatus] |= 0x10
+    }
+    guard port.powerController else { return }
+    let requested = port.slotPowerRequested
+    guard requested != port.slotPowerOutput else { return }
+    port.slotPowerOutput = requested
+    guard !port.slotPowerFaulted else { return }
+    if requested {
+      port.slotLinkStartedAt = port.children.isEmpty ? nil : now
+      for child in port.children.values {
+        setReady(child, at: now &+ timing.resetRecoveryTicks)
+      }
+    } else {
+      port.slotLinkStartedAt = nil
+      for child in port.children.values { resetTree(child, kind: .cold, now: now) }
+    }
+    refreshLink(port, now: now)
   }
 
   /// A slot's link is up while a card is in it, it has power and the link

@@ -401,12 +401,13 @@ private func admitCompositionACPIInventory(
 
 private func startupController(
   _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  transport: CPUStartupTransport = .x64InitSipiSipi,
   body: (inout CPUStartupController) -> Void
 ) {
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
       guard var controller = CPUStartupController(
-        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        family: .x64, transport: transport, processors: processors, states: state,
         bootHardwareID: 11)
       else { return }
       body(&controller)
@@ -2792,4 +2793,146 @@ private func admitCompositionACPIInventoryOnly(
     }
   }
   #expect(report?.enteredSecondaryCount == 1)
+}
+
+@Test func initSipiDriveUsesTheAdmittedTrampolinePage() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: scratch)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var sends: [UInt64] = []
+  var waits: [UInt64] = []
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveX64InitSipiSipiStartup(
+      controller: &controller,
+      send: { sends.append($0) },
+      wait: { waits.append($0) },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .x64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+
+  let startupVector = compositionTrampolinePage >> 12
+  #expect(report?.enteredSecondaryCount == 1 && composition.secondaryStartupReport == report)
+  #expect(sends.count == 3 && waits == [
+    X64InitSipiSipiTransaction.initWaitNanoseconds,
+    X64InitSipiSipiTransaction.startupWaitNanoseconds,
+  ])
+  #expect(sends.count == 3 && sends[1] & 0xff == startupVector && sends[2] == sends[1])
+}
+
+@Test func initSipiDriveRefusesTheMailboxTransportBeforeAnyDoorbell() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
+  try #require(
+    admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var sends = 0
+  var failure: SecondaryStartupCompositionFailure<X64InitSipiSipiStartFailure>?
+  startupController(
+    compositionInventory(), states: &states, transport: .x64AcpiWakeupMailbox
+  ) { controller in
+    if case .failure(let exact) = composition.driveX64InitSipiSipiStartup(
+      controller: &controller,
+      send: { _ in sends += 1 },
+      wait: { _ in },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(
+      .x64StartupTransportMismatch(
+        required: .x64InitSipiSipi, presented: .x64AcpiWakeupMailbox))
+      && sends == 0 && composition.secondaryStartupReport == nil)
+}
+
+@Test func wakeupMailboxDriveUsesTheAdmittedBindingAndTrampoline() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
+  try #require(
+    admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory) == nil)
+
+  let mailbox = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { mailbox.deallocate() }
+  mailbox.initializeMemory(as: UInt8.self, repeating: 0)
+  let entry = compositionTrampolinePage + 0x300
+  var clock: UInt64 = 0
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var report: SecondaryCPUStartupDriveReport?
+  startupController(
+    compositionInventory(), states: &states, transport: .x64AcpiWakeupMailbox
+  ) { controller in
+    if case .success(let completed) = composition.driveX64WakeupMailboxStartup(
+      controller: &controller,
+      into: mailbox,
+      mappedMailboxPhysical: compositionMailboxPage,
+      entryPhysical: entry,
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .x64) },
+      kernelEntryEvidence: { _ in true },
+      now: {
+        clock &+= 1
+        mailbox.storeBytes(of: UInt16(0), toByteOffset: 0, as: UInt16.self)
+        return clock
+      })
+    { report = completed }
+  }
+
+  #expect(report?.enteredSecondaryCount == 1 && composition.secondaryStartupReport == report)
+  #expect(mailbox.loadUnaligned(fromByteOffset: 4, as: UInt32.self) == 22)
+  #expect(mailbox.loadUnaligned(fromByteOffset: 8, as: UInt64.self) == entry)
+  #expect(mailbox.loadUnaligned(fromByteOffset: 0, as: UInt16.self) == 0)
+}
+
+@Test func wakeupMailboxDriveRefusesTheSipiTransportBeforeTouchingTheMailbox() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
+  try #require(
+    admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory) == nil)
+
+  let mailbox = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { mailbox.deallocate() }
+  mailbox.initializeMemory(as: UInt8.self, repeating: 0)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: SecondaryStartupCompositionFailure<X64WakeupMailboxStartFailure>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveX64WakeupMailboxStartup(
+      controller: &controller,
+      into: mailbox,
+      mappedMailboxPhysical: compositionMailboxPage,
+      entryPhysical: compositionTrampolinePage,
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(
+      .x64StartupTransportMismatch(
+        required: .x64AcpiWakeupMailbox, presented: .x64InitSipiSipi))
+      && composition.secondaryStartupReport == nil)
+  #expect(mailbox.loadUnaligned(fromByteOffset: 0, as: UInt64.self) == 0)
 }
