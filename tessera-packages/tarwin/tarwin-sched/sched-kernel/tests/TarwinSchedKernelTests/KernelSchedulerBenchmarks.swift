@@ -374,11 +374,13 @@ final class KernelSchedulerBenchmarks: XCTestCase {
       interval.begin(by: 1, start: base + 100, deadline: base + 101) != nil
     else { return XCTFail() }
     while scheduler.monotonic() <= base + 101 { FlatPlatform.state.now += 1 }
-    measure {
-      for _ in 0..<1_024 {
-        let now = scheduler.monotonic()
-        XCTAssertTrue(scheduler.applyWorkIntervalBoosts(interval, now: now))
-        XCTAssertTrue(scheduler.clearWorkIntervalBoost(1, now: scheduler.monotonic()))
+    withUnsafeMutablePointer(to: &interval) { intervalPointer in
+      measure {
+        for _ in 0..<1_024 {
+          let now = scheduler.monotonic()
+          XCTAssertTrue(scheduler.applyWorkIntervalBoosts(intervalPointer.pointee, now: now))
+          XCTAssertTrue(scheduler.clearWorkIntervalBoost(1, now: scheduler.monotonic()))
+        }
       }
     }
   }

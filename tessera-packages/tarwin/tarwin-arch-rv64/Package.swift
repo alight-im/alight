@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinArchRv64",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinArchRv64", targets: ["TarwinArchRv64"]),
     .executable(name: "tarwin-stack-depth-rv64", targets: ["tarwin-stack-depth-rv64"]),

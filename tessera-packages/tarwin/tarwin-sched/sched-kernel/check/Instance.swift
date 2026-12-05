@@ -85,6 +85,57 @@ public func checkDeepSchedulerWakeInstance(
   }
 }
 
+// Instantiate the split comparator-interrupt boundary over the same fixed
+// output storage contract a kernel interrupt entry uses.
+public func checkDeepSchedulerInterruptInstance(
+  _ lane: UnsafeMutablePointer<DeepTimerLane>, _ source: DeepDeadlineKey,
+  _ clocks: UnsafePointer<SystemClocks>, _ output: UnsafeMutablePointer<DeepTimerExpiration>,
+  _ outputCount: Int
+) -> UInt64 {
+  var hardware = CheckDeepHardware()
+  let expirations = unsafe UnsafeMutableBufferPointer(start: output, count: outputCount)
+  guard
+    let begin = unsafe beginKernelSchedulerComparatorInterrupt(
+      lane: &lane.pointee, schedulerSource: source, clock: clocks.pointee,
+      hardware: &hardware, into: expirations)
+  else { return .max }
+  var seen = UInt64(begin.batch.drained)
+  if begin.schedulerWorkDue {
+    seen &+= 1
+    if unsafe publishKernelSchedulerWake(
+      lane: &lane.pointee, source: source, schedulerWake: .none)
+    {
+      seen &+= 1
+    }
+  }
+  let end = unsafe finishKernelSchedulerComparatorInterrupt(
+    lane: &lane.pointee, clock: clocks.pointee, hardware: &hardware)
+  switch end.update {
+  case .idle(let cancelled, let uncertain):
+    if cancelled { seen &+= 1 }
+    if uncertain { seen &+= 2 }
+  case .fireNow:
+    seen &+= 4
+  case .armed(let counter, let changed, let uncertain):
+    seen &+= counter
+    if changed { seen &+= 1 }
+    if uncertain { seen &+= 2 }
+  case .unavailable, .clockUnreadable:
+    seen &+= 8
+  case .programmingRefused:
+    seen &+= 16
+  }
+  return seen
+}
+
+// Instantiate the scheduler source-registration helper itself; a composition
+// uses it once per CPU while laying out its lane.
+public func checkDeepSchedulerSourceRegistration(
+  _ lane: UnsafeMutablePointer<DeepTimerLane>, _ token: UInt64
+) -> UInt64 {
+  unsafe registerKernelSchedulerDeadlineSource(lane: &lane.pointee, token: token) != nil ? 1 : 0
+}
+
 // Invariant: The caller passes memory, processor descriptions and a clock
 // under `KernelScheduler.compose`'s contract; they are passed on unchanged.
 public func checkSchedulerInstance(

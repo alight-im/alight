@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-  name: "TarwinSync", platforms: [.macOS(.v15)],
+  name: "TarwinSync", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinSync", targets: ["TarwinSync"]),
     .library(name: "TarwinSyncObjects", targets: ["TarwinSyncObjects"]),
