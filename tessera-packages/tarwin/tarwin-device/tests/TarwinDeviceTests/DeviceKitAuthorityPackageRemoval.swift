@@ -221,4 +221,104 @@ final class RemovalSequencingTests: XCTestCase {
     XCTAssertEqual(registry.removalOrder(root: 99), [])
     XCTAssertEqual(registry.removalScript(root: 99, ordering: .orderly), [])
   }
+
+  private func makeExecution(root: UInt64 = 2, ordering: RemovalOrdering = .orderly)
+    -> HardwareRemovalExecution
+  {
+    let registry = registryWithTree()
+    return HardwareRemovalExecution(
+      plan: HardwareRemovalPlan(
+        root: root, ordering: ordering,
+        script: registry.removalScript(root: root, ordering: ordering)))
+  }
+
+  func testRemovalExecutionSerializesTheScriptWithExactCallTokens() {
+    var execution = makeExecution()
+    let first = try! XCTUnwrap(execution.start())
+    XCTAssertEqual(first.step, .prepareForRemoval(node: 3))
+    XCTAssertEqual(first.generation, 1)
+    // Starting again is idempotent while that asynchronous call is alive.
+    XCTAssertEqual(execution.start(), first)
+
+    guard case .issued(let second) = execution.complete(first, result: .success(())) else {
+      return XCTFail("the second removal step was not issued")
+    }
+    XCTAssertEqual(second.step, .prepareForRemoval(node: 4))
+    var current = second
+    var issued: [RemovalStep] = []
+    while true {
+      switch execution.complete(current, result: .success(())) {
+      case .issued(let next):
+        issued.append(next.step)
+        current = next
+      case .finished:
+        XCTAssertEqual(
+          issued,
+          [
+            .prepareForRemoval(node: 2),
+            .stopRemoved(node: 3), .stopRemoved(node: 4), .stopRemoved(node: 2),
+          ])
+        XCTAssertTrue(execution.finished)
+        XCTAssertEqual(execution.completedCount, 6)
+        XCTAssertTrue(execution.failures.isEmpty)
+        return
+      case .rejected(let rejection):
+        return XCTFail("an exact completion was rejected: \(rejection)")
+      }
+    }
+  }
+
+  func testRemovalExecutionRejectsStaleAndForeignAnswers() {
+    var execution = makeExecution()
+    let first = try! XCTUnwrap(execution.start())
+    let retry = try! XCTUnwrap(execution.retryCurrent())
+    XCTAssertEqual(retry.step, first.step)
+    XCTAssertNotEqual(retry.generation, first.generation)
+    XCTAssertEqual(
+      execution.complete(first, result: .success(())),
+      .rejected(.staleCall))
+    XCTAssertEqual(execution.current, retry)
+    XCTAssertEqual(
+      execution.complete(
+        RemovalDriverCall(generation: retry.generation, step: .stopRemoved(node: 3)),
+        result: .success(())),
+      .rejected(.unknownCall))
+    XCTAssertEqual(execution.current, retry)
+    XCTAssertEqual(execution.completedCount, 0)
+  }
+
+  func testRemovalFailuresAreOwnedExactlyAndDoNotVetoRemoval() {
+    var execution = makeExecution()
+    var call = try! XCTUnwrap(execution.start())
+    guard case .issued(let second) = execution.complete(
+      call, result: .failure(.invalidRequest("driver refused preparation")))
+    else { return XCTFail("a failed preparation blocked the removal") }
+    call = second
+    while case .issued(let next) = execution.complete(call, result: .success(())) {
+      call = next
+    }
+    XCTAssertTrue(execution.finished)
+    XCTAssertEqual(execution.failures.count, 1)
+    XCTAssertEqual(execution.failures.first?.step, .prepareForRemoval(node: 3))
+    XCTAssertEqual(execution.failures.first?.error, .invalidRequest("driver refused preparation"))
+
+    var stopFailure = makeExecution(ordering: .surprise)
+    call = try! XCTUnwrap(stopFailure.start())
+    guard case .issued = stopFailure.complete(
+      call, result: .failure(.deviceNotResponding))
+    else { return XCTFail("a failed stop blocked the surprise removal") }
+    XCTAssertEqual(stopFailure.failures.first?.step, .stopRemoved(node: 3))
+    XCTAssertEqual(stopFailure.failures.first?.error, .deviceNotResponding)
+  }
+
+  func testRemovalFailureDiagnosticsAreBounded() {
+    var execution = makeExecution()
+    let call = try! XCTUnwrap(execution.start())
+    let long = String(repeating: "x", count: 1_000)
+    _ = execution.complete(call, result: .failure(.unsupported(long)))
+    guard case .unsupported(let text) = execution.failures.first?.error else {
+      return XCTFail("the failure was not recorded")
+    }
+    XCTAssertEqual(text.count, 256)
+  }
 }

@@ -1,7 +1,7 @@
-# 26.11.2
+# 26.12.1
 
 **Project:** AI SDK (Swift)  
-**Release week:** 2026-11-09 – 2026-11-15
+**Release week:** 2026-12-01 – 2026-12-07
 
 ## Highlights
 

@@ -228,6 +228,14 @@ private struct StagedMeasurementLabel: ByteSource {
 /// stream it copies without holding that archive resident. In developer mode
 /// the statement is included only because the invoker explicitly staged that
 /// platform state.
+private func copyInlineArray32(
+  _ digest: borrowing InlineArray<32, UInt8>
+) -> InlineArray<32, UInt8> {
+  var copy = InlineArray<32, UInt8>(repeating: 0)
+  for index in 0..<32 { copy[index] = digest[index] }
+  return copy
+}
+
 @available(macOS 26, *)
 public func stagedBootEventLog(
   archiveDigest: borrowing InlineArray<32, UInt8>,
@@ -236,10 +244,10 @@ public func stagedBootEventLog(
   let capacity = Int(socBootEventLogBytes(developerMode: developerMode))
   var bytes = [UInt8](repeating: 0, count: capacity)
   var complete = false
+  var archiveDigestCopy = copyInlineArray32(archiveDigest)
+  var configurationDigestCopy = copyInlineArray32(configurationDigest)
   bytes.withUnsafeMutableBytes { storage in
     guard var state = beginSoCEventLog(storage) else { return }
-    var archiveDigestCopy = archiveDigest
-    var configurationDigestCopy = configurationDigest
     var window = RawByteWindow(storage)
     let archiveRecorded = withUnsafeBytes(of: &archiveDigestCopy) { digest in
       recordMeasurement(

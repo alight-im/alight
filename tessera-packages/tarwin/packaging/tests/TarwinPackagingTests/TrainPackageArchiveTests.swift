@@ -127,7 +127,7 @@ final class TrainPackageArchiveTests: XCTestCase {
       FileManager.default.contents(atPath: secondArchive))
   }
 
-  func testEntriesAreInCanonicalOrder() throws {
+  func testEntriesUseCanonicalSharedExtents() throws {
     let (root, _) = try makePublication()
     defer { try? FileManager.default.removeItem(at: root) }
     let archive = FileManager.default.temporaryDirectory
@@ -139,9 +139,120 @@ final class TrainPackageArchiveTests: XCTestCase {
       XCTAssertTrue(paths[index - 1].lexicographicallyPrecedes(paths[index]))
     }
     var offset: UInt64 = 0
+    var extentOffsets: [String: UInt64] = [:]
     for entry in contents.entries {
-      XCTAssertEqual(entry.dataOffset, offset)
-      offset += entry.size
+      let key = "\(entry.size):" + (0..<32).map { String(entry.digest.byte($0)) }.joined(separator: ".")
+      if let aliased = extentOffsets[key] {
+        XCTAssertEqual(entry.dataOffset, aliased)
+      } else {
+        XCTAssertEqual(entry.dataOffset, offset)
+        extentOffsets[key] = offset
+        offset += entry.size
+      }
+    }
+  }
+
+  func testIdenticalSlotImagesAreStoredOnce() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    let contents = try packTrainPublication(directory: root.path, output: archive)
+    let imageA = try XCTUnwrap(contents.entries.first { $0.path == "IMAGE-A.TDL" })
+    let imageB = try XCTUnwrap(contents.entries.first { $0.path == "IMAGE-B.TDL" })
+    let logicalBytes = contents.entries.reduce(UInt64(0)) { $0 + $1.size }
+    XCTAssertTrue(
+      imageA.digest == imageB.digest && imageA.dataOffset == imageB.dataOffset
+        && contents.packageBytes < logicalBytes)
+  }
+
+  func testEmptyObjectsShareAnExtentWithoutConsumingFollowingObjects() throws {
+    let (root, _) = try makePublication(objectBytes: 128)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try write(root, "EMPTY-A", [])
+    try write(root, "EMPTY-Z", [])
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    try verifyTrainPackage(path: archive)
+    let extraction = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: extraction) }
+    try extractTrainPackage(path: archive, directory: extraction)
+    XCTAssertEqual(
+      try treeBytes(root), try treeBytes(URL(fileURLWithPath: extraction)))
+  }
+
+  func testFormatVersionOneArchivesRemainReadable() throws {
+    let object = [UInt8]([31, 32, 33, 34])
+    var bytes = [UInt8](repeating: 0, count: trainPackageHeaderBytes + trainPackageRecordBytes)
+    bytes[0] = 0x54
+    bytes[1] = 0x50
+    bytes[2] = 0x4B
+    bytes[3] = 0x31
+    bytes[4] = 1
+    bytes[8] = 1
+    bytes[16] = 26
+    bytes[17] = 11
+    bytes[18] = 1
+    let record = trainPackageHeaderBytes
+    for index in 0..<8 { bytes[record + index] = UInt8((UInt64(object.count) >> UInt64(index * 8)) & 0xff) }
+    let digest = sha256(object)
+    for index in 0..<32 { bytes[record + 8 + index] = digest.byte(index) }
+    bytes[record + 48] = 1
+    bytes[record + 50] = 0x41
+    bytes += object
+    var packageHash = SHA256()
+    bytes.withUnsafeBytes { packageHash.update($0) }
+    let packageDigest = packageHash.finish()
+    for index in 0..<32 { bytes.append(packageDigest.byte(index)) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try Data(bytes).write(to: URL(fileURLWithPath: archive), options: .atomic)
+
+    let extraction = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: extraction) }
+    try extractTrainPackage(path: archive, directory: extraction)
+    XCTAssertEqual(FileManager.default.contents(atPath: extraction + "/A"), Data(object))
+  }
+
+  func testFormatVersionOnePackingStoresDuplicateObjectsIndependently() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    let contents = try packTrainPublication(
+      directory: root.path, output: archive, formatVersion: 1)
+    try verifyTrainPackage(path: archive)
+    let imageA = try XCTUnwrap(contents.entries.first { $0.path == "IMAGE-A.TDL" })
+    let imageB = try XCTUnwrap(contents.entries.first { $0.path == "IMAGE-B.TDL" })
+    XCTAssertTrue(
+      trainPackageArchiveFormatVersion(path: archive) == 1
+        && imageA.digest == imageB.digest && imageA.dataOffset != imageB.dataOffset)
+  }
+
+  func testNoncanonicalSharedExtentOffsetIsRejected() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    let contents = try packTrainPublication(directory: root.path, output: archive)
+    let imageIndex = try XCTUnwrap(contents.entries.firstIndex { $0.path == "IMAGE-B.TDL" })
+    let offsetPosition = trainPackageHeaderBytes + imageIndex * trainPackageRecordBytes + 40
+    let copy = try corruptedCopy(archive) { bytes in
+      bytes[offsetPosition] ^= 1
+    }
+    defer { try? FileManager.default.removeItem(atPath: copy) }
+    XCTAssertThrowsError(try verifyTrainPackage(path: copy)) { error in
+      XCTAssertEqual(
+        error as? TrainPackageArchiveError,
+        .malformedArchive("non-canonical data offsets"))
     }
   }
 

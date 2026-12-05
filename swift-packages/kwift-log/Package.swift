@@ -4,7 +4,7 @@ import PackageDescription
 
 /// KwiftLog's release version. CI releases it when it names the current
 /// release week (RELEASES.md).
-let version: String = "26.10.4"
+let version: String = "26.12.1"
 
 /// Compile-time-aware structured logging for Swift, with lazy capture,
 /// per-subsystem runtime filtering and pluggable backends.

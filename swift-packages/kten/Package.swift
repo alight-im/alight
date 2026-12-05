@@ -3,7 +3,7 @@ import PackageDescription
 
 /// Kten's release version. CI releases it when it names the current
 /// release week (RELEASES.md).
-let version: String = "26.10.4"
+let version: String = "26.12.1"
 
 let package = Package(
   name: "Kten",

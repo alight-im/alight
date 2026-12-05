@@ -1142,6 +1142,175 @@ func memoryChecks(_ kernel: inout Kernel, kernelAddress: UInt64) -> UInt64 {
   return 0
 }
 
+/// Section 31 "Memory" with Tarwin section 13's address space: mappings of
+/// memory objects in the process's own address space across the trap
+/// boundary. Fixed placement, the exact query records, protection changes
+/// and their W|X refusal, partial unmaps that split a mapping, kernel-drawn
+/// placement of a mapping and a reservation the process gives no address
+/// for, and commit and decommit counted in the query record. Nothing here
+/// dereferences a mapping: this
+/// machine publishes no translations for them, so what the checks read is
+/// the kernel's exact bookkeeping, each word having crossed the boundary.
+/// Every mapping is unmapped and every object closed before the checks end,
+/// so the frames come back to the pool for the ring-backed port checks.
+/// Returns the number of the first check that failed, or zero.
+func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
+  // Fixed addresses inside the ordinary mapping region of Appendix A.2,
+  // far enough apart that no check's extent or guard ever meets another's.
+  let ordinaryBase: UInt64 = 1 << 43
+  let ordinaryEnd: UInt64 = 1 << 46
+  let fixedA = ordinaryBase + 0x100_0000
+  let fixedC = ordinaryBase + 0x200_0000
+  let fixedE = ordinaryBase + 0x300_0000
+  guard let memory = try? kernel.memoryCreate(size: 8192),
+    let information = memoryInformation(&kernel, memory)
+  else { return 140 }
+
+  // A fixed read-write mapping of the whole object lands exactly where it
+  // was placed, and the query record is the mapping's own: base, length,
+  // protection, the object's koid, no offset, and the committed count the
+  // object's own MemoryInfo reports for the same pages.
+  guard let placedA = try? kernel.memoryMap(
+    memory, offset: 0, length: 8192, protection: [.read, .write], options: .fixed, hint: fixedA),
+    placedA == fixedA
+  else { return 141 }
+  guard let first = try? kernel.memoryQuery(address: fixedA),
+    first.base == fixedA, first.length == 8192, first.protection == [.read, .write],
+    first.objectId == information.objectId, first.objectOffset == 0,
+    first.committed == information.committed, first.options.contains(.fixed)
+  else { return 142 }
+  // An address inside the mapping answers with the mapping's base; the
+  // first byte past its end is a hole.
+  guard let middle = try? kernel.memoryQuery(address: fixedA + 4096), middle.base == fixedA,
+    refusal({ () throws(TesseraError) in _ = try kernel.memoryQuery(address: fixedA + 8192) })
+      == .notFound
+  else { return 143 }
+
+  // Protection is exact in both directions, and a writable-executable
+  // request is the kernel's policy refusal in protect as it is in map,
+  // leaving the mapping as it was.
+  guard refusal({ () throws(TesseraError) in
+    try kernel.memoryProtect(base: fixedA, length: 8192, protection: .read) }) == .ok,
+    let readOnly = try? kernel.memoryQuery(address: fixedA), readOnly.protection == .read
+  else { return 144 }
+  guard refusal({ () throws(TesseraError) in
+    try kernel.memoryProtect(base: fixedA, length: 8192, protection: [.read, .write]) }) == .ok,
+    let writable = try? kernel.memoryQuery(address: fixedA),
+    writable.protection == [.read, .write]
+  else { return 145 }
+  guard refusal({ () throws(TesseraError) in
+    try kernel.memoryProtect(base: fixedA, length: 8192, protection: [.write, .execute]) })
+      == .notEntitled,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.memoryMap(
+        memory, offset: 0, length: 4096, protection: [.write, .execute], hint: fixedC + 0x8000) })
+      == .notEntitled,
+    let unchanged = try? kernel.memoryQuery(address: fixedA),
+    unchanged.protection == [.read, .write]
+  else { return 146 }
+  // A second fixed mapping over the first is already occupied; an extent
+  // the object does not cover is out of range before any placement.
+  guard refusal({ () throws(TesseraError) in
+    _ = try kernel.memoryMap(
+      memory, offset: 0, length: 4096, protection: .read, options: .fixed, hint: fixedA) })
+      == .alreadyExists,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.memoryMap(memory, offset: 4096, length: 8192, protection: .read, hint: fixedC) })
+      == .outOfRange
+  else { return 147 }
+
+  // Unmapping the first page splits the mapping exactly: the head is a
+  // hole, the tail keeps its base, length and object offset moved by a page.
+  guard refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: fixedA, length: 4096) })
+    == .ok,
+    refusal({ () throws(TesseraError) in _ = try kernel.memoryQuery(address: fixedA) }) == .notFound,
+    let tail = try? kernel.memoryQuery(address: fixedA + 4096),
+    tail.base == fixedA + 4096, tail.length == 4096, tail.objectOffset == 4096
+  else { return 148 }
+  guard refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: fixedA + 4096, length: 4096) })
+    == .ok,
+    refusal({ () throws(TesseraError) in _ = try kernel.memoryQuery(address: fixedA + 4096) })
+      == .notFound
+  else { return 149 }
+
+  // A mapping the process places no address on is the kernel's draw inside
+  // the ordinary region, page aligned, and answers its query there.
+  guard let dynamic = try? kernel.memoryMap(memory, offset: 0, length: 8192, protection: .read),
+    dynamic % 4096 == 0, dynamic >= ordinaryBase, dynamic + 8192 <= ordinaryEnd,
+    let drawn = try? kernel.memoryQuery(address: dynamic), drawn.base == dynamic,
+    refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: dynamic, length: 8192) })
+      == .ok
+  else { return 150 }
+
+  // A private fixed mapping is the copy-on-write clone the kernel owns;
+  // its query record names the object the process mapped, not the clone.
+  guard let placedC = try? kernel.memoryMap(
+    memory, offset: 0, length: 8192, protection: [.read, .write], options: [.fixed, .private],
+    hint: fixedC),
+    placedC == fixedC,
+    let privateView = try? kernel.memoryQuery(address: fixedC),
+    privateView.base == fixedC, privateView.objectId == information.objectId,
+    privateView.options.contains(.private),
+    refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: fixedC, length: 8192) })
+      == .ok,
+    refusal({ () throws(TesseraError) in _ = try kernel.memoryQuery(address: fixedC) }) == .notFound
+  else { return 151 }
+
+  // A reservation the process places no address on is drawn in the same
+  // region: its query record is base and length with no object and no
+  // protection, and unmapping the range releases it whole.
+  guard let reserved = try? kernel.memoryReserve(length: 16384, alignment: 4096),
+    reserved % 4096 == 0, reserved >= ordinaryBase, reserved + 16384 <= ordinaryEnd,
+    let hole = try? kernel.memoryQuery(address: reserved + 4096),
+    hole.base == reserved, hole.length == 16384, hole.objectId == 0,
+    hole.protection.rawValue == 0,
+    refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: reserved, length: 16384) })
+      == .ok,
+    refusal({ () throws(TesseraError) in _ = try kernel.memoryQuery(address: reserved + 4096) })
+      == .notFound
+  else { return 152 }
+
+  // Commit and decommit move the query record's committed count exactly:
+  // nothing of a fresh object is backed, two committed pages count 8192,
+  // and decommitting the first leaves one. A commit into a hole is told
+  // there is nothing there.
+  guard let commitMemory = try? kernel.memoryCreate(size: 8192),
+    let placedE = try? kernel.memoryMap(
+      commitMemory, offset: 0, length: 8192, protection: [.read, .write], options: .fixed,
+      hint: fixedE),
+    placedE == fixedE,
+    let uncommitted = try? kernel.memoryQuery(address: fixedE), uncommitted.committed == 0
+  else { return 153 }
+  guard refusal({ () throws(TesseraError) in try kernel.memoryCommit(base: fixedE, length: 8192) })
+    == .ok,
+    let committed = try? kernel.memoryQuery(address: fixedE), committed.committed == 8192
+  else { return 154 }
+  guard refusal({ () throws(TesseraError) in try kernel.memoryDecommit(base: fixedE, length: 4096) })
+    == .ok,
+    let lowered = try? kernel.memoryQuery(address: fixedE), lowered.committed == 4096,
+    refusal({ () throws(TesseraError) in
+      try kernel.memoryCommit(base: fixedE + 0x8000, length: 4096) }) == .notFound,
+    refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: fixedE, length: 8192) })
+      == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(commitMemory) }) == .ok
+  else { return 155 }
+
+  // What LibTessera can tell is malformed never enters the kernel: a
+  // zero-length map and a reservation whose alignment is no power of two.
+  let entriesBefore = kernel.gate.entries
+  guard refusal({ () throws(TesseraError) in
+    _ = try kernel.memoryMap(memory, offset: 0, length: 0, protection: .read) })
+      == .invalidArgument,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.memoryReserve(length: 4096, alignment: 3 * 4096) }) == .invalidArgument,
+    kernel.gate.entries == entriesBefore
+  else { return 157 }
+
+  guard refusal({ () throws(TesseraError) in try kernel.handleClose(memory) }) == .ok
+  else { return 158 }
+  return 0
+}
+
 func probeGenerationPage() -> GenerationPage? {
   GenerationPage(
     page: UnsafeRawBufferPointer(
@@ -1440,6 +1609,13 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   // 11b. Memory objects: creation, reads and writes, resize, slices, lock.
   let failedMemory = memoryChecks(&kernel, kernelAddress: kernelAddress)
   guard failedMemory == 0 else { stop(failedMemory) }
+
+  // 11b'. The process's own address space: mappings of those objects,
+  // protection, query, placement, reservation and commit. Runs before the
+  // ring-backed port checks for the same reason they run after the memory
+  // checks: every frame these checks committed is back in the pool.
+  let failedMapping = mappingChecks(&kernel)
+  guard failedMapping == 0 else { stop(failedMapping) }
 
   // 11c. Ring-backed ports: pinned memory-object frames carry the rings,
   // posted completions land in the completion ring. Runs after the memory
