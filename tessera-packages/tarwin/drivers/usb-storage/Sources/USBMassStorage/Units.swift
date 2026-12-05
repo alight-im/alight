@@ -11,9 +11,14 @@ public enum USBStorageUnitKind: Equatable, Sendable {
   case absent
   /// A direct-access block device: the kind `USBDisk` serves.
   case directAccess
-  /// A device of another peripheral device type (an optical drive, a tape,
-  /// a media changer): present, but nothing this package serves. The value
-  /// is the peripheral device type.
+  /// An optical drive (CD, DVD or BD media). `USBDisk` serves it as a
+  /// read-only block device of its medium's geometry: writing recordable
+  /// optical media is the MMC command set's own write model, not the
+  /// direct-access writes this package issues.
+  case optical
+  /// A device of another peripheral device type (a tape, a media
+  /// changer): present, but nothing this package serves. The value is the
+  /// peripheral device type.
   case other(UInt8)
 }
 
@@ -36,6 +41,14 @@ public struct USBMassStorageUnits: Equatable, Sendable {
   /// unit order.
   public var directAccessLUNs: [UInt8] {
     units.enumerated().compactMap { $0.element == .directAccess ? UInt8($0.offset) : nil }
+  }
+
+  /// The numbers of the units `USBDisk` serves, direct-access and optical,
+  /// in unit order.
+  public var diskLUNs: [UInt8] {
+    units.enumerated().compactMap {
+      $0.element == .directAccess || $0.element == .optical ? UInt8($0.offset) : nil
+    }
   }
 
   /// Scan a Bulk-Only interface. A device whose maximum is fifteen or more
@@ -96,7 +109,11 @@ public struct USBMassStorageUnits: Equatable, Sendable {
     let qualifier = inquiry[0] >> 5
     let type = inquiry[0] & 0x1f
     guard qualifier == 0, type != 0x1f else { return .absent }
-    return type == 0 ? .directAccess : .other(type)
+    switch type {
+    case 0: return .directAccess
+    case 5: return .optical
+    default: return .other(type)
+    }
   }
 
   private static func sense(_ transport: inout any SCSICommandTransport) throws -> UInt8? {

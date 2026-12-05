@@ -27,9 +27,13 @@ public struct USBDisk: ~Copyable {
   private init(scsiTransport initial: any SCSICommandTransport) throws {
     var t = initial
     let inquiry = try t.run([0x12, 0, 0, 0, 36, 0], .input(36))
-    guard inquiry.count >= 36, inquiry[0] == 0, inquiry[4] >= 31 else {
+    // Direct-access and optical units are served. An optical unit is
+    // read-only here whatever its medium: recordable optical media are
+    // written in the MMC write model, not with these direct-access writes.
+    guard inquiry.count >= 36, inquiry[0] == 0 || inquiry[0] == 5, inquiry[4] >= 31 else {
       throw StorageError.unsupported
     }
+    let optical = inquiry[0] == 5
     // A power-on unit attention is normal. Only retry a harmless readiness
     // check and only after the target has actually reported UNIT ATTENTION.
     do { _ = try t.run([0, 0, 0, 0, 0, 0], .none) } catch StorageError.commandFailed {
@@ -55,10 +59,10 @@ public struct USBDisk: ~Copyable {
     // DBD, all current mode pages; the four-byte header suffices for WP/DPOFUA.
     let mode = try t.run([0x1a, 8, 0x3f, 0, 4, 0], .input(4))
     guard mode.count == 4, mode[0] >= 3 else { throw StorageError.unsupported }
-    let discard = mode[2] & 0x80 == 0 && inquiry[2] >= 5 ? try Self.discardLimit(&t) : 0
+    let discard = !optical && mode[2] & 0x80 == 0 && inquiry[2] >= 5 ? try Self.discardLimit(&t) : 0
     self.blocks = last + 1
     self.blockBytes = Int(size)
-    self.readOnly = mode[2] & 0x80 != 0
+    self.readOnly = optical || mode[2] & 0x80 != 0
     self.forceUnitAccess = mode[2] & 0x10 != 0
     maxDiscardBlocks = discard
     self.transport = consume t
@@ -145,6 +149,10 @@ public struct USBDisk: ~Copyable {
     _ = try issue(cmd, .output(data))
   }
   public mutating func flush() throws {
+    // A unit this driver can never write has nothing of the driver's in its
+    // cache: the synchronize is a no-op rather than a command read-only
+    // media can refuse.
+    guard !readOnly else { return }
     _ = try issue([0x35] + [UInt8](repeating: 0, count: 9), .none)
   }
   public mutating func discard(lba: UInt64, blocks count: UInt32) throws {

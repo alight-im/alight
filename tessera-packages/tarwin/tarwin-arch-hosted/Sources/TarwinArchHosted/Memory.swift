@@ -54,7 +54,8 @@ private func hostMemoryPageBytes() -> UInt64 {
 
 func validMemoryRange(address: UInt64, bytes: UInt64, requireAddressAlignment: Bool) -> Bool {
   let page = hostMemoryPageBytes()
-  return bytes > 0 && bytes & (page - 1) == 0 &&
+  let end = address.addingReportingOverflow(bytes)
+  return bytes > 0 && bytes & (page - 1) == 0 && !end.overflow &&
     (!requireAddressAlignment || address & (page - 1) == 0)
 }
 
@@ -235,7 +236,9 @@ public struct HostMemory: ~Copyable, Sendable {
     case .anywhere:
       break
     case .fixed(let fixed, let overwrite):
-      guard fixed & (page - 1) == 0 else { throw HostError("memory map address", code: KERN_INVALID_ARGUMENT) }
+      guard validMemoryRange(address: fixed, bytes: length, requireAddressAlignment: true) else {
+        throw HostError("memory map address", code: KERN_INVALID_ARGUMENT)
+      }
       address = fixed
       flags = VM_FLAGS_FIXED | (overwrite ? VM_FLAGS_OVERWRITE : 0)
     }

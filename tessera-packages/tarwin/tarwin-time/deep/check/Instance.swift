@@ -239,6 +239,33 @@ public func checkDeepClockRefreshRendezvousInstance(
   case .rejected: seen &+= 8
   case .failed: seen &+= 16
   }
+  if case .pending = start {
+    switch rendezvous.abandon() {
+    case .idle: seen &+= 128
+    case .complete(let ticket): seen &+= ticket & 1
+    case .abandoned(ticket: let ticket, unacknowledged: let unacknowledged):
+      seen &+= (ticket & 1) &+ UInt64(unacknowledged & 1)
+    }
+    let repair = unsafe rendezvous.beginAfterPublication(
+      initiatingCpu: 0,
+      targets: UnsafeBufferPointer(start: targets.baseAddress, count: targets.count),
+      publish: { true },
+      refreshLocal: { ticket in
+        seen &+= ticket & 1
+        return true
+      },
+      kick: { _, ticket in
+        kicks &+= ticket & 1
+        return true
+      })
+    switch repair {
+    case .complete(let ticket), .pending(let ticket): seen &+= ticket & 1
+    case .busy: seen &+= 256
+    case .invalid: seen &+= 512
+    case .rejected: seen &+= 1_024
+    case .failed: seen &+= 2_048
+    }
+  }
   for cpu in 1..<cpuCount {
     if let ticket = rendezvous.requestedRefresh(on: cpu),
       rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket)

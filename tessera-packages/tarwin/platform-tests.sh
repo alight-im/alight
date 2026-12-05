@@ -744,6 +744,12 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagi
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh" x86_64-unknown-none-elf
+# The MWAIT idle-port probe is the MONITOR/MWAIT half of the x64 idle ports
+# beside the HLT probe above: admission and refusal, a wake sent before the
+# wait and timer-ended waits through the production X64IdlePort boot on
+# QEMU's emulation, and on a host CPU with MONITOR under hardware
+# virtualization the held-pending interrupt delivery runs for real.
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/MwaitIdleProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
@@ -1452,6 +1458,21 @@ if [ -n "$dump_archs" ] && have timeout && have nice; then
     ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script_embedded "$root/conformance/check-dump-guest.sh" )
 else
     echo "dump guest: not run on this host (no QEMU with a UFS device and embedded Swift target, timeout or nice)" >&2
+fi
+
+# The section 34.2 round-trip comparator measures the host Linux kernel's
+# pipe, Unix-socket and futex ping-pong: the reference half of the IPC
+# round-trip budgets the Tarwin workload of tarwin-ipc is scored against.
+# The comparator measures Linux only, so on any other host its own exit 77
+# reports it as not run here; on a Linux host without the C compiler it
+# builds with, the host is missing harness evidence rather than a failed
+# measurement.
+if [ "$(uname -s)" = Linux ] && ! have "${CC:-cc}"; then
+    echo "ipc round-trip comparator: not run on this host (no C compiler)" >&2
+else
+    ipc_round_trip_work=$out/ipc-round-trip
+    mkdir "$ipc_round_trip_work"
+    run_script "$root/tarwin-ipc/linux/run.sh" "$ipc_round_trip_work"
 fi
 
 # Boot-chain integration: run the whole section 6 validation matrix on one

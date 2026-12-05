@@ -876,7 +876,7 @@ func networkTransportReportsProtocolInterruptAndPublishesTheMachineStop() {
     return
   }
   let payload = endpointPayload(rig.emitted[rig.emitted.count - 1], stop)
-  #expect(String(decoding: payload, as: UTF8.self) == "$S05#b8")
+  #expect(String(decoding: payload, as: UTF8.self) == "$S02#b5")
 
   // Once the machine is stopped another interrupt byte is only TCP input;
   // it is not a new machine-stop request.
@@ -1027,7 +1027,7 @@ func virtioNetDeviceCarriesTheTcpDebugSessionEndToEnd() {
     return
   }
   let stopPayload = endpointPayload(model.transmitted[model.transmitted.count - 1], stop)
-  #expect(String(decoding: stopPayload, as: UTF8.self) == "$S05#b8")
+  #expect(String(decoding: stopPayload, as: UTF8.self) == "$S02#b5")
   #expect(model.invalidChains == 0)
 }
 

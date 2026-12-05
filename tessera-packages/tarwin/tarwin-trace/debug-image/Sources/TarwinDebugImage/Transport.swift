@@ -6,6 +6,9 @@ public struct DebugTransport: ~Copyable {
   public private(set) var reader = PacketReader()
   public private(set) var stop = RemoteStop()
   public private(set) var connected = false
+  /// A protocol interrupt byte received while the machine was running and
+  /// whose synchronous all-CPU stop has not yet been published.
+  private var interruptRequested = false
 
   public init() {}
 
@@ -27,6 +30,7 @@ public struct DebugTransport: ~Copyable {
   public mutating func disconnect(resumeAll: () -> Void) {
     if !connected { return }
     connected = false
+    interruptRequested = false
     stop.disconnect(resumeAll)
     reader = PacketReader()
   }
@@ -34,11 +38,17 @@ public struct DebugTransport: ~Copyable {
   /// Report the synchronous all-CPU stop that follows continue, step or a
   /// breakpoint. The stub publishes the protocol stop reply only after the
   /// session state proves that this event belongs to a machine the debugger
-  /// had resumed; after it, stopped-machine packets are honored again.
-  public mutating func machineStopped(thread: UInt64 = 0, send: (UInt8) -> Void) -> Bool {
-    guard connected, stop.stopEvent() else { return false }
-    // S05, or T05 naming the processor that stopped the machine.
-    replyStop(thread: thread, send)
+  /// had resumed; after it, stopped-machine packets are honored again. Pass
+  /// the exact trap cause whenever the architecture knows it. Nil means the
+  /// transport's own evidence: a stop requested by the protocol interrupt
+  /// byte, or an otherwise unexplained trap.
+  public mutating func machineStopped(
+    thread: UInt64 = 0, cause: DebugStopCause? = nil, send: (UInt8) -> Void
+  ) -> Bool {
+    let exactCause = cause ?? (interruptRequested ? DebugStopCause.interrupt : .trap)
+    guard connected, stop.stopEvent(cause: exactCause) else { return false }
+    interruptRequested = false
+    replyStop(thread: thread, cause: exactCause, send)
     return true
   }
 
@@ -77,7 +87,9 @@ public struct DebugTransport: ~Copyable {
     // The interrupt byte, outside a packet, asks a running machine to stop.
     // It has no reply of its own: the stop reply follows `machineStopped`.
     if byte == 3 && reader.state == .idle {
-      return stop.running ? .interrupted : nil
+      guard stop.running else { return nil }
+      interruptRequested = true
+      return .interrupted
     }
     switch reader.receive(byte, savePacketByte) {
     case .more, .ack:

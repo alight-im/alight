@@ -160,10 +160,12 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
 /// result is the byte pump's ownership answer exactly as in
 /// `machineStoppedDebugNetworkTransport`. If the device cannot carry the stop
 /// reply or its acknowledgement poll, the debugger stream is abandoned with
-/// the same fail-closed teardown as a receive-side failure.
+/// the same fail-closed teardown as a receive-side failure. `cause` is the
+/// architecture's exact stop evidence when it has one.
 @discardableResult
 public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copyable>(
   thread: UInt64,
+  cause: DebugStopCause? = nil,
   now: UInt64,
   device: inout Device,
   endpoint: inout DebugNetworkEndpoint,
@@ -174,6 +176,7 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
   var transmissionFailed = false
   let published = machineStoppedDebugNetworkTransport(
     thread: thread,
+    cause: cause,
     now: now,
     endpoint: &endpoint,
     transport: &transport,

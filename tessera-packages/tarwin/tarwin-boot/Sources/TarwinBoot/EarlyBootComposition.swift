@@ -396,15 +396,17 @@ public struct EarlyBootComposition {
   }
 
   /// Admit the runtime services of a UEFI handoff before any post-handoff
-  /// machine transition. The system-table address is never caller-supplied:
-  /// it is the root the immutable boot information block carried, so a
-  /// substituted table is validation failure rather than a second opinion.
-  /// `source` is stable caller-pinned memory indexed by physical address.
-  /// Validation is total and changes no composition state until it succeeds.
+  /// machine transition and vend their one serialized caller. The system-table
+  /// address is never caller-supplied: it is the root the immutable boot
+  /// information block carried, so a substituted table is validation failure
+  /// rather than a second opinion. `source` is stable caller-pinned memory
+  /// indexed by physical address. Validation is total and changes no
+  /// composition state until it succeeds; because admission is one-shot, the
+  /// returned noncopyable caller is the machine's only serialization domain.
   @_semantics("tarwin.context.any")
   public mutating func admitUEFIRuntimeServices<S: ByteSource>(
     _ source: S
-  ) -> Result<UEFIRuntimeServiceTable, EarlyBootCompositionFailure> {
+  ) -> Result<UEFIRuntimeServiceCaller, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard info.uefiTable != 0 else { return .failure(.runtimeServicesAbsentInHandoff) }
     guard runtimeServices == nil else { return .failure(.runtimeServicesAlreadyAdmitted) }
@@ -413,7 +415,7 @@ public struct EarlyBootComposition {
       return .failure(.runtimeServicesAdmission(failure))
     case .success(let table):
       runtimeServices = table
-      return .success(table)
+      return .success(UEFIRuntimeServiceCaller(table: table))
     }
   }
 

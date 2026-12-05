@@ -120,18 +120,21 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
 }
 
 /// Publish a synchronous all-CPU stop reply into serial output storage and
-/// drain what the transmitter can take. False means no running debugger
-/// session owned the event; no bytes are published then. Output overflow uses
-/// the same fail-closed session abandonment as input-driven output.
+/// drain what the transmitter can take. `cause` is the architecture's exact
+/// stop evidence when it has one; nil leaves the byte pump to its own interrupt
+/// evidence. False means no running debugger session owned the event; no bytes
+/// are published then. Output overflow uses the same fail-closed session
+/// abandonment as input-driven output.
 @discardableResult
 public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
   thread: UInt64,
+  cause: DebugStopCause? = nil,
   line: PolledSerial16550<Registers>,
   transport: inout DebugTransport,
   output: inout DebugOutputBuffer,
   resumeAll: () -> Void
 ) -> Bool {
-  let published = transport.machineStopped(thread: thread) { output.write($0) }
+  let published = transport.machineStopped(thread: thread, cause: cause) { output.write($0) }
   if output.overflowed {
     transport.disconnect(resumeAll: resumeAll)
     output.removeAll()
