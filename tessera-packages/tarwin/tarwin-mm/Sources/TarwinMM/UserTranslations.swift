@@ -28,6 +28,24 @@ public enum PageFaultDisposition: Equatable, Sendable {
   case tablesRefused
 }
 
+/// The exact result of carrying out one fault outcome. `resume` deliberately
+/// covers both a translation now present and a publication superseded before
+/// it reached the tables; coordination state such as the reverse translation
+/// index cannot treat the two alike. `publicationPresent` is true only when
+/// the publication the outcome named is present in the tables after the
+/// settlement (including the already-present unchanged form). It is false
+/// for every non-publication outcome and for a superseded publication, whose
+/// retry will classify the page afresh.
+public struct PageFaultSettlement: Equatable, Sendable {
+  public let disposition: PageFaultDisposition
+  public let publicationPresent: Bool
+
+  public init(disposition: PageFaultDisposition, publicationPresent: Bool) {
+    self.disposition = disposition
+    self.publicationPresent = publicationPresent
+  }
+}
+
 /// Which translations of an object's pages are taken away.
 public enum TranslationRevocation: UInt8, Equatable, Sendable {
   /// All of them: the frames are leaving the pages (reclamation, purge,
@@ -94,17 +112,37 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
   public mutating func settle<Memory: TranslationTableMemory & ~Copyable>(
     _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace, memory: inout Memory
   ) -> PageFaultDisposition {
+    settleReporting(outcome, objects: objects, memory: &memory).disposition
+  }
+
+  /// `settle`, with exact evidence of whether the publication reached (or
+  /// already occupied) the tables. A demand-zero, compressed or swapped page
+  /// can be handed here only by a stale or incorrectly composed fault outcome:
+  /// retrying the access is correct, but no reverse-index relation may be
+  /// committed for a translation that does not exist.
+  public mutating func settleReporting<Memory: TranslationTableMemory & ~Copyable>(
+    _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace, memory: inout Memory
+  ) -> PageFaultSettlement {
     switch outcome {
-    case .exception(let exception): return .exception(exception)
-    case .copyFault(let exception): return .copyFault(exception)
-    case .waitForMemory: return .waitForMemory
-    case .kernelPanic(let panic): return .kernelPanic(panic)
+    case .exception(let exception):
+      return PageFaultSettlement(disposition: .exception(exception), publicationPresent: false)
+    case .copyFault(let exception):
+      return PageFaultSettlement(disposition: .copyFault(exception), publicationPresent: false)
+    case .waitForMemory:
+      return PageFaultSettlement(disposition: .waitForMemory, publicationPresent: false)
+    case .kernelPanic(let panic):
+      return PageFaultSettlement(disposition: .kernelPanic(panic), publicationPresent: false)
     case .publish(let publication):
-      switch publish(publication, objects: objects, memory: &memory) {
-      case .done, .unchanged: return .resume
-      case .noMemory: return .waitForMemory
-      case .invalid, .refused: return .tablesRefused
+      let publicationResult = publishReporting(publication, objects: objects, memory: &memory)
+      let result = publicationResult.result
+      let disposition: PageFaultDisposition
+      switch result {
+      case .done, .unchanged: disposition = .resume
+      case .noMemory: disposition = .waitForMemory
+      case .invalid, .refused: disposition = .tablesRefused
       }
+      return PageFaultSettlement(
+        disposition: disposition, publicationPresent: publicationResult.present)
     }
   }
 
@@ -116,14 +154,25 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     _ publication: PageFaultPublication, objects: borrowing MemoryObjectSpace,
     memory: inout Memory
   ) -> TranslationEditResult {
-    guard objects.pageSize == Int(pageSize) else { return .invalid }
+    publishReporting(publication, objects: objects, memory: &memory).result
+  }
+
+  /// Publish and report whether the publication's translation is present.
+  /// Keeping that evidence here, where the missing-frame and already-present
+  /// meanings of `.unchanged` are separated, is what lets fault coordination
+  /// account only for relations the tables really hold.
+  private mutating func publishReporting<Memory: TranslationTableMemory & ~Copyable>(
+    _ publication: PageFaultPublication, objects: borrowing MemoryObjectSpace,
+    memory: inout Memory
+  ) -> (result: TranslationEditResult, present: Bool) {
+    guard objects.pageSize == Int(pageSize) else { return (.invalid, false) }
     guard let frame = objects.translationFrame(publication.object, page: publication.objectPage)
-    else { return .unchanged }
+    else { return (.unchanged, false) }
     let physical: UInt64
     switch frame.location {
     case .frame(let position):
       let (offset, overflow) = UInt64(position).multipliedReportingOverflow(by: pageSize)
-      guard !overflow, offset <= UInt64.max - frameBase else { return .invalid }
+      guard !overflow, offset <= UInt64.max - frameBase else { return (.invalid, false) }
       physical = frameBase + offset
     case .lease(let leased):
       physical = leased
@@ -132,14 +181,14 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
       physical: physical, writable: publication.writable, executable: publication.executable,
       cachePolicy: publication.cachePolicy, tagged: memoryTagging && frame.taggable)
     let result = table.publish(virtual: publication.pageBase, leaf: leaf, memory: &memory)
-    guard result == .done || result == .unchanged else { return result }
+    guard result == .done || result == .unchanged else { return (result, false) }
     // A page published over a large translation that said otherwise split
     // it.
     if result == .done { reconcile(base: publication.pageBase, size: pageSize, memory: &memory) }
     if let proof = publication.largePage, merge(proof, memory: &memory) == .refused {
-      return .refused
+      return (.refused, true)
     }
-    return result
+    return (result, true)
   }
 
   /// Merge a proved extent (§13.2). The tables decide: an extent whose

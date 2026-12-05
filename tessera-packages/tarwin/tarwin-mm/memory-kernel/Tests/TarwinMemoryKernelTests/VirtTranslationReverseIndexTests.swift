@@ -122,4 +122,38 @@ final class VirtTranslationReverseIndexTests: XCTestCase {
     }
     XCTAssertEqual(completed, true)
   }
+
+  func testAResumeWithoutAPublishedTranslationCommitsNoReverseRelation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: map)
+    else { return XCTFail("the process has no live address space") }
+
+    let completed: Bool? = withIndexedTranslations(host, records: 1) { indexed in
+      // A stale or incorrectly composed publication outcome can legitimately
+      // end in `.resume` without a store: the access faults again and is
+      // classified afresh. Demand-zero backing makes that exact case here
+      // because no frame exists for `UserTranslations` to publish. Repeating
+      // it in an index with capacity for exactly one relation also proves the
+      // reservation is given back: leaked capacity would refuse the second
+      // retry before publication was even attempted.
+      let outcome = PageFaultOutcome.publish(
+        PageFaultPublication(
+          pageBase: base, object: object, objectPage: 0,
+          writable: false, executable: false, cachePolicy: .writeBack, largePage: nil))
+      for _ in 0..<2 {
+        let disposition: PageFaultDisposition? = host.memory.pointee.serialized {
+          indexed.settle(slot: slot, outcome, objects: host.composition.pointee.objects)
+        }
+        XCTAssertEqual(disposition, .resume)
+      }
+      XCTAssertNil(host.translation(client.process, base))
+      XCTAssertTrue(entries(host, indexed, slot: slot).isEmpty)
+      return true
+    }
+    XCTAssertEqual(completed, true)
+  }
 }

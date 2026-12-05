@@ -2064,8 +2064,7 @@ public struct Backing: Sendable {
       guard fstat(descriptor, &info) == 0 else {
         throw FileSystemFailure.current("look at", path: full)
       }
-      // FALLOC_FL_KEEP_SIZE: the space is reserved, the size stays.
-      guard fallocate(descriptor, 1, info.st_size, off_t(length)) == 0 else {
+      guard cairn_linux_reserve_space(descriptor, info.st_size, off_t(length)) == 0 else {
         throw FileSystemFailure.current("reserve space for", path: full)
       }
       return length

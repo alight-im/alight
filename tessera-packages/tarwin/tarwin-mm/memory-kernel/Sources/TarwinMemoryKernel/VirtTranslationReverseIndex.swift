@@ -123,6 +123,13 @@ public struct VirtTranslationReverseIndex<
   public func settle(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
   ) -> PageFaultDisposition {
+    settleReporting(slot: slot, outcome, objects: objects).disposition
+  }
+
+  @_semantics("tarwin.context.any")
+  public func settleReporting(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultSettlement {
     var reservation: VirtShareHandle? = nil
     var publicationIdentity = VirtBackingIdentity.inactive
     var publicationAddress: UInt64 = 0
@@ -132,10 +139,14 @@ public struct VirtTranslationReverseIndex<
     if case .publish(let publication) = outcome {
       guard let backing = objects.backingIdentity(
         of: publication.object, page: publication.objectPage)
-      else { return .tablesRefused }
+      else {
+        return PageFaultSettlement(disposition: .tablesRefused, publicationPresent: false)
+      }
       let identity = virtBackingIdentity(
         of: backing, object: publication.object, page: publication.objectPage)
-      guard identity.valid else { return .tablesRefused }
+      guard identity.valid else {
+        return PageFaultSettlement(disposition: .tablesRefused, publicationPresent: false)
+      }
       publicationIdentity = identity
       publicationAddress = publication.pageBase
       publicationWrite = publication.writable
@@ -147,14 +158,17 @@ public struct VirtTranslationReverseIndex<
         guard let reserved = indexes[0].reservePublication(
           identity, consumer: consumer, virtualAddress: publication.pageBase,
           write: publication.writable, execute: publication.executable)
-        else { return .tablesRefused }
+        else {
+          return PageFaultSettlement(disposition: .tablesRefused, publicationPresent: false)
+        }
         reservation = reserved
       }
     }
 
-    let disposition = wrapped.settle(slot: slot, outcome, objects: objects)
+    let settlement = wrapped.settleReporting(slot: slot, outcome, objects: objects)
+    let disposition = settlement.disposition
     guard let reserved = reservation else {
-      if disposition == .resume, publicationIdentity.valid,
+      if disposition == .resume, settlement.publicationPresent, publicationIdentity.valid,
         let existing = indexes[0].lookup(
           publicationIdentity, consumer: consumer(for: slot), virtualAddress: publicationAddress)
       {
@@ -163,14 +177,24 @@ public struct VirtTranslationReverseIndex<
         _ = indexes[0].setPermissions(
           existing.handle, write: publicationWrite, execute: publicationExecute)
       }
-      return disposition
+      return PageFaultSettlement(
+        disposition: disposition, publicationPresent: settlement.publicationPresent)
     }
-    guard disposition == .resume else {
+    guard disposition == .resume, settlement.publicationPresent else {
+      // `.resume` may mean the backing changed before a table entry existed
+      // and the access will simply fault again. That is correct trap behavior,
+      // but committing reverse-index capacity here would invent a consumer
+      // relation for a translation the tables do not contain.
       _ = indexes[0].cancelPublicationReservation(reserved)
-      return disposition
+      return PageFaultSettlement(
+        disposition: disposition, publicationPresent: settlement.publicationPresent)
     }
-    guard indexes[0].commitPublication(reserved) else { return .tablesRefused }
-    return disposition
+    guard indexes[0].commitPublication(reserved) else {
+      return PageFaultSettlement(
+        disposition: .tablesRefused, publicationPresent: settlement.publicationPresent)
+    }
+    return PageFaultSettlement(
+      disposition: disposition, publicationPresent: settlement.publicationPresent)
   }
 
   @_semantics("tarwin.context.any")
