@@ -101,10 +101,14 @@ name: CI
 #   parent therefore usually avoids a second network round trip before
 #   dirty-package detection can start, while a batched base uses the retried
 #   fetch and deliberate fallback. A checkpoint is accepted only when GitHub's
-#   comparison API proves the tested head descends from it: a green run left
-#   behind on rewritten or force-pushed mirror history can otherwise diff
-#   backwards and call unrelated churn a validation range, so such a base is
-#   refused for the everything-dirty fallback instead. Each fetch attempt is
+#   comparison API proves the tested head descends from it. The scan walks the
+#   newest green batched runs newest-first and uses the newest reachable one:
+#   an uncancelled queue can finish a newer batch before an older queued run
+#   starts, and mirror history can be rewritten, so the newest green run alone
+#   is not always a usable base for this head. A green run left behind on
+#   rewritten or force-pushed mirror history is skipped rather than diffed
+#   backwards; when no reachable green checkpoint appears in the bounded scan,
+#   detection uses the everything-dirty fallback instead. Each fetch attempt is
 #   bounded so a wedged connection falls through to the retry and the fallback
 #   instead of hanging until the job timeout turns an environmental outage into
 #   a red verdict on the run.
@@ -395,14 +399,24 @@ jobs:
 
           // A checkpoint is a validation boundary only when the tested head
           // descends from it. Mirror history is normally append-only, but a
-          // force-push or rewritten export can leave the newest green run on an
-          // abandoned line. Diffing that line backwards invents changes the
-          // range never made, so an unconfirmed or divergent checkpoint is not
-          // a base at all: the everything-dirty fallback is the only verdict
-          // that still covers the tested tree.
+          // force-push or rewritten export can leave a green run on an
+          // abandoned line, and an uncancelled queue can let a newer head go
+          // green before an older queued batch starts. Diffing backwards
+          // invents changes the range never made, while skipping an unreachable
+          // newer run and testing an older green checkpoint preserves the
+          // incremental chain without weakening it. An unknown comparison is
+          // never a checkpoint: the everything-dirty fallback is the only
+          // verdict that still covers the tested tree when ancestry cannot be
+          // proved.
+          enum CheckpointReachability {
+              case ancestor
+              case notAncestor
+              case unknown
+          }
+
           func reachesHead(
               repository: String, base: String, head: String, token: String)
-              -> Bool {
+              -> CheckpointReachability {
               guard let url = compareURL(
                   repository: repository, base: base, head: head),
                     let data = queryAPI(url: url, token: token),
@@ -413,16 +427,16 @@ jobs:
                   FileHandle.standardError.write(Data(
                       ("validation base " + base + " could not be compared " +
                        "with tested head " + head + "\n").utf8))
-                  return false
+                  return .unknown
               }
               if status == "ahead" || status == "identical" {
-                  return true
+                  return .ancestor
               }
               FileHandle.standardError.write(Data(
                   ("validation base " + base + " is not an ancestor of " +
                    "tested head " + head + " (comparison status " + status +
                    ")\n").utf8))
-              return false
+              return .notAncestor
           }
 
           let environment = ProcessInfo.processInfo.environment
@@ -435,15 +449,13 @@ jobs:
                   "validation-base query lacks repository, branch or head metadata\n".utf8))
               exit(0)
           }
-          var bestSHA = ""
-          var bestCreated = ""
-          var bestID: Int64 = -1
+          var greenRuns: [BatchRun] = []
           var querySucceeded = false
           var queryFailed = false
           for event in ["schedule", "workflow_dispatch"] {
               guard let url = runsURL(
                   repository: repository, branch: branch, event: event,
-                  status: "success", page: 1, perPage: 1)
+                  status: "success", page: 1, perPage: 100)
               else {
                   queryFailed = true
                   continue
@@ -460,26 +472,44 @@ jobs:
                   continue
               }
               querySucceeded = true
-              guard let run = runs.first else { continue }
-              // GitHub's UTC timestamp shape is lexicographically ordered;
-              // the monotonically allocated run id breaks same-second ties
-              // in creation order. Take the newer of the newest green
-              // scheduled validation and the newest green manual validation;
-              // either is a checkpoint in the same branch's validation chain.
-              if bestSHA.isEmpty || run.created > bestCreated ||
-                 (run.created == bestCreated && run.id > bestID) {
-                  bestSHA = run.sha
-                  bestCreated = run.created
-                  bestID = run.id
-              }
+              greenRuns.append(contentsOf: runs)
           }
-          if !bestSHA.isEmpty {
-              if reachesHead(
-                  repository: repository, base: bestSHA, head: head, token: token) {
-                  print("sha:" + bestSHA)
-              } else {
-                  print("unrelated")
+          if !greenRuns.isEmpty {
+              // GitHub's UTC timestamp shape is lexicographically ordered; the
+              // monotonically allocated run id breaks same-second ties in
+              // creation order. Walk the merged green history newest-first.
+              // A newer green run can belong to a newer head when this batch
+              // queued behind it, or to rewritten history. Neither fact makes
+              // an older green checkpoint invalid, so scan past unreachable
+              // runs instead of paying the everything-dirty fallback merely
+              // because the newest green run is not this head's ancestor. The
+              // comparison scan stays bounded: each comparison is a network
+              // query, and the fallback remains the safe outcome when no
+              // reachable checkpoint appears near the front of the history.
+              // A partial run listing is still useful here because every
+              // candidate it does carry is independently proved against the
+              // tested head before becoming a base.
+              let ordered = greenRuns.sorted {
+                  if $0.created == $1.created { return $0.id > $1.id }
+                  return $0.created > $1.created
               }
+              candidateLoop: for run in ordered.prefix(10) {
+                  switch reachesHead(
+                      repository: repository, base: run.sha, head: head,
+                      token: token) {
+                  case .ancestor:
+                      print("sha:" + run.sha)
+                      exit(0)
+                  case .notAncestor:
+                      continue
+                  case .unknown:
+                      // Once one comparison cannot be completed, later ones are
+                      // likely to hit the same outage. Stop rather than letting
+                      // retries multiply until detection itself times out.
+                      break candidateLoop
+                  }
+              }
+              print("unrelated")
               exit(0)
           }
           if queryFailed || !querySucceeded {
@@ -565,8 +595,9 @@ jobs:
               print("full")
               exit(0)
           }
-          if reachesHead(
-              repository: repository, base: sha, head: head, token: token) {
+          if case .ancestor = reachesHead(
+              repository: repository, base: sha, head: head,
+              token: token) {
               print("retry:" + sha)
           } else {
               print("unrelated")

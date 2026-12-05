@@ -1,6 +1,7 @@
 import Foundation
 import KCore
 import TarwinArchHostedMachine
+import TarwinArchHostedTrace
 import TarwinPanic
 import TarwinPanicRecord
 import TarwinTrace
@@ -36,8 +37,10 @@ final class HostedKernel: @unchecked Sendable {
 
   let machine: HostedMachine
   let domain: HostedResetDomain
+  /// The machine's panic stores as the hosted kernel ports compose them.
+  let panicStores: HostedPanicStores
   /// The firmware's persistent error store, on a machine that has one.
-  let errorStore: ErstStore<HostedErrorStore>?
+  var errorStore: HostedFirmwarePanicStore? { panicStores.firmware }
   let cpuCount: UInt32
   let state: UnsafeMutablePointer<PanicState>
   let area: UnsafeMutablePointer<PanicCaptureArea>
@@ -73,16 +76,14 @@ final class HostedKernel: @unchecked Sendable {
   /// The return addresses each CPU handed to the capture area.
   var capturedFrames: [UInt32: [UInt64]] { lock.withLock { backtraces } }
 
-  init?(
-    domain: HostedResetDomain, cpus: UInt32, bootedAt start: UInt64,
-    firmware: HostedErrorStore? = nil
-  ) {
+  init?(domain: HostedResetDomain, cpus: UInt32, bootedAt start: UInt64) {
     guard let machine = HostedMachine(
       cpuCount: Int(cpus), counter: .manual(start: start), resetDomain: domain)
     else { return nil }
     self.machine = machine
-    // Boot: read the table once; a machine whose table is unusable has no store.
-    errorStore = firmware.flatMap { ErstStore($0) }
+    // Boot: compose the reserved region and the platform's table once; a
+    // machine whose table is absent or unusable has no firmware store.
+    panicStores = HostedPanicStores(machine: machine)
     self.domain = domain
     cpuCount = cpus
     let bytes = PanicCaptureArea.bytesRequired(
@@ -150,6 +151,8 @@ final class HostedKernel: @unchecked Sendable {
     for thread in threads { thread.join() }
     threads = []
     machine.setInterruptHandler(nil)
+    // No CPU can be inside a firmware operation once its thread has joined.
+    _ = panicStores.close()
   }
 
   deinit {

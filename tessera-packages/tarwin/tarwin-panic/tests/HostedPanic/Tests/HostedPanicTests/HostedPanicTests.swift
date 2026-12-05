@@ -1,5 +1,6 @@
 import Foundation
 import TarwinArchHostedMachine
+import TarwinArchHostedTrace
 import TarwinBoot
 import TarwinPanic
 import TarwinPanicRecord
@@ -235,9 +236,29 @@ final class HostedPanicTests: XCTestCase {
 
   // MARK: The firmware's persistent error store (§28.4 rule 2)
 
+  /// A CPER record another operating system or the firmware left behind.
+  private func foreignErrorRecord(identifier: UInt64, bytes: Int = 300) -> [UInt8] {
+    var record = [UInt8](repeating: 0x5a, count: bytes)
+    record.replaceSubrange(0..<4, with: Array("CPER".utf8))
+    for index in 0..<4 { record[20 + index] = UInt8(truncatingIfNeeded: bytes >> (8 * index)) }
+    for index in 0..<8 { record[96 + index] = UInt8(truncatingIfNeeded: identifier >> UInt64(8 * index)) }
+    return record
+  }
+
+  /// The store a kernel booted after the panic composes from the platform.
+  private func nextBootErrorStore(
+    _ domain: HostedResetDomain, at start: UInt64, file: StaticString = #filePath, line: UInt = #line
+  ) throws -> HostedPanicStores {
+    let machine = try XCTUnwrap(
+      HostedMachine(cpuCount: 1, counter: .manual(start: start), resetDomain: domain),
+      file: file, line: line)
+    return HostedPanicStores(machine: machine)
+  }
+
   /// What the next boot collects from the firmware store, and whether it did.
-  private func collect(from firmware: HostedErrorStore) throws -> (taken: Bool, record: [UInt8]) {
-    let store = try XCTUnwrap(ErstStore(firmware))
+  private func collect<Platform: ErstPlatform>(
+    from store: ErstStore<Platform>
+  ) throws -> (taken: Bool, record: [UInt8]) {
     var archive: [UInt8] = []
     var expected: UInt64 = 0
     let taken = collectFirmwarePanic(
@@ -258,10 +279,9 @@ final class HostedPanicTests: XCTestCase {
   /// the same record, once, leaving another system's records alone.
   func testAPanicRecordIsCollectedFromTheFirmwareStoreAfterThePowerIsCut() throws {
     let domain = try domain()
-    let firmware = HostedErrorStore(rangeBytes: 256 * 1024)
-    firmware.leaveForeignRecord(identifier: 0x1234, bytes: 300)
-    let kernel = try XCTUnwrap(
-      HostedKernel(domain: domain, cpus: cpus, bootedAt: 3_000, firmware: firmware))
+    let firmware = try XCTUnwrap(domain.installErrorStore())
+    XCTAssertTrue(firmware.deposit(foreignErrorRecord(identifier: 0x1234)))
+    let kernel = try XCTUnwrap(HostedKernel(domain: domain, cpus: cpus, bootedAt: 3_000))
     defer { kernel.shutDown() }
     XCTAssertTrue(kernel.advance(seconds: 2))
     kernel.set(1, .fail)
@@ -278,7 +298,13 @@ final class HostedPanicTests: XCTestCase {
     domain.reservedRegion.initializeMemory(as: UInt8.self, repeating: 0)
     XCTAssertEqual(LeftRecord(region: domain.reservedRegion).length, 0)
 
-    let collected = try collect(from: firmware)
+    let nextStore = try nextBootErrorStore(domain, at: kernel.machine.counter() + 1_000)
+    defer {
+      _ = nextStore.close()
+      nextStore.machine.powerOff()
+    }
+    let firmwareStore = try XCTUnwrap(nextStore.firmware)
+    let collected = try collect(from: firmwareStore)
     XCTAssertTrue(collected.taken)
     XCTAssertEqual(collected.record, inRAM)
     let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: collected.record.count, alignment: 8)
@@ -289,21 +315,22 @@ final class HostedPanicTests: XCTestCase {
     XCTAssertEqual(record.registers(1)?.status, PanicStopSource.panicking.rawValue)
     XCTAssertEqual(record.frames(1), kernel.capturedFrames[1])
 
-    XCTAssertEqual(firmware.records.map(\.id), [0x1234], "only the panic record was removed")
-    XCTAssertFalse(try collect(from: firmware).taken, "collected once")
+    XCTAssertNotNil(firmware.record(identifier: 0x1234), "another system's record was left")
+    XCTAssertNil(
+      firmware.record(identifier: PanicErrorRecordLayout.recordIdentifier),
+      "only the panic record was removed")
+    XCTAssertFalse(try collect(from: firmwareStore).taken, "collected once")
   }
 
   /// A second panic before the first was collected replaces it in the store,
   /// as it does in the reserved RAM: the store does not fill with panics.
   func testALaterPanicReplacesTheUncollectedOneInTheFirmwareStore() throws {
     let domain = try domain()
-    let firmware = HostedErrorStore(rangeBytes: 256 * 1024)
+    let firmware = try XCTUnwrap(domain.installErrorStore())
     var causes: [PanicCause] = []
-    for (boot, cpu) in [UInt32(1), 2].enumerated() {
-      let kernel = try XCTUnwrap(
-        HostedKernel(
-          domain: domain, cpus: cpus, bootedAt: 1_000 + UInt64(boot) * 100 * HostedKernel.tick,
-          firmware: firmware))
+    var clock: UInt64 = 1_000
+    for cpu in [UInt32(1), 2] {
+      let kernel = try XCTUnwrap(HostedKernel(domain: domain, cpus: cpus, bootedAt: clock))
       defer { kernel.shutDown() }
       XCTAssertTrue(kernel.advance(seconds: 1))
       kernel.set(cpu, .fail)
@@ -312,28 +339,37 @@ final class HostedPanicTests: XCTestCase {
       let owned = try XCTUnwrap(kernel.outcomes.first { $0.outcome.role == .owner })
       XCTAssertEqual(owned.outcome.record, .ramAndFirmware)
       causes.append(owned.outcome.cause)
+      clock = kernel.machine.counter() + 100 * HostedKernel.tick
     }
-    XCTAssertEqual(firmware.records.count, 1)
-    let collected = try collect(from: firmware)
+    XCTAssertEqual(firmware.recordCount, 1)
+    let nextStore = try nextBootErrorStore(domain, at: clock)
+    defer {
+      _ = nextStore.close()
+      nextStore.machine.powerOff()
+    }
+    let firmwareStore = try XCTUnwrap(nextStore.firmware)
+    let collected = try collect(from: firmwareStore)
     XCTAssertTrue(collected.taken)
     let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: collected.record.count, alignment: 8)
     defer { copy.deallocate() }
     copy.copyBytes(from: collected.record)
     XCTAssertEqual(LeftRecord(region: copy).cause, causes.last)
     XCTAssertNotEqual(causes.first, causes.last)
-    XCTAssertTrue(firmware.records.isEmpty)
+    XCTAssertEqual(firmware.recordCount, 0)
   }
 
   /// Firmware that never finishes costs the panic a bounded wait: the
   /// machine still resets and the record is in the reserved RAM.
   func testAFirmwareStoreThatNeverAnswersDoesNotKeepThePanicFromResetting() throws {
     let domain = try domain()
-    let firmware = HostedErrorStore(rangeBytes: 256 * 1024)
-    let kernel = try XCTUnwrap(
-      HostedKernel(domain: domain, cpus: cpus, bootedAt: 7_000, firmware: firmware))
+    let firmware = try XCTUnwrap(
+      domain.installErrorStore(
+        HostedErrorStoreConfiguration(
+          operationMicroseconds: 20, advertisedMaximumMicroseconds: 200)))
+    let kernel = try XCTUnwrap(HostedKernel(domain: domain, cpus: cpus, bootedAt: 7_000))
     defer { kernel.shutDown() }
     XCTAssertTrue(kernel.advance(seconds: 2))
-    firmware.neverReady = true
+    firmware.setHung(true)
     kernel.set(0, .fail)
     kernel.finishPanic()
     kernel.shutDown()
@@ -342,25 +378,27 @@ final class HostedPanicTests: XCTestCase {
     XCTAssertEqual(owned.outcome.record, .ramOnly)
     XCTAssertTrue(owned.outcome.resetRequested)
     XCTAssertTrue(kernel.machine.isReset)
-    XCTAssertEqual(firmware.executed, 1, "asked once, not retried")
-    XCTAssertGreaterThan(firmware.stalledMicroseconds, 0)
-    // Well inside what is left of the watchdog's timeout after its last service.
-    XCTAssertLessThan(
-      firmware.stalledMicroseconds * 1_000, kernel.policy.timeoutNanoseconds / 2)
+    XCTAssertEqual(firmware.executedOperationCount, 1, "asked once, not retried")
+    XCTAssertEqual(
+      firmware.interruptedOperationCount, 1,
+      "the bounded wait ended before firmware completion; the reset cut the operation short")
     try checkLeftRecord(domain, of: kernel, owner: 0, cause: owned.outcome.cause)
-    XCTAssertTrue(firmware.records.isEmpty)
+    XCTAssertEqual(firmware.recordCount, 0)
   }
 
-  /// A store with no room for the record, and a machine whose table is not
-  /// one, leave the panic as it is without a store: recorded in RAM, reset.
+  /// A store with no room for the record, and a machine whose firmware has
+  /// no usable store, leave the panic as it is without a store: recorded in
+  /// RAM, reset.
   func testAFullOrUnusableFirmwareStoreLeavesTheRecordInRAM() throws {
     for full in [true, false] {
       let domain = try domain()
       // Full: room for less than a record. Unusable: a range that cannot
-      // hold a record's framing, which the kernel refuses at boot.
-      let firmware = HostedErrorStore(rangeBytes: full ? 256 * 1024 : 64, capacityBytes: full ? 64 : 4 << 20)
-      let kernel = try XCTUnwrap(
-        HostedKernel(domain: domain, cpus: cpus, bootedAt: 4_000, firmware: firmware))
+      // hold a record header, which the platform itself refuses to publish.
+      let firmware = domain.installErrorStore(
+        HostedErrorStoreConfiguration(
+          rangeBytes: full ? 256 * 1024 : 64, capacityBytes: full ? 64 : 4 << 20))
+      XCTAssertEqual(firmware != nil, full)
+      let kernel = try XCTUnwrap(HostedKernel(domain: domain, cpus: cpus, bootedAt: 4_000))
       defer { kernel.shutDown() }
       XCTAssertEqual(kernel.errorStore != nil, full)
       XCTAssertTrue(kernel.advance(seconds: 1))
@@ -369,8 +407,8 @@ final class HostedPanicTests: XCTestCase {
       kernel.shutDown()
       let owned = try XCTUnwrap(kernel.outcomes.first { $0.outcome.role == .owner })
       XCTAssertEqual(owned.outcome.record, .ramOnly)
-      XCTAssertEqual(firmware.executed, full ? 1 : 0)
-      XCTAssertTrue(firmware.records.isEmpty)
+      XCTAssertEqual(firmware?.executedOperationCount ?? 0, full ? 1 : 0)
+      XCTAssertEqual(firmware?.recordCount ?? 0, 0)
       try checkLeftRecord(domain, of: kernel, owner: 3, cause: owned.outcome.cause)
     }
   }

@@ -217,7 +217,7 @@ public actor TableCatalog {
     let entries = try await session.scanKeys(from: range.start, to: range.end)
     if let indexPosition = chosen.indexPosition {
       var seen = Set<Data>()
-      var rows: [Document] = []
+      var rowKeys: [[UInt8]] = []
       for entry in entries {
         let tuple = try KeyDecoder.decodeTuple(entry.key)
         let keyStart = 2 + table.schema.indexes[indexPosition].columns.count
@@ -227,9 +227,20 @@ public actor TableCatalog {
         let primaryValues = Array(tuple.dropFirst(keyStart))
         let rowKey = try Self.rowKey(table, primaryValues)
         guard seen.insert(Data(rowKey)).inserted else { continue }
-        if let row = try await readDocument(at: rowKey) {
-          rows.append(try Self.validatedRow(row, schema: table.schema))
+        rowKeys.append(rowKey)
+      }
+      let values = try await session.readKeys(rowKeys)
+      guard values.count == rowKeys.count else {
+        throw KwiftDBError.corruptStorage("batched row read answered the wrong number of keys")
+      }
+      var rows: [Document] = []
+      rows.reserveCapacity(values.count)
+      for bytes in values {
+        guard let bytes else { continue }
+        guard case .document(let row) = try ValueCodec.decode(Data(bytes)) else {
+          throw KwiftDBError.corruptStorage("table row is not a document")
         }
+        rows.append(try Self.validatedRow(row, schema: table.schema))
       }
       return rows
     }

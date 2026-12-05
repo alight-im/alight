@@ -1,4 +1,131 @@
 # Tarwin specification audit
+Round 146, first increment, at 17410: fold the Tarwin-affecting landed
+changes of 17368 to 17410. They are 17369 (the verifier command's
+implementation moved behind process entry into `TarwinImageVerify`, so
+release fixtures exercise the same argument validation, artifact-file
+input, native-image authentication, boot-set archive/kernel signer-equality
+check and stable report that the command runs; the fixture tests prove an
+authenticated signer is reported only after the embedded native-image proof
+passes, that omitting `--authenticate` invents no enrollment, that a root
+which is not the independently enrolled issuer refuses, and that the
+detached archive envelope and kernel member proof authenticate together;
+sections 6, 7, 25, 33 and 36), 17371 (loader-memory code faults gained an
+exact process-address translation edge: `faultCode` proves the faulting
+process address is inside the installed image's executable extent before
+any storage is read, bounded verification keeps progress so `.unavailable`
+after the budget may be retried without losing verified pages, verification
+failure remains the exact terminal `codePageFault` answer, and machine
+state advanced by reads, revocation or object destruction is written back
+to the image resources; section 7), 17373 (TCP listener backlog ownership
+became fixed and explicit like promotion memory: half-open and join-reset
+tables are formatted in owner-supplied words under composition-drawn hash
+keys, each table is measured for the listener backlog, the growing array
+forms are retired, hosted creation allocates exactly the measured storage
+outside the kernel profile and destruction releases it only when that
+hosted ownership bit is set; sections 8 and 21), 17376 (lifecycle memory
+teardown became exact pending work rather than a queued-bit inference,
+recorded in the package as TA-012: a retired generation whose release could
+not be queued still owns its address space, retirement and terminal
+publication do not recycle it, the same generation may retry release with
+only the missing teardown-completion index half inserted, and jetsam
+retries release before every memory settle; the landing itself records
+that narrow validation could not reach the owned target because foreign
+TarwinLaunchKernel then failed against the macOS 26 floor through macOS
+27-only `InlineArray` iteration; sections 11 and 13), 17379
+(`VirtioNetMultiQueue` composes Tarwin's per-hardware-queue network ring
+pairs over the validated virtio-net queue plan: queue and direction words
+select the exact pair lane, receive postings admit once that lane's
+virtqueue is established, transmit admission follows the steering in force
+and then the acknowledged RSS `max_tx_vq` ceiling rather than placement,
+RSS admission requires every chosen receive lane and keeps indirection and
+unclassified targets inside the chosen set, one control command of either
+kind is outstanding at a time, malformed lane or control evidence closes
+the whole device, and restart replaces
+every lane under a strictly newer epoch with establishment and steering
+reset to the negotiated shape; section 21), 17384 (LibTessera now
+initializes the canonical page-aligned TUTR version-1 user trace region
+itself: the whole region is zeroed, magic/version/record-size/capacity,
+head, tail and dropped live at the shared offsets the trace service
+validates, publication is release-ordered after record bytes, events that
+cannot be recorded increment the shared dropped count rather than invisible
+producer bookkeeping, and tests consume the region through
+`UserTraceRingView`; section 28), 17386 (the TRFS namespace and volume
+core's kernel-profile audit is wired: strict-memory-safety SIL for all
+three Embedded targets passes `tarwin-kernel-check` for context discipline,
+unsafe invariants, recursion and floating-point use, while the objects are
+rejected for unwind tables and aarch64 floating-point or vector registers;
+sections 8 and 21), 17387 (hosted anonymous memory objects now hold whole
+host pages: a positive partial-page byte count rounds up with overflow
+refused, and the padding is zeroed and mapped as part of the object;
+section 13), 17394 (the PS/2 input driver detects Synaptics touchpads
+before IntelliMouse forms, performs their sliced identify/model/firmware/
+capability/resolution/coordinate queries in order, selects native absolute
+mode with width reporting, high rate and firmware gestures off, decodes old
+and new six-byte absolute packets into a native HID precision-touchpad
+report with pressure, palm width, inverted-Y positions, firmware touch
+hysteresis, buttons and contact count, uses advanced-gesture packets for a
+second contact or image-sensor finger counts, resynchronizes broken packets
+and reports every contact and button up across sleep; section 19),
+17398 (`removeTree`'s existing 64-activation recursion bound is stated to
+the kernel-profile audit with `tarwin.recursion.bound.64`, letting the
+audit prove the direct recursion bounded without changing namespace
+behavior; sections 8 and 21), 17400 (`platform-tests.sh` now runs the
+Tarwin KMetal driver-contract host suite and runs tarwin-arch-hosted once
+as portable hosted support instead of repeating kernel package suites
+already covered by the kernel sweep; the nested KMetal address and fence
+packages remain outside because of the NativeDriverKit platform-floor
+conflict; section 34), 17404 (the section 6 end-to-end evaluator and entry
+assembly gate now produce evidence on macOS: the evaluator uses Swift tools
+6.2 for its macOS 26 floor, the assembly gate no longer requires the stale
+`strtonum` extension and prefers a complete package-manager LLVM whose
+`llvm-objdump` understands rv64 before falling back to Xcode's subset, all
+three architectures cross-assemble and pass their link-boundary checks, and
+the fixture trees carry the compile-queue helper at the production relative
+location with queueless fixtures executing shell-script products directly;
+sections 6 and 34), 17406 (a Synaptics reset now clears both contact slots'
+tip state as well as their active state, so the required all-up report
+cannot resurrect a tip the device no longer holds; section 19), 17408
+(train release layouts gained the physical recovery disk as a first-class
+artifact: one format-and-populate pass tees the same recovery volume bytes
+into `recovery.img` and the EFI System Partition of `recovery-disk.img`,
+TRL1 format version 2 carries exactly six fixed-order object records with
+the disk image after the volume image, release checking authenticates the
+recovery pair, validates both recovery forms byte-for-byte against the
+authenticated train and reproduces the bare and GPT images exactly before
+accepting the layout; section 36), and 17410 (wake-source resume disarm is
+proportional to armed platform work, recorded in the package as PW-144:
+successful arms join an intrusive armed list, rollback and successful
+disarm unlink exactly that work, refused disarms remain linked for
+serialized recovery retries, and resume no longer scans live registrations
+that were disabled or deselected and never armed, with a scale benchmark
+at 16 and 4,096 unarmed registrations; section 26).
+
+Sequence 17395 is a Tarwin hosted-display test correction with no lasting
+production semantic change: the XPC transport test now primes anonymous
+listener activation before expecting connection-establishment evidence.
+Sequences 17377, 17382 and 17383 are repository release, continuous-
+integration mirror or mirror-metadata automation outside the Tarwin
+implementation. Sequence 17385 is shared KwiftDB storage work outside
+Tarwin. Sequence 17403 is this audit system's own previous landing.
+Sequences 17368, 17370, 17372, 17374, 17375, 17378, 17380, 17381, 17388,
+17389, 17390, 17391, 17392, 17393, 17396, 17397, 17399, 17401, 17402,
+17405, 17407 and 17409 are KiOS work with no Tarwin implementation change
+in their landed paths. Sequences after 17410 remain unaudited. Run here:
+nothing; every fold is read-only source evidence. No status word changed.
+No specification text changed; the coverage evidence update and the
+implementation-decision repairs are recorded in their own files.
+
+Decision-log integrity repaired in this increment: TA-012 is copied from
+`tarwin-task/decisions.md`, PW-144 is adapted from `tarwin-power/decisions.md`
+into the central three-column form, the existing NET-114 row is repaired in
+place for the landed fixed-backlog half instead of describing promotion
+memory alone, and the existing DV-141 row is repaired in place for the
+landed ring-pair service composition above the multi-queue plan. The
+tarwin-time TS numbering collision recorded in round 122 and the distinct
+colliding identifiers AR-045, RC-014, SY-001 and SY-028 still require
+implementer renumbering, including the TS-182 collision carried forward
+from the previous increment.
+
 Round 145, first increment, at 17367: fold the Tarwin-affecting landed
 changes of 17333 to 17367. They are 17333 (hosted zoned-block restart
 loopbacks now prove the replay cases end to end: after a completion is lost
