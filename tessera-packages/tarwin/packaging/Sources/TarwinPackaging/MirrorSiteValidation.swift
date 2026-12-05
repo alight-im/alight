@@ -223,16 +223,29 @@ private func validateAuthenticatedMirrorSite(
 /// every path.
 private func validateTrainMirrorSiteWithValidation(
   sources: [TrainMirrorReleaseSource], host: String, port: UInt16, root: String,
-  validate: (URL) throws -> TrainPublicationReport
+  validate: @escaping (URL) throws -> TrainPublicationReport
 ) throws -> TrainMirrorSiteReport {
   try validateMirrorSiteArguments(root: root, sources: sources)
   let ordered = sources.sorted(by: mirrorSitePrefixOrdered)
-  var authenticated: [AuthenticatedMirrorSiteSource] = []
-  defer { removeAuthenticatedMirrorSiteSources(authenticated) }
-  for source in ordered {
-    authenticated.append(
-      try authenticateMirrorSiteSource(source, validate: validate))
+  // Per-source extraction and authentication are independent parallel work;
+  // every successful extraction is released before the lowest-index failure a
+  // sequential pass would have reported first is rethrown.
+  let results = parallelSourceResults(count: ordered.count) { index in
+    try authenticateMirrorSiteSource(ordered[index], validate: validate)
   }
+  var authenticated: [AuthenticatedMirrorSiteSource] = []
+  var firstError: Error?
+  for result in results {
+    switch result {
+    case .success(let source): authenticated.append(source)
+    case .failure(let error): if firstError == nil { firstError = error }
+    }
+  }
+  if let firstError {
+    removeAuthenticatedMirrorSiteSources(authenticated)
+    throw firstError
+  }
+  defer { removeAuthenticatedMirrorSiteSources(authenticated) }
   return try validateAuthenticatedMirrorSite(
     authenticated, host: host, port: port, root: root)
 }

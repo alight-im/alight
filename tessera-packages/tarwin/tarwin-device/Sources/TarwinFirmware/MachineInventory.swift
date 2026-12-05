@@ -623,6 +623,12 @@ public struct MachineInventory: Equatable {
   /// rescanning configuration space a device or hot-plug event may have
   /// changed since the inventory transaction.
   public let pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts]
+  /// The reset routes of PCI functions, by function location. Function-level
+  /// capability offsets were decoded in the same enumeration transaction;
+  /// the exclusive-bus bit is the inventory's topology and IOMMU-group
+  /// decision, so restart composition never rescans a failed function's
+  /// capability list to learn how it may be reset.
+  public let pciResetRoutes: [DeviceLocation: PciResetRoutes]
   /// Every valid MMIO range enumeration knows the kernel owns: the caller's
   /// reserved ranges, kernel-owned firmware devices and the register windows
   /// of validated translation units carried by the PCI hosts. The memory-map
@@ -724,6 +730,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts] = [:]
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
   var pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts] = [:]
+  var pciResetRoutes: [DeviceLocation: PciResetRoutes] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
     -> UInt64
   {
@@ -829,6 +836,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       }
     }
     let groups = pciIsolationGroups(evidence, aliases: aliasPairs)
+    let resetExclusiveBuses = pciResetExclusiveBuses(evidence, groups: groups)
     var groupCoverage = [Bool](repeating: true, count: evidence.count)
     for index in evidence.indices where !directCoverage[index] {
       groupCoverage[groups[index]] = false
@@ -842,6 +850,15 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       if let facts = item.svaFacts { pciSvaFacts[location] = facts }
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
       if let facts = item.hotplugSlotFacts { pciHotPlugSlotFacts[location] = facts }
+      var resetRoutes = item.resetRoutes
+      if resetExclusiveBuses[index] {
+        resetRoutes = PciResetRoutes(
+          express: resetRoutes?.express ?? 0, advanced: resetRoutes?.advanced ?? 0,
+          exclusiveBus: true)
+      }
+      if let resetRoutes, resetRoutes.functionLevel || resetRoutes.exclusiveBus {
+        pciResetRoutes[location] = resetRoutes
+      }
       functions.append(item)
       functionHost.append(hostIndex)
       functionParent.append(item.function.parent >= 0 ? base + item.function.parent : -1)
@@ -1235,5 +1252,6 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
     pciHotPlugSlotFacts: pciHotPlugSlotFacts,
+    pciResetRoutes: pciResetRoutes,
     kernelRanges: kernelRanges, withheld: withheld)
 }

@@ -279,7 +279,7 @@ private func stageMirrorReleaseSource(
 
 private func stageTrainMirrorRelease(
   sources: [TrainMirrorReleaseSource], output: String,
-  validate: (URL) throws -> TrainPublicationReport
+  validate: @escaping (URL) throws -> TrainPublicationReport
 ) throws -> TrainMirrorReleaseReport {
   try validateMirrorReleasePrefixes(sources)
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
@@ -293,9 +293,12 @@ private func stageTrainMirrorRelease(
     try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
   } catch { throw TrainMirrorReleaseError.unwritable(output) }
 
-  var leaves: [MirrorReleaseLeaf] = []
-  for source in sortedMirrorReleaseSources(sources) {
-    leaves.append(try stageMirrorReleaseSource(source, staging: staging, validate: validate))
+  let ordered = sortedMirrorReleaseSources(sources)
+  // Independent per-source extraction, authentication and metadata derivation
+  // run in parallel; each source writes only its own disjoint release prefix
+  // of the hidden staging tree and results collect in canonical prefix order.
+  let leaves = try parallelSourceMap(count: ordered.count) { index in
+    try stageMirrorReleaseSource(ordered[index], staging: staging, validate: validate)
   }
   let inputs = leaves.map {
     TrainReleaseCatalogInput(
@@ -372,7 +375,7 @@ private func validateMirrorReleaseSource(
 
 private func validateTrainMirrorRelease(
   sources: [TrainMirrorReleaseSource], mirror: String,
-  validate: (URL) throws -> TrainPublicationReport
+  validate: @escaping (URL) throws -> TrainPublicationReport
 ) throws -> TrainMirrorReleaseReport {
   try validateMirrorReleasePrefixes(sources)
   let mirrorRoot = URL(fileURLWithPath: mirror, isDirectory: true)
@@ -380,10 +383,9 @@ private func validateTrainMirrorRelease(
     values.isDirectory == true, values.isSymbolicLink != true
   else { throw TrainMirrorReleaseError.notDirectory(mirror) }
 
-  var leaves: [MirrorReleaseLeaf] = []
-  for source in sortedMirrorReleaseSources(sources) {
-    leaves.append(
-      try validateMirrorReleaseSource(source, mirrorRoot: mirrorRoot, validate: validate))
+  let ordered = sortedMirrorReleaseSources(sources)
+  let leaves = try parallelSourceMap(count: ordered.count) { index in
+    try validateMirrorReleaseSource(ordered[index], mirrorRoot: mirrorRoot, validate: validate)
   }
   try checkMirrorReleaseNamespace(root: mirrorRoot, leaves: leaves)
 

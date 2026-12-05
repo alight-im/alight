@@ -1,6 +1,7 @@
 import Foundation
 import TarbootSet
 import TarwinImage
+import TarwinImageHost
 import TarwinImageLink
 
 // tarwin-image-compose <aarch64|x64|rv64> <archive-out>
@@ -9,23 +10,19 @@ import TarwinImageLink
 //   --driver <archive-path>=<image> [--driver <archive-path>=<image>...]
 //   [--member <archive-path>=<file>...] [--allow-unsigned]
 //
-// Compose one complete TIRA boot set from final native-image artifacts. The
-// output is written only after the TIRA producer's exact archive checks and
-// the independent boot-set artifact proof both pass. Production composition
-// requires every native image's hybrid signature proof; --allow-unsigned is
-// the explicit bring-up exception. The archive's detached TSG1 signature and
-// signer enrollment remain separate release-policy artifacts.
+// Compose one complete TIRA boot set from final native-image artifact files.
+// Member payloads stream through bounded memory, so the archive's size is not
+// the composing machine's resident memory requirement. The output is
+// installed only after the streaming TIRA producer's exact archive checks and
+// the independent boot-set artifact proof over the written bytes both pass.
+// Production composition requires every native image's hybrid signature
+// proof; --allow-unsigned is the explicit bring-up exception. The archive's
+// detached TSG1 signature and signer enrollment remain separate
+// release-policy artifacts.
 
 func fail(_ message: String) -> Never {
   FileHandle.standardError.write(Data("tarwin-image-compose: \(message)\n".utf8))
   exit(1)
-}
-
-func readFile(_ path: String) -> [UInt8] {
-  guard let data = FileManager.default.contents(atPath: path), !data.isEmpty else {
-    fail("cannot read \(path)")
-  }
-  return [UInt8](data)
 }
 
 func assignment(_ value: String, option: String) -> (archivePath: String, file: String) {
@@ -108,47 +105,49 @@ guard let kernelPath = fixed["kernel"], let configurationPath = fixed["config"],
 else { fail("fixed input missing after validation") }
 
 var members = [
-  BootSetMember(path: "kernel", bytes: readFile(kernelPath)),
-  BootSetMember(path: "boot.json", bytes: readFile(configurationPath)),
-  BootSetMember(path: "tessera.init", bytes: readFile(initPath)),
-  BootSetMember(path: "devicekit.manager", bytes: readFile(deviceKitPath)),
-  BootSetMember(path: "LibTessera", bytes: readFile(libTesseraPath)),
-  BootSetMember(path: "system.trfs.root", bytes: readFile(systemRootPath)),
+  BootSetFileMember(path: "kernel", file: kernelPath),
+  BootSetFileMember(path: "boot.json", file: configurationPath),
+  BootSetFileMember(path: "tessera.init", file: initPath),
+  BootSetFileMember(path: "devicekit.manager", file: deviceKitPath),
+  BootSetFileMember(path: "LibTessera", file: libTesseraPath),
+  BootSetFileMember(path: "system.trfs.root", file: systemRootPath),
 ]
 for driver in drivers {
-  members.append(BootSetMember(path: driver.archivePath, bytes: readFile(driver.file)))
+  members.append(BootSetFileMember(path: driver.archivePath, file: driver.file))
 }
 for member in extraMembers {
-  members.append(BootSetMember(path: member.archivePath, bytes: readFile(member.file)))
+  members.append(BootSetFileMember(path: member.archivePath, file: member.file))
 }
 
-let composition: BootSetComposition
+let verification: BootSetVerification
 do {
-  composition = try composeBootSetArtifact(
+  verification = try composeBootSetArtifactFiles(
     members, architecture: architecture, driverNames: drivers.map(\.archivePath),
-    requiringSignatures: !allowUnsigned)
-} catch BootSetCompositionRejection.archive(let error) {
-  fail("boot-set archive cannot be packed: \(error)")
-} catch BootSetCompositionRejection.verification(let rejection) {
-  fail("packed boot set does not verify: \(rejection)")
-} catch BootSetCompositionRejection.unsignedImage(let member) {
-  fail("native image \(member) is unsigned; use --allow-unsigned only for bring-up")
+    requiringSignatures: !allowUnsigned, to: outputPath)
+} catch let rejection {
+  switch rejection {
+  case .archive(let error):
+    fail("boot-set archive cannot be packed: \(error)")
+  case .verification(let verificationRejection):
+    fail("packed boot set does not verify: \(verificationRejection)")
+  case .unsignedImage(let member):
+    fail("native image \(member) is unsigned; use --allow-unsigned only for bring-up")
+  case .memberUnreadable(let file, let archivePath):
+    fail("member \(file) for \(archivePath) is not a stable readable file")
+  case .archiveUnwritable:
+    fail("cannot write or install \(outputPath)")
+  case .archiveUnreadable:
+    fail("cannot read back the packed archive for verification")
+  }
 }
 
-do {
-  try Data(composition.archive).write(to: URL(fileURLWithPath: outputPath), options: [.atomic])
-} catch {
-  fail("cannot write \(outputPath)")
-}
-
-let verification = composition.verification
 var lines: [String] = []
 lines.append("artifact=boot-set")
 lines.append("architecture=\(arguments[0])")
 lines.append("composition=inventory-and-native-image-proofs-valid")
 lines.append("native-image-signatures=\(allowUnsigned ? "not-required" : "required-and-verified")")
 lines.append("archive-signature=detached-tsg1-external")
-lines.append("archive-bytes=\(composition.archive.count)")
+lines.append("archive-bytes=\(verification.archiveBytes)")
 lines.append(
   "archive-blake3-256="
     + verification.archiveBLAKE3Digest.map { String(format: "%02x", $0) }.joined())

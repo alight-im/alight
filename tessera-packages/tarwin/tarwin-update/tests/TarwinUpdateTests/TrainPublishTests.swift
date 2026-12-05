@@ -364,6 +364,21 @@ final class ReleaseWorld {
     #expect(world.sink.objects.isEmpty)
   }
 
+  @Test func deltaBasesAreBoundedByTheSignedTrainWindow() {
+    let world = ReleaseWorld()
+    let admitted = [RamDisk](repeating: world.baseDisk, count: TrainWindow.capacity)
+    guard case .published(let train) = world.publish(bases: admitted) else {
+      Issue.record("a window of bases was not published")
+      return
+    }
+    #expect(train.deltaBases == [world.baseRoot])
+
+    let limited = ReleaseWorld()
+    let excessive = [RamDisk](repeating: limited.baseDisk, count: TrainWindow.capacity + 1)
+    #expect(limited.publish(bases: excessive) == .refused(.deltaBaseLimit))
+    #expect(limited.sink.objects.isEmpty)
+  }
+
   @Test func basesThatNeedNoDeltaPublishNone() {
     // A formatted, empty volume takes the whole image; a volume that holds
     // the train already needs nothing; a base given twice is one edition.

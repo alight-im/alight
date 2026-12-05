@@ -459,6 +459,60 @@ final class MachineInventoryTests: XCTestCase {
       [false, false, false, true])
   }
 
+  /// The probe keeps the exact function-level reset capability offsets it
+  /// decoded; topology cannot yet prove the bus bit in a per-function probe.
+  func testProbeCarriesFunctionResetCapabilityRoutes() {
+    var sim = SimMachine()
+    var function = endpoint()
+    function.words[0x40 / 4] |= 0x50 << 8
+    function.words[0x44 / 4] = 1 << 28
+    function.words[0x50 / 4] = 0x13 | 3 << 24
+    sim.add(function, bus: 0, device: 7)
+    let words = sim.functions[SimMachine.key(0, 0, 7, 0)]!.words
+    let evidence = probePciFunction(
+      PciFunction(
+        bus: 0, device: 7, functionNumber: 0, identity: words[0], classRevision: words[2],
+        parent: -1), segment: 0, access: &sim)
+    XCTAssertEqual(
+      evidence.resetRoutes, PciResetRoutes(express: 0x40, advanced: 0x50, exclusiveBus: false))
+  }
+
+  /// A bus reset is admissible when every function below the parent bridge
+  /// belongs to the requesting function's isolation group, even when the
+  /// function has no function-level reset capability at all.
+  func testInventoryPublishesExclusiveBusResetRoute() throws {
+    var sim = SimMachine()
+    sim.add(rootPort(1, acs: true), bus: 0, device: 5)
+    sim.add(endpoint(), bus: 1, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciResetRoutes,
+      [pci(1, 0): PciResetRoutes(express: 0, advanced: 0, exclusiveBus: true)])
+  }
+
+  /// Two isolated functions on one secondary bus cannot use that bus reset:
+  /// resetting one would reset a function owned by another group. Their own
+  /// function-level routes remain available exactly.
+  func testInventoryRefusesBusResetSharedAcrossIsolationGroups() throws {
+    var sim = SimMachine()
+    var first = endpoint().multifunction.acs(implements: allAcs)
+    var second = endpoint(0x1042).acs(implements: allAcs)
+    first.words[0x44 / 4] = 1 << 28
+    second.words[0x44 / 4] = 1 << 28
+    sim.add(rootPort(1, acs: true), bus: 0, device: 5)
+    sim.add(first, bus: 1, device: 0)
+    sim.add(second, bus: 1, device: 0, function: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciResetRoutes,
+      [
+        pci(1, 0): PciResetRoutes(express: 0x40, advanced: 0, exclusiveBus: false),
+        pci(1, 0, 1): PciResetRoutes(express: 0x40, advanced: 0, exclusiveBus: false),
+      ])
+  }
+
   // MARK: Groups
 
   private func host(_ firmware: UInt64? = nil, windows: [MachinePciWindow] = []) -> MachinePciHost {

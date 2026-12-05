@@ -2169,6 +2169,69 @@ elif [ "$(uname -s)" = Darwin ]; then
         run_swiftq swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-package-$scratch"
     done
+    # Hosted driver and kernel-subpackage conformance suites: every driver
+    # family (ACPI, GPIO, HID, I2C, NVMe, pinctrl, PS/2, RTC, SCMI, UFS, the
+    # USB classes and USB4) and the kernel's device-restart, memory-reclaim,
+    # virtual-memory, IPv6, TCP, energy, channel, edge-semantics,
+    # wait-donation, debug-image, trace-export, probe and TVMM device-model
+    # packages carry hosted test targets over their production code. None of
+    # them is a dependency test run: every package another suite builds as a
+    # dependency never executes these tests, and none is booted by the guest
+    # matrices as host evidence, so without this wiring the root gate never
+    # exercises them at all. They are macOS host packages, so they stand
+    # inside the Darwin gate beside the hosted packages above.
+    for conformance_package in \
+        drivers/acpi-ec:acpi-ec \
+        drivers/acpi-power:acpi-power \
+        drivers/acpi-thermal:acpi-thermal \
+        drivers/adreno-gpu:adreno-gpu \
+        drivers/gpio:gpio \
+        drivers/hid-sensors:hid-sensors \
+        drivers/i2c-designware:i2c-designware \
+        drivers/i2c-hid:i2c-hid \
+        drivers/input:input \
+        drivers/nvme:nvme \
+        drivers/pinctrl:pinctrl \
+        drivers/platform:platform \
+        drivers/ps2:ps2 \
+        drivers/rtc:rtc \
+        drivers/scmi:scmi \
+        drivers/ufs:ufs \
+        drivers/usb:usb \
+        drivers/usb-audio:usb-audio \
+        drivers/usb-bluetooth:usb-bluetooth \
+        drivers/usb-ccid:usb-ccid \
+        drivers/usb-dfu:usb-dfu \
+        drivers/usb-net:usb-net \
+        drivers/usb-printer:usb-printer \
+        drivers/usb-serial:usb-serial \
+        drivers/usb-storage:usb-storage \
+        drivers/usb-typec:usb-typec \
+        drivers/usb-video:usb-video \
+        drivers/usb4:usb4 \
+        tarwin-device/restart:device-restart \
+        tarwin-gpu/kmetal-driver/tarwin-address:kmetal-address \
+        tarwin-gpu/kmetal-driver/tarwin-fence:kmetal-fence \
+        tarwin-mm/reclaim:mm-reclaim \
+        tarwin-mm/virt:mm-virt \
+        tarwin-net/ipv6:net-ipv6 \
+        tarwin-net/tcp:net-tcp \
+        tarwin-power/kernel-net-wake:power-kernel-net-wake \
+        tarwin-probe/compiler:probe-compiler \
+        tarwin-probe/verified:probe-verified \
+        tarwin-sched/energy:sched-energy \
+        tarwin-syscall/channel-calls:syscall-channel-calls \
+        tarwin-syscall/edge:syscall-edge \
+        tarwin-syscall/wait-donation:syscall-wait-donation \
+        tarwin-trace/debug-image:debug-image \
+        tarwin-trace/export:trace-export \
+        tvmm/devices:tvmm-devices
+    do
+        package=${conformance_package%%:*}
+        scratch=${conformance_package#*:}
+        run_swiftq swift test --package-path "$root/$package" \
+            --scratch-path "$out/hosted-conformance-$scratch"
+    done
     # Boot image and handoff integration: the tarwin-image suites link, sign,
     # compose, stage and verify complete kernel images and boot sets through
     # the production tarboot admission paths, and the bootopts suites draw

@@ -110,6 +110,10 @@ public enum TrainPublishRefusal: Equatable {
   /// The base at this index is not a volume whose snapshot the system
   /// image extends: it is unmountable, or a sector it holds differs.
   case base(Int)
+  /// More base volumes were offered than the train window a device can
+  /// carry. The release chooses which recent bases stay in the window; the
+  /// publisher never silently drops one or pays an unbounded edition count.
+  case deltaBaseLimit
   /// The boot set for this slot could not be signed, or a device would
   /// refuse it: it does not authenticate as `tarboot` authenticates one,
   /// names another slot, or authenticates another system image.
@@ -230,8 +234,11 @@ private struct Edition {
 /// devices hold it; a delta is published from every one whose snapshot the
 /// image extends by appended sectors, and a base that is not such a volume
 /// refuses the publication, since a delta applied over other sectors would
-/// publish a root whose records point at the wrong data. The whole image is
-/// always published.
+/// publish a root whose records point at the wrong data. At most the 52
+/// trains of the signed train window may be offered as delta bases: release
+/// machinery chooses that bounded set explicitly rather than publishing an
+/// edition for every volume it happens to retain. The whole image is always
+/// published.
 ///
 /// Costs: every sector of a base is read once and compared with the image's,
 /// and every sector an edition carries is read once and written once; no
@@ -251,6 +258,7 @@ public func publishTrain<System: SectorMedia, Base: SectorMedia, Sink: TrainPubl
   guard trainSignerAdmitted(release.signerClass, trust: .standard) else {
     return .refused(.signerClass)
   }
+  guard bases.count <= TrainWindow.capacity else { return .refused(.deltaBaseLimit) }
 
   // §29.2: what the previous train's kernel and system-call table were.
   var previous: TrainManifest? = nil

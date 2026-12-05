@@ -34,7 +34,7 @@ public final class ArchiveFileByteSource: ByteSource {
     guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
     do {
       let count = try handle.seekToEnd()
-      try handle.seek(toFileOffset: 0)
+      try handle.seek(toOffset: 0)
       return ArchiveFileByteSource(handle: handle, count: count)
     } catch {
       try? handle.close()
@@ -55,7 +55,7 @@ public final class ArchiveFileByteSource: ByteSource {
     }
     do {
       if offset != position {
-        try handle.seek(toFileOffset: offset)
+        try handle.seek(toOffset: offset)
         position = offset
       }
       let wanted = min(UInt64(Self.windowBytes), count - offset)
