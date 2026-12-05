@@ -70,6 +70,16 @@ private func fixture(
   body(&p, tree, records.baseAddress!, records.baseAddress! + 1)
 }
 final class ProcessTests: XCTestCase {
+  func testPreallocatedThreadAndHandleBackingIsProcessFootprint() {
+    fixture { process, tree, _, _ in
+      let backing =
+        UInt64(2 * MemoryLayout<ThreadSlot>.stride)
+        + UInt64(4 * MemoryLayout<HandleCell>.stride)
+      XCTAssertEqual(process.member.fixedFootprint, backing)
+      XCTAssertEqual(tree.usage(process.job)?.footprint, backing)
+    }
+  }
+
   func testCurrentHandleIsBorrowedAndNamesOnlyThisProcess() {
     fixture { process, tree, _, _ in
       guard case .installed(let name) = process.currentHandle(tree: tree),

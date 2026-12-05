@@ -18,7 +18,9 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
   `UsbDevice` ring session: it reads the clock's rates and the controls'
   ranges, then for each stream selects the setting, sets the rate (the
   clock source in revision 2, the endpoint in revision 1) and moves frames
-  between the shared buffer and isochronous transfers. Playback packets
+  between the shared buffer and isochronous transfers. Type I settings of
+  signed PCM from one to four bytes a sample, unsigned PCM8 and 32-bit
+  float are served. Playback packets
   carry the rate's frames with the fraction carried over, what an
   asynchronous device asks for on its feedback endpoint, or the frame
   counts the device sends on an implicit-feedback input endpoint, in the
@@ -59,5 +61,5 @@ period however long the streams have run.
 
 - A conformer of `UsbAudioEnvironment` over the driver runtime, which does
   not exist yet.
-- Revision 3, compressed and 8-bit formats, selector and mixer controls,
-  clock selectors, DSP offload (13.1 item 3).
+- Revision 3, compressed formats, selector and mixer controls, clock
+  selectors, DSP offload (13.1 item 3).

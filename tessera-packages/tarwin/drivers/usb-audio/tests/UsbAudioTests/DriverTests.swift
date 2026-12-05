@@ -127,6 +127,36 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  /// PCM8 and one-byte signed PCM are whole frames of two bytes on this
+  /// stereo setting: every byte reaches the device once, in order.
+  func testEightBitSettingsCarryOneByteSamples() throws {
+    for (two, signed, sample) in [
+      (false, false, AudioSampleFormat.unsigned8), (true, false, .unsigned8),
+      (false, true, .signed8), (true, true, .signed8),
+    ] {
+      let rig = try Rig(
+        options {
+          $0.revisionTwo = two
+          $0.wideSetting = false
+          $0.eightBitSetting = true
+          $0.signedEightBit = signed
+        })
+      try rig.start()
+      let client = rig.playback
+      let format = AudioStreamFormat(sample: sample, channels: 2, rate: 48000)
+      XCTAssertEqual(
+        try rig.ask(client) { .configure(format, periodFrames: 480, tag: $0) }?.status, .done)
+      let bytes = pattern(2 * 2000, seed: 7)
+      var offset = client.write(bytes, from: 0)
+      XCTAssertEqual(try rig.ask(client) { .start(tag: $0) }?.status, .done)
+      XCTAssertEqual(rig.headset.alternates[1], 3)
+      rig.eachTurn = { offset += client.write(bytes, from: offset) }
+      try rig.run(turns: 8000) { (client.buffer.position()?.frames ?? 0) >= 2064 }
+      XCTAssertEqual(heard(rig), bytes, "\(two) \(signed)")
+      rig.assertClean()
+    }
+  }
+
   /// A device on its own clock says how fast it plays, and the host
   /// sends at that rate: the headset finds any drift.
   func testAsynchronousPlaybackFollowsTheDevicesClock() throws {

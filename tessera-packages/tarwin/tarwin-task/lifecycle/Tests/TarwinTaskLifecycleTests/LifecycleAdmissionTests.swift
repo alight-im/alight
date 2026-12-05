@@ -173,10 +173,12 @@ private final class AdmissionFixture {
     for allocation in allocations { allocation.deallocate() }
   }
 
-  func makeProcess() -> UnsafeMutablePointer<ProcessCallState> {
-    let threads = slab(ThreadSlot.self, 1)
+  func makeProcess(
+    threadCapacity: Int = 1, handleCapacity: Int = 1
+  ) -> UnsafeMutablePointer<ProcessCallState> {
+    let threads = slab(ThreadSlot.self, threadCapacity)
     threads.initialize(repeating: ThreadSlot())
-    let cells = slab(HandleCell.self, 1)
+    let cells = slab(HandleCell.self, handleCapacity)
     return tasks.pointee.createProcess(
       in: tasks.pointee.rootJob, threads: threads, cells: cells, salt: 3,
       machine: AdmissionMachine())!
@@ -219,12 +221,21 @@ private var processRegistrationCharge: UInt64 {
   lifecycleRecordCharge + pressureRecordCharge + taskProcessCharge
 }
 
+private func backingStorageCharge(threadCapacity: Int, handleCapacity: Int) -> UInt64 {
+  UInt64(threadCapacity * MemoryLayout<ThreadSlot>.stride)
+    + UInt64(handleCapacity * MemoryLayout<HandleCell>.stride)
+}
+
+private var unitBackingStorageCharge: UInt64 {
+  backingStorageCharge(threadCapacity: 1, handleCapacity: 1)
+}
+
 private var memberRegistryCharge: UInt64 {
   UInt64(MemoryLayout<JobMember>.stride)
 }
 
 private func lifecycleCharge(image memory: UInt64) -> UInt64 {
-  memory + processRegistrationCharge
+  memory + processRegistrationCharge + unitBackingStorageCharge
 }
 
 final class LifecycleAdmissionTests: XCTestCase {
@@ -234,7 +245,8 @@ final class LifecycleAdmissionTests: XCTestCase {
     // Two admitted processes exactly fill the ceiling; the third may occupy
     // its job-member slot but cannot then admit image plus lifecycle memory.
     let fixture = AdmissionFixture(
-      footprintLimit: 2 * (member + lifecycle) + member, pressureCapacity: 4)
+      footprintLimit: 2 * (member + lifecycle) + member + unitBackingStorageCharge,
+      pressureCapacity: 4)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
       switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
@@ -262,7 +274,8 @@ final class LifecycleAdmissionTests: XCTestCase {
     // After the first admission there is room for a second process's member
     // slot, but not for its image and lifecycle registration as well.
     let fixture = AdmissionFixture(
-      footprintLimit: member + lifecycle + member, pressureCapacity: 3)
+      footprintLimit: member + lifecycle + member + unitBackingStorageCharge,
+      pressureCapacity: 3)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
       switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 6_000) {
@@ -298,7 +311,8 @@ final class LifecycleAdmissionTests: XCTestCase {
     // fits before pressure refuses. Without rollback the third charge cannot
     // fit and the failure is jobMemoryLimit instead.
     let fixture = AdmissionFixture(
-      footprintLimit: 3 * member + 2 * lifecycle, pressureCapacity: 1)
+      footprintLimit: 3 * member + 2 * lifecycle + unitBackingStorageCharge,
+      pressureCapacity: 1)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
       switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
@@ -331,20 +345,22 @@ final class LifecycleAdmissionTests: XCTestCase {
   func testLifecycleRegistrationStorageIsPartOfPublishedFootprint() {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     fixture.withRegistry { registry in
-      let process = fixture.makeProcess()
+      let process = fixture.makeProcess(threadCapacity: 3, handleCapacity: 5)
+      let backing = backingStorageCharge(threadCapacity: 3, handleCapacity: 5)
+      XCTAssertEqual(process.pointee.member.fixedFootprint, backing)
       switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
       case .success(let token):
         let application = registry.setExternalFootprint(of: token, to: 0, tasks: fixture.tasks)
+        let expected = processRegistrationCharge + backing
         XCTAssertEqual(application?.memoryBytes, 0)
         XCTAssertEqual(application?.externalBytes, 0)
-        XCTAssertEqual(application?.totalBytes, processRegistrationCharge)
+        XCTAssertEqual(application?.totalBytes, expected)
         XCTAssertEqual(application?.pressureApplied, true)
         XCTAssertEqual(application?.jobAccountingApplied, true)
         let pressureToken = registry.records[token.slot].pressure
         XCTAssertNotNil(pressureToken)
         if let pressureToken {
-          XCTAssertEqual(
-            fixture.pressure.pointee.stated(pressureToken)?.bytes, processRegistrationCharge)
+          XCTAssertEqual(fixture.pressure.pointee.stated(pressureToken)?.bytes, expected)
         }
       case .failure(let failure):
         XCTFail("zero-image admission failed: \(failure)")

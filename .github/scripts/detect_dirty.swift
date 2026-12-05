@@ -99,11 +99,12 @@ let releaseValidationFilters: [String: [String]] = [
     "tessera-packages/tarwin/tarwin-image": [
         "TarwinImageTests", "TarwinImageLinkTests",
     ],
-    "tessera-packages/tarwin/packaging": [
-        "MirrorValidationTests", "PackageValidationTests",
-        "PublicationValidationTests", "RecoveryMediaTests",
-        "TrainPackageArchiveTests", "TrainReleaseMetadataTests",
-    ],
+    // Packaging validates through its whole test target rather than a list
+    // of suite types: publication, recovery-media, archive and metadata
+    // behavior plus the large-object throughput benchmark are all part of
+    // the release contract, and a newly added suite must become release
+    // evidence without a second registration that can be forgotten.
+    "tessera-packages/tarwin/packaging": ["TarwinPackagingTests"],
 ]
 
 let linuxRunners: [[String: String]] = [

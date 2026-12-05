@@ -124,7 +124,8 @@ public struct UsbAudioFunction: Equatable, Sendable {
   /// The function whose AudioControl interface is `controlInterface`: nil
   /// when that interface is not one, its descriptors are malformed, or
   /// none of its streaming interfaces has a setting this driver can run
-  /// (linear PCM of two to four bytes a sample, or 32-bit float).
+  /// (linear PCM of one to four bytes a sample, unsigned PCM8, or 32-bit
+  /// float).
   public init?(
     configuration: UsbConfigurationDescription, bytes: [UInt8], controlInterface: UInt8
   ) {
@@ -331,9 +332,15 @@ public struct UsbAudioFunction: Equatable, Sendable {
   }
 
   private static func sample(_ setting: RawSetting, two: Bool) -> AudioSampleFormat? {
+    // Revision 1 carries the format's tag; revision 2 a bitmap in the
+    // same order. PCM8 is the legacy unsigned 8-bit form; PCM is signed
+    // two's-complement however wide the subframe is.
     let pcm = two ? setting.formatTag & 1 != 0 : setting.formatTag == 1
+    let pcm8 = two ? setting.formatTag & 2 != 0 : setting.formatTag == 2
     let float = two ? setting.formatTag & 4 != 0 : setting.formatTag == 3
     switch setting.subslot {
+    case 1 where pcm: return .signed8
+    case 1 where pcm8: return .unsigned8
     case 2 where pcm: return .signed16
     case 3 where pcm: return .signed24
     case 4 where pcm: return .signed32

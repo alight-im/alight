@@ -223,7 +223,18 @@ public struct ProcessExecution: ~Copyable {
     // table first leaves nothing failable after attach, so the tree never
     // sees the population of a process that does not exist.
     guard let table = unsafe HandleTable(storage: cells, salt: salt) else { return nil }
-    guard let member = unsafe tree.attach(header.pointee, to: job) else { return nil }
+    // The complete preallocated per-process backing arrays are resident for
+    // exactly the process's lifetime, whether or not every slot is occupied.
+    // They are process footprint rather than movable object memory; the tree
+    // charges them atomically with membership so creation can never publish a
+    // process whose fixed kernel storage is unaccounted (Tarwin §13.13).
+    let backingFootprint =
+      UInt64(slots.count) * UInt64(MemoryLayout<ThreadSlot>.stride)
+      + UInt64(cells.count) * UInt64(MemoryLayout<HandleCell>.stride)
+    guard
+      let member = unsafe tree.attach(
+        header.pointee, to: job, fixedFootprint: backingFootprint)
+    else { return nil }
     for i in slots.indices {
       slots[i].nextFree = i + 1 == slots.count ? -1 : Int32(i + 1)
     }
