@@ -49,7 +49,7 @@ public struct HostedTrfsMedia: TrfsMedia {
 }
 
 public enum HostedTrfsError: Error, Equatable {
-  case disk(HostedDiskError), format, mount, measure
+  case disk(HostedDiskError), format, mount, measure, badImageName
 }
 
 /// One live TRFS volume on a hosted disk image. All access goes through
@@ -347,8 +347,22 @@ public final class HostedTrfsDisk: @unchecked Sendable {
     try lock.withLock { _ in try body(&volume) }
   }
 
-  /// `<Disks>/<name>.trfs`, with the directory created on demand.
+  /// A hosted volume name is one exact file-name component. It is never a
+  /// host path fragment: accepting separators or control bytes here would let
+  /// a volume label choose bytes outside `<Disks>` or a different byte string
+  /// after the host C-string boundary. The rule is the byte grammar of one
+  /// TRFS name, bounded further so the fixed `.trfs` extension still fits one
+  /// 255-byte host file-name component.
+  private static func validImageName(_ name: String) -> Bool {
+    guard !name.isEmpty, name != ".", name != "..", name.utf8.count <= 250 else { return false }
+    for byte in name.utf8 where byte < 32 || byte == 47 { return false }
+    return true
+  }
+
+  /// `<Disks>/<name>.trfs`, with the directory created on demand. Bad names
+  /// fail before the directory or any image path is made.
   public static func imagePath(name: String, home: String? = nil) throws -> String {
-    try HostedBlockDevice.disksDirectory(home: home) + "/" + name + ".trfs"
+    guard validImageName(name) else { throw HostedTrfsError.badImageName }
+    return try HostedBlockDevice.disksDirectory(home: home) + "/" + name + ".trfs"
   }
 }

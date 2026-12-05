@@ -1,15 +1,25 @@
 import TarwinABI
 
+/// The control-flow decision produced by the AArch64 lower-EL synchronous
+/// trap dispatcher.
+///
+/// `resumeEL0` returns to user mode after writing the logical result into
+/// x0...x3. `stopCaller` means a successful process or thread exit consumed
+/// the calling context. `terminateBadOrigin` means the entry instruction did
+/// not originate in executable LibTessera code. `otherSynchronousException`
+/// routes a non-Tarwin trap to the ordinary synchronous-exception path, and
+/// `invalidKernelFrame` means the captured register frame does not have the
+/// exact architectural shape required by the dispatcher.
 public enum Arm64TrapOutcome {
   case resumeEL0, stopCaller, terminateBadOrigin, otherSynchronousException, invalidKernelFrame
 }
 
+// Invariant: The buffers are handed on unchanged under the observed entry's
+// contract.
 /// Called only by the lower-EL synchronous vector, on a private kernel
 /// stack. All control registers and the 31 GPRs are hardware-saved or
 /// captured by that vector. Other banks, SP, ELR and SPSR are never edited.
 /// The RX range belongs to the verified LibTessera in the current process.
-// Invariant: The buffers are handed on unchanged under the observed entry's
-// contract.
 public func dispatchArm64EL0<P: CallProvider>(
   esr: UInt64, spsr: UInt64, elr: UInt64,
   gprs: UnsafeMutableBufferPointer<UInt64>, libraryCode: Range<UInt64>, userRange: Range<UInt64>,
@@ -21,9 +31,9 @@ public func dispatchArm64EL0<P: CallProvider>(
     scratch: scratch, provider: &provider, observer: &observer)
 }
 
-/// `dispatchArm64EL0` with the call reported to `observer` (`CallObserver`).
 // Invariant: `gprs` holds exactly 31 registers (the first guard), so indices 0
 // to 16 are inside it; `scratch` is handed on under dispatchCall's contract.
+/// `dispatchArm64EL0` with the call reported to `observer` (`CallObserver`).
 @inlinable @inline(__always)
 public func dispatchArm64EL0<P: CallProvider, O: CallObserver>(
   esr: UInt64, spsr: UInt64, elr: UInt64,

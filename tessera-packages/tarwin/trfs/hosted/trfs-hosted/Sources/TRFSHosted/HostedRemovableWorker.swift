@@ -235,7 +235,7 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
     signalReply: @escaping Signal
   ) {
     let end: HostedRemovableServerWorkerEnd
-    switch mounted {
+    switch consume mounted {
     case .fat(let server):
       end = drive(
         server: server, state: state,

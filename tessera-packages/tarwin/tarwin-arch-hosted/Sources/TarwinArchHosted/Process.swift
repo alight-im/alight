@@ -3,10 +3,27 @@ import CHostDarwin
 import Darwin
 import Foundation
 
+/// Final resource accounting collected with a child process's wait status.
+///
+/// CPU times are exact nanosecond conversions of XNU's `rusage` clocks. The
+/// resident-set high-water mark uses XNU's byte unit rather than Linux's
+/// kilobyte unit. These values are available only when the owner itself reaps
+/// the child; they are never reconstructed from a recycled process number.
+public struct HostProcessResources: Sendable {
+  /// CPU time the process's threads spent in user mode.
+  public let userTimeNanoseconds: UInt64
+  /// CPU time XNU charged to the process in system mode.
+  public let systemTimeNanoseconds: UInt64
+  /// The process's peak resident memory in bytes.
+  public let maximumResidentSetBytes: UInt64
+}
+
 /// How one child process ended, decoded from its POSIX wait status.
 public struct HostProcessExit: Sendable {
-  /// The exact status word returned by `waitpid`.
+  /// The exact status word returned by `wait4`.
   public let rawStatus: Int32
+  /// Resource accounting returned by the same `wait4` reap.
+  public let resources: HostProcessResources
 
   /// The exit code when the process exited normally.
   public var exitCode: Int32? {
@@ -34,8 +51,12 @@ public final class HostProcess: @unchecked Sendable {
   /// The child process number. It names this child only until `reap` returns
   /// its exit; Tarwin must not use it as a reusable host identity afterwards.
   public let processID: Int32
+  private struct Reaped {
+    let status: Int32
+    let resources: HostProcessResources
+  }
   private let lock = NSLock()
-  private var reapedStatus: Int32?
+  private var reaped: Reaped?
   private var resumePending: Bool
 
   private init(processID: Int32, startSuspended: Bool) {
@@ -150,9 +171,14 @@ public final class HostProcess: @unchecked Sendable {
   }
 
   /// Installs this process's one-shot exit edge. Call before `resume` on a
-  /// launch that started suspended; the event does not reap the child.
+  /// launch that started suspended; the event does not reap the child. Once
+  /// this owner has reaped the process the number is reusable by XNU, so a
+  /// late registration is refused rather than naming another process.
   public borrowing func registerExit(on queue: HostEventQueue) throws -> HostEventToken {
-    try queue.registerProcessExit(processID)
+    lock.lock()
+    defer { lock.unlock() }
+    guard reaped == nil else { throw HostError("process exit registration", code: ESRCH) }
+    return try queue.registerProcessExit(processID)
   }
 
   /// Continues a process launched suspended. The first successful call is the
@@ -173,32 +199,60 @@ public final class HostProcess: @unchecked Sendable {
   public borrowing func terminate() throws {
     lock.lock()
     defer { lock.unlock() }
-    guard reapedStatus == nil else { return }
+    guard reaped == nil else { return }
     guard kill(processID, SIGKILL) == 0 else {
       throw HostError("process terminate", code: errno)
     }
   }
 
+  private static func nanoseconds(of time: timeval, operation: String) throws -> UInt64 {
+    let seconds = Int64(time.tv_sec)
+    let microseconds = Int64(time.tv_usec)
+    guard seconds >= 0, microseconds >= 0, microseconds < 1_000_000 else {
+      throw HostError(operation, code: EIO)
+    }
+    let (secondNanos, multiplyOverflow) = UInt64(seconds).multipliedReportingOverflow(by: 1_000_000_000)
+    let (total, addOverflow) = secondNanos.addingReportingOverflow(UInt64(microseconds) * 1_000)
+    guard !multiplyOverflow, !addOverflow else { throw HostError(operation, code: EOVERFLOW) }
+    return total
+  }
+
+  private static func resources(of usage: rusage) throws -> HostProcessResources {
+    guard usage.ru_maxrss >= 0 else { throw HostError("process resident memory accounting", code: EIO) }
+    return try HostProcessResources(
+      userTimeNanoseconds: nanoseconds(of: usage.ru_utime, operation: "process user time accounting"),
+      systemTimeNanoseconds: nanoseconds(of: usage.ru_stime, operation: "process system time accounting"),
+      maximumResidentSetBytes: UInt64(usage.ru_maxrss))
+  }
+
   /// Reaps the child if it has already exited. Returns nil while it is still
-  /// running, caches the exact status once, and refuses external reaping rather
-  /// than treating a recycled process number as this child.
+  /// running, caches the exact status and final resource accounting once, and
+  /// refuses external reaping rather than treating a recycled process number
+  /// as this child.
   @discardableResult
   public borrowing func reap() throws -> HostProcessExit? {
     lock.lock()
     defer { lock.unlock() }
-    if let reapedStatus { return HostProcessExit(rawStatus: reapedStatus) }
+    if let reaped {
+      return HostProcessExit(rawStatus: reaped.status, resources: reaped.resources)
+    }
     var status: Int32 = 0
-    let result = waitpid(processID, &status, WNOHANG)
+    var usage = rusage()
+    var result: pid_t
+    repeat {
+      result = wait4(processID, &status, WNOHANG, &usage)
+    } while result == -1 && errno == EINTR
     if result == 0 { return nil }
     guard result == processID else {
       throw HostError("process reap", code: errno)
     }
-    reapedStatus = status
-    return HostProcessExit(rawStatus: status)
+    let resources = try Self.resources(of: usage)
+    reaped = Reaped(status: status, resources: resources)
+    return HostProcessExit(rawStatus: status, resources: resources)
   }
 
   deinit {
-    guard reapedStatus == nil else { return }
+    guard reaped == nil else { return }
     _ = kill(processID, SIGKILL)
     var status: Int32 = 0
     while true {

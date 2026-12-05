@@ -117,6 +117,7 @@ public enum HostedSuiteName {
   public static let power = "power"
   public static let bootUpdate = "boot-update"
   public static let devices = "devices"
+  public static let gpu = "gpu"
   public static let probes = "probes"
   public static let trace = "trace"
   public static let limits = "limits"
