@@ -63,7 +63,13 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
     // followed under that promise, inside the cell.
     let cell = unsafe ChannelCell(channel)
     let limits = cell.pointee.limits
-    guard limits.blockBytes <= 4096, queue < cell.pointee.scheduler.queueCount,
+    // TRFS rewrites its two anchor sectors in place for the volume's whole
+    // life. The zoned-device contract cannot represent that anchor pair (or
+    // reserved-extent reuse) as sequential zone writes, and the block limits
+    // do not distinguish conventional zones that could carry it, so a zoned
+    // device is refused at composition rather than failing later per command.
+    guard limits.blockBytes <= 4096, 4096 % Int(limits.blockBytes) == 0, limits.zoneBlocks == 0,
+      queue < cell.pointee.scheduler.queueCount,
       firstLBA < limits.capacity, lbaCount <= limits.capacity - firstLBA
     else { return nil }
     let ratio = UInt64(4096 / limits.blockBytes)

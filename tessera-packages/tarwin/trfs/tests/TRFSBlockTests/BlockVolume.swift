@@ -460,4 +460,40 @@ final class BlockVolumeTests: XCTestCase {
     XCTAssertNil(view(UInt64.max - 8, 64))
     XCTAssertNil(view(0, 512, queue: 1))
   }
+
+  func testLogicalBlockGeometryMapsWholeTrfsSectorsExactly() throws {
+    for blockBytes in [UInt32(512), 1024, 2048, 4096] {
+      let drive = Drive(limits: Kernel.limits(blockBytes: blockBytes), ram: Ram())
+      let kernel = Kernel(drive)
+      let io = try XCTUnwrap(kernel.io(), "a \(blockBytes)-byte-block device is exact TRFS media")
+      let ratio = UInt64(4096 / Int(blockBytes))
+
+      for index in 0..<4096 { kernel.stage.bytes[index] = UInt8(truncatingIfNeeded: index &* 31 &+ 7) }
+      XCTAssertEqual(io.transfer(2, physical: kernel.stage.physical, count: 4096, read: false), 4096)
+      XCTAssertTrue(io.flush())
+      kernel.stage.bytes.initializeMemory(as: UInt8.self, repeating: 0)
+      XCTAssertEqual(io.transfer(2, physical: kernel.stage.physical, count: 4096, read: true), 4096)
+      for index in 0..<4096 {
+        XCTAssertEqual(kernel.stage.bytes[index], UInt8(truncatingIfNeeded: index &* 31 &+ 7))
+      }
+
+      XCTAssertEqual(drive.served.map(\.op), [.write, .flush, .read])
+      for request in [drive.served[0], drive.served[2]] {
+        XCTAssertEqual(request.lba, Kernel.firstLBA + 2 * ratio)
+        XCTAssertEqual(request.blocks, ratio)
+      }
+      XCTAssertEqual(drive.violations, 0)
+      XCTAssertTrue(drive.grants.isEmpty)
+    }
+  }
+
+  func testUnsupportedDeviceGeometriesAreRefusedBeforeUse() throws {
+    let oversized = Drive(limits: Kernel.limits(blockBytes: 8192), ram: Ram())
+    XCTAssertNil(Kernel(oversized).io())
+    XCTAssertTrue(oversized.served.isEmpty)
+
+    let zoned = Drive(limits: Kernel.limits(zoneBlocks: 8), ram: Ram())
+    XCTAssertNil(Kernel(zoned).io(), "in-place anchors and extents cannot be zoned-device writes")
+    XCTAssertTrue(zoned.served.isEmpty)
+  }
 }

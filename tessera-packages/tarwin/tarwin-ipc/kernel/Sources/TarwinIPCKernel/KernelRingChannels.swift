@@ -162,7 +162,11 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
     case .invalidHandle: return refuse(2, key: frame.key, port: port, at: now, queue: &queue)
     case .wrongType: return refuse(3, key: frame.key, port: port, at: now, queue: &queue)
     case .accessDenied: return refuse(4, key: frame.key, port: port, at: now, queue: &queue)
-    case .found(let grant): unsafe grant.drop { unsafe tableStillHolds($0) }
+    case .found(let grant):
+      // Invariant: the grant pins the object within the table's read epoch,
+      // so the object is live for the drop body, and the write epoch the
+      // body enters is the table's own.
+      unsafe grant.drop { unsafe tableStillHolds($0) }
     }
     // No legal message is longer than 64 KiB or carries more than 64
     // handles; a larger count only has to stay recognizable as too large.

@@ -314,6 +314,29 @@ private final class RwLockBox<Backend: KernelRwLockBackend>: @unchecked Sendable
   init(backend: Backend) { lock = KernelRwLock(backend: backend) }
 }
 
+/// Release a group of hosted threads into one lock-acquisition burst. The
+/// gate is test synchronization only; the lock under test receives no help
+/// from it after the burst begins.
+private final class RwLockThreadGate: @unchecked Sendable {
+  private let condition = NSCondition()
+  private let target: Int
+  private var arrived = 0
+  private var open = false
+
+  init(target: Int) { self.target = target }
+
+  func arrive() {
+    condition.lock()
+    arrived += 1
+    if arrived == target {
+      open = true
+      condition.broadcast()
+    }
+    while !open { condition.wait() }
+    condition.unlock()
+  }
+}
+
 private func joinAll(_ threads: [Thread]) {
   for thread in threads {
     while !thread.isFinished { Thread.sleep(forTimeInterval: 0.001) }
@@ -399,6 +422,35 @@ private func joinAll(_ threads: [Thread]) {
 
   #expect(backend.timeoutCount() == 0)
   #expect(backend.criticalEntryOrder() == [false, true])
+}
+
+@Test func kernelRwLockExclusiveHandoffChurnRetiresEveryOwnerCleanly() {
+  let backend = ConditionRwLockBackend()
+  let box = RwLockBox(backend: backend)
+  let writerCount = 6
+  let iterations = 300
+  let gate = RwLockThreadGate(target: writerCount)
+
+  var threads: [Thread] = []
+  for _ in 0..<writerCount {
+    let thread = Thread {
+      gate.arrive()
+      for _ in 0..<iterations {
+        guard box.lock.lockExclusive() else { continue }
+        // Keep the exclusive interval empty: this test's behavior is the
+        // ownership handoff itself, where the auxiliary owner token must be
+        // retired before the state word admits a successor.
+        box.lock.unlockExclusive()
+      }
+    }
+    thread.start()
+    threads.append(thread)
+  }
+  joinAll(threads)
+
+  #expect(backend.timeoutCount() == 0)
+  let pairing = backend.pairing()
+  #expect(pairing.exclusive)
 }
 
 @Test func kernelRwLockChurnNeverOverlapsSharedAndExclusiveOwnership() {

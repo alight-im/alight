@@ -266,11 +266,12 @@ final class Kernel {
   let scratch: UnsafeMutableRawBufferPointer, spare: UnsafeMutableRawBufferPointer
 
   static func limits(
-    flush: Bool = true, readOnly: Bool = false, fua: Bool = false, discard: Bool = false
+    flush: Bool = true, readOnly: Bool = false, fua: Bool = false, discard: Bool = false,
+    blockBytes: UInt32 = 512, zoneBlocks: UInt64 = 0
   ) -> BlockLimits {
     BlockLimits(
-      capacity: 512, blockBytes: 512, maxVectors: 4, flush: flush, fua: fua, discard: discard,
-      zero: false, readOnly: readOnly)!
+      capacity: 512, blockBytes: blockBytes, maxVectors: 4, flush: flush, fua: fua,
+      discard: discard, zero: false, readOnly: readOnly, zoneBlocks: zoneBlocks)!
   }
 
   init(_ drive: Drive, depth: UInt32 = 4, pending: Int = 4) {

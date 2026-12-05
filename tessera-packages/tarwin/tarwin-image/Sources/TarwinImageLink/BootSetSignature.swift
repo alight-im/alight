@@ -58,7 +58,24 @@ private struct BootSetArchiveBytes: ByteSource {
 /// byte source, streamed through exactly the digest composition the
 /// detached-signature consumer uses. This is the artifact identity
 /// reproduction compares and the digest the TSG1 transcript carries.
+///
+/// A source answering bounded bulk extents is digested through tarboot's
+/// incremental stream in 1 MiB copies rather than one source call per archive
+/// byte; both are tarboot's one BLAKE3 construction over the same bytes, so
+/// the artifact identity is unchanged. A bulk read that fails mid-stream
+/// falls back to the consumer's exact byte-at-a-time pass, whose own failure
+/// evidence (a file source's `failed` state) is what refuses a mutated or
+/// truncated artifact: partial bytes are never digested as if they were the
+/// archive.
 func bootSetArchiveBLAKE3Digest<S: ByteSource>(_ archive: S) -> [UInt8] {
+  if let bulk = archive as? any BulkByteSource,
+    let streamed = bulkStreamedBootBLAKE3(bulk, offset: 0, length: archive.byteCount())
+  {
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(32)
+    for index in 0..<32 { bytes.append(streamed[index]) }
+    return bytes
+  }
   var scratch = BootBlake3Scratch()
   // Streaming the complete byte source from offset zero is the exact extent
   // the digest covers, so this composition cannot refuse it.

@@ -395,17 +395,43 @@ func probeReservationBytes(
 ) -> UInt64? {
   let page = imagePage(machine)
   guard page != 0 else { return nil }
-  var reservation: UInt64 = 0
+  return imageReservationRequirement(image, file: file, machine: machine)?.bytes
+}
+
+/// Fill the exact one-byte-per-reservation-page protection input the entry
+/// gate consumes. The probe does not install memory; this is the final-plan
+/// evidence for the gate itself, with ELF R/W/X translated to the loader's
+/// independent page bits and holes left inaccessible.
+func probeEntryProtectionPlan(
+  image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16,
+  reservationBytes: UInt64, output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  let page = imagePage(machine)
+  guard page != 0, reservationBytes % page == 0,
+    reservationBytes / page <= UInt64(Int.max),
+    output.count == Int(reservationBytes / page)
+  else { return false }
+  for index in 0..<output.count { output[index] = 0 }
   var header = image.programHeaders.lowerBound
   while header + 56 <= image.programHeaders.upperBound {
     if word(file, header, 4) == 1 {
-      let end = word(file, header + 16, 8) + word(file, header + 40, 8)
-      let rounded = end + ((page - end % page) % page)
-      if rounded > reservation { reservation = rounded }
+      let memoryBytes = word(file, header + 40, 8)
+      if memoryBytes != 0 {
+        let virtualAddress = word(file, header + 16, 8)
+        let flags = word(file, header + 4, 4)
+        var protection = ImagePageProtection.present.rawValue
+        if flags & 4 != 0 { protection |= ImagePageProtection.read.rawValue }
+        if flags & 2 != 0 { protection |= ImagePageProtection.write.rawValue }
+        if flags & 1 != 0 { protection |= ImagePageProtection.execute.rawValue }
+        let first = virtualAddress / page
+        let last = (virtualAddress + memoryBytes - 1) / page
+        guard last < UInt64(output.count) else { return false }
+        for index in Int(first)...Int(last) { output[index] = protection }
+      }
     }
     header += 56
   }
-  return reservation == 0 ? nil : reservation
+  return true
 }
 
 /// The probe process's kernel side: opening the signed ProbeLib framework,
@@ -487,19 +513,25 @@ struct ProbeClosureInstaller: ProcessImageInstaller {
 
     occupied[occupiedCount] = placement.range
     occupiedCount += 1
+    var systemCallRange: Range<UInt64>?
     if image == 0 {
       guard imports.count == 1 else { return nil }
       executableImport = imports[0]
       executableBase = placement.range.lowerBound
     } else {
-      guard imports.count == 0 else { return nil }
+      guard imports.count == 0, span <= UInt64(Int.max),
+        let range = libTesseraSystemCallRange(
+          inspected, file: file, machine: machine, imageBase: placement.range.lowerBound,
+          reservationBytes: Int(span))
+      else { return nil }
       libraryBase = placement.range.lowerBound
+      systemCallRange = range
     }
     event(1 + image)
     return ProcessImageInstalled(
       placement: placement, exports: image == 1 ? libraryExports : nil,
       registration: ImageLoadRegistration(
-        exceptionTables: tables, initializers: initializers, systemCallRange: nil,
+        exceptionTables: tables, initializers: initializers, systemCallRange: systemCallRange,
         gpuEntryCount: 0))
   }
 
@@ -1021,6 +1053,7 @@ public func probeMain(
   // the main thread every initializer in closure load order. -------------
   var closureMissingRefused = false
   var closureHandoff = false
+  var closureEntryGate = false
   var closureUnloadNewestFirst = false
   var closureLateTLS = false
   var closureLateTLSOverlap = false
@@ -1055,6 +1088,9 @@ public func probeMain(
       let occupied = arena.values(Range<UInt64>.self, 2),
       let exceptionScratch = arena.bytes(16),
       librarySpan <= UInt64(Int.max),
+      executableSpan <= UInt64(Int.max),
+      executableSpan % imagePage(ownMachine) == 0,
+      let finalProtections = arena.bytes(Int(executableSpan / imagePage(ownMachine))),
       let libraryMemory = arena.bytes(Int(librarySpan)),
       let firstLateTLSBlock = arena.bytes(64),
       let secondLateTLSBlock = arena.bytes(64),
@@ -1104,6 +1140,21 @@ public func probeMain(
           && installer.executableImport == installer.libraryBase + 0x4010
       }
 
+      // The first-user-thread gate is part of the same loaded closure: while
+      // even one main-thread initializer remains unemitted there is no entry,
+      // however well-formed the executable and its protection evidence are.
+      let protectionPlanReady = probeEntryProtectionPlan(
+        image: closureInspected, file: closureFile, machine: ownMachine,
+        reservationBytes: executableSpan, output: finalProtections)
+      let finalProtectionInput = UnsafeBufferPointer(
+        start: finalProtections.baseAddress?.assumingMemoryBound(to: UInt8.self),
+        count: finalProtections.count)
+      let earlyEntry = process.admitInitialProcessEntry(
+        executable: 1, image: closureInspected, file: closureFile, machine: ownMachine,
+        finalProtections: finalProtectionInput, bootstrapChannel: 0x51)
+      let entryWaitsForInitializers = protectionPlanReady
+        && earlyEntry == .refused(.initializersIncomplete)
+
       let firstStep = process.nextInitializer(on: .processMainThread)
       let secondStep = process.nextInitializer(on: .processMainThread)
       let thirdStep = process.nextInitializer(on: .processMainThread)
@@ -1126,6 +1177,36 @@ public func probeMain(
           && thirdRun.typeTag == 0xd441_5060 && thirdRun.priority == 4
           && fourthStep == .done
       }
+
+      // After the signed initializer sequence is emitted the same gate opens
+      // only for a present readable executable entry page. The admitted facts
+      // are the exact thread-machine inputs: final PC, bootstrap-channel
+      // argument, fixed startup type tag and LibTessera's system-call interval.
+      let entryPage = Int(closureInspected.entry / imagePage(ownMachine))
+      var entryProtectionRefused = false
+      var entryFacts = false
+      if protectionPlanReady, entryPage < finalProtections.count {
+        let original = finalProtections[entryPage]
+        finalProtections[entryPage] = original & ~ImagePageProtection.execute.rawValue
+        let notExecutable = process.admitInitialProcessEntry(
+          executable: 1, image: closureInspected, file: closureFile, machine: ownMachine,
+          finalProtections: finalProtectionInput, bootstrapChannel: 0x51)
+        finalProtections[entryPage] = original
+        let admitted = process.admitInitialProcessEntry(
+          executable: 1, image: closureInspected, file: closureFile, machine: ownMachine,
+          finalProtections: finalProtectionInput, bootstrapChannel: 0x51)
+        entryProtectionRefused = notExecutable == .refused(.entryNotExecutable)
+        if case .admitted(let entry) = admitted {
+          let expectedCalls = (installer.libraryBase + 0x4000)..<(installer.libraryBase + 0x4040)
+          entryFacts = entry.pc == installer.executableBase + closureInspected.entry
+            && entry.argument == 0x51
+            && entry.typeTag == TarwinProcessEntry.typeTag
+            && entry.systemCallRange == expectedCalls
+            && process.tables.systemCallRange == expectedCalls
+        }
+      }
+      closureEntryGate = loadedClosure && closureHandoff && entryWaitsForInitializers
+        && entryProtectionRefused && entryFacts
 
       // The framework of this closure is a second signed image carrying its
       // own PT_TLS template, so the late-image TLS evidence needs no reused
@@ -1209,6 +1290,10 @@ public func probeMain(
     "loader-process", "signed-dependency-closure",
     "dependency-first-export-resolved-main-thread-initializers-in-load-order",
     closureHandoff)
+  probe.record(
+    "loader-process", "first-user-entry",
+    "initializers-and-executable-page-gate-exact-startup-facts",
+    closureEntryGate)
   probe.record(
     "loader-process", "process-unload", "images-removed-and-closed-newest-first",
     closureUnloadNewestFirst)

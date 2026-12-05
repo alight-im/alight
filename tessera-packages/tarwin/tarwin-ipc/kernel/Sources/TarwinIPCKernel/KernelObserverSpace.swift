@@ -97,7 +97,9 @@ public enum ObserverListAttempt<R> {
 @safe
 public struct KernelObserverSpace: ~Copyable, @unchecked Sendable {
   /// Observers one object can have.
-  public static var observersPerObject: Int { 8 }
+  public static var observersPerObject: Int {
+    @_semantics("tarwin.context.any") get { 8 }
+  }
 
   private let records: ChannelSlab<ObserverRecord>
   private let lists: ChannelSlab<SignalObservers>

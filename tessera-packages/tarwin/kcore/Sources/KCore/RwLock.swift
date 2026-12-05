@@ -112,6 +112,18 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
     return token
   }
 
+  /// Publish ownership evidence after winning the exclusive state bit. The
+  /// preceding owner must already have retired its token while the bit still
+  /// excluded this acquisition; overwriting a nonzero token would hide a
+  /// handoff ordering bug rather than failing closed.
+  @_semantics("tarwin.context.any")
+  private borrowing func publishExclusiveOwner(_ token: UInt32) {
+    let published = writerOwner.compareExchangeAcqRel(expected: 0, desired: token)
+    precondition(
+      published.exchanged,
+      "KernelRwLock exclusive owner token was not retired before handoff")
+  }
+
   /// Try to acquire shared ownership without sleeping. New shared ownership
   /// is refused while any writer is active or has joined the waiting writer
   /// set; that is the lock's writer-preference rule.
@@ -200,7 +212,7 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
       if state.compareExchangeAcqRel(
         expected: observed, desired: Self.writerActiveBit
       ).exchanged {
-        writerOwner.storeRelease(token)
+        publishExclusiveOwner(token)
         backend.rwLockDidAcquire(
           lockAddress: lockAddress(), ownerToken: token, shared: false)
         return true
@@ -232,7 +244,7 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
           desired -= Self.writerWaitingUnit
         }
         if state.compareExchangeAcqRel(expected: observed, desired: desired).exchanged {
-          writerOwner.storeRelease(token)
+          publishExclusiveOwner(token)
           backend.rwLockDidAcquire(
             lockAddress: lockAddress(), ownerToken: token, shared: false)
           return true
@@ -259,18 +271,21 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   @_semantics("tarwin.context.sleepable")
   public borrowing func lock() -> Bool { lockExclusive() }
 
-  /// Release exclusive ownership. The owner token is validated before the
-  /// exclusive bit can be disturbed. Owner-word cleanup uses a compare-exchange
-  /// after the state transition so an immediately following owner cannot have
-  /// its token erased by this thread's trailing store.
+  /// Release exclusive ownership. The owner token is validated and retired
+  /// while the exclusive-active bit still excludes every successor. Clearing
+  /// it only after that bit would open a handoff race: a successor could
+  /// acquire the state word and publish its token before the predecessor's
+  /// trailing compare-exchange, which would then either erase the successor's
+  /// ownership evidence or panic on a correct handoff. The state word remains
+  /// the only mutual-exclusion transition; scheduler release metadata is still
+  /// reported only after that transition.
   @_semantics("tarwin.context.any")
   public borrowing func unlockExclusive() {
     guard let token = ownerToken() else {
       preconditionFailure("KernelRwLock exclusive unlock without a valid owner token")
     }
-    precondition(
-      writerOwner.loadAcquire() == token,
-      "KernelRwLock exclusive unlock by a non-owner")
+    let retired = writerOwner.compareExchangeAcqRel(expected: token, desired: 0)
+    precondition(retired.exchanged, "KernelRwLock exclusive unlock by a non-owner")
 
     while true {
       let observed = state.loadSeqCst()
@@ -280,8 +295,6 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
       if state.compareExchangeAcqRel(
         expected: observed, desired: observed & ~Self.writerActiveBit
       ).exchanged {
-        let cleared = writerOwner.compareExchangeAcqRel(expected: token, desired: 0)
-        precondition(cleared.exchanged, "KernelRwLock writer owner token changed during unlock")
         backend.rwLockDidRelease(
           lockAddress: lockAddress(), ownerToken: token, shared: false)
         if Self.waitingWriters(in: observed) != 0 {

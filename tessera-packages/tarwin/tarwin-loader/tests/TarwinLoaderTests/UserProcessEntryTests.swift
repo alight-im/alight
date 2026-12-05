@@ -171,4 +171,32 @@ final class UserProcessEntryTests: XCTestCase {
     XCTAssertEqual(
       admit(process, bytes: unaligned.bytes, image: unaligned.image), .refused(.invalidEntry))
   }
+
+  func testFinalProtectionsMustExactlyCoverTheReservationOutsideImageBytes() {
+    let process = makeProcess()
+    let fixture = startupEntryImage()
+    XCTAssertEqual(
+      admit(process, bytes: fixture.bytes, image: fixture.image,
+        protections: [startupProtections()[0]]),
+      .refused(.entryNotExecutable))
+    XCTAssertEqual(
+      admit(process, bytes: fixture.bytes, image: fixture.image,
+        protections: startupProtections() + [0]),
+      .refused(.entryNotExecutable))
+
+    // Even a correctly sized plan is not kernel protection evidence when its
+    // bytes are part of the signed image it claims to describe.
+    var aliased = fixture.bytes
+    let planAt = aliased.count - 2
+    aliased[planAt] = 0
+    aliased[planAt + 1] = ImagePageProtection.present.rawValue
+      | ImagePageProtection.read.rawValue | ImagePageProtection.execute.rawValue
+    let outcome = aliased.withUnsafeBytes { file -> UserProcessEntryAdmission in
+      let start = file.baseAddress!.advanced(by: planAt).assumingMemoryBound(to: UInt8.self)
+      return process.loaded.admitInitialProcessEntry(
+        executable: 0, image: fixture.image, file: file, machine: ElfMachine.x64,
+        finalProtections: UnsafeBufferPointer(start: start, count: 2), bootstrapChannel: 77)
+    }
+    XCTAssertEqual(outcome, .refused(.entryNotExecutable))
+  }
 }

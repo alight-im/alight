@@ -12,8 +12,9 @@
 # assets are chosen. Every artifact is then re-validated for object format
 # and machine architecture — the artifact round-trip does not preserve
 # executable bits and proves nothing about content — and Linux artifacts are
-# revalidated for a portable runtime dependency closure before the set gains
-# a checksums.txt so downloads can be verified.
+# revalidated for a portable runtime dependency closure and system program
+# interpreter before the set gains a checksums.txt so downloads can be
+# verified.
 #
 # Usage: check_release_artifacts.sh <dist-dir> <artifacts-json>
 # <artifacts-json> is the plan's artifacts output: a JSON array of the exact

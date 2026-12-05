@@ -190,7 +190,11 @@ clean signal mask and dispositions (so the spawning worker's signal state
 cannot make the launch unresumable), starts the child suspended by default,
 and requires a borrowed send right to install as the child's
 bootstrap special port; omitting that right would silently expose the parent's
-ambient bootstrap namespace. That ordering lets the owner register the
+ambient bootstrap namespace. A launch given `exceptionPort:` installs that
+borrowed send right in the same spawn, in the
+`EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`/`ARM_THREAD_STATE64` form
+`HostExceptionPort` serves, so the first user instruction cannot fault before
+its handler exists. The same ordering lets the owner register the
 process-exit edge before user code resumes; the edge does not reap the child.
 `reap` is nonblocking, caches the exact wait status once, decodes either an
 exit code or terminating signal, and refuses external reaping rather than
@@ -241,9 +245,9 @@ evidence for the gate budget of TarwinHosted.md section 6 beside unrelated
 queued traffic. `HostWorkIntervalBenchmarks` prints start, update and finish
 progress reporting beside unrelated live workgroups, the evidence that XNU's
 work interval path does not scan the process's other workgroups.
-`HostProcessBenchmarks` prints exact child launch cost beside unrelated live
-processes, the evidence that process supervision does not scan the tasks
-already launched.
+`HostProcessBenchmarks` prints exact child launch cost, including launch with
+its exception port installed, beside unrelated live processes, the evidence
+that process supervision does not scan the tasks already launched.
 
 ## The hosted architecture port
 

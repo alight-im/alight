@@ -618,6 +618,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   ) -> Int {
     var done = 0
     while done < limit, pending.load(ordering: .acquiring) != 0 {
+      // Invariant: `objects` is the kernel's pinned object space, alive
+      // while the space lives, and `cpu` names a read-epoch slot of it.
       let worked = unsafe objects.pointee.reclaimer.domain.withRead(slot: cpu) { () -> Bool in
         gate.lock()
         let slot = workHead.load(ordering: .relaxed)
@@ -631,6 +633,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
           pending.wrappingSubtract(1, ordering: .relaxed)
         }
         gate.unlock()
+        // Invariant: the space's slabs are the pinned storage the
+        // initializer was promised.
         guard slot != -1 else { return unsafe settleOwner(cancel: cancel, event: event) }
         let dead = bits & workDead != 0
         records[slot].lock.lock()
@@ -646,6 +650,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
               if case .readiness = event { changed = true }
             },
             { queue in queue.close(disarmSignal: { source, operation in disarm(koid, source, operation) }) })
+          // Invariant: `slot` names a live record, so its header slot is
+          // inside the pinned header slab the initializer was promised.
           if changed, !dead { unsafe notify(UnsafePointer(headers.address(slot))) }
         }
         // The queue is shut, so no turn or flush reaches the rings again.

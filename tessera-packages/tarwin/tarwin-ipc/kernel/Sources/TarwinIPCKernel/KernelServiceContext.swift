@@ -37,7 +37,7 @@ public protocol ServiceCallMachine: CallMachine {
   associatedtype CPU: DirectSwitchCPU & ~Copyable
 
   /// The calling thread, as the scheduler names it.
-  var thread: UInt64 { get }
+  @_semantics("tarwin.context.any") var thread: UInt64 { get }
 
   /// Run `body` with preemption off on the CPU the calling thread runs on,
   /// with that CPU's scheduler state and index. When `body` leaves the state
@@ -57,7 +57,7 @@ public protocol ServiceCallMachine: CallMachine {
   /// the scheduler's reading of a thread's own class and its way to make a
   /// thread run at an inherited class (IP-050). Called under a channel's
   /// lock; it takes only the scheduler's locks.
-  func withPropagation<R>(
+  @_semantics("tarwin.context.any") func withPropagation<R>(
     _ body: (inout WaitPropagation, (UInt64) -> UInt8?, (UInt64, UInt8) -> Bool) -> R
   ) -> R
 
@@ -81,9 +81,12 @@ public struct KernelServiceThread {
   /// area with its handles in transit: the thread's table had no room for
   /// them when it ran (IP-080).
   var request: UnsafePointer<ObjectHeader>?
+  // Invariant: comparing with nil dereferences nothing.
   var retained: Bool { unsafe request != nil }
 
   @_semantics("tarwin.context.any")
+  // Invariant: nil refers to no object; the slot takes a live end before
+  // it is read.
   public init() { unsafe endpoint = nil }
 }
 
@@ -214,14 +217,22 @@ public struct KernelServiceAreas: @unchecked Sendable {
 
   @_semantics("tarwin.context.any")
   func names(_ slot: Int) -> UnsafeMutableBufferPointer<UInt64> {
+    // Invariant: `threads` is the pinned per-thread slab the initializer
+    // was promised; the precondition is arithmetic on counts only.
     unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
     let start = slot * nameStride
+    // Invariant: `slot` is inside `threads` as just checked, so the four
+    // names at `start` are inside the pinned names slab it strides.
     return unsafe UnsafeMutableBufferPointer(rebasing: names[start..<(start + 4)])
   }
 
   @_semantics("tarwin.context.any")
   func thread(_ slot: Int) -> UnsafeMutablePointer<KernelServiceThread> {
+    // Invariant: `threads` is the pinned per-thread slab the initializer
+    // was promised; the precondition is arithmetic on counts only.
     unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
+    // Invariant: `slot` is inside `threads` as just checked, and a nonempty
+    // slab formed from the promised buffer has a base address.
     return unsafe threads.baseAddress! + slot
   }
 }
@@ -394,6 +405,8 @@ public struct KernelServiceContext<
   }
 
   private mutating func check(_ name: UInt64, need: UInt64) -> UInt32 {
+    // Invariant: the writer's table and lifecycle are the call context's
+    // own, exclusively held for the closure.
     calls.withWriter { table, lifecycle in unsafe Self.end(name, need: need, table, &lifecycle).1 }
   }
 
@@ -1188,6 +1201,8 @@ extension KernelServiceContext: ChannelCreateContext {
       CallResult
   ) -> CallResult {
     var plain = self.plain
+    // Invariant: `plain` is this context's own copy of the channel
+    // machinery, exclusively held here.
     let result = unsafe plain.withNewChannel(body)
     settle()
     return result
@@ -1201,6 +1216,8 @@ extension KernelServiceContext: ChannelNamespace {
       CallResult
   ) -> CallResult {
     var plain = self.plain
+    // Invariant: `plain` is this context's own copy of the channel
+    // machinery, exclusively held here.
     let result = unsafe plain.withPair(named: name, body)
     settle()
     return result

@@ -161,6 +161,7 @@ extension KernelRingPortContext {
   // Invariant: The buffers the memory owner hands to its body are pinned
   // kernel aliases for that body; the pair is the one the end's koid still
   // names, under its lock and the caller's table lock.
+  @_semantics("tarwin.context.any")
   private mutating func collectReply(_ work: PortDeferredWork, port koid: UInt64) {
     let operation = work.operation
     let transaction = work.operands.2
@@ -244,6 +245,7 @@ extension KernelRingPortContext {
   /// A ring's `Channel.call` record, parked by the turn that consumed it:
   /// read its parameter block and take the call on.
   // Invariant: The scratch is this frame's eight words.
+  @_semantics("tarwin.context.any")
   private mutating func submitCall(_ work: PortDeferredWork, port koid: UInt64) {
     let operation = work.operation
     var block: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
@@ -651,6 +653,9 @@ public struct KernelChannelCalls<
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
     var memory = asynchronous.memory
+    // Invariant: `destination` is the dispatcher's kernel scratch, pinned
+    // for the call; the immutable-input boundary reads `address` only as
+    // the caller's user memory.
     let copied = unsafe memory.copyUserWordsThroughImmutableInput(
       from: address, into: destination)
     asynchronous.memory = memory

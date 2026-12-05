@@ -90,11 +90,18 @@ private final class Machine {
 }
 
 private final class Cpu {
+  enum RunAdmission {
+    case admitted, running, closed
+  }
+
   let fd: Int32
   let machine: Machine
   let owner: pthread_t
   let state: UnsafeMutableRawPointer
   let stateLength: Int
+  private var lifetimeLock = pthread_mutex_t()
+  private var inRun = false
+  private var closed = false
   /// A load exit whose value has not been supplied (set 2) yet.
   var loadPending = false
   var loadSupplied = false
@@ -120,8 +127,43 @@ private final class Cpu {
     self.state = state
     self.stateLength = stateLength
     owner = pthread_self()
+    pthread_mutex_init(&lifetimeLock, nil)
   }
+
+  /// Admit one execution of this vCPU, or report whether the admission was
+  /// refused because one is already executing or the handle was closed.
+  /// `run` and `close` can meet on different threads even though only the
+  /// owner may execute the vCPU; the object reference `owned` returns keeps
+  /// the memory alive, but a successful close must still be exact ownership:
+  /// once it succeeds the machine's owner may close the machine and drop its
+  /// device state, so the vCPU must already be out of the kernel.
+  func admitRun() -> RunAdmission {
+    pthread_mutex_lock(&lifetimeLock)
+    defer { pthread_mutex_unlock(&lifetimeLock) }
+    if closed { return .closed }
+    if inRun { return .running }
+    inRun = true
+    return .admitted
+  }
+
+  func endRun() {
+    pthread_mutex_lock(&lifetimeLock)
+    inRun = false
+    pthread_mutex_unlock(&lifetimeLock)
+  }
+
+  /// Close the vCPU while no execution owns it. Once closed, a stale handle
+  /// or an execution whose lookup raced the close cannot enter it later.
+  func closeWhenIdle() -> Bool {
+    pthread_mutex_lock(&lifetimeLock)
+    defer { pthread_mutex_unlock(&lifetimeLock) }
+    guard !inRun else { return false }
+    closed = true
+    return true
+  }
+
   deinit {
+    pthread_mutex_destroy(&lifetimeLock)
     munmap(state, stateLength)
     close(fd)
   }
@@ -325,6 +367,7 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       guard let object = objects[handle] else { return false }
       if case .machine(let machine) = object, !machine.cpus.isEmpty { return false }
       if case .cpu(let cpu) = object {
+        guard cpu.closeWhenIdle() else { return false }
         cpu.machine.cpus = cpu.machine.cpus.filter { $0.value !== cpu }
       }
       objects[handle] = nil
@@ -1085,6 +1128,12 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       return fail(Status.invalidArgument)
     }
     guard !cpu.loadPending || cpu.loadSupplied else { return fail(Status.badState) }
+    switch cpu.admitRun() {
+    case .admitted: break
+    case .running: return fail(Status.busy)
+    case .closed: return fail(Status.badState)
+    }
+    defer { cpu.endRun() }
     cpu.loadPending = false
     cpu.loadSupplied = false
     cpu.loadByteOffset = nil
