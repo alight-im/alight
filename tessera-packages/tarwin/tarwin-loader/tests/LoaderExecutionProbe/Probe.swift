@@ -769,8 +769,6 @@ public func probeMain(
   // machine's complete binding composition.
   var signedImageBindings = false
   var initialTLSBlockInitialized = false
-  var lateTLSBlocksInitialized = false
-  var lateTLSOverlapRefused = false
   var initializersSealedInOrder = false
   var reservationBytes: UInt64 = 0
   let probePage = imagePage(ownMachine)
@@ -800,11 +798,7 @@ public func probeMain(
       let runtimeResolution = arena.values(ResolvedRuntimeBinding.self, 1),
       let dispatchScratch = arena.bytes(plainDispatchScratchByteCount(signedDirectory)),
       let featureScratch = arena.bytes(featureByteScratchCount(signedDirectory)),
-      let initialTLSBlock = arena.bytes(64),
-      let firstLateTLSBlock = arena.bytes(64),
-      let secondLateTLSBlock = arena.bytes(64),
-      let tlsDestinations = arena.values(UnsafeMutableRawBufferPointer.self, 2),
-      let tlsOrder = arena.values(Int.self, 2)
+      let initialTLSBlock = arena.bytes(64)
     {
       importResolution[0] = 0x0000_007f_0000_0000
       runtimeResolution[0] = ResolvedRuntimeBinding(
@@ -978,67 +972,6 @@ public func probeMain(
         initialTLSBlockInitialized = initialCopied
           && initializedTLSBlockMatches(template, file: pristine, memory: initialTLSBlock)
           && initialTailPreserved
-
-        // A later image may use the same template shape. Reserve the initial
-        // block, close the initial set with its 64 KiB surplus, then reserve
-        // this block in that surplus. The two signed TP-relative offsets must
-        // be distinct; duplicating the initial one would make every thread's
-        // two blocks alias.
-        var lateSequence = false
-        if var layout = StaticTLSLayout(machine: ownMachine, threadPointerAlignment: 64) {
-          if let initialReservation = reserveInitialImageTLS(
-            inspected, file: pristine, layout: &layout),
-            layout.reserveSurplus()
-          {
-            if case .reserved(let lateReservation) = lateImageTLSReservation(
-              inspected, file: pristine, layout: &layout)
-            {
-              let offsetDistance = lateReservation.blockOffset >= initialReservation.blockOffset
-                ? UInt64(lateReservation.blockOffset - initialReservation.blockOffset)
-                : UInt64(initialReservation.blockOffset - lateReservation.blockOffset)
-              lateSequence = lateReservation.tls == initialReservation.tls
-                && lateReservation.blockOffset != initialReservation.blockOffset
-                && offsetDistance >= template.memoryBytes
-                && lateReservation.blockOffset % Int64(template.alignment) == 0
-            }
-          }
-        }
-
-        for index in 0..<firstLateTLSBlock.count { firstLateTLSBlock[index] = 0xa5 }
-        for index in 0..<secondLateTLSBlock.count { secondLateTLSBlock[index] = 0xa5 }
-        tlsDestinations[0] = firstLateTLSBlock
-        tlsDestinations[1] = secondLateTLSBlock
-        let lateInitialized = unsafe initializeLateTLSBlocks(
-          template, image: inspected, file: pristine, relocatedImage: boundMemory,
-          destinations: UnsafeBufferPointer(tlsDestinations), orderScratch: tlsOrder)
-        var lateTailsPreserved = true
-        if template.memoryBytes < UInt64(firstLateTLSBlock.count) {
-          for index in Int(template.memoryBytes)..<firstLateTLSBlock.count
-          where firstLateTLSBlock[index] != 0xa5 || secondLateTLSBlock[index] != 0xa5 {
-            lateTailsPreserved = false
-          }
-        }
-        lateTLSBlocksInitialized = lateSequence && lateInitialized
-          && initializedTLSBlockMatches(template, file: pristine, memory: firstLateTLSBlock)
-          && initializedTLSBlockMatches(template, file: pristine, memory: secondLateTLSBlock)
-          && lateTailsPreserved
-
-        // Overlapping thread blocks are malformed input. Validation of every
-        // destination precedes the first copy, so the refusal leaves even the
-        // first block byte-for-byte unchanged.
-        for index in 0..<firstLateTLSBlock.count { firstLateTLSBlock[index] = 0xa5 }
-        for index in 0..<secondLateTLSBlock.count { secondLateTLSBlock[index] = 0xa5 }
-        tlsDestinations[0] = firstLateTLSBlock
-        tlsDestinations[1] = firstLateTLSBlock
-        let overlapRejected = !(unsafe initializeLateTLSBlocks(
-          template, image: inspected, file: pristine, relocatedImage: boundMemory,
-          destinations: UnsafeBufferPointer(tlsDestinations), orderScratch: tlsOrder))
-        var overlapLeftUnwritten = overlapRejected
-        for index in 0..<firstLateTLSBlock.count
-        where firstLateTLSBlock[index] != 0xa5 || secondLateTLSBlock[index] != 0xa5 {
-          overlapLeftUnwritten = false
-        }
-        lateTLSOverlapRefused = overlapLeftUnwritten
       }
       #endif
     }
@@ -1054,12 +987,6 @@ public func probeMain(
   probe.record(
     "loader-tls", "initial-thread-block", "template-copied-bss-zeroed-tail-preserved",
     initialTLSBlockInitialized)
-  probe.record(
-    "loader-tls", "late-thread-blocks", "surplus-reserved-every-thread-initialized",
-    lateTLSBlocksInitialized)
-  probe.record(
-    "loader-tls", "overlapping-late-blocks", "refused-before-any-write",
-    lateTLSOverlapRefused)
 
   // Native initializers are part of the same authenticated image. Their plan
   // emits nothing while the load is unsealed; after the one-way seal it emits
@@ -1095,6 +1022,8 @@ public func probeMain(
   var closureMissingRefused = false
   var closureHandoff = false
   var closureUnloadNewestFirst = false
+  var closureLateTLS = false
+  var closureLateTLSOverlap = false
   if libraryBytes != 0,
     let libraryInspected = inspectELF(
       library, target: ownMachine, addressLimit: UInt64.max, finalized: false,
@@ -1124,7 +1053,13 @@ public func probeMain(
       let importWords = arena.values(UInt64.self, 1),
       let events = arena.values(Int.self, 7),
       let occupied = arena.values(Range<UInt64>.self, 2),
-      let exceptionScratch = arena.bytes(16)
+      let exceptionScratch = arena.bytes(16),
+      librarySpan <= UInt64(Int.max),
+      let libraryMemory = arena.bytes(Int(librarySpan)),
+      let firstLateTLSBlock = arena.bytes(64),
+      let secondLateTLSBlock = arena.bytes(64),
+      let tlsDestinations = arena.values(UnsafeMutableRawBufferPointer.self, 2),
+      let tlsOrder = arena.values(Int.self, 2)
     {
       let moduleName: StaticString = "ProbeLib"
       for index in 0..<moduleName.utf8CodeUnitCount {
@@ -1192,6 +1127,74 @@ public func probeMain(
           && fourthStep == .done
       }
 
+      // The framework of this closure is a second signed image carrying its
+      // own PT_TLS template, so the late-image TLS evidence needs no reused
+      // template shape: reserve the executable's initial block, close the
+      // initial layout's 64 KiB surplus, then reserve the framework's block
+      // in that surplus as the image a load after process start would carry.
+      // The two signed TP-relative offsets must be distinct; duplicating the
+      // initial one would make every thread's two blocks alias. The relocated
+      // framework bytes, not the file after load, initialize every existing
+      // thread's block.
+      if var tlsLayout = StaticTLSLayout(machine: ownMachine, threadPointerAlignment: 64),
+        let initialReservation = reserveInitialImageTLS(
+          closureInspected, file: closureFile, layout: &tlsLayout),
+        tlsLayout.reserveSurplus(),
+        case .reserved(let lateReservation) = lateImageTLSReservation(
+          libraryInspected, file: library, layout: &tlsLayout),
+        case .template(let lateTemplate) = lateReservation.tls
+      {
+        var templateIsDistinct = true
+        if case .template(let initialTemplate) = initialReservation.tls {
+          templateIsDistinct = initialTemplate != lateTemplate
+        }
+        let offsetDistance = lateReservation.blockOffset >= initialReservation.blockOffset
+          ? UInt64(lateReservation.blockOffset - initialReservation.blockOffset)
+          : UInt64(initialReservation.blockOffset - lateReservation.blockOffset)
+        let lateSequence = templateIsDistinct
+          && lateReservation.blockOffset != initialReservation.blockOffset
+          && offsetDistance >= lateTemplate.memoryBytes
+          && lateReservation.blockOffset % Int64(lateTemplate.alignment) == 0
+        let libraryStaged = installImageSegments(libraryInspected, file: library, memory: libraryMemory)
+        let libraryRelocated = UnsafeRawBufferPointer(libraryMemory)
+
+        for index in 0..<firstLateTLSBlock.count { firstLateTLSBlock[index] = 0xa5 }
+        for index in 0..<secondLateTLSBlock.count { secondLateTLSBlock[index] = 0xa5 }
+        tlsDestinations[0] = firstLateTLSBlock
+        tlsDestinations[1] = secondLateTLSBlock
+        let lateInitialized = unsafe initializeLateTLSBlocks(
+          lateTemplate, image: libraryInspected, file: library, relocatedImage: libraryRelocated,
+          destinations: UnsafeBufferPointer(tlsDestinations), orderScratch: tlsOrder)
+        var lateTailsPreserved = true
+        if lateTemplate.memoryBytes < UInt64(firstLateTLSBlock.count) {
+          for index in Int(lateTemplate.memoryBytes)..<firstLateTLSBlock.count
+          where firstLateTLSBlock[index] != 0xa5 || secondLateTLSBlock[index] != 0xa5 {
+            lateTailsPreserved = false
+          }
+        }
+        closureLateTLS = lateSequence && libraryStaged && lateInitialized
+          && initializedTLSBlockMatches(lateTemplate, file: library, memory: firstLateTLSBlock)
+          && initializedTLSBlockMatches(lateTemplate, file: library, memory: secondLateTLSBlock)
+          && lateTailsPreserved
+
+        // Overlapping thread blocks are malformed input. Validation of every
+        // destination precedes the first copy, so the refusal leaves even the
+        // first block byte-for-byte unchanged.
+        for index in 0..<firstLateTLSBlock.count { firstLateTLSBlock[index] = 0xa5 }
+        for index in 0..<secondLateTLSBlock.count { secondLateTLSBlock[index] = 0xa5 }
+        tlsDestinations[0] = firstLateTLSBlock
+        tlsDestinations[1] = firstLateTLSBlock
+        let overlapRejected = !(unsafe initializeLateTLSBlocks(
+          lateTemplate, image: libraryInspected, file: library, relocatedImage: libraryRelocated,
+          destinations: UnsafeBufferPointer(tlsDestinations), orderScratch: tlsOrder))
+        var overlapLeftUnwritten = overlapRejected
+        for index in 0..<firstLateTLSBlock.count
+        where firstLateTLSBlock[index] != 0xa5 || secondLateTLSBlock[index] != 0xa5 {
+          overlapLeftUnwritten = false
+        }
+        closureLateTLSOverlap = overlapLeftUnwritten
+      }
+
       process.unloadAll(installer: &installer)
       closureUnloadNewestFirst = process.count == 0 && installer.eventCount == 7
         && events[1] == 2 && events[2] == 1
@@ -1209,6 +1212,13 @@ public func probeMain(
   probe.record(
     "loader-process", "process-unload", "images-removed-and-closed-newest-first",
     closureUnloadNewestFirst)
+  probe.record(
+    "loader-tls", "late-framework-thread-blocks",
+    "closure-framework-template-surplus-reserved-every-thread-initialized",
+    closureLateTLS)
+  probe.record(
+    "loader-tls", "overlapping-late-framework-blocks", "refused-before-any-write",
+    closureLateTLSOverlap)
 
   // --- Every relocation kind (section 7.3). --------------------------------
   let imageBase: UInt64 = 0x0000_0040_0000_0000
