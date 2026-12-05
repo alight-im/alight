@@ -207,16 +207,25 @@ analyze_measurements:
     sub t0, s4, s3
     bne t0, t1, measure_fail
 
-    /* Every overwrite form costs something over the no-op form, and the
-       combined form decomposes exactly into the branch and return parts:
-       the fixed instruction counts of the outer trap path cancel. */
+    /* Every overwrite form costs something over the no-op form. Inside the
+       combined form each loop costs exactly its own iterations: the fixed
+       overwrite prologue (control load, field extraction and the zero-form
+       branches) is paid once for both loops, so adding one loop to a form
+       whose prologue already runs adds nothing but the loop itself. 32
+       iterations of either three-instruction loop retire exactly 96. */
     bgeu s0, s1, measure_fail
     bgeu s0, s3, measure_fail
     sub t0, s5, s4                  /* branch part inside the combined form */
-    sub t1, s2, s0                  /* branch part over no overwrite */
+    li t1, 96
     bne t0, t1, measure_fail
     sub t0, s5, s2                  /* return part inside the combined form */
-    sub t1, s4, s0                  /* return part over no overwrite */
+    bne t0, t1, measure_fail
+
+    /* The two overwrite kinds are symmetric at equal iteration counts: one
+       activation prologue plus eight three-instruction iterations each, so
+       their steady costs over the no-op form are identical. */
+    sub t0, s1, s0
+    sub t1, s3, s0
     bne t0, t1, measure_fail
 
     la a0, pass_message

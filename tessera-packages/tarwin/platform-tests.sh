@@ -779,6 +779,12 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SpeculationEntryP
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ProcessorAdmissionProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run.sh"
+# The user guarded-control-stack probe is assembly-only like the user-copy
+# boundary beside it: it boots the real vector entry and exception return,
+# installs a nonzero initial continuation pointer at EL0 and proves capture,
+# dispatcher rewrite, restore and recapture through exact architected
+# witnesses rather than a mocked frame.
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserGuardedControlProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserFaultProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"

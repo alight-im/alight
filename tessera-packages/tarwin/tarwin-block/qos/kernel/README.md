@@ -18,8 +18,9 @@ once, while exact removal remains the lifecycle owner's teardown operation.
 implementation runs outside the job-tree lock.
 
 Run filtered package tests on the host. These tests compose the native
-scheduler on a single host processor model and use a real job tree for the
-standing publication; they do not boot a Tarwin kernel. The block kernel
+scheduler on a single host processor model, use a real job tree for the
+standing publication and create real processes in a real kernel task space
+for the kick-consumer reread; they do not boot a Tarwin kernel. The block kernel
 embedded check at `../../kernel-ports/check-embedded.sh` compiles this module
 with the kernel completion-port provider as allocation-free freestanding
 objects for the three kernel targets.

@@ -34,13 +34,15 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
 
   let e7: [UInt8]
   let ec: [UInt8]
+  let version4: Bool
 
   init(
     e7: [UInt8] = [0x73, 0x02, 0x0a], ec: [UInt8] = [0x88, 0x07, 0x90],
-    trackstick: Bool = false
+    trackstick: Bool = false, version4: Bool = false
   ) {
     self.e7 = e7
     self.ec = ec
+    self.version4 = version4
     let stick: UInt8 = trackstick ? 0x80 : 0
     registers[0x0008] = stick
     registers[0xc2c8] = stick
@@ -94,7 +96,8 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
 
   private func encodedNibble(_ command: UInt8, argument: UInt8? = nil) -> UInt8? {
     switch command {
-    case 0xf0: return 0
+    case 0xf0: return version4 ? nil : 0
+    case 0xf4: return version4 ? 0 : nil
     case 0xf6: return 1
     case 0xe7: return 2
     case 0xf3:
@@ -124,7 +127,7 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
   }
 
   private func commandModeCommand(_ value: UInt8) {
-    if value == 0xec {
+    if value == (version4 ? 0xf5 : 0xec) {
       nibbles = []
       return
     }
@@ -290,6 +293,39 @@ final class ALPSTests: XCTestCase {
       0x0f | UInt8((yMap >> 8 & 0x07) << 4),
       UInt8((xMap >> 9 & 0x3f) << 1) | UInt8(yMap & 0x01),
       0x40 | UInt8(fingers - 1),
+    ]
+  }
+
+  private func infoV4() -> PS2ALPSTouchpadInfo {
+    PS2ALPSTouchpadInfo(
+      protocolVersion: 4, deviceID: 0x730264, firmwareVersion: 0x88078a,
+      byte0: 0x8f, mask0: 0x8f, xMaximum: 2000, yMaximum: 1400,
+      xBitmapBits: 15, yBitmapBits: 11)
+  }
+
+  /// One compressed eight-byte version 4 packet. `fragment` is the packet's
+  /// index in the three-packet bitmap cycle; the first carries the sync bit.
+  private func packetV4(
+    x: Int, y: Int, z: Int, buttons: UInt8 = 0, xMap: Int = 0, yMap: Int = 0,
+    fragment: Int = 0
+  ) -> [UInt8] {
+    let bitmap = [
+      UInt8((xMap >> 2) & 0x3f),
+      UInt8((xMap & 0x03) << 5) | UInt8(yMap & 0x1f),
+      UInt8((xMap >> 10) & 0x1f),
+      UInt8((xMap >> 8 & 0x03) << 5) | UInt8((yMap >> 5) & 0x1f),
+      0,
+      UInt8((yMap >> 10) & 0x01),
+    ]
+    return [
+      0x8f | UInt8((x & 0x03) << 4),
+      UInt8((x >> 4) & 0x7f),
+      UInt8((y >> 4) & 0x7f),
+      UInt8((x >> 2 & 0x03) << 4) | UInt8(y & 0x0f),
+      buttons,
+      UInt8(truncatingIfNeeded: z),
+      bitmap[2 * fragment] | (fragment == 0 ? 0x40 : 0),
+      bitmap[2 * fragment + 1],
     ]
   }
 
@@ -604,6 +640,80 @@ final class ALPSTests: XCTestCase {
 
   func testResumeRewritesVersionThreeRegisters() throws {
     let chip = ALPSChip(e7: [0x73, 0x02, 0x64], ec: [0x88, 0x07, 0x90])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let before)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    try controller.suspend(wake: []).get()
+    let writesBeforeSleep = chip.registerWrites.count
+    XCTAssertEqual(try controller.resume().get(), [])
+    XCTAssertEqual(controller.devices[.second], .alpsTouchpad(before))
+    XCTAssertGreaterThan(chip.registerWrites.count, writesBeforeSleep)
+    XCTAssertTrue(chip.scanning)
+  }
+
+  func testTheControllerFindsAVersionFourTouchpadAndProgramsItsRegisters() throws {
+    let chip = ALPSChip(e7: [0x73, 0x02, 0x64], ec: [0x88, 0x07, 0x8a], version4: true)
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 4)
+    XCTAssertEqual(information.xMaximum, 2000)
+    XCTAssertEqual(information.yMaximum, 1400)
+    XCTAssertTrue(chip.scanning)
+    let written = chip.registerWrites.map(\.address)
+    for address in [0x0004, 0x0007, 0x0149, 0x0160, 0x017f, 0x0151, 0x0168, 0x014a, 0x0161] {
+      XCTAssertTrue(written.contains(UInt16(address)), "register \(String(address, radix: 16)) was not written")
+    }
+    let compression: [UInt8] = [0xf3, 0xc8, 0xf3, 0x64, 0xf3, 0x50, 0xf2, 0xf3, 0x64, 0xf4]
+    XCTAssertNotNil(firstOccurrence(compression, in: chip.commands), "the eight-byte packet form was not selected")
+  }
+
+  func testAVersionFourBitmapCycleSuppliesTheSecondContact() throws {
+    let information = infoV4()
+    var decoder = PS2ALPSDecoder(info: information)
+    let layout = try HIDReportDescriptor(bytes: PS2ALPSFormat.descriptor(information))
+    let first = report(feed(&decoder, packetV4(
+      x: 100, y: 100, z: 45, xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fragment: 0)))
+    XCTAssertEqual(first[1], 3)
+    XCTAssertEqual(first[7], 0x04, "no bitmap is complete yet, so the second contact is absent")
+    _ = feed(&decoder, packetV4(
+      x: 100, y: 100, z: 45, xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fragment: 1))
+    let down = report(feed(
+      &decoder,
+      packetV4(x: 100, y: 100, z: 45, xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fragment: 2)))
+    XCTAssertEqual(down.count, PS2ALPSFormat.reportBytes(information))
+    XCTAssertEqual(layout.shape(.input, reportID: 1)?.byteLength, down.count - 1)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 100)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 100)
+    XCTAssertEqual(down[7], 0x07, "the completed bitmap activates the second contact")
+    XCTAssertEqual(Int(down[8]) | Int(down[9]) << 8, 1428)
+    XCTAssertEqual(Int(down[10]) | Int(down[11]) << 8, 1260)
+    XCTAssertEqual(down[13], 2)
+    XCTAssertEqual(down[14], 0)
+  }
+
+  func testAVersionFourBitmapResultStaysInForceWhileTheNextCycleAssembles() throws {
+    var decoder = PS2ALPSDecoder(info: infoV4())
+    _ = feed(&decoder, packetV4(
+      x: 100, y: 100, z: 45, xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fragment: 0))
+    _ = feed(&decoder, packetV4(
+      x: 100, y: 100, z: 45, xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fragment: 1))
+    let complete = report(feed(
+      &decoder,
+      packetV4(x: 100, y: 100, z: 45, xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fragment: 2)))
+    XCTAssertEqual(complete[7], 0x07)
+    let moving = report(feed(&decoder, packetV4(x: 300, y: 200, z: 45, fragment: 0)))
+    XCTAssertEqual(Int(moving[2]) | Int(moving[3]) << 8, 100)
+    XCTAssertEqual(Int(moving[4]) | Int(moving[5]) << 8, 100)
+    XCTAssertEqual(moving[7], 0x07, "the previous bitmap remains until the next one is whole")
+    XCTAssertEqual(Int(moving[8]) | Int(moving[9]) << 8, 1428)
+  }
+
+  func testResumeRewritesVersionFourRegisters() throws {
+    let chip = ALPSChip(e7: [0x73, 0x02, 0x64], ec: [0x88, 0x07, 0x8a], version4: true)
     let controller = try I8042Controller(ports: chip, delay: chip)
     guard case .alpsTouchpad(let before)? = controller.devices[.second] else {
       return XCTFail("no ALPS touchpad: \(controller.devices)")

@@ -35,6 +35,78 @@ final class ScaleTests: XCTestCase {
     return configuration
   }
 
+  private func pinScaleConfiguration(_ count: Int) -> SimulatedSCMIConfiguration {
+    var configuration = SimulatedSCMIConfiguration()
+    configuration.pins = (0..<count).map { SimulatedSCMIPin(name: "pin\($0)") }
+    configuration.pinGroups = [
+      SimulatedSCMIPinGroup(name: "first-pin", pins: [0]),
+      SimulatedSCMIPinGroup(name: "last-pin", pins: [count - 1]),
+    ]
+    configuration.pinFunctions = [SimulatedSCMIPinFunction(name: "signal", groups: [1])]
+    return configuration
+  }
+
+  private func startedPinScaleBench(_ count: Int) async throws -> Bench {
+    let handles = (1...count).map { UInt32($0) }
+    let states = [
+      SCMIPinControlStateDescription(
+        name: "active", firmwareHandle: 0x1_0000, groups: [1], function: 0,
+        configuration: PinConfiguration(driveStrength: 1))
+    ] + (0..<count).map {
+      SCMIPinControlStateDescription(
+        name: "pin-state-\($0)", firmwareHandle: handles[$0], pins: [$0])
+    }
+    let bench = Bench(pinScaleConfiguration(count))
+    bench.environment.pinDescription = SCMIPinControlDescription(states: states)
+    try await bench.start().get()
+    return bench
+  }
+
+  func testPinOperationsCostTheSameOnTheLastOfManyResources() async throws {
+    var costs: [[Int]] = []
+    for count in [2, 60_000] {
+      let bench = try await startedPinScaleBench(count)
+      let pins = try bench.pins
+      let last = count - 1
+      // Resolve descriptions, the group inverse and every cached name before
+      // measurement. Those one-time costs are startup evidence, not part of
+      // an operation's steady cost.
+      try pins.select(state: 0, replacing: nil).get()
+      try pins.release(state: 0).get()
+      _ = try pins.multiplexer(pin: last).get()
+      _ = try pins.configuration(pin: last).get()
+      _ = try pins.describe(pin: last).get()
+      XCTAssertEqual(try pins.state(firmwareHandle: UInt32(count)).get(), count)
+
+      let rounds = 2000
+      var cost: [Int] = []
+      func run(_ name: String, _ body: (Int) throws -> Void) throws {
+        let before = bench.model.commandCount
+        try measure("\(name) among \(count)", rounds) {
+          for round in 0..<rounds { try body(round) }
+        }
+        cost.append(bench.model.commandCount - before)
+      }
+      try run("pin state select") { _ in
+        try pins.select(state: 0, replacing: nil).get()
+        try pins.release(state: 0).get()
+      }
+      try run("pin configure") { _ in
+        try pins.configure(pin: last, PinConfiguration(driveStrength: 2)).get()
+      }
+      try run("pin multiplexer") { _ in _ = try pins.multiplexer(pin: last).get() }
+      try run("pin configuration") { _ in _ = try pins.configuration(pin: last).get() }
+      try run("pin description") { _ in _ = try pins.describe(pin: last).get() }
+      try run("pin state description") { _ in _ = try pins.describe(state: 0).get() }
+      try run("pin firmware lookup") { _ in
+        _ = try pins.state(firmwareHandle: UInt32(count)).get()
+      }
+      XCTAssertEqual(bench.model.findings, [])
+      costs.append(cost)
+    }
+    XCTAssertEqual(costs[0], costs[1])
+  }
+
   func testStartingCostsTheSameHoweverManyResourcesThePlatformHas() async throws {
     var costs: [Int] = []
     for count in [2, 60_000] {

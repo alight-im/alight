@@ -682,12 +682,14 @@ import Testing
               }
 
               var freeBefore = [Int](repeating: 0, count: shardCount)
+              var occupancyBefore = [Int](repeating: 0, count: shardCount)
               var expectedShard = -1
               var expectedFree = Int.max
               for shard in 0..<shardCount {
                 let free = pool.shardFreeBytes(shard) ?? 0
                 let occupancy = pool.shardOccupancyCount(shard) ?? Int.max
                 freeBefore[shard] = free
+                occupancyBefore[shard] = occupancy
                 if shard != victim, occupancy < 64,
                   free >= Int(first.storedBytes), free < expectedFree
                 {
@@ -713,6 +715,26 @@ import Testing
               #expect(freeBefore[firstTarget] == expectedFree)
               #expect(firstTarget != victim)
               #expect(secondTarget != victim)
+
+              // The second target is chosen after the first move has already
+              // consumed packed free bytes. Requiring that target's exact
+              // post-move best-fit key proves the bucket index is maintained
+              // across movement rather than only initialized by stores.
+              var freeForSecond = freeBefore
+              var occupancyForSecond = occupancyBefore
+              freeForSecond[firstTarget] -= Int(first.storedBytes)
+              occupancyForSecond[firstTarget] += 1
+              var expectedSecondFree = Int.max
+              for shard in 0..<shardCount {
+                let free = freeForSecond[shard]
+                if shard != victim, occupancyForSecond[shard] < 64,
+                  free >= Int(second.storedBytes), free < expectedSecondFree
+                {
+                  expectedSecondFree = free
+                }
+              }
+              #expect(expectedSecondFree != Int.max)
+              #expect(freeForSecond[secondTarget] == expectedSecondFree)
 
               for reference in references { #expect(pool.discard(reference) == true) }
               #expect(pool.usedBytes == 0)

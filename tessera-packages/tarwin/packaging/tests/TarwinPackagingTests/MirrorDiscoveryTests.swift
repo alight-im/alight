@@ -21,13 +21,13 @@ private enum DiscoveryFixtureFailure: Error {
   case invalid
 }
 
-private struct DiscoveryPackage {
+struct DiscoveryPackage {
   var publication: URL
   var archive: String
   var authority: MirrorFixtureAuthority
 }
 
-private func removeDiscoveryPackage(_ package: DiscoveryPackage) {
+func removeDiscoveryPackage(_ package: DiscoveryPackage) {
   try? FileManager.default.removeItem(at: package.publication)
   try? FileManager.default.removeItem(atPath: package.archive)
 }
@@ -36,12 +36,12 @@ private func removeDiscoveryPackage(_ package: DiscoveryPackage) {
 // linked kernel images: metadata derivation reads the kernel architecture
 // from the kernel members, so the discovery chain cannot be exercised with
 // placeholder bytes.
-private func prepareDiscoveryPackage(
-  architecture: KernelImageArchitecture = .aarch64
+func prepareDiscoveryPackage(
+  architecture: KernelImageArchitecture = .aarch64, week: UInt8 = 1
 ) throws -> DiscoveryPackage {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-  let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+  let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: week))
   let zeroSector = [UInt8](repeating: 0, count: systemSectorBytes)
   var head = [UInt8](repeating: 0, count: systemSectorBytes)
   for index in 0..<systemSectorBytes { head[index] = UInt8(truncatingIfNeeded: index * 31 + 7) }

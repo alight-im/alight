@@ -495,10 +495,11 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   /// non-sleeping hardware/scheduler operations and none reenters this space.
   /// Even when no entry is due the evaluation runs, so a sample that has aged
   /// out since the previous poll cannot remain enforceably fresh. This is the
-  /// fire entry of the composition's thermal poll timer: the moved deadline
-  /// is announced through `powerThermalPollDeadlineChanged` before the lock
-  /// is released, so the timer the machine programs never names a stale
-  /// instant.
+  /// fire entry of the composition's thermal poll timer: the completely
+  /// applied evaluation is observed through `powerThermalEvaluationApplied`,
+  /// then the moved deadline is announced through
+  /// `powerThermalPollDeadlineChanged` before the lock is released, so the
+  /// timer the machine programs never names a stale instant.
   // Invariant: As for `withZoneTable`.
   public func pollFirmwareAndApply<M: PowerCallMachine>(
     now: UInt64, limit: Int, machine: M
@@ -516,6 +517,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     unsafe state.pointee.lastPropagation = round
     unsafe state.pointee.lastPowerPageRevision = revision
     unsafe state.pointee.lastPressurePublication = publication
+    machine.powerThermalEvaluationApplied(evaluation, at: now)
     let nextDue = unsafe state.pointee.polls.nextDue
     announcePollDeadline(machine)
     lock.unlock()
@@ -538,6 +540,8 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   /// Propagation runs under the thermal lock so a sample or removal cannot
   /// reorder between the evaluation the service observes and the enforcement
   /// the machine receives; the machine's contracts bound that programming.
+  /// `powerThermalEvaluationApplied` observes the transition after its
+  /// enforcement and publications and before that lock is released.
   // Invariant: As for `withZoneTable`; none of the machine's thermal hooks
   // reenters this space.
   public func evaluateAndApply<M: PowerCallMachine>(now: UInt64, machine: M)
@@ -550,6 +554,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     unsafe state.pointee.lastPowerPageRevision = revisePowerPage(
       evaluation, round: round, at: now, machine: machine)
     unsafe state.pointee.lastPressurePublication = publishPressure(evaluation, evaluatedAt: now)
+    machine.powerThermalEvaluationApplied(evaluation, at: now)
     lock.unlock()
     return evaluation
   }

@@ -64,6 +64,23 @@ private func signedKernelBootSet() throws -> (archive: [UInt8], kernel: [UInt8])
     #expect(signer == .tesseraRelease)
   }
 
+  /// Byte-source authentication composes the same transcript and enrolled
+  /// signer evidence as the in-memory convenience form; the archive source is
+  /// streamed, not copied as a whole.
+  @Test func byteSourceDetachedAuthenticationMatchesTheInMemoryProof() throws {
+    let archive = try verificationBootSet().archive
+    let envelope = try detachedBootSetSignature(archive)
+    let streamed = try verifyBootSetDetachedSignature(
+      archive: ArchiveArrayBytes(bytes: archive), envelope: envelope,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    let buffered = try verifyBootSetDetachedSignature(
+      archive: archive, envelope: envelope,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    #expect(streamed == buffered)
+  }
+
   /// Changing one archive byte after signing changes the transcript, so the
   /// same envelope is a signature refusal rather than inventory evidence.
   @Test func tamperedArchiveFailsDetachedSignatureAuthentication() throws {
@@ -99,6 +116,22 @@ private func signedKernelBootSet() throws -> (archive: [UInt8], kernel: [UInt8])
       revocations: emptyRevocations(), at: testChainValidAt,
       enrolledRoots: enrolledFixtureRoot())
     #expect(signer == .tesseraRelease)
+  }
+
+  /// The byte-source kernel proof copies only the bounded kernel member for
+  /// contiguous ELF inspection and reaches the same enrolled signer as the
+  /// in-memory form.
+  @Test func byteSourceKernelAuthenticationMatchesTheInMemoryProof() throws {
+    let fixture = try signedKernelBootSet()
+    let streamed = try verifyBootKernelImageSignature(
+      archive: ArchiveArrayBytes(bytes: fixture.archive), architecture: .aarch64,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    let buffered = try verifyBootKernelImageSignature(
+      archive: fixture.archive, architecture: .aarch64,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    #expect(streamed == buffered)
   }
 
   /// A structurally signed kernel whose content changes after signing is

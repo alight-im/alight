@@ -54,9 +54,29 @@ struct SearchInput: Codable, Sendable, KtenSchemaProviding {
 }
 ```
 
-Schemas are a Swift enum, not text documents. Applications can validate them,
-derive UI forms, or translate them at a protocol boundary without changing the
-model's storage representation.
+Schemas are a Swift enum, not text documents. Applications can validate values
+against them, derive UI forms, or translate them at a protocol boundary without
+changing the model's storage representation.
+
+```swift
+let schema: KtenSchema = .object(fields: [
+  KtenField("title", schema: .string),
+  KtenField("revision", schema: .integer),
+  KtenField("labels", schema: .array(.string), required: false),
+])
+try schema.validate(.object([
+  "title": .string("Plan"),
+  "revision": .unsigned(3),
+]))
+```
+
+Validation is deterministic and throws a typed `KtenSchemaValidationError`
+with the machine-readable field and index path of the first violation. Object
+fields are absent only when their key is absent; an explicit `.null` still has
+to satisfy the field schema. Use `.optional(...)` for a nullable value or
+`.null` for a required null sentinel. Unknown object fields are rejected unless
+the object schema explicitly allows additional fields. `accepts(_:)` is the
+Boolean form when the failure detail is not needed.
 
 ## Value model
 

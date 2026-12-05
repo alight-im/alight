@@ -654,9 +654,14 @@ requirements' exact state-machine points. They write the state change to the
 kernel log and return the same `PowerStateEvent` for the power trace ring,
 with sleep follow-ups preserved for the composition to run after the power
 locks are released. Pin one `PowerThermalObservation` beside the thermal
-space and call `reportEvaluation` after an evaluation has been applied. The
-same package's `KernelLog` extensions report service-call outcomes that have
-no transition hook and lifecycle endings the power space observes: refused
+space and call `reportEvaluation` from the thermal space's
+`powerThermalEvaluationApplied` machine hook. That hook runs only after the
+evaluation is in force, machine-wide enforcement has completed and the
+PowerInfo and pressure publications are installed, while the thermal lock is
+still held, so the log cannot reorder against or precede the transition it
+describes (PW-152). The same package's `KernelLog` extensions report
+service-call outcomes that have no transition hook and lifecycle endings the
+power space observes: refused
 sleep admission, degraded recovery, unaccepted shutdown results, expired or
 revoked wake locks, and effective frequency-ceiling programming. The kernel
 power space reports each terminal wake-lock end through its
@@ -757,7 +762,11 @@ out-of-range answer is clamped to the ABI's fail-closed 100 percent, while
 a missing or stale service baseline makes the revision publish nothing
 without weakening enforcement. When the composition pins a
 `ThermalPressureBroadcaster` with the space, the same serialized evaluation
-then publishes the visible band to that fan-out. Registration and
+then publishes the visible band to that fan-out. Once state, enforcement and
+both publications are complete, `powerThermalEvaluationApplied` is the
+composition's exact serialized observation point for kernel-log deduplication
+and trace evidence; in a firmware poll it runs before the next deadline is
+announced or the thermal lock is released (PW-152). Registration and
 unregistration go through `registerThermalPressureSubscriber` and
 `unregisterThermalPressureSubscriber`; publication only links subscribers
 into the pending ring. `drainThermalPressure(limit:send:)` runs outside the
@@ -792,7 +801,8 @@ visible to readers.
 
 `swift test --filter PowerThermalCallTests` runs them through the real
 handle tables and resource directory; its propagation cases prove the
-machine-wide frequency-before-enforcement order and the positive-evidence
+machine-wide frequency-before-enforcement order, exact post-enforcement
+observation and the positive-evidence
 escalation, and its fan-out cases prove newest-state pressure delivery,
 coalescing, backpressure retry, exact owner teardown and unregistration;
 its PowerInfo case proves that the enforced revision preserves the service's

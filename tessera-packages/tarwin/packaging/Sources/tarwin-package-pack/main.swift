@@ -131,6 +131,14 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrorsitecheck
+           --host <host> [--port <port>] [--root <path>]
+           --release-prefix <path> --package <archive>
+           [--release-prefix <path> --package <archive>]...
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -188,7 +196,8 @@ guard let mode = arguments.first,
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
     "macosarchivecheck", "mirrorstage", "mirrorlayoutcheck", "mirrorrelease",
-    "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "catalog", "catalogcheck",
+    "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
+    "catalog", "catalogcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -229,7 +238,7 @@ while !arguments.isEmpty {
   case "--publication": publication = value
   case "--output": output = value
   case "--package":
-    if mode == "mirrorrelease" || mode == "mirrorreleasecheck" {
+    if mode == "mirrorrelease" || mode == "mirrorreleasecheck" || mode == "mirrorsitecheck" {
       guard let prefix = pendingMirrorReleasePrefix else {
         stop(2, "--package needs a preceding --release-prefix")
       }
@@ -253,6 +262,7 @@ while !arguments.isEmpty {
   case "--release-prefix":
     guard mode == "catalog" || mode == "catalogcheck" || mode == "mirrorrelease"
       || mode == "mirrorreleasecheck" || mode == "mirrordiscoverycheck"
+      || mode == "mirrorsitecheck"
     else { stop(2, "unknown option \(name)") }
     if mode == "mirrordiscoverycheck" {
       guard discoveryPrefix == nil else { stop(2, "one --release-prefix only") }
@@ -400,6 +410,20 @@ func printMirrorReleaseReport(_ report: TrainMirrorReleaseReport) {
       "\(entry.releasePrefix)\t\(architectureName(entry.kernelArchitecture))\t"
         + "\(entry.train.year).\(entry.train.month).\(entry.train.week)\t"
         + "package \(hex(entry.packageDigest))")
+  }
+}
+
+func printMirrorSiteReport(_ report: TrainMirrorSiteReport) {
+  print("catalog entries \(report.catalogEntries)")
+  print("mirror site objects \(report.objects)")
+  print("mirror site bytes \(report.objectBytes)")
+  print("mirror site metadata bytes \(report.metadataBytes)")
+  print("mirror site catalog bytes \(report.catalogBytes)")
+  for release in report.releases {
+    print(
+      "\(release.releasePrefix)\t\(architectureName(release.metadata.kernelArchitecture))\t"
+        + "\(release.metadata.train.year).\(release.metadata.train.month).\(release.metadata.train.week)\t"
+        + "objects \(release.objects)\tbytes \(release.bytes)")
   }
 }
 
@@ -578,6 +602,13 @@ do {
       try validateTrainMirrorDiscovery(
         package: package, host: mirrorHost, port: mirrorPort, root: mirrorRoot,
         releasePrefix: discoveryPrefix, options: validationOptions()))
+  case "mirrorsitecheck":
+    guard let mirrorHost else { usage() }
+    printMirrorSiteReport(
+      try validateTrainMirrorSite(
+        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
+        host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+        options: validationOptions()))
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {
@@ -601,6 +632,8 @@ do {
 } catch let error as TrainMirrorReleaseError {
   stop(1, error.description)
 } catch let error as TrainMirrorDiscoveryError {
+  stop(1, error.description)
+} catch let error as TrainMirrorSiteError {
   stop(1, error.description)
 } catch let error as MacOSReleaseArchiveError {
   stop(1, error.description)

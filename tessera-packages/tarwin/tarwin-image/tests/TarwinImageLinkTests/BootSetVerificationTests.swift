@@ -64,10 +64,23 @@ func verificationBootSet(
       fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
     let kernel = try verifyImageArtifact(fixture.kernel, architecture: .aarch64, role: .kernel)
     #expect(
-      verified.archiveBytes == fixture.archive.count && verified.kernel == kernel
+      verified.archiveBytes == UInt64(fixture.archive.count) && verified.kernel == kernel
         && verified.driverCount == 1 && verified.drivers.count == 1
         && verified.slot == 0 && verified.flags == 1 && verified.kernelOptions == 0x13
         && verified.securityVersion == 3 && verified.systemRootHash.count == 32)
+  }
+
+  /// Byte-source verification is the same inventory and native-image proof
+  /// as the in-memory convenience form, while borrowing the archive rather
+  /// than requiring a second archive-sized resident copy.
+  @Test func byteSourceVerificationMatchesTheInMemoryProof() throws {
+    let fixture = try verificationBootSet()
+    let streamed = try verifyBootSetArtifact(
+      ArchiveArrayBytes(bytes: fixture.archive), architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let buffered = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    #expect(streamed == buffered)
   }
 
   /// Changing a member after packing is the exact member-digest refusal of
