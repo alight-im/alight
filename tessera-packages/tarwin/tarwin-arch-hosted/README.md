@@ -77,7 +77,9 @@ reference rather than aliasing ownership. A subentry shares a page-aligned
 subrange of its parent with no greater maximum access; it is a restriction,
 never a copy. Access rejects unknown bits and never combines write with
 execute. Mapping is in whole pages, anywhere or at a fixed address with
-explicit overwrite, and copy mappings are copy-on-write. A
+explicit overwrite, and copy mappings are copy-on-write. Capture and
+fixed-mapping ranges whose end would wrap the host address space are refused
+before the kernel call. A
 `HostMemoryMapping` deallocates its range exactly once, can change its
 current protection within the entry's maximum (including none), and can
 replace itself with inaccessible reserved address space for a later fixed

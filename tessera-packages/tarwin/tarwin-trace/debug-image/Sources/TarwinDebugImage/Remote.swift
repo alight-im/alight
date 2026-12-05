@@ -83,6 +83,9 @@ public enum RemoteMachineState: UInt8, Sendable {
 
 public struct RemoteStop {
   public internal(set) var state: RemoteMachineState = .disconnected
+  /// Why the machine is stopped. The initial synchronous debugger halt is a
+  /// trap; every later halt is the exact cause the composition reported.
+  public internal(set) var stopCause: DebugStopCause = .trap
   /// The next thread a thread-list request names; zero when the list ended.
   var threadCursor: UInt64 = 0
   public var stopped: Bool { state == .stopped }
@@ -97,6 +100,7 @@ public struct RemoteStop {
     if state != .disconnected || !verifiedDebug || !exclusiveTransport { return false }
     if stopAll() {
       state = .stopped
+      stopCause = .trap
       return true
     }
     return false
@@ -112,9 +116,10 @@ public struct RemoteStop {
   /// Record the synchronous all-CPU stop caused by a breakpoint, completion
   /// of a step or another debug halt. False means the machine was not running
   /// under this debugger session, so the event cannot belong to the protocol.
-  mutating func stopEvent() -> Bool {
+  mutating func stopEvent(cause: DebugStopCause = .trap) -> Bool {
     guard state == .running else { return false }
     state = .stopped
+    stopCause = cause
     return true
   }
 
@@ -128,6 +133,7 @@ public struct RemoteStop {
       resumeAll()
     }
     state = .disconnected
+    stopCause = .trap
   }
 }
 public struct Reply {

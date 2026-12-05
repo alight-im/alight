@@ -790,11 +790,20 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(premature == .runtimeServicesNotAdmitted)
 
   let memory = uefiRuntimeMemory()
-  guard case .success(let table) = composition.admitUEFIRuntimeServices(memory) else {
+  guard case .success(let caller) = composition.admitUEFIRuntimeServices(memory) else {
     Issue.record("valid runtime services refused")
     return
   }
-  #expect(composition.runtimeServices == table && table.entryPoint(.resetSystem) != nil)
+  var invokedEntry: UInt64 = 0
+  let reset = caller.resetSystem(type: .cold, status: .success, dataSize: 0, data: 0) {
+    entry, _, _, _, _, _ in
+    invokedEntry = entry
+    return UEFIStatus.unsupported.rawValue
+  }
+  #expect(
+    composition.runtimeServices == caller.table
+      && invokedEntry == caller.table.entryPoint(.resetSystem)
+      && reset == .success(.unsupported))
 
   let admitted = establishCompositionInventory(fixture, into: &composition)
   #expect(admitted == nil && composition.usableMemoryBytes == fixture.usableBytes)

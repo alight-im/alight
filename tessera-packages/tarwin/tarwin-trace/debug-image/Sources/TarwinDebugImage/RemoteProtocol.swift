@@ -18,6 +18,26 @@ public enum DebugBreakpointType: UInt8, Sendable {
   case accessWatchpoint = 4
 }
 
+/// Why a machine the debugger resumed stopped again. The architecture
+/// composition reports the exact trap evidence it has; the transport reports
+/// a debugger interrupt as such instead of laundering every halt into a trap.
+public enum DebugStopCause: Equatable, Sendable {
+  /// The protocol interrupt byte asked for the stop (signal 2).
+  case interrupt
+  /// A debug halt with no more specific evidence (signal 5).
+  case trap
+  /// A software break instruction owned by the debugger was hit.
+  case softwareBreakpoint
+  /// An architecture hardware execution breakpoint fired.
+  case hardwareBreakpoint
+  /// A write watchpoint fired at the exact data address it reports.
+  case writeWatchpoint(UInt64)
+  /// A read watchpoint fired at the exact data address it reports.
+  case readWatchpoint(UInt64)
+  /// An access watchpoint fired at the exact data address it reports.
+  case accessWatchpoint(UInt64)
+}
+
 struct HexField {
   let value: UInt64
   let next: UInt64
@@ -190,19 +210,58 @@ func replyHexNumber(_ out: inout Reply, _ value: UInt64, _ send: (UInt8) -> Void
   }
 }
 
-/// The stop reply: `S05`, or `T05thread:<id>;` on a machine whose processors
-/// the debugger sees as threads, naming the one whose registers it is shown.
-func replyStop(thread: UInt64, _ send: (UInt8) -> Void) {
-  if thread == 0 {
-    finishSimpleReply(3, send)
-    return
+func replyAscii(_ out: inout Reply, _ text: StaticString, _ send: (UInt8) -> Void) {
+  var index = 0
+  while index < text.utf8CodeUnitCount {
+    out.byte(text.utf8Start[index], send)
+    index += 1
   }
-  let head: InlineArray<10, UInt8> = [84, 48, 53, 116, 104, 114, 101, 97, 100, 58]
+}
+
+/// The stop reply. A causeless single-processor stop keeps the compact `Sxx`
+/// form; a thread or exact cause uses `Txx` with the protocol's `swbreak`,
+/// `hwbreak`, `watch`, `rwatch` or `awatch` field before the thread field.
+func replyStop(thread: UInt64, cause: DebugStopCause = .trap, _ send: (UInt8) -> Void) {
+  let signal: UInt8 = cause == .interrupt ? 2 : 5
+  let exact: Bool
+  switch cause {
+  case .interrupt, .trap:
+    exact = false
+  default:
+    exact = true
+  }
   var out = Reply()
   send(36)
-  for i in 0..<10 { out.byte(head[i], send) }
-  replyHexNumber(&out, thread, send)
-  out.byte(59, send)
+  out.byte(thread == 0 && !exact ? 83 : 84, send)  // S or T
+  out.byte(48 + signal / 10, send)
+  out.byte(48 + signal % 10, send)
+  switch cause {
+  case .interrupt, .trap:
+    break
+  case .softwareBreakpoint:
+    replyAscii(&out, "swbreak:", send)
+    out.byte(59, send)
+  case .hardwareBreakpoint:
+    replyAscii(&out, "hwbreak:", send)
+    out.byte(59, send)
+  case .writeWatchpoint(let address):
+    replyAscii(&out, "watch:", send)
+    replyHexNumber(&out, address, send)
+    out.byte(59, send)
+  case .readWatchpoint(let address):
+    replyAscii(&out, "rwatch:", send)
+    replyHexNumber(&out, address, send)
+    out.byte(59, send)
+  case .accessWatchpoint(let address):
+    replyAscii(&out, "awatch:", send)
+    replyHexNumber(&out, address, send)
+    out.byte(59, send)
+  }
+  if thread != 0 {
+    replyAscii(&out, "thread:", send)
+    replyHexNumber(&out, thread, send)
+    out.byte(59, send)
+  }
   out.finish(send)
 }
 
@@ -268,7 +327,8 @@ public func handleDebugPacket(
   }
   if !session.stopped { return .ignored }
   if command == 63 && n == 1 {  // ?
-    replyStop(thread: threadCount > 1 ? currentThread : 0, send)
+    replyStop(
+      thread: threadCount > 1 ? currentThread : 0, cause: session.stopCause, send)
     return .replied
   }
   if n >= 10 && command == 113 && get(1) == 83 && get(2) == 117 && get(3) == 112
@@ -326,6 +386,20 @@ public func handleDebugPacket(
     out.byte(67, send)
     replyHexNumber(&out, currentThread, send)
     out.finish(send)
+    return .replied
+  }
+  if n > 15 && command == 113 && get(1) == 84 && get(2) == 104 && get(3) == 114
+    && get(4) == 101 && get(5) == 97 && get(6) == 100 && get(7) == 83
+    && get(8) == 116 && get(9) == 111 && get(10) == 112 && get(11) == 73
+    && get(12) == 110 && get(13) == 102 && get(14) == 111
+  {  // qThreadStopInfo<thread>
+    let thread = scanHex(n, get, 15)
+    guard thread.valid, thread.next == n, thread.value >= 1, thread.value <= threadCount else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    replyStop(
+      thread: threadCount > 1 ? thread.value : 0, cause: session.stopCause, send)
     return .replied
   }
   if n == 9 && command == 113 && get(1) == 65 && get(2) == 116 && get(3) == 116

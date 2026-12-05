@@ -29,15 +29,16 @@ final class UnitsTests: XCTestCase {
 
   func testScanReportsEveryUnitKind() throws {
     let (model, controller, device, info) = try machine(units: [
-      .directAccess(blocks: 64), .absent, .otherDevice(5), .refusing, .directAccess(blocks: 32),
+      .directAccess(blocks: 64), .absent, .otherDevice(1), .refusing, .directAccess(blocks: 32),
     ])
     let interface = try BulkInterface(configuration: info.configurationBytes, number: 0)
     let scan = try USBMassStorageUnits(
       pipes: XHCIStoragePipes(controller: controller, device: info), interface: interface)
     XCTAssertEqual(scan.maximumLUN, 4)
     XCTAssertEqual(
-      scan.units, [.directAccess, .absent, .other(5), .absent, .directAccess])
+      scan.units, [.directAccess, .absent, .other(1), .absent, .directAccess])
     XCTAssertEqual(scan.directAccessLUNs, [0, 4])
+    XCTAssertEqual(scan.diskLUNs, [0, 4])
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
   }
@@ -53,7 +54,7 @@ final class UnitsTests: XCTestCase {
 
   func testUnitsHaveTheirOwnMedia() throws {
     let (model, controller, device, info) = try machine(units: [
-      .directAccess(blocks: 64), .absent, .otherDevice(5), .refusing, .directAccess(blocks: 32),
+      .directAccess(blocks: 64), .absent, .otherDevice(1), .refusing, .directAccess(blocks: 32),
     ])
     let interface = try BulkInterface(configuration: info.configurationBytes, number: 0)
     let pipes = XHCIStoragePipes(controller: controller, device: info)
@@ -73,6 +74,39 @@ final class UnitsTests: XCTestCase {
       [UInt8](repeating: 0, count: SimulatedMassStorage.blockBytes))
     // And the smaller unit cannot reach beyond its own geometry.
     XCTAssertThrowsError(try disk4.write(lba: 40, blocks: 1, data: pattern))
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  func testOpticalUnitIsAServedReadOnlyDisk() throws {
+    let (model, controller, device, info) = try machine(units: [
+      .directAccess(blocks: 64), .optical(blocks: 24),
+    ])
+    let interface = try BulkInterface(configuration: info.configurationBytes, number: 0)
+    let pipes = XHCIStoragePipes(controller: controller, device: info)
+    let scan = try USBMassStorageUnits(pipes: pipes, interface: interface)
+    XCTAssertEqual(scan.units, [.directAccess, .optical])
+    XCTAssertEqual(scan.directAccessLUNs, [0])
+    XCTAssertEqual(scan.diskLUNs, [0, 1])
+
+    var disc = try USBDisk(pipes: pipes, interface: interface, lun: 1)
+    XCTAssertEqual(disc.blocks, 24)
+    XCTAssertEqual(disc.blockBytes, 2048)
+    XCTAssertTrue(disc.readOnly)
+    // The medium reads as its geometry states: the pressed bytes of blocks
+    // 3 and 4, one 2048-byte block after the other.
+    let expected = (0..<4096).map {
+      UInt8(truncatingIfNeeded: (3 * 2048 + $0) ^ ((3 * 2048 + $0) >> 8))
+    }
+    XCTAssertEqual(try disc.read(lba: 3, blocks: 2), expected)
+    // Writes never reach the bus: the refusal is the driver's own, and the
+    // discard probe never ran on an optical unit either.
+    XCTAssertThrowsError(
+      try disc.write(lba: 3, blocks: 1, data: [UInt8](repeating: 0, count: 2048))
+    ) { error in XCTAssertEqual(error as? StorageError, .readOnly) }
+    XCTAssertThrowsError(try disc.discard(lba: 3, blocks: 1))
+    // Flushing a read-only disc is a no-op: no command reaches the bus.
+    try disc.flush()
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
   }

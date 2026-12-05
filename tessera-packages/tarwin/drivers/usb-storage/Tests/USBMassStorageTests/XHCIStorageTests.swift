@@ -8,6 +8,9 @@ import XCTest
 enum SimulatedStorageUnit {
   /// A direct-access block device of this many 512-byte blocks.
   case directAccess(blocks: Int)
+  /// An optical drive with a read-only medium of this many 2048-byte
+  /// blocks.
+  case optical(blocks: Int)
   /// INQUIRY answers with the no-device peripheral qualifier and type.
   case absent
   /// INQUIRY answers as a connected device of another peripheral type.
@@ -15,6 +18,26 @@ enum SimulatedStorageUnit {
   /// Even INQUIRY is refused with ILLEGAL REQUEST, the other shape a unit
   /// that is not there can take.
   case refusing
+
+  /// The unit's logical block size.
+  var blockBytes: Int {
+    if case .optical = self { return 2048 }
+    return SimulatedMassStorage.blockBytes
+  }
+
+  /// Whether the unit is a direct-access or optical device with a medium.
+  var isBlockDevice: Bool {
+    switch self {
+    case .directAccess, .optical: return true
+    default: return false
+    }
+  }
+
+  /// Whether the unit is an optical drive.
+  var isOptical: Bool {
+    if case .optical = self { return true }
+    return false
+  }
 }
 
 /// A Bulk-Only SCSI disk behind the simulated xHCI controller. The model
@@ -41,8 +64,16 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
   init(units: [SimulatedStorageUnit]) {
     self.units = units
     for (index, unit) in units.enumerated() {
-      if case .directAccess(let blocks) = unit {
-        media[index] = [UInt8](repeating: 0, count: blocks * Self.blockBytes)
+      switch unit {
+      case .directAccess(let blocks):
+        media[index] = [UInt8](repeating: 0, count: blocks * unit.blockBytes)
+      case .optical(let blocks):
+        // A pressed disc is not zeros: every byte is its own position, so a
+        // read at the wrong geometry or address cannot pass for right.
+        media[index] = (0..<blocks * unit.blockBytes).map {
+          UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8))
+        }
+      default: break
       }
     }
     super.init(
@@ -107,6 +138,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
     case 0x12:  // INQUIRY
       if cdb[1] & 1 != 0 {
         guard case .directAccess = unit else { return failed() }
+        // (VPD pages are a direct-access matter in this model.)
         switch cdb[2] {
         case 0:
           return (Array([0, 0, 0, 2, 0xb0, 0xb2].prefix(inputLength)), 0)
@@ -127,6 +159,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
       var answer = [UInt8](repeating: 0, count: 36)
       switch unit {
       case .directAccess: answer[0] = 0
+      case .optical: answer[0] = 5
       case .absent: answer[0] = 0x7f
       case .otherDevice(let type): answer[0] = type
       case .refusing: break
@@ -144,24 +177,27 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
       sense[7] = 10
       return (Array(sense.prefix(inputLength)), 0)
     case 0x1a:  // MODE SENSE(6), all pages, DBD: header only in four bytes.
-      guard case .directAccess = unit else { return failed() }
-      return (Array([3, 0, 0, 0].prefix(inputLength)), 0)
+      guard unit.isBlockDevice else { return failed() }
+      let protect: UInt8 = unit.isOptical ? 0x80 : 0
+      return (Array([3, 0, protect, 0].prefix(inputLength)), 0)
     case 0x25:  // READ CAPACITY(10)
-      guard case .directAccess = unit, let medium = media[lun] else { return failed() }
+      guard unit.isBlockDevice, let medium = media[lun] else { return failed() }
+      let block = unit.blockBytes
       var answer = [UInt8](repeating: 0, count: 8)
-      let last = medium.count / Self.blockBytes - 1
+      let last = medium.count / block - 1
       for i in 0..<4 { answer[i] = UInt8(truncatingIfNeeded: last >> ((3 - i) * 8)) }
-      answer[7] = UInt8(Self.blockBytes & 0xff)
-      answer[6] = UInt8(Self.blockBytes >> 8)
+      answer[7] = UInt8(block & 0xff)
+      answer[6] = UInt8(block >> 8)
       return (Array(answer.prefix(inputLength)), 0)
     case 0x28:  // READ(10)
-      guard case .directAccess = unit, let medium = media[lun], cdb.count >= 10
+      guard unit.isBlockDevice, let medium = media[lun], cdb.count >= 10
       else { return failed() }
+      let block = unit.blockBytes
       let lba = big(cdb[2..<6])
       let count = big(cdb[7..<9])
-      let start = lba * Self.blockBytes
-      let end = start + count * Self.blockBytes
-      guard end <= medium.count, inputLength == count * Self.blockBytes else { return failed() }
+      let start = lba * block
+      let end = start + count * block
+      guard end <= medium.count, inputLength == count * block else { return failed() }
       return (Array(medium[start..<end]), 0)
     default:
       return failed()
@@ -200,9 +236,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         }
       } else if transferBytes == 0 {
         let unit = units[lun]
-        let direct: Bool
-        if case .directAccess = unit { direct = true } else { direct = false }
-        let good = direct && (cdb[0] == 0 || cdb[0] == 0x35)
+        let good = unit.isBlockDevice && (cdb[0] == 0 || cdb[0] == 0x35)
         if !good { senseKeys[lun] = 5 }
         phase = .status(tag: tag, status: good ? 0 : 1, residue: 0)
       } else {

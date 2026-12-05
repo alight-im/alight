@@ -462,3 +462,48 @@ private struct ThreadedMachine {
   #expect(unpack(runBytes(packetBytes("Hg1"), &machine, session: session).1) == "OK")
   #expect(unpack(runBytes(packetBytes("p0"), &machine, session: session).1) == "")
 }
+
+@Test func stopReplyEncodesEveryExactCauseField() {
+  let cases: [(DebugStopCause, String)] = [
+    (.softwareBreakpoint, "T05swbreak:;thread:2;"),
+    (.hardwareBreakpoint, "T05hwbreak:;thread:2;"),
+    (.writeWatchpoint(0x2000), "T05watch:2000;thread:2;"),
+    (.readWatchpoint(0x2001), "T05rwatch:2001;thread:2;"),
+    (.accessWatchpoint(0x2002), "T05awatch:2002;thread:2;"),
+  ]
+  for (cause, expected) in cases {
+    var output: [UInt8] = []
+    replyStop(thread: 2, cause: cause) { output.append($0) }
+    #expect(unpack(output) == expected)
+  }
+}
+
+@Test func stopRepliesCarryTheExactCauseAndThreadStopInfo() {
+  var machine = ThreadedMachine(cpus: 2)
+  #expect(machine.send("?") == "T05thread:1;")
+
+  _ = machine.send("c")
+  #expect(machine.session.running)
+  let softwareStop = machine.session.stopEvent(cause: .softwareBreakpoint)
+  #expect(softwareStop)
+  #expect(machine.send("?") == "T05swbreak:;thread:1;")
+  #expect(machine.send("qThreadStopInfo2") == "T05swbreak:;thread:2;")
+  #expect(machine.send("qThreadStopInfo1") == "T05swbreak:;thread:1;")
+  #expect(machine.send("qThreadStopInfo3") == "E01")
+  #expect(machine.send("qThreadStopInfo0") == "E01")
+
+  _ = machine.send("c")
+  let writeStop = machine.session.stopEvent(cause: .writeWatchpoint(0x2000))
+  #expect(writeStop)
+  #expect(machine.send("qThreadStopInfo2") == "T05watch:2000;thread:2;")
+
+  _ = machine.send("c")
+  let accessStop = machine.session.stopEvent(cause: .accessWatchpoint(0x3000))
+  #expect(accessStop)
+  #expect(machine.send("qThreadStopInfo1") == "T05awatch:3000;thread:1;")
+
+  _ = machine.send("c")
+  let interruptStop = machine.session.stopEvent(cause: .interrupt)
+  #expect(interruptStop)
+  #expect(machine.send("?") == "T02thread:1;")
+}
