@@ -27,6 +27,35 @@
 # and carries no evidence, so the summary reports the selection itself and
 # exits nonzero rather than letting automation lose its coverage silently.
 # Unset or empty, every gate runs.
+#
+# TARWIN_VERDICT_REPORT names a file the run writes its machine-readable
+# verdict accounting into: the CI half of the root integration gate, where
+# automation consuming the run no longer parses the interleaved human
+# diagnostics. The format is tab-separated text — never JSON, which the
+# repository rules forbid for a new format of ours — one record per line:
+#
+#   # tarwin platform-tests verdict report	v1
+#   run	<passed|failed|harness-error>
+#   counts	executed=<n>	skipped=<n>	deselected=<n>	failed=<n>
+#   record	executed	<gate name>
+#   record	failed		<gate name>
+#   record	skipped		<gate name>
+#   record	deselected	<gate name>
+#
+# The records are exactly the run's verdict accounting, one row per record
+# rather than one row per gate: a composite gate can carry more than one
+# kind of evidence in one run — boot-tests.sh executes its composition rows
+# while its deeper rows skip for missing machine-local firmware — so a
+# per-gate unification would either hide the skip or hide the execution.
+# Consumers apply their own precedence; the harness reports what it
+# recorded. The gate name is the last field and may contain spaces, never
+# tabs. A run whose verdict accounting itself could not be written carries
+# no reliable evidence: the report then holds only `run	harness-error`,
+# and the run exits nonzero either way. The report write is part of the
+# run's evidence: when the operator names a report the run cannot write,
+# the run fails closed rather than letting automation read a missing or
+# truncated report as a green one. Unset, no report is written and the
+# run's behavior is unchanged.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d) || {
@@ -3216,9 +3245,47 @@ fi
 # If accounting itself could not be written, even in one subshell, none of
 # those counts is evidence: report the harness failure rather than letting
 # partial files pass for a complete verdict.
+
+# write_verdict_report <run verdict> writes the machine-readable accounting
+# TARWIN_VERDICT_REPORT names, in the tab-separated format the header
+# documents. The records are the accounting files exactly as the gates
+# wrote them — one row per record, never a per-gate unification that would
+# hide a composite gate's partial evidence. A write the operator named but
+# the run cannot complete fails closed: automation consuming the report
+# must never read a missing or truncated file as a green run.
+write_verdict_report() {
+    [ -n "${TARWIN_VERDICT_REPORT:-}" ] || return 0
+    report_path=$TARWIN_VERDICT_REPORT
+    report_verdict=$1
+    if (
+        printf '# tarwin platform-tests verdict report\tv1\n'
+        printf 'run\t%s\n' "$report_verdict"
+        if [ "$report_verdict" != harness-error ]; then
+            printf 'counts\texecuted=%s\tskipped=%s\tdeselected=%s\tfailed=%s\n' \
+                "$gates_executed" "$gates_skipped" "$gates_deselected" "$gates_failed"
+            for report_kind in executed failed skipped deselected; do
+                if [ -f "$out/gate-$report_kind" ]; then
+                    while IFS= read -r report_gate; do
+                        printf 'record\t%s\t%s\n' "$report_kind" "$report_gate"
+                    done < "$out/gate-$report_kind"
+                fi
+            done
+        fi
+    ) > "$report_path" 2>/dev/null && [ -s "$report_path" ]; then
+        return 0
+    fi
+    echo "platform-tests.sh: cannot write the verdict report $report_path" >&2
+    return 1
+}
+
 if [ ! -f "$out/gate-accounting-writes-ok" ]; then
     echo "platform-tests.sh: gate verdict accounting could not be written" >&2
     echo "platform-tests.sh: the run carries no reliable evidence" >&2
+    # Even the harness-error report is evidence automation needs: the run
+    # exits nonzero either way, so a failed report write adds only its
+    # diagnostic to the harness failure rather than changing the verdict.
+    gates_executed=0 gates_skipped=0 gates_deselected=0 gates_failed=0
+    write_verdict_report harness-error || true
     exit 1
 fi
 gates_executed=0
@@ -3251,8 +3318,22 @@ if [ -n "${TARWIN_GATE_SELECT:-}" ] && [ ! -f "$out/gate-selection-reached" ]; t
     selection_vacuous=yes
     echo "platform-tests.sh: TARWIN_GATE_SELECT='$TARWIN_GATE_SELECT' reached no gate this harness knows (mistyped selector or renamed gate); the run executed nothing and carries no evidence" >&2
 fi
+gates_failed=0
 if [ -s "$out/gate-failures" ]; then
     gates_failed=$(wc -l < "$out/gate-failures" | tr -d ' ')
+fi
+# The machine-readable report carries the run's verdict before either human
+# summary below: a failed report write fails the run closed even on a
+# green tree, because the operator naming the report is automation whose
+# evidence the write itself is.
+run_verdict=passed
+if [ "$gates_failed" -ne 0 ] || [ -n "$selection_vacuous" ]; then
+    run_verdict=failed
+fi
+if ! write_verdict_report "$run_verdict"; then
+    exit 1
+fi
+if [ -s "$out/gate-failures" ]; then
     echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed ($gates_skipped gate(s) skipped for missing host equipment$gates_selection):" >&2
     while IFS= read -r gate_failure; do
         echo "  $gate_failure" >&2

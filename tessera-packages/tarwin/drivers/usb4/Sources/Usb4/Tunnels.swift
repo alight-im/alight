@@ -69,6 +69,42 @@ public enum Usb4Usb3Adapter {
   public static let pathEnable: UInt32 = 1 << 31
 }
 
+/// DisplayPort adapter configuration register facts. USB4 fixes the
+/// protocol-end HopIDs: video is 9 and AUX is 8 in both directions.
+public enum Usb4DisplayPortAdapter {
+  /// ADP_DP_CS_0: video enable in bit 31, AUX enable in bit 30.
+  public static let stateRegister = 0
+  public static let videoEnable: UInt32 = 1 << 31
+  public static let auxEnable: UInt32 = 1 << 30
+  /// DP_STATUS_CTRL on the OUT adapter and ADP_DP_CS_3 on the IN adapter.
+  public static let statusControlRegister = 6
+  public static let hotplugClearRegister = 3
+  public static let connectionManagerHandshake: UInt32 = 1 << 25
+  public static let usb4Flag: UInt32 = 1 << 26
+  public static let hotplugClear: UInt32 = 1 << 9
+  /// DP_LOCAL_CAP and DP_REMOTE_CAP.
+  public static let localCapabilityRegister = 4
+  public static let remoteCapabilityRegister = 5
+
+  public static let videoHop: UInt16 = 9
+  public static let auxHop: UInt16 = 8
+}
+
+/// One DisplayPort tunnel's protocol adapters. Several tunnels can end at
+/// routers on the same route only when their adapter pair differs, so the
+/// pair is part of the tunnel's identity.
+public struct Usb4DisplayPortTunnel: Hashable, Sendable {
+  public var route: UInt64
+  public var hostAdapter: UInt8
+  public var deviceAdapter: UInt8
+
+  public init(route: Usb4Route, hostAdapter: UInt8, deviceAdapter: UInt8) {
+    self.route = route.raw
+    self.hostAdapter = hostAdapter
+    self.deviceAdapter = deviceAdapter
+  }
+}
+
 /// Which way a tunnel's one-directional path runs.
 public enum Usb4PathDirection: Sendable {
   case downstream
@@ -86,15 +122,24 @@ public enum Usb4TunnelError: Error, Equatable {
   case access(Usb4AccessError)
   /// The PCIe link did not train inside the time limit.
   case linkTrainingFailed
+  /// The DisplayPort OUT adapter did not answer the connection-manager
+  /// capability-exchange handshake inside the time limit.
+  case displayPortHandshakeTimedOut
 }
 
 private enum Usb4TunnelProtocol {
-  case pcie, usb3
+  case pcie, usb3, displayPortVideo, displayPortAux
 
-  var priority: UInt8 { 3 }
+  var priority: UInt8 {
+    switch self {
+    case .displayPortVideo: return 1
+    case .displayPortAux: return 2
+    case .pcie, .usb3: return 3
+    }
+  }
   var weight: UInt8 {
     switch self {
-    case .pcie: return 1
+    case .pcie, .displayPortVideo, .displayPortAux: return 1
     case .usb3: return 2
     }
   }
@@ -118,8 +163,8 @@ private struct Usb4HopKey: Hashable {
   var output: Bool
 }
 
-/// Establishes and tears down PCIe and USB3 tunnels over an enumerated
-/// fabric.
+/// Establishes and tears down PCIe, USB3 and DisplayPort tunnels over an
+/// enumerated fabric.
 public final class Usb4Tunneling {
   public let channel: Usb4ControlChannel
   public let delay: any UsbDelay
@@ -132,12 +177,18 @@ public final class Usb4Tunneling {
   public private(set) var pciTunnels: [UInt64: (downHop: UInt16, upHop: UInt16)] = [:]
   /// USB3 tunnels in force, by the device router's route.
   public private(set) var usb3Tunnels: Set<UInt64> = []
+  /// DisplayPort tunnels in force, by their adapter pair.
+  public private(set) var displayPortTunnels: Set<Usb4DisplayPortTunnel> = []
 
   private static let firstTunnelHop: UInt16 = 8
   private var inputHopIDs: [Usb4HopKey: Set<UInt16>] = [:]
   private var outputHopIDs: [Usb4HopKey: Set<UInt16>] = [:]
   private var pciPaths: [UInt64: (downstream: [Usb4AllocatedHop], upstream: [Usb4AllocatedHop])] = [:]
   private var usb3Paths: [UInt64: (downstream: [Usb4AllocatedHop], upstream: [Usb4AllocatedHop])] = [:]
+  private var displayPortPaths: [
+    Usb4DisplayPortTunnel: (
+      video: [Usb4AllocatedHop], auxOut: [Usb4AllocatedHop], auxIn: [Usb4AllocatedHop])
+  ] = [:]
 
   public init(channel: Usb4ControlChannel, delay: any UsbDelay) {
     self.channel = channel
@@ -172,13 +223,24 @@ public final class Usb4Tunneling {
   /// adapter, output adapter) in wire order.
   private func protocolLegs(
     to route: Usb4Route, topology: Usb4Topology, direction: Usb4PathDirection,
-    hostType: Usb4AdapterType, deviceType: Usb4AdapterType
+    hostType: Usb4AdapterType, deviceType: Usb4AdapterType,
+    hostAdapter requestedHostAdapter: UInt8? = nil, deviceAdapter requestedDeviceAdapter: UInt8? = nil
   ) -> [Usb4Leg]? {
     guard let links = links(to: route, topology: topology), !links.isEmpty else { return nil }
     guard let hostNode = topology.router(at: .host),
-      let hostAdapter = hostNode.adapters.first(where: { $0.type == hostType })?.number,
-      let deviceNode = topology.router(at: route),
-      let deviceAdapter = deviceNode.adapters.first(where: { $0.type == deviceType })?.number
+      let deviceNode = topology.router(at: route)
+    else { return nil }
+    func adapterNumber(in node: Usb4RouterNode, type: Usb4AdapterType, requested: UInt8?) -> UInt8? {
+      if let requested {
+        guard node.adapters.contains(where: { $0.number == requested && $0.type == type }) else {
+          return nil
+        }
+        return requested
+      }
+      return node.adapters.first(where: { $0.type == type })?.number
+    }
+    guard let hostAdapter = adapterNumber(in: hostNode, type: hostType, requested: requestedHostAdapter),
+      let deviceAdapter = adapterNumber(in: deviceNode, type: deviceType, requested: requestedDeviceAdapter)
     else { return nil }
 
     switch direction {
@@ -279,13 +341,17 @@ public final class Usb4Tunneling {
   }
 
   /// Allocates the input HopID of every leg and the output HopID each hop
-  /// entry names. Protocol ends are fixed at HopID 8. An intermediate HopID
-  /// must be free both as output on this side of the lane and as input on
-  /// the next input adapter, because the same number crosses the lane.
-  private func allocatePath(_ legs: [Usb4Leg], topology: Usb4Topology) -> [Usb4AllocatedHop]? {
+  /// entry names. Protocol ends are fixed at `endpointHop` (8 for PCIe,
+  /// USB3 and DisplayPort AUX, 9 for DisplayPort video). An intermediate
+  /// HopID must be free both as output on this side of the lane and as
+  /// input on the next input adapter, because the same number crosses the
+  /// lane.
+  private func allocatePath(
+    _ legs: [Usb4Leg], topology: Usb4Topology, endpointHop: UInt16 = Self.firstTunnelHop
+  ) -> [Usb4AllocatedHop]? {
     var allocated: [(hop: UInt16, key: Usb4HopKey)] = []
     var path: [Usb4AllocatedHop] = []
-    var inputHop = Self.firstTunnelHop
+    var inputHop = endpointHop
 
     func rollback() {
       for allocation in allocated.reversed() { release(allocation.hop, allocation.key) }
@@ -309,7 +375,7 @@ public final class Usb4Tunneling {
       let outputKey = key(leg.router, leg.output, output: true)
       let nextHop: UInt16
       if index == legs.count - 1 {
-        nextHop = Self.firstTunnelHop
+        nextHop = endpointHop
         guard let outputAdapter = adapter(topology, route: leg.router, number: leg.output),
           nextHop <= outputAdapter.maxOutputHopID,
           reserve(nextHop, outputKey)
@@ -369,15 +435,30 @@ public final class Usb4Tunneling {
   ) -> Usb4HopEntry {
     var entry = Usb4HopEntry()
     entry.enable = true
-    // A lane adapter's input buffer is larger than a protocol adapter's.
-    // Without credit allocation the architectural fallback is sixteen
-    // credits on a lane and seven on a protocol adapter.
     let inputType = adapter(topology, route: hop.leg.router, number: hop.leg.input)?.type
-    entry.initialCredits = inputType == .lane ? 16 : 7
+    switch protocolKind {
+    case .pcie, .usb3:
+      // A lane adapter's input buffer is larger than a protocol adapter's.
+      // Without credit allocation the architectural fallback is sixteen
+      // credits on a lane and seven on a protocol adapter.
+      entry.initialCredits = inputType == .lane ? 16 : 7
+      entry.ingressFlowControl = true
+      entry.egressFlowControl = true
+    case .displayPortVideo:
+      // Video is isochronous: packets are never flow-controlled. In the
+      // architectural fallback a video input is given as many dedicated
+      // credits as the small fabric model can guarantee, capped by the
+      // specification's non-flow-controlled allocation.
+      entry.initialCredits = inputType == .lane ? 12 : 7
+    case .displayPortAux:
+      // AUX is control traffic: one credit is the architectural fallback,
+      // with flow control on so a slow display endpoint cannot lose it.
+      entry.initialCredits = 1
+      entry.ingressFlowControl = true
+      entry.egressFlowControl = true
+    }
     entry.weight = protocolKind.weight
     entry.priority = protocolKind.priority
-    entry.ingressFlowControl = true
-    entry.egressFlowControl = true
     entry.outPort = hop.leg.output
     entry.nextHop = hop.nextHop
     return entry
@@ -439,20 +520,20 @@ public final class Usb4Tunneling {
 
   private func tunnelLegs(
     to route: Usb4Route, topology: Usb4Topology, hostType: Usb4AdapterType,
-    deviceType: Usb4AdapterType
+    deviceType: Usb4AdapterType, hostAdapter requestedHostAdapter: UInt8? = nil,
+    deviceAdapter requestedDeviceAdapter: UInt8? = nil
   ) -> (downstream: [Usb4Leg], upstream: [Usb4Leg], hostAdapter: UInt8, deviceAdapter: UInt8)? {
     guard let downstream = protocolLegs(
       to: route, topology: topology, direction: .downstream, hostType: hostType,
-      deviceType: deviceType),
+      deviceType: deviceType, hostAdapter: requestedHostAdapter,
+      deviceAdapter: requestedDeviceAdapter),
       let upstream = protocolLegs(
         to: route, topology: topology, direction: .upstream, hostType: hostType,
-        deviceType: deviceType),
-      let hostNode = topology.router(at: .host),
-      let hostAdapter = hostNode.adapters.first(where: { $0.type == hostType })?.number,
-      let deviceNode = topology.router(at: route),
-      let deviceAdapter = deviceNode.adapters.first(where: { $0.type == deviceType })?.number
+        deviceType: deviceType, hostAdapter: requestedHostAdapter,
+        deviceAdapter: requestedDeviceAdapter),
+      let first = downstream.first, let last = downstream.last
     else { return nil }
-    return (downstream, upstream, hostAdapter, deviceAdapter)
+    return (downstream, upstream, first.input, last.output)
   }
 
   /// Establishes a PCIe tunnel to the device router at `route`. The
@@ -629,6 +710,270 @@ public final class Usb4Tunneling {
     discardTunnel(downstream: paths.downstream, upstream: paths.upstream, now: &now)
   }
 
+  // MARK: DisplayPort
+
+  private func discardDisplayPortTunnel(
+    video: [Usb4AllocatedHop], auxOut: [Usb4AllocatedHop], auxIn: [Usb4AllocatedHop],
+    now: inout UInt64
+  ) {
+    disable(video, now: &now)
+    disable(auxOut, now: &now)
+    disable(auxIn, now: &now)
+    releaseAllocated(video)
+    releaseAllocated(auxOut)
+    releaseAllocated(auxIn)
+  }
+
+  /// The bounded connection-manager handshake of a USB4 DisplayPort OUT
+  /// adapter. Setting CMHS with UF asks the adapter to take part in the
+  /// capability exchange; the adapter clears CMHS when it is ready.
+  private func displayPortHandshake(
+    route: Usb4Route, adapter: UInt8, now: inout UInt64
+  ) -> Usb4TunnelError? {
+    func read() -> Result<UInt32, Usb4TunnelError> {
+      switch channel.readConfig(
+        route: route, port: adapter, space: .port,
+        offset: Usb4DisplayPortAdapter.statusControlRegister, length: 1, delay: delay, now: &now)
+      {
+      case let .failure(error): return .failure(.access(error))
+      case let .success(dword):
+        guard let value = dword.first else { return .failure(.access(.timedOut)) }
+        return .success(value)
+      }
+    }
+    let current: UInt32
+    switch read() {
+    case let .failure(error): return error
+    case let .success(value): current = value
+    }
+    if case let .failure(error) = channel.writeConfig(
+      route: route, port: adapter, space: .port,
+      offset: Usb4DisplayPortAdapter.statusControlRegister,
+      data: [current | Usb4DisplayPortAdapter.usb4Flag | Usb4DisplayPortAdapter.connectionManagerHandshake],
+      delay: delay, now: &now)
+    {
+      return .access(error)
+    }
+    var waited: UInt64 = 0
+    while waited < 3_000_000 {
+      switch read() {
+      case let .failure(error): return error
+      case let .success(value):
+        if value & Usb4DisplayPortAdapter.connectionManagerHandshake == 0 { return nil }
+      }
+      delay.wait(microseconds: 100)
+      now &+= 100
+      waited &+= 100
+    }
+    return .displayPortHandshakeTimedOut
+  }
+
+  /// Exchanges the local capabilities of the two protocol ends. This
+  /// implementation carries the adapters' unreduced rate and lane fields:
+  /// the fabric path allocator does not yet model lane bandwidth, so it has
+  /// no narrower constraint it could honestly write back.
+  private func exchangeDisplayPortCapabilities(
+    route: Usb4Route, hostAdapter: UInt8, deviceAdapter: UInt8, now: inout UInt64
+  ) -> Usb4TunnelError? {
+    if let error = displayPortHandshake(route: route, adapter: deviceAdapter, now: &now) {
+      return error
+    }
+    func local(_ router: Usb4Route, _ adapter: UInt8) -> Result<UInt32, Usb4TunnelError> {
+      switch channel.readConfig(
+        route: router, port: adapter, space: .port,
+        offset: Usb4DisplayPortAdapter.localCapabilityRegister, length: 1, delay: delay, now: &now)
+      {
+      case let .failure(error): return .failure(.access(error))
+      case let .success(dword):
+        guard let value = dword.first else { return .failure(.access(.timedOut)) }
+        return .success(value)
+      }
+    }
+    let inputCapability: UInt32
+    let outputCapability: UInt32
+    switch local(.host, hostAdapter) {
+    case let .failure(error): return error
+    case let .success(value): inputCapability = value
+    }
+    switch local(route, deviceAdapter) {
+    case let .failure(error): return error
+    case let .success(value): outputCapability = value
+    }
+    for (router, adapter, capability) in [
+      (route, deviceAdapter, inputCapability), (Usb4Route.host, hostAdapter, outputCapability)
+    ] {
+      if case let .failure(error) = channel.writeConfig(
+        route: router, port: adapter, space: .port,
+        offset: Usb4DisplayPortAdapter.remoteCapabilityRegister, data: [capability],
+        delay: delay, now: &now)
+      {
+        return .access(error)
+      }
+    }
+    return nil
+  }
+
+  /// Sets or clears both DisplayPort path-enable bits of one adapter in
+  /// one read-modify-write.
+  private func setDisplayPortEnabled(
+    router: Usb4Route, adapter: UInt8, enabled: Bool, now: inout UInt64
+  ) -> Result<Void, Usb4TunnelError> {
+    switch channel.readConfig(
+      route: router, port: adapter, space: .port,
+      offset: Usb4DisplayPortAdapter.stateRegister, length: 1, delay: delay, now: &now)
+    {
+    case let .failure(error): return .failure(.access(error))
+    case let .success(dword):
+      guard let current = dword.first else { return .failure(.access(.timedOut)) }
+      let bits = Usb4DisplayPortAdapter.videoEnable | Usb4DisplayPortAdapter.auxEnable
+      let value = enabled ? current | bits : current & ~bits
+      switch channel.writeConfig(
+        route: router, port: adapter, space: .port,
+        offset: Usb4DisplayPortAdapter.stateRegister, data: [value], delay: delay, now: &now)
+      {
+      case .success: return .success(())
+      case let .failure(error): return .failure(.access(error))
+      }
+    }
+  }
+
+  /// Establishes the three paths of one DisplayPort tunnel: downstream
+  /// video on protocol HopID 9, downstream AUX on HopID 8, and upstream
+  /// AUX on HopID 8. Without an explicit adapter number the first DP IN or
+  /// DP OUT adapter not already carrying a tunnel is used; explicit numbers
+  /// let a platform policy pair several sources and outputs deterministically.
+  /// The tunnel is enabled and its capabilities exchanged when this returns
+  /// success.
+  public func establishDisplayPortTunnel(
+    to route: Usb4Route, topology: Usb4Topology, hostAdapter requestedHostAdapter: UInt8? = nil,
+    deviceAdapter requestedDeviceAdapter: UInt8? = nil, now: inout UInt64
+  ) -> Result<Usb4DisplayPortTunnel, Usb4TunnelError> {
+    guard links(to: route, topology: topology) != nil else { return .failure(.noRoute) }
+    guard let hostNode = topology.router(at: .host), let deviceNode = topology.router(at: route)
+    else { return .failure(.noRoute) }
+
+    func adapter(
+      in node: Usb4RouterNode, type: Usb4AdapterType, requested: UInt8?, host: Bool
+    ) -> UInt8? {
+      if let requested {
+        return (node.adapters.contains { $0.number == requested && $0.type == type }) ? requested : nil
+      }
+      return node.adapters.first { candidate in
+        guard candidate.type == type else { return false }
+        return !displayPortTunnels.contains { tunnel in
+          host
+            ? tunnel.hostAdapter == candidate.number
+            : tunnel.route == route.raw && tunnel.deviceAdapter == candidate.number
+        }
+      }?.number
+    }
+    guard let hostAdapter = adapter(in: hostNode, type: .dpIn, requested: requestedHostAdapter, host: true),
+      let deviceAdapter = adapter(
+        in: deviceNode, type: .dpOut, requested: requestedDeviceAdapter, host: false)
+    else { return .failure(.noAdapter) }
+    let identity = Usb4DisplayPortTunnel(
+      route: route, hostAdapter: hostAdapter, deviceAdapter: deviceAdapter)
+    guard !displayPortTunnels.contains(identity) else { return .success(identity) }
+    // Fixed protocol-end HopIDs make each DP adapter a single-tunnel
+    // resource. In particular an explicitly requested pair may not reuse an
+    // adapter merely because its other end differs.
+    guard !displayPortTunnels.contains(where: {
+      $0.hostAdapter == hostAdapter || ($0.route == route.raw && $0.deviceAdapter == deviceAdapter)
+    }) else { return .failure(.noAdapter) }
+    guard let legs = tunnelLegs(
+      to: route, topology: topology, hostType: .dpIn, deviceType: .dpOut,
+      hostAdapter: hostAdapter, deviceAdapter: deviceAdapter)
+    else { return .failure(.noAdapter) }
+
+    guard let video = allocatePath(
+      legs.downstream, topology: topology, endpointHop: Usb4DisplayPortAdapter.videoHop)
+    else { return .failure(.noHopIDs) }
+    guard let auxOut = allocatePath(
+      legs.downstream, topology: topology, endpointHop: Usb4DisplayPortAdapter.auxHop)
+    else {
+      releaseAllocated(video)
+      return .failure(.noHopIDs)
+    }
+    guard let auxIn = allocatePath(
+      legs.upstream, topology: topology, endpointHop: Usb4DisplayPortAdapter.auxHop)
+    else {
+      releaseAllocated(video)
+      releaseAllocated(auxOut)
+      return .failure(.noHopIDs)
+    }
+
+    func abandonPaths() {
+      discardDisplayPortTunnel(video: video, auxOut: auxOut, auxIn: auxIn, now: &now)
+    }
+    if let error = programPath(
+      video, topology: topology, protocolKind: .displayPortVideo, now: &now)
+    {
+      releaseAllocated(video)
+      releaseAllocated(auxOut)
+      releaseAllocated(auxIn)
+      return .failure(error)
+    }
+    if let error = programPath(
+      auxOut, topology: topology, protocolKind: .displayPortAux, now: &now)
+    {
+      disable(video, now: &now)
+      releaseAllocated(video)
+      releaseAllocated(auxOut)
+      releaseAllocated(auxIn)
+      return .failure(error)
+    }
+    if let error = programPath(
+      auxIn, topology: topology, protocolKind: .displayPortAux, now: &now)
+    {
+      disable(video, now: &now)
+      disable(auxOut, now: &now)
+      releaseAllocated(video)
+      releaseAllocated(auxOut)
+      releaseAllocated(auxIn)
+      return .failure(error)
+    }
+
+    if let error = exchangeDisplayPortCapabilities(
+      route: route, hostAdapter: hostAdapter, deviceAdapter: deviceAdapter, now: &now)
+    {
+      abandonPaths()
+      return .failure(error)
+    }
+    var enabled: [(router: Usb4Route, adapter: UInt8)] = []
+    for end in [(Usb4Route.host, hostAdapter), (route, deviceAdapter)] {
+      switch setDisplayPortEnabled(router: end.0, adapter: end.1, enabled: true, now: &now) {
+      case .success:
+        enabled.append(end)
+      case let .failure(error):
+        for prior in enabled.reversed() {
+          _ = setDisplayPortEnabled(router: prior.0, adapter: prior.1, enabled: false, now: &now)
+        }
+        abandonPaths()
+        return .failure(error)
+      }
+    }
+    displayPortPaths[identity] = (video, auxOut, auxIn)
+    displayPortTunnels.insert(identity)
+    return .success(identity)
+  }
+
+  /// Tears a DisplayPort tunnel down: hot-plug is cleared at the IN end,
+  /// both ends' video and AUX paths are disabled, hop entries are dropped
+  /// and their HopIDs given back.
+  public func removeDisplayPortTunnel(_ tunnel: Usb4DisplayPortTunnel, now: inout UInt64) {
+    guard let paths = displayPortPaths.removeValue(forKey: tunnel) else { return }
+    displayPortTunnels.remove(tunnel)
+    _ = setAdapterBit(
+      router: .host, adapter: tunnel.hostAdapter,
+      register: Usb4DisplayPortAdapter.hotplugClearRegister,
+      bit: Usb4DisplayPortAdapter.hotplugClear, enabled: true, now: &now)
+    _ = setDisplayPortEnabled(router: .host, adapter: tunnel.hostAdapter, enabled: false, now: &now)
+    _ = setDisplayPortEnabled(
+      router: Usb4Route(raw: tunnel.route), adapter: tunnel.deviceAdapter, enabled: false, now: &now)
+    discardDisplayPortTunnel(
+      video: paths.video, auxOut: paths.auxOut, auxIn: paths.auxIn, now: &now)
+  }
+
   /// Tears down the tunnels whose target router is at or below `root`
   /// after the link into that subtree is gone. The dead routers are never
   /// written — each such write would cost the channel's full retry time
@@ -672,6 +1017,26 @@ public final class Usb4Tunneling {
       }
       clearHops(paths)
     }
+    for tunnel in displayPortPaths.keys.filter({ Usb4Route(raw: $0.route).isAtOrBelow(root) }) {
+      guard let paths = displayPortPaths.removeValue(forKey: tunnel) else { continue }
+      displayPortTunnels.remove(tunnel)
+      // The IN adapter is on the host router and survives. Clear its hot-
+      // plug state and paths; nothing is written to the dead OUT end.
+      _ = setAdapterBit(
+        router: .host, adapter: tunnel.hostAdapter,
+        register: Usb4DisplayPortAdapter.hotplugClearRegister,
+        bit: Usb4DisplayPortAdapter.hotplugClear, enabled: true, now: &now)
+      _ = setDisplayPortEnabled(
+        router: .host, adapter: tunnel.hostAdapter, enabled: false, now: &now)
+      for path in [paths.video, paths.auxOut, paths.auxIn] {
+        for hop in path where !hop.leg.router.isAtOrBelow(root) {
+          _ = writeHop(
+            route: hop.leg.router, adapter: hop.leg.input, hopID: hop.inputHop, entry: dead,
+            now: &now)
+        }
+        releaseAllocated(path)
+      }
+    }
   }
 
   /// Tears down every tunnel in force while the fabric is still powered:
@@ -690,6 +1055,13 @@ public final class Usb4Tunneling {
     }
     for raw in usb3Tunnels.sorted() {
       removeUSB3Tunnel(to: Usb4Route(raw: raw), topology: topology, now: &now)
+    }
+    for tunnel in displayPortTunnels.sorted(by: { left, right in
+      if left.route != right.route { return left.route < right.route }
+      if left.hostAdapter != right.hostAdapter { return left.hostAdapter < right.hostAdapter }
+      return left.deviceAdapter < right.deviceAdapter
+    }) {
+      removeDisplayPortTunnel(tunnel, now: &now)
     }
   }
 

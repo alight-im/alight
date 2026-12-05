@@ -32,7 +32,8 @@ private func hypercallKindWord(_ kind: HypercallKind) -> UInt64 {
 
 /// Serialize the fixed twelve-word private exit record:
 ///
-/// 0 reason, 1 address, 2 width, 3 flags (bit zero means write), 4 data,
+/// 0 reason, 1 address, 2 width, 3 flags (bit zero means write, bit one a
+/// vector-memory move), 4 data,
 /// 5 target register, 6 port, 7 port flags, 8 port count, 9 port memory
 /// address, 10 scalar OUT port data, 11 hypercall kind/immediate/AArch32.
 ///
@@ -54,10 +55,14 @@ public func encodeExit(_ record: ExitRecord, into words: UnsafeMutableBufferPoin
     return false
   }
 
+  if record.vector && (record.reason != .mmio || record.data != 0) { return false }
+
   words[0] = exitReasonWord(record.reason)
   words[1] = record.address
   words[2] = record.width
-  words[3] = record.write ? 1 : 0
+  // Bit one of the flags names a vector-memory move: the register word then
+  // names a lane image of the vector-state register set, not a GPR.
+  words[3] = (record.write ? 1 : 0) | (record.vector ? 2 : 0)
   words[4] = record.data
   words[5] = record.registerIndex
 

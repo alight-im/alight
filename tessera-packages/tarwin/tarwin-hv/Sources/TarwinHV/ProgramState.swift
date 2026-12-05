@@ -51,9 +51,14 @@ public struct ExitCompletion: Equatable {
   public mutating func exited(_ record: ExitRecord, instructionLength: UInt8) {
     switch record.reason {
     case .mmio, .systemRegister:
+      // A vector-memory move owes the kernel no register write: the lanes of
+      // a load are merged into the vector-state register set by the VMM
+      // itself (the same division of labour as a string port transfer), so
+      // completing the exit is only stepping past the instruction.
+      let kernelApplies = !record.write && !(record.reason == .mmio && record.vector)
       pending =
-        record.write
-        ? .advance(length: instructionLength) : .load(length: instructionLength, value: nil)
+        kernelApplies
+        ? .load(length: instructionLength, value: nil) : .advance(length: instructionLength)
     case .portIo:
       // A string transfer moves guest memory, not a register: the VMM does
       // the copy and updates the index and count registers through set 0.

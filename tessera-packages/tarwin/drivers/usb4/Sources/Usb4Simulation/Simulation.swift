@@ -82,6 +82,10 @@ public final class SimulatedPort {
   /// Lane ports: whether a trained link is up, and what it connects.
   public var linkUp = false
   public var linkPartner: (router: Usb4Route, port: Int)?
+  /// DisplayPort OUT adapters: whether the connection-manager handshake is
+  /// answered. A test clears this to model a display adapter that never
+  /// becomes ready for the capability exchange.
+  public var answersDisplayPortHandshake = true
 
   public init(number: Int) {
     self.number = number
@@ -211,6 +215,18 @@ public final class SimulatedNetwork {
       adapter.space.replaceSubrange(offset..<offset + data.count, with: data)
       if adapter.type == .pcieUp || adapter.type == .pcieDown {
         trainPcie(adapter)
+      }
+      // A USB4 DisplayPort OUT adapter clears CMHS once it is ready for the
+      // capability exchange. The model answers in the same control round,
+      // unless a test made the adapter unresponsive.
+      if adapter.type == .dpOut, adapter.answersDisplayPortHandshake,
+        offset <= Usb4DisplayPortAdapter.statusControlRegister,
+        Usb4DisplayPortAdapter.statusControlRegister < offset + data.count,
+        adapter.space[Usb4DisplayPortAdapter.statusControlRegister]
+          & Usb4DisplayPortAdapter.connectionManagerHandshake != 0
+      {
+        adapter.space[Usb4DisplayPortAdapter.statusControlRegister] &=
+          ~Usb4DisplayPortAdapter.connectionManagerHandshake
       }
       return true
     case .hops:
