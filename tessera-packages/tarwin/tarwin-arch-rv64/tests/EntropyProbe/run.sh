@@ -11,6 +11,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
 cpu=rv64,zkr=on,smepmp=on
@@ -36,9 +37,9 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
 cat >"$out/layout.ld" <<'LAYOUT'

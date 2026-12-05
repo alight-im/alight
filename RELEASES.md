@@ -165,7 +165,14 @@ The dependency boundary currently keeps Cairn out of the Linux build and
 binary-artifact matrices even though its source is published, and the
 release planner refuses a tagged Cairn release for the same reason. No
 current Cairn binary is published by the mirror until its public dependency
-split is complete.
+split is complete. Two more published packages sit outside the buildable
+closure for the same reason: the Tessera system-build preflight checks under
+`tessera-packages/tessera/build/` (`tarwin-profile` and `tarwin-stage0`) are
+macOS host tools that compile against the Swift compiler toolchain the
+mirror does not publish, so closure filtering omits them from every Linux
+matrix and reports the omission rather than failing. Their omission is a
+mirror boundary verdict, not a broken export: every other local dependency
+of theirs resolves inside the fully mirrored `tessera-packages` tree.
 
 The high-frequency workflow runs on main pushes, pull requests, manual
 dispatches and a weekly schedule. Push and pull-request runs use the event
@@ -234,8 +241,15 @@ publication mutation each retry once across a transient network failure;
 partial downloads are discarded before retrying. Publication is idempotent,
 so a response lost after GitHub applied a create or upload resumes through
 the existing release and clobbering upload rather than being hidden as a
-false release verdict. A tag already pointing at the same commit resumes
-publication; the same tag at any other commit is a conflict.
+false release verdict. Resumption accepts only automation-shaped state: the
+release is not a draft, it targets the same commit and it carries the
+prerelease flag implied by the tag. Anything else is foreign release state
+and is refused rather than receiving the assets. A semver-suffixed tag is
+created as a GitHub prerelease. A tag already pointing at the same commit
+resumes publication; the same tag at any other commit is a conflict. The
+workflow has no concurrency group, because replacing a pending dispatch
+would discard an independent release invocation before it started; same-tag
+races are refused by the tag-state checks before and after the build matrix.
 
 The release workflow is also its own regression harness. Pushes and pull
 requests touching `release.yml` or `.github/scripts/` run the release

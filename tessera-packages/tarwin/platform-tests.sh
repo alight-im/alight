@@ -826,6 +826,23 @@ if have_swiftq; then
     # beside the composition builds above; its benchmark is the operation-level
     # performance signal of the validation pass.
     run_swiftq swift test --package-path "$root/packaging" --scratch-path "$out/host-packaging"
+
+    # Boot-update host integration: the conformance boot target composes the
+    # kernel handoff and tarboot admission rules on the host, the end-to-end
+    # evidence target proves the boundary evaluator every QEMU boot below is
+    # scored by, and the update and recovery targets drive train authority,
+    # soft-reboot placement, slot restoration, system-volume recovery and the
+    # recovery host cable through their production implementations. These are
+    # filtered host integration targets, not the section 6 QEMU boots they
+    # prepare and score.
+    run_swiftq swift test --package-path "$root/conformance" \
+        --scratch-path "$out/host-conformance-boot" --filter BootConformanceTests
+    run_swiftq swift test --package-path "$root/conformance/e2e" \
+        --scratch-path "$out/host-boot-chain-evidence" --filter BootChainEvidenceTests
+    run_swiftq swift test --package-path "$root/tarwin-update" \
+        --scratch-path "$out/host-boot-update" --filter TarwinUpdateTests
+    run_swiftq swift test --package-path "$root/tarwin-panic/recovery" \
+        --scratch-path "$out/host-panic-recovery" --filter TarwinPanicRecoveryTests
 else
     echo "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)" >&2
 fi

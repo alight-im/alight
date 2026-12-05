@@ -75,6 +75,20 @@ let releaseProducts: [String: [String: [String]]] = [
     ],
 ]
 
+// The package word a release tag must start with. This cannot be derived
+// from the path basename: kcode lives below apps/kcode/CLI while Tarwin's
+// packaging tools are released as `packaging`, and several package names
+// themselves contain hyphens. Making the association explicit keeps one
+// registered package's binaries from being published under another package's
+// tag merely because both names satisfy the version-tag grammar.
+let releaseTagPrefixes: [String: String] = [
+    "apps/kcode/CLI": "kcode",
+    "infrastructure/cairn-swift": "cairn",
+    "infrastructure/meshscale": "meshscale",
+    "tessera-packages/tarwin/tarwin-image": "tarwin-image",
+    "tessera-packages/tarwin/packaging": "packaging",
+]
+
 // Test-suite filters release.yml runs before building a package for
 // publication. A filter names either a whole test target or one suite type;
 // release-info verifies that promise against the checkout before any build
@@ -487,18 +501,24 @@ if let releaseInfo = releaseInfoPath {
             unmirroredReleaseDeps.joined(separator: ", "))
     }
     // A release tag is `<package-word>-<numeric version>`, e.g.
-    // `meshscale-26.11.4`. Refusing a malformed tag here — before any
-    // builder starts — keeps a typo from burning the whole matrix only to
-    // fail when the release is created.
+    // `meshscale-26.11.4`, and the package word is the exact one registered
+    // for this package rather than any prefix that satisfies the grammar.
+    // Refusing a malformed or wrong-package tag here — before any builder
+    // starts — keeps a typo or a mismatched dispatch from burning the whole
+    // matrix only to publish one package's binaries under another's release.
     if let tag = option("--tag") {
-        let shape = "^[A-Za-z0-9][A-Za-z0-9._-]*" +
+        guard let prefix = releaseTagPrefixes[releaseInfo] else {
+            releaseError(
+                "\(releaseInfo) has no release tag prefix (not in releaseTagPrefixes)")
+        }
+        let shape = "^" + NSRegularExpression.escapedPattern(for: prefix) +
             "-[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[A-Za-z0-9.]+)?$"
         let range = NSRange(tag.startIndex..., in: tag)
         let matches = (try? NSRegularExpression(pattern: shape))?
             .firstMatch(in: tag, range: range) != nil
         if !matches {
             releaseError(
-                "tag '\(tag)' is not <package>-<major>.<minor>[.patch]")
+                "tag '\(tag)' is not \(prefix)-<major>.<minor>[.patch]")
         }
     }
     // Release products are a hand-maintained allowlist. Check each one

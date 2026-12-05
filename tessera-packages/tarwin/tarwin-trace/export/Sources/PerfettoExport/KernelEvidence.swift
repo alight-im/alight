@@ -45,17 +45,31 @@ public struct PerfettoKernelEvidence: ~Copyable {
   private var nextSource = 0
 
   /// Bind the kernel log mapping and every per-CPU trace mapping with one
-  /// track allocator, so no two evidence tracks can share a UUID. Nil when a
-  /// mapping is not canonical, when two trace rings are for the same CPU, or
-  /// when there is no trace ring. The caller keeps every mapping alive for
-  /// exactly the lifetime of this value.
+  /// fresh track allocator, so no two evidence tracks can share a UUID. Nil
+  /// when a mapping is not canonical, when two trace rings are for the same
+  /// CPU, or when there is no trace ring. The caller keeps every mapping
+  /// alive for exactly the lifetime of this value.
   public init?(
     logMapping: UnsafeMutableRawBufferPointer,
     traceMappings: [UnsafeMutableRawBufferPointer],
     firstTrack: UInt64 = 1
   ) {
+    guard var allocator = PerfettoTrackAllocator(firstTrack: firstTrack, counterCapacity: 0)
+    else { return nil }
+    self.init(logMapping: logMapping, traceMappings: traceMappings, allocator: &allocator)
+  }
+
+  /// Bind the same kernel evidence with tracks allocated from `allocator`.
+  /// The composition borrows the allocator only during construction; kernel
+  /// events have no user counters to intern while being exported. Sharing the
+  /// allocator is what lets one service place these tracks and user-thread
+  /// or counter tracks in one collision-free namespace.
+  public init?(
+    logMapping: UnsafeMutableRawBufferPointer,
+    traceMappings: [UnsafeMutableRawBufferPointer],
+    allocator: inout PerfettoTrackAllocator
+  ) {
     guard !traceMappings.isEmpty,
-      var allocator = PerfettoTrackAllocator(firstTrack: firstTrack, counterCapacity: 0),
       let log = PerfettoKernelLogRing(
         mapping: logMapping, allocator: &allocator, label: "kernel log")
     else { return nil }

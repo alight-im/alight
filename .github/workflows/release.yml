@@ -19,9 +19,10 @@ name: Release
 #   one: every invocation gets an independent verdict, and same-tag races are
 #   resolved by the read-only tag checks before and after the build matrix
 #   rather than by cancelling a dispatch before it can start;
-# - the plan job refuses unknown packages, malformed tags and tags that
-#   conflict with another commit, so a bad invocation fails in seconds instead
-#   of after the whole build matrix has run;
+# - the plan job refuses unknown packages, malformed or wrong-package tags
+#   and tags that conflict with another commit, so a bad invocation fails in
+#   seconds instead of after the whole build matrix has run — and one
+#   registered package's binaries can never be published under another's tag;
 # - the same plan enforces the public mirror boundary across the package's
 #   whole local dependency closure, so a private checkout that can resolve an
 #   unmirrored dependency still cannot publish its code in a public binary;

@@ -5,6 +5,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -17,9 +18,9 @@ if [ -z "$cpu" ]; then
   if [ -n "$major" ] && [ "$major" -lt 7 ]; then cpu='rv64,x-h=true'; else cpu='rv64,h=true'; fi
 fi
 
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
 

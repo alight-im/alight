@@ -9,6 +9,8 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
   let machine: HostedMachine
   let tables: HostedKernelSchedulerTables
   let records: UnsafeMutableBufferPointer<KernelSchedulerThread>
+  let targetStorage: UnsafeMutableBufferPointer<UInt64>
+  let targetMeters: [SchedulerTargetMeter]
 
   private static func require<T>(_ value: T?, _ fact: String) -> T {
     guard let value else { preconditionFailure(fact) }
@@ -55,11 +57,24 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
     for index in records.indices {
       records.baseAddress!.advanced(by: index).initialize(to: KernelSchedulerThread())
     }
+
+    targetStorage = .allocate(capacity: 2 * SchedulerTargetMeter.storageWords)
+    var meters: [SchedulerTargetMeter] = []
+    for cpu in 0..<2 {
+      let start = targetStorage.baseAddress!.advanced(by: cpu * SchedulerTargetMeter.storageWords)
+      meters.append(Self.require(
+        SchedulerTargetMeter(storage: UnsafeMutableBufferPointer(
+          start: start, count: SchedulerTargetMeter.storageWords)),
+        "one fixed CPU's target-meter storage is valid"))
+    }
+    targetMeters = meters
   }
 
   deinit {
     records.baseAddress!.deinitialize(count: records.count)
     records.deallocate()
+    targetStorage.baseAddress!.deinitialize(count: targetStorage.count)
+    targetStorage.deallocate()
   }
 }
 
@@ -86,7 +101,12 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
-  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? { nil }
+  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
+    guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
+    return fixture.targetMeters[cpu]
+  }
+
+  static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
 
   static func directWaitExpired<Platform: KernelSchedulerPlatform>(
     _ thread: UInt64, on queue: inout KernelDirectCPU<Platform>
@@ -124,6 +144,17 @@ final class HostedKernelPlatformTests: XCTestCase {
   func testHostedTablesPinMachineFactsForTheKernelScheduler() throws {
     XCTAssertNotNil(KernelScheduler<HostedTestPlatform>.storageBytes(
       cpus: 2, threadsPerCPU: 8, timerSlots: 8))
+
+    // The composed machine is not only the register machine: its section
+    // 12.11 measure reaches the same pinned meter the platform reports.
+    var metered = HostedTestPlatform.machine(on: 0)
+    let runningAt = HostedKernelPlatformOwner.fixture.machine.counter()
+    metered.schedulerMeasure(.wakeToRunning(
+      cpu: 0, thread: 1, qos: SchedClass.interactive,
+      wokenAt: runningAt - 10, selectedAt: runningAt - 4))
+    let meter = try XCTUnwrap(HostedTestPlatform.targetMeter(on: 0))
+    XCTAssertEqual(meter.interactiveWake.count, 1)
+    XCTAssertEqual(meter.interactiveWake.sum, 10)
 
     let domain = try XCTUnwrap(HostedTestPlatform.frequencyDomain(cluster: 0))
     XCTAssertEqual(domain.points.count, 2)
