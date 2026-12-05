@@ -381,6 +381,74 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
     }
   }
 
+  /// Note 3 is the image's own entitlement grant: the exact canonical bytes
+  /// the producer was given are what the consumer's inspection reads back,
+  /// for every architecture.
+  @Test(arguments: architectures)
+  func entitledImagesCarryTheirExactCanonicalNote3(_ architecture: KernelImageArchitecture) throws {
+    let entitlements = Array(#"["com.tarwin.driver.virtio-blk","com.tarwin.test.alpha"]"#.utf8)
+    var described = metadata(architecture)
+    described.role = .driver
+    described.entitlements = entitlements
+    let input = StaticLink(architecture: architecture)
+    let image = try linkKernelImage(
+      input.bytes(), architecture: architecture, metadata: described)
+    let note = image.bytes.withUnsafeBytes { raw -> [UInt8]? in
+      var scratch = BootBlake3Scratch()
+      guard
+        let inspected = inspectUnsignedELF(
+          raw, target: architecture.machine, addressLimit: UInt64.max, finalized: false,
+          requiresEntry: true, requiresLoaderRecords: true, scratch: &scratch),
+        let range = inspected.notes.entitlements
+      else { return nil }
+      return Array(raw[range])
+    }
+    #expect(note == entitlements)
+  }
+
+  /// Entitlements change nothing the kernel's own boot path does: an image
+  /// carrying note 3 is still placed, relocated and entered exactly as one
+  /// without it.
+  @Test(arguments: architectures)
+  func entitledKernelImagesInstallExactlyAsUnentitledOnes(_ architecture: KernelImageArchitecture) throws {
+    var described = metadata(architecture)
+    described.entitlements = Array(#"["com.tarwin.test.alpha"]"#.utf8)
+    let input = StaticLink(architecture: architecture)
+    let image = try linkKernelImage(
+      input.bytes(), architecture: architecture, metadata: described)
+    let base = try #require(kernelImagePosition(architecture, index: 0x2_5a5a))
+    let placed = try #require(
+      bootInstall(image, architecture: architecture, virtualBase: base, physicalBase: 0x4000_0000))
+    #expect(placed.entry == 0x4000_0000 + image.layout.entry)
+    for relocation in input.effectiveRelocations {
+      #expect(word(placed.memory, relocation.offset) == base &+ relocation.addend)
+    }
+  }
+
+  /// An entitlement array that is not the one canonical spelling — unordered,
+  /// duplicated, unterminated, whitespace-bearing or merely not an array —
+  /// is not a grant any consumer can read exactly, so it never leaves the
+  /// linker. The empty array, the kernel's own spelling, links.
+  @Test func noncanonicalEntitlementsNeverLeaveTheLinker() throws {
+    let input = StaticLink(architecture: .aarch64)
+    for spelling in [
+      "[\"b\",\"a\"]",
+      "[\"a\",\"a\"]",
+      "[\"a\",]",
+      "[\"a\"",
+      "\"a\"",
+      "[]x",
+      "[\"a\" ,\"b\"]",
+      "",
+    ] {
+      var described = metadata(.aarch64)
+      described.entitlements = Array(spelling.utf8)
+      #expect(throws: KernelLinkError.self) {
+        try linkKernelImage(input.bytes(), architecture: .aarch64, metadata: described)
+      }
+    }
+  }
+
   @Test func linkingScalesLinearlyWithRelocationCount() throws {
     // Benchmark: a kernel-sized relocation load (half a million slots).
     var input = StaticLink(architecture: .x64)

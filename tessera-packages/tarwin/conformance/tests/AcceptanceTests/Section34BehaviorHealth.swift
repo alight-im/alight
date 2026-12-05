@@ -36,6 +36,12 @@ private let section34BehaviorSuites = [
   Section34BehaviorSuite(
     names: probeBehaviorNames, rowKind: "probe-behavior",
     health: "tarwin-probe-health"),
+  Section34BehaviorSuite(
+    names: tvmmBehaviorNames, rowKind: "tvmm-behavior",
+    health: "tarwin-tvmm-health"),
+  Section34BehaviorSuite(
+    names: androidBehaviorNames, rowKind: "android-behavior",
+    health: "tarwin-android-health"),
 ]
 
 private func section34Fixture() throws -> (URL, Reference, UUID) {
@@ -171,9 +177,18 @@ private func writeSection34Capture(
     Array(objectIPCBehaviorNames.keys) + Array(schedulingBehaviorNames.keys)
       + Array(securityBehaviorNames.keys) + Array(deviceBehaviorNames.keys)
       + Array(gpuBehaviorNames.keys) + Array(networkBehaviorNames.keys)
-      + Array(powerBehaviorNames.keys) + Array(probeBehaviorNames.keys))
+      + Array(powerBehaviorNames.keys) + Array(probeBehaviorNames.keys)
+      + Array(tvmmBehaviorNames.keys) + Array(androidBehaviorNames.keys))
   for key in requiredFunctionalKeys {
     #expect(cases().contains(key))
     #expect(!excluded.contains(key))
   }
+
+  // These two catalogs have no architecture-specific conditional rows: every
+  // catalogued case and only those cases carries the suite's behavior contract.
+  // Drift in either direction would otherwise leave a prose-only acceptance row
+  // or seal evidence for a case that no longer exists.
+  let catalog = Set(cases())
+  #expect(Set(tvmmBehaviorNames.keys) == catalog.filter { $0.hasPrefix("tvmm.") })
+  #expect(Set(androidBehaviorNames.keys) == catalog.filter { $0.hasPrefix("android.") })
 }

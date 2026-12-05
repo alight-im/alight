@@ -75,6 +75,12 @@ public struct KernelImageMetadata: Equatable, Sendable {
   public var scalableVectors: KernelScalableVectors
   /// Note 7; the kernel unless set otherwise.
   public var role: ImageRole = .kernel
+  /// Note 3: the exact canonical entitlement array (RFC 8785 spelling of a
+  /// sorted, duplicate-free JSON array of entitlement names) the image
+  /// carries. The kernel and every image without granted entitlements carry
+  /// the empty array; a boot-set driver or system image that must hold
+  /// entitlements carries them here, inside what note 2's signature covers.
+  public var entitlements: [UInt8] = [91, 93]
 
   public init(
     buildTrain: KernelImageVersion, tirVersion: KernelImageVersion,

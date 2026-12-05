@@ -247,6 +247,16 @@ func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -
       root: root, ref: ref, key: key, collection: collection,
       health: probeCoverageHealth(root: root, ref: ref, key: key, collection: collection))
   }
+  if tvmmBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: tvmmCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if androidBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: androidCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
   if diagnosticDefinition(forKey: key) != nil {
     return coverageVerdict(
       root: root, ref: ref, key: key, collection: collection,
