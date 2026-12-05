@@ -30,8 +30,11 @@ typedef struct {
   thread_state_flavor_t flavors[EXC_TYPES_COUNT];
 } th_exception_port_state;
 
-int th_exception_receive(mach_port_t, th_exception_callback, th_exception_will_terminate_callback,
+int th_exception_receive(mach_port_t, mach_port_t, mach_msg_timeout_t,
+    th_exception_callback, th_exception_will_terminate_callback,
     th_exception_termination_callback, void *);
+int th_exception_stop_code(void);
+int th_exception_timeout_code(void);
 int th_exception_install(mach_port_t, mach_port_t, int);
 int th_exception_install_mask(mach_port_t, mach_port_t, int, exception_mask_t);
 int th_exception_install_save(mach_port_t, mach_port_t, int, th_exception_port_state *);

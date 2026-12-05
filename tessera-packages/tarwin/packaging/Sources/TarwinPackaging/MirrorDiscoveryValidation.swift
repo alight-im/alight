@@ -219,11 +219,12 @@ private func mirrorDocumentFetch(
     throw TrainMirrorDiscoveryError.documentTransport(path, "connection refused")
   }
   defer { connection.close() }
-  let request = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-  let sent = request.withUTF8 { buffer in
+  let requestBytes = Array(
+    "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nAccept: */*\r\nConnection: close\r\n\r\n".utf8)
+  let sent = requestBytes.withUnsafeBufferPointer { buffer in
     connection.send(UnsafeRawBufferPointer(buffer))
   }
-  guard sent == request.utf8.count else {
+  guard sent == requestBytes.count else {
     throw TrainMirrorDiscoveryError.documentTransport(path, "request interrupted")
   }
 

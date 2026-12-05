@@ -204,6 +204,10 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
 private func compressedPoolEvacuationVictim(
   pool: borrowing CompressedSegment
 ) -> Int? {
+  if pool.hasEvacuationVictimIndex() { return pool.evacuationVictim() }
+  // Compatibility form for pool instances built before victim-heap metadata
+  // existed. Production pools carry that metadata and answer from the heap
+  // root above; this scan remains bounded by fixed shard geometry.
   var shardCount = 0
   var victim = -1
   var victimFree = -1
@@ -214,7 +218,7 @@ private func compressedPoolEvacuationVictim(
   {
     shardCount += 1
     let capacity = used + free
-    if occupancy != 0, capacity != 0, used * 2 <= capacity, free > victimFree {
+    if occupancy != 0, capacity != 0, used <= capacity / 2, free > victimFree {
       victim = shard
       victimFree = free
     }

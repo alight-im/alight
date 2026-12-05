@@ -146,6 +146,25 @@ func refusePreparation<S: ProtectedSlotStore>(
   }
 }
 
+/// Count the memory inventory entries of one immutable tree without sizing
+/// the payload to a fixed small machine shape. The tree is read again by
+/// `discoverSoCMemoryInventory`, which validates every entry into the exact
+/// storage this count reserves.
+struct CountingMemoryBankSink: MemoryBankSink {
+  var bankCount = 0
+  var reservationCount = 0
+
+  mutating func bank(_ base: UInt64, length: UInt64) -> Bool {
+    bankCount += 1
+    return true
+  }
+
+  mutating func reserve(_ base: UInt64, length: UInt64) -> Bool {
+    reservationCount += 1
+    return true
+  }
+}
+
 @_cdecl("tarboot_payload_main")
 public func payloadMain(
   _ treeAddress: UInt64, _ imageBase: UInt64, _ imageEnd: UInt64,
@@ -178,12 +197,20 @@ public func payloadMain(
   guard let chain = socChainEvidence(tree) else {
     refuseMachine(console, "the boot chain supplied no platform declarations")
   }
-  guard let banks = arenaState.pointee.array(SoCMemorySpan.self, 64),
-    // One more than the tree may name: the event log joins them below.
-    let reservations = arenaState.pointee.array(SoCMemorySpan.self, 65),
+  // Real firmware does not shape its memory inventory to an arbitrary small
+  // node limit. Count the immutable tree first, then reserve exactly its
+  // bank and reservation storage; the extra reservation slot is the event
+  // log joined below. Discovery validates the tree again into that storage.
+  var inventoryCount = CountingMemoryBankSink()
+  guard stageMemoryBanks(tree, sink: &inventoryCount), inventoryCount.bankCount > 0,
+    inventoryCount.reservationCount < Int.max,
+    let banks = arenaState.pointee.array(SoCMemorySpan.self, inventoryCount.bankCount),
+    let reservations = arenaState.pointee.array(
+      SoCMemorySpan.self, inventoryCount.reservationCount + 1),
     let inventory = discoverSoCMemoryInventory(
       deviceTree: tree, pageSize: 4096, banks: banks,
-      reservations: UnsafeMutableBufferPointer(rebasing: reservations[..<64]))
+      reservations: UnsafeMutableBufferPointer(
+        rebasing: reservations[..<inventoryCount.reservationCount]))
   else { refuseMachine(console, "the device tree describes no usable memory") }
   // Sections 6.6 and 28.4, decision BO-081: the memory the chain keeps
   // across a warm reset for the kernel's panic record, if it keeps any.

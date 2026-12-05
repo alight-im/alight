@@ -36,6 +36,7 @@ let package = Package(
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "LibTesseraNative", package: "libtessera"),
-      ]),
+      ],
+      path: "tests/TarwinThermalTests"),
   ]
 )

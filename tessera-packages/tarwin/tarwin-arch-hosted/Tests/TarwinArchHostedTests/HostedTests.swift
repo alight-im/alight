@@ -171,6 +171,13 @@ final class HostedTests: XCTestCase {
     XCTAssertTrue(result.output.contains("exception port restoration confirmed"), result.output)
   }
 
+  func testExceptionReleaseDrainsAcceptedFaults() throws {
+    let result = try exceptionProbe(arguments: ["--drain-release"])
+    XCTAssertEqual(result.status, 0, result.output)
+    XCTAssertEqual(result.reason, .exit, result.output)
+    XCTAssertTrue(result.output.contains("exception release drain confirmed"), result.output)
+  }
+
   private func exceptionProbe(arguments: [String]) throws -> (status: Int32, reason: Process.TerminationReason, output: String) {
     let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent("HostedExceptionProbe")
     let process = Process()

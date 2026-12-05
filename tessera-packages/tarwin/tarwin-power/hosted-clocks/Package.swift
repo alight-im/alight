@@ -40,6 +40,7 @@ let package = Package(
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinTimeHosted", package: "TarwinTimeHosted"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
-      ]),
+      ],
+      path: "tests/TarwinPowerHostedClocksTests"),
   ],
   swiftLanguageModes: [.v6])
