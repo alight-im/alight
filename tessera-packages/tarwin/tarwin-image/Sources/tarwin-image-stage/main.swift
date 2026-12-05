@@ -3,10 +3,11 @@ import Tarboot
 import TarwinBoot
 import TarwinImage
 import TarwinImageLink
+import TarwinImageStage
 
 // tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image>
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
-//     [--device-tree <file>]
+//     [--device-tree <file>] [--boot-set <file>]
 //     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
 //     [--machine-clint <address>] [--debug-console]
 //
@@ -19,9 +20,10 @@ import TarwinImageLink
 //   +2 pages    the memory map: staging code and the kernel's placement
 //               reserved, the block and the map boot information, the boot
 //               set as itself, everything else in --ram usable
-//   +3 pages    an empty boot set
-//   +4 pages    with --device-tree: the device tree, as boot information
-//   +4 pages    x64 only: six pages of identity tables for the low 4 GiB
+//   +3 pages    the boot set: empty without --boot-set, otherwise the exact
+//               archive padded only by the zero tail of its last page
+//   ...         with --device-tree: the device tree, as boot information
+//   ...         x64 only: six pages of identity tables for the low 4 GiB
 //   ...         the kernel, installed by tarboot's own loader at a physical
 //               position and a virtual base both drawn from the seed
 //
@@ -32,8 +34,15 @@ import TarwinImageLink
 // --device-tree (aarch64, rv64) hands the kernel that flattened device tree
 // the way tarboot hands over the firmware's: copied into the staged image,
 // named by the block and listed in the memory map as boot information.
-// Without it, and without --firmware-table, the block names the empty boot
-// set's page, which holds no table.
+// Without it, and without --firmware-table, the block names a zeroed
+// stand-in page which holds no table: the empty boot set's page for the
+// historical empty set, or a dedicated page after a real archive.
+//
+// --boot-set copies one TIRA archive into the handoff and publishes its exact
+// byte count. The archive must carry the fixed section 6.3 members and its
+// kernel member must be exactly the kernel image being staged; the staging
+// tool does not enroll chains or authenticate the archive's detached
+// signature, which remain tarboot and platform-policy work.
 //
 // --panic-record reserves that many bytes at the end of --ram as the memory
 // map's panic-record extent (§28.4). The staged image does not cover it, so
@@ -88,7 +97,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -98,7 +107,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
@@ -175,6 +184,26 @@ guard let file = FileManager.default.contents(atPath: positional[1]) else {
 }
 let fileBytes = [UInt8](file)
 
+// Without an archive the historical staged boot set is one zero page. With
+// --boot-set the archive is admitted against the exact kernel bytes before
+// anything is laid out: the handoff never pairs one kernel with another
+// boot set's measurement.
+var bootSetArchive = [UInt8](repeating: 0, count: Int(page))
+var bootSetExactBytes = page
+if let path = options["boot-set"] {
+  guard let contents = FileManager.default.contents(atPath: path), !contents.isEmpty else {
+    fail("cannot read \(path)")
+  }
+  do {
+    let stagedBootSet = try StagedBootSet(
+      archive: [UInt8](contents), kernelImage: fileBytes)
+    bootSetArchive = stagedBootSet.archive
+    bootSetExactBytes = UInt64(stagedBootSet.archive.count)
+  } catch {
+    fail("\(path) cannot be staged with this kernel: \(error)")
+  }
+}
+
 // Placement (§7.6). The draws come from a host generator, not from the seed
 // handed to the kernel, exactly as tarboot's own draws are not derivable
 // from the TBIB seed.
@@ -217,8 +246,15 @@ if let path = options["device-tree"] {
   }
   deviceTree = [UInt8](contents.prefix(stated))
 }
-let deviceTreePages = (UInt64(deviceTree.count) + page - 1) / page
-let handoffPages: UInt64 = (architecture == .x64 ? 10 : 4) + deviceTreePages
+let needsFirmwareStandin = options["boot-set"] != nil && deviceTree.isEmpty
+  && options["firmware-table"] == nil
+guard
+  let layout = StagedHandoffLayout(
+    architecture: architecture, pageBytes: page, bootSetBytes: bootSetExactBytes,
+    deviceTreeBytes: UInt64(deviceTree.count), dedicatedFirmwareStandin: needsFirmwareStandin),
+  load <= UInt64.max - layout.bytes
+else { fail("the staged handoff layout is not representable") }
+let handoffPages = layout.pages
 var scratch = BootBlake3Scratch()
 let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: UInt64) =
   fileBytes.withUnsafeBytes { raw in
@@ -281,31 +317,48 @@ info.week = train.week
 info.mapAddress = load + 2 * page
 // The memory map tarboot publishes (Appendix A.1): ascending, disjoint, with
 // the kernel's placement and the staging code reserved, never usable, the
-// block and the map as boot information and the boot set as itself.
+// block, map and firmware stand-in as boot information and the whole pages
+// holding the boot-set archive as boot-set memory. The archive's exact wire
+// byte count is in the block; zero padding to its page end remains boot-set
+// allocation, exactly as tarboot's page-backed allocation does.
 var map: [(base: UInt64, bytes: UInt64, kind: UInt32)] = []
+@MainActor func span(_ base: UInt64, _ end: UInt64, _ kind: UInt32) {
+  if base < end { map.append((base, end - base, kind)) }
+}
 let handoffEnd = load + handoffPages * page
 let kernelEnd = staged.physicalBase + UInt64(staged.memory.count)
-for (base, end, kind) in [
-  (ramStart, load, UInt32(0)), (load, load + page, 1), (load + page, load + 3 * page, 8),
-  (load + 3 * page, load + 4 * page, 7),
-  (load + 4 * page, load + (4 + deviceTreePages) * page, 8),
-  (load + (4 + deviceTreePages) * page, handoffEnd, 1),
-  (handoffEnd, staged.physicalBase, 0), (staged.physicalBase, kernelEnd, 1),
-  (kernelEnd, ramEnd, 0), (ramEnd, ramEnd + framebufferBytes, 1),
-  (ramEnd + framebufferBytes, ramEnd + framebufferBytes + panicBytes, 9),
-] where base < end {
-  map.append((base, end - base, kind))
+let bootSetBase = load + layout.bootSetOffset
+span(ramStart, load, 0)
+span(load, load + page, 1)
+span(load + page, load + 3 * page, 8)
+span(bootSetBase, bootSetBase + layout.bootSetReservedBytes, 7)
+if let standin = layout.firmwareStandinOffset {
+  span(load + standin, load + standin + page, 8)
 }
+span(
+  load + layout.deviceTreeOffset,
+  load + layout.deviceTreeOffset + layout.deviceTreeReservedBytes, 8)
+if let tables = layout.architectureTableOffset {
+  span(load + tables, load + tables + 6 * page, 1)
+}
+span(handoffEnd, staged.physicalBase, 0)
+span(staged.physicalBase, kernelEnd, 1)
+span(kernelEnd, ramEnd, 0)
+span(ramEnd, ramEnd + framebufferBytes, 1)
+span(ramEnd + framebufferBytes, ramEnd + framebufferBytes + panicBytes, 9)
 guard UInt64(map.count) * 32 <= page else { fail("the memory map does not fit its page") }
 info.mapCount = UInt64(map.count)
-info.bootSet = load + 3 * page
-info.bootSetSize = page
+info.bootSet = bootSetBase
+info.bootSetSize = bootSetExactBytes
+let zeroFirmwarePage = layout.firmwareStandinOffset.map { load + $0 }
+  ?? (options["boot-set"] == nil ? bootSetBase : 0)
 if architecture == .x64 {
-  info.rsdp = options["firmware-table"].flatMap(number) ?? load + 3 * page
+  info.rsdp = options["firmware-table"].flatMap(number) ?? zeroFirmwarePage
 } else {
   info.deviceTree =
     deviceTree.isEmpty
-    ? options["firmware-table"].flatMap(number) ?? load + 3 * page : load + 4 * page
+    ? options["firmware-table"].flatMap(number) ?? zeroFirmwarePage
+    : load + layout.deviceTreeOffset
 }
 info.entropy0 = seedWord(0)
 info.entropy1 = seedWord(1)
@@ -342,7 +395,12 @@ for (index, entry) in map.enumerated() {
   put64(entry.bytes, at: Int(2 * page) + index * 32 + 8)
   put32(entry.kind, at: Int(2 * page) + index * 32 + 16)
 }
-for (index, byte) in deviceTree.enumerated() { image[Int(4 * page) + index] = byte }
+for (index, byte) in bootSetArchive.enumerated() {
+  image[Int(layout.bootSetOffset) + index] = byte
+}
+for (index, byte) in deviceTree.enumerated() {
+  image[Int(layout.deviceTreeOffset) + index] = byte
+}
 image.append(contentsOf: staged.memory)
 
 // Entry code. Data, not source: the handoff register and one jump.
@@ -393,10 +451,11 @@ case .x64:
   put32(0, at: 24)
   put32(base + 0x40, at: 28)
   // Identity tables: one PML4, one PDPT, four directories of 2 MiB pages.
-  let tables = Int(4 * page)
-  put64(load + 5 * page | 3, at: tables)
+  guard let tableOffset = layout.architectureTableOffset else { fail("x64 staging has no table pages") }
+  let tables = Int(tableOffset)
+  put64(load + tableOffset + page | 3, at: tables)
   for directory in 0..<4 {
-    put64(load + UInt64(6 + directory) * page | 3, at: tables + 4096 + directory * 8)
+    put64(load + tableOffset + UInt64(2 + directory) * page | 3, at: tables + 4096 + directory * 8)
     for entry in 0..<512 {
       put64(
         UInt64(directory * 512 + entry) << 21 | 0x83,

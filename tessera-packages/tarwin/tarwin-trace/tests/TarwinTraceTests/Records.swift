@@ -19,9 +19,12 @@ func panicCommitIsBoundedAndTornRecordsAreRejected() {
     { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, putByte)
   #expect(causeWritten)
   let cpuZero: (UInt64) -> UInt8 = { _ in 0 }
-  let registers: (UInt64) -> UInt8 = { $0 < 4 ? 0 : 0x52 }
+  let registers: (UInt64) -> UInt8 = { index in
+    if index < 4 { return 0 }
+    return index == 4 ? 1 : 0x52
+  }
   let oversized = writer.section(1, 30, payload, putByte)
-  let fitting = writer.section(1, 5, registers, putByte)
+  let fitting = writer.section(1, 6, registers, putByte)
   let backtrace = writer.section(2, 4, cpuZero, putByte)
   let log = writer.section(3, 0, payload, putByte)
   let trace = writer.section(4, 0, payload, putByte)
@@ -29,7 +32,7 @@ func panicCommitIsBoundedAndTornRecordsAreRejected() {
   #expect(fitting && backtrace && log && trace)
   #expect(panicSize(63, readByte) == 0)
   #expect(writer.commit(putByte, persist) == true)
-  #expect(panicSize(63, readByte) == 58)
+  #expect(panicSize(63, readByte) == 59)
   #expect(panicRecordCause(63, readByte) == .kernelAssertionFailed)
   #expect(panicSize(57, readByte) == 0)
   panicBytes[38] = 0
@@ -76,7 +79,8 @@ func invalidSharedTailCannotAdvancePrivateRingHead() {
 func panicValidationRequiresCanonicalCpuPairsBeforeTheTails() {
   func record(
     reordered: Bool = false, mismatchedCPU: Bool = false, missingBacktrace: Bool = false,
-    declaredCPUs: UInt64 = 1
+    declaredCPUs: UInt64 = 1, registerStatus: UInt8 = 1,
+    registerBytes: UInt64 = 1
   ) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 128)
     var writer = PanicWriter(capacity: 128)
@@ -84,15 +88,18 @@ func panicValidationRequiresCanonicalCpuPairsBeforeTheTails() {
     ok = writer.section(
       PanicLayout.causeKind, PanicLayout.causeBytes,
       { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, { bytes[Int($0)] = $1 }) && ok
-    let registers: (UInt64) -> UInt8 = { $0 < 4 ? 0 : 0x52 }
+    let registers: (UInt64) -> UInt8 = { index in
+      if index < 4 { return 0 }
+      return index == 4 ? registerStatus : 0x52
+    }
     let backtraceCPU: (UInt64) -> UInt8 = { index in
       index == 0 && mismatchedCPU ? 1 : 0
     }
     if reordered {
       ok = writer.section(2, 4, backtraceCPU, { bytes[Int($0)] = $1 }) && ok
-      ok = writer.section(1, 5, registers, { bytes[Int($0)] = $1 }) && ok
+      ok = writer.section(1, 5 + registerBytes, registers, { bytes[Int($0)] = $1 }) && ok
     } else {
-      ok = writer.section(1, 5, registers, { bytes[Int($0)] = $1 }) && ok
+      ok = writer.section(1, 5 + registerBytes, registers, { bytes[Int($0)] = $1 }) && ok
       if !missingBacktrace {
         ok = writer.section(2, 4, backtraceCPU, { bytes[Int($0)] = $1 }) && ok
       }
@@ -105,9 +112,16 @@ func panicValidationRequiresCanonicalCpuPairsBeforeTheTails() {
   }
 
   #expect(panicSize(128, { record()[Int($0)] }) != 0)
+  #expect(
+    panicSize(
+      128,
+      { record(registerStatus: 0xfe, registerBytes: 0)[Int($0)] }) != 0)
   for variant in [
     record(reordered: true), record(mismatchedCPU: true), record(missingBacktrace: true),
-    record(declaredCPUs: 2),
+    record(declaredCPUs: 2), record(registerStatus: 0), record(registerStatus: 5),
+    record(registerStatus: 0x52), record(registerBytes: 0),
+    record(registerStatus: 0xfe, registerBytes: 1),
+    record(registerStatus: 0xff, registerBytes: 1),
   ] {
     #expect(panicSize(128, { variant[Int($0)] }) == 0)
   }

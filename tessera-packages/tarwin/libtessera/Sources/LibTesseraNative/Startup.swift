@@ -431,6 +431,11 @@ struct BodyDecoder {
     guard start <= bytes.count, size <= bytes.count - start else {
       throw TesseraError(.invalidArgument)
     }
+    // Alignment padding is part of the wire format, not spare bytes: wire
+    // format v1 writes zeros there, and a strict reader accepts nothing else.
+    for index in offset..<start where bytes[index] != 0 {
+      throw TesseraError(.invalidArgument)
+    }
     offset = start + size
     return start
   }
@@ -451,7 +456,14 @@ struct BodyDecoder {
   mutating func blob() throws(TesseraError) -> UnsafeRawBufferPointer {
     let raw = try u64()
     guard raw <= UInt64(bytes.count - offset) else { throw TesseraError(.invalidArgument) }
-    let at = try take((Int(raw) + 7) & ~7, alignment: 8)
-    return UnsafeRawBufferPointer(rebasing: bytes[at..<at + Int(raw)])
+    let count = Int(raw)
+    guard count <= Int.max - 7 else { throw TesseraError(.invalidArgument) }
+    let at = try take((count + 7) & ~7, alignment: 8)
+    // Payload padding is zero-filled by wire format v1. Rejecting nonzero
+    // bytes keeps two encodings of one logical record from existing.
+    for index in (at + count)..<(at + ((count + 7) & ~7)) where bytes[index] != 0 {
+      throw TesseraError(.invalidArgument)
+    }
+    return UnsafeRawBufferPointer(rebasing: bytes[at..<at + count])
   }
 }

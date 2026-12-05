@@ -256,6 +256,20 @@ final class PanicRecordTests: XCTestCase {
     XCTAssertEqual(newest.last, 40)
     XCTAssertEqual(newest, Array((41 - UInt64(newest.count))...40))
 
+    // Cutting the front of either tail does not make the evidence reader
+    // lose the end-aligned CPU rows or the newest complete log entries.
+    var readCPUs = 0
+    var readItems: [PanicTraceTailItem] = []
+    let summary = try XCTUnwrap(
+      readPanicEvidence(
+        UInt64(machine.region.count), byte: { machine.region[Int($0)] },
+        cpu: { _ in readCPUs += 1 }, logEntry: { _ in },
+        traceItem: { readItems.append($0) }))
+    XCTAssertEqual(summary.cpuCount, 2)
+    XCTAssertEqual(readCPUs, 2)
+    XCTAssertEqual(readItems.last?.cpu, 0)
+    XCTAssertEqual(readItems.last?.record.monotonicNanos, 40)
+
     let tiny = try Machine(cpuCount: 2, regionBytes: 48)
     tiny.stop(0, .panicking)
     tiny.stop(1, .interrupt)
@@ -316,5 +330,122 @@ final class PanicRecordTests: XCTestCase {
     let length = panicSize(UInt64(bytes.count)) { bytes[Int($0)] }
     XCTAssertGreaterThan(length, 0)
     print("panic record, 4096 CPUs: \(length) bytes in \(best)")
+  }
+
+  /// The evidence reader decodes one committed record in CPU order, then the
+  /// complete log and trace tail entries in the tails' canonical oldest-to-
+  /// newest order. Zero rows for CPUs with less trace history are not items.
+  func testEvidenceReaderDecodesTheCanonicalRecord() throws {
+    let machine = try Machine()
+    XCTAssertEqual(machine.logLine(100), .stored)
+    XCTAssertEqual(machine.logLine(200), .stored)
+    XCTAssertEqual(machine.switchThread(cpu: 0, at: 110), .stored)
+    XCTAssertEqual(machine.switchThread(cpu: 2, at: 120), .stored)
+    XCTAssertEqual(machine.switchThread(cpu: 2, at: 130), .stored)
+    XCTAssertEqual(reportPanicCause(cause, time: 300, cpu: 1, to: machine.log.pointee), .stored)
+    machine.stop(1, .panicking)
+    machine.stop(0, .interrupt)
+    XCTAssertEqual(machine.area.pointee.seal(cpu: 2, online: true), .unresponsive)
+    XCTAssertEqual(machine.write(cause, time: 300), .ramOnly)
+
+    var cpus: [PanicRecordCPU] = []
+    var entries: [KernelLogEntry] = []
+    var items: [PanicTraceTailItem] = []
+    let summary = try XCTUnwrap(
+      readPanicEvidence(
+        UInt64(machine.region.count), byte: { machine.region[Int($0)] },
+        cpu: { cpus.append($0) }, logEntry: { entries.append($0) },
+        traceItem: { items.append($0) }))
+
+    XCTAssertEqual(summary.length, panicSize(UInt64(machine.region.count)) { machine.region[Int($0)] })
+    XCTAssertEqual(summary.cpuCount, 3)
+    XCTAssertEqual(summary.cause, panicRecordDiagnostic(cause.code))
+    XCTAssertEqual(cpus.map(\.cpu), [0, 1, 2])
+    XCTAssertEqual(
+      cpus.map(\.status),
+      [.captured(.interrupt), .captured(.panicking), .unresponsive])
+    XCTAssertEqual(cpus.map(\.registerByteCount), [16, 16, 0])
+    XCTAssertEqual(cpus.map(\.frameCount), [2, 2, 0])
+    let readByte: (UInt64) -> UInt8 = { machine.region[Int($0)] }
+    XCTAssertEqual(cpus[0].registerByte(0, recordByte: readByte), 0x10)
+    XCTAssertEqual(cpus[1].registerByte(15, recordByte: readByte), 0x2f)
+    XCTAssertEqual(cpus[2].registerByte(0, recordByte: readByte), 0)
+    XCTAssertEqual(cpus[0].frame(0, recordByte: readByte), 0x1000)
+    XCTAssertEqual(cpus[1].frame(1, recordByte: readByte), 0x2001)
+    XCTAssertEqual(cpus[2].frame(0, recordByte: readByte), 0)
+
+    XCTAssertEqual(entries.map(\.monotonicNanos), [100, 200, 300, 300])
+    XCTAssertEqual(items.map(\.cpu), [2, 0, 2])
+    XCTAssertEqual(items.map(\.record.monotonicNanos), [120, 110, 130])
+  }
+
+  /// A malformed complete record inside either tail is invalid evidence. The
+  /// reader validates both tails before invoking any consumer callback, so a
+  /// diagnostic collector never archives a partial interpretation as fact.
+  func testEvidenceReaderRejectsMalformedTailEvidenceBeforeDelivery() throws {
+    let machine = try Machine(cpuCount: 1)
+    XCTAssertEqual(machine.logLine(100), .stored)
+    machine.log.pointee.ringRegion[Int(KernelLogRingLayout.recordsOffset + 6)] = 1
+    machine.stop(0, .panicking)
+    XCTAssertEqual(machine.write(cause, time: 300), .ramOnly)
+
+    var delivered = 0
+    let summary = readPanicEvidence(
+      UInt64(machine.region.count), byte: { machine.region[Int($0)] },
+      cpu: { _ in delivered += 1 }, logEntry: { _ in delivered += 1 },
+      traceItem: { _ in delivered += 1 })
+    XCTAssertNil(summary)
+    XCTAssertEqual(delivered, 0)
+  }
+
+  /// Reading evidence costs bounded linear passes over the record being read.
+  /// The per-CPU cost at the format's 4,096-CPU limit must not grow faster than
+  /// the number of CPUs the record contains.
+  func testEvidenceReaderCostIsLinearInRecordCPUs() throws {
+    func syntheticRecord(cpuCount: UInt64) -> [UInt8] {
+      var bytes = [UInt8](repeating: 0, count: 1 << 20)
+      var writer = PanicWriter(capacity: UInt64(bytes.count))
+      var ok = writer.begin(cpuCount: cpuCount, { bytes[Int($0)] = $1 }, {})
+      ok = writer.section(
+        PanicLayout.causeKind, PanicLayout.causeBytes,
+        { TarwinDiagnostic.kernelAssertionFailed.codeByte($0) }, { bytes[Int($0)] = $1 }) && ok
+      for cpu: UInt64 in 0..<cpuCount {
+        ok = writer.section(
+          1, 6,
+          { index in
+            if index < 4 { return UInt8(truncatingIfNeeded: cpu >> (index * 8)) }
+            return index == 4 ? 1 : 0x52
+          }, { bytes[Int($0)] = $1 }) && ok
+        ok = writer.section(
+          2, 4,
+          { UInt8(truncatingIfNeeded: cpu >> ($0 * 8)) }, { bytes[Int($0)] = $1 }) && ok
+      }
+      ok = writer.section(3, 0, { _ in 0 }, { bytes[Int($0)] = $1 }) && ok
+      ok = writer.section(4, 0, { _ in 0 }, { bytes[Int($0)] = $1 }) && ok
+      ok = writer.commit({ bytes[Int($0)] = $1 }, {}) && ok
+      XCTAssertTrue(ok)
+      return bytes
+    }
+    func cost(cpuCount: UInt64) -> Double {
+      let bytes = syntheticRecord(cpuCount: cpuCount)
+      var best = Duration.seconds(3600)
+      for _ in 0..<5 {
+        var seen: UInt64 = 0
+        let elapsed = ContinuousClock().measure {
+          let summary = readPanicEvidence(
+            UInt64(bytes.count), byte: { bytes[Int($0)] },
+            cpu: { _ in seen += 1 }, logEntry: { _ in seen += 1 },
+            traceItem: { _ in seen += 1 })
+          XCTAssertNotNil(summary)
+        }
+        XCTAssertEqual(seen, cpuCount)
+        best = min(best, elapsed)
+      }
+      return Double(best.components.attoseconds) / 1_000_000_000 / Double(cpuCount)
+    }
+    let small = cost(cpuCount: 64)
+    let large = cost(cpuCount: 4096)
+    print("panic evidence read: 64 CPUs \(small) ns/CPU; 4,096 CPUs \(large) ns/CPU")
+    XCTAssertLessThanOrEqual(large, small * 4 + 2_000)
   }
 }

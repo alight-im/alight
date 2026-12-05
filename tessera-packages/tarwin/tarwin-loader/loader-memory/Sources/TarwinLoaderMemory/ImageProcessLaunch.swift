@@ -1,4 +1,5 @@
 import TarwinLoader
+import TarwinLoaderLinking
 import TarwinLoaderKernel
 import TarwinMM
 import TarwinSecurity
@@ -37,6 +38,64 @@ public protocol ImageProcessBinder {
     memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
     protection: ImageProtectionPlanBuffers
   ) -> ImageLoadRegistration?
+
+  /// Take the whole-image linkage proof the image's admission built. False
+  /// when the proof is not for the exact records and machine this binder was
+  /// made with. Binders that cannot prove their write set cannot bind a
+  /// catalog image.
+  mutating func validateLinkage(_ validated: LinkValidatedImage) -> Bool
+}
+
+extension ImageProcessBinder {
+  public mutating func validateLinkage(_ validated: LinkValidatedImage) -> Bool { false }
+}
+
+private func sameLoaderTable(_ left: LoaderTable, _ right: LoaderTable) -> Bool {
+  left.bytes == right.bytes && left.count == right.count
+}
+
+private func sameLoaderDirectory(_ left: LoaderDirectory, _ right: LoaderDirectory) -> Bool {
+  sameLoaderTable(left[.relative], right[.relative])
+    && sameLoaderTable(left[.authenticated], right[.authenticated])
+    && sameLoaderTable(left[.imports], right[.imports])
+    && sameLoaderTable(left[.runtime], right[.runtime])
+    && sameLoaderTable(left[.dispatch], right[.dispatch])
+    && sameLoaderTable(left[.tls], right[.tls])
+    && sameLoaderTable(left[.gpu], right[.gpu])
+    && sameLoaderTable(left[.features], right[.features])
+    && sameLoaderTable(left[.dispatchFields], right[.dispatchFields])
+}
+
+private func linkageProofMatches(
+  _ validated: LinkValidatedImage, directory: LoaderDirectory,
+  section: UnsafeRawBufferPointer, machine: UInt16
+) -> Bool {
+  validated.machine == machine && validated.section.baseAddress == section.baseAddress
+    && validated.section.count == section.count
+    && sameLoaderDirectory(validated.directory, directory)
+}
+
+private func sameImageNotes(_ left: ImageNotes, _ right: ImageNotes) -> Bool {
+  left.buildID == right.buildID && left.signature == right.signature
+    && left.entitlements == right.entitlements && left.train == right.train
+    && left.target == right.target && left.finalizer == right.finalizer
+    && left.profile == right.profile
+}
+
+private func linkageProofIsForImage(
+  _ validated: LinkValidatedImage, image: InspectedImage, file: UnsafeRawBufferPointer
+) -> Bool {
+  validated.file.baseAddress == file.baseAddress && validated.file.count == file.count
+    && validated.image.entry == image.entry
+    && validated.image.programHeaders == image.programHeaders
+    && validated.image.loaderRecords == image.loaderRecords
+    && sameImageNotes(validated.image.notes, image.notes)
+}
+
+private func linkageProofIsForPlacement(
+  _ validated: LinkValidatedImage, placement: ImagePlacementReservation
+) -> Bool {
+  validated.reservationBytes == placement.range.count
 }
 
 /// `bindPlainImageInPlace` (x64, RV64) with its inputs. `section` is the
@@ -57,6 +116,7 @@ public struct PlainImageBinder<Provider: CPUFeatureByteProvider>: ImageProcessBi
   public var exceptionScratch: UnsafeMutableRawBufferPointer
   public var rollback: UnsafeMutableRawBufferPointer
   public var provider: Provider
+  public private(set) var validatedLink: LinkValidatedImage?
 
   public init(
     machine: UInt16, directory: LoaderDirectory, section: UnsafeRawBufferPointer,
@@ -83,6 +143,15 @@ public struct PlainImageBinder<Provider: CPUFeatureByteProvider>: ImageProcessBi
     self.exceptionScratch = exceptionScratch
     self.rollback = rollback
     self.provider = provider
+    validatedLink = nil
+  }
+
+  public mutating func validateLinkage(_ validated: LinkValidatedImage) -> Bool {
+    guard linkageProofMatches(
+      validated, directory: directory, section: section, machine: machine)
+    else { return false }
+    validatedLink = validated
+    return true
   }
 
   public mutating func bind(
@@ -90,7 +159,20 @@ public struct PlainImageBinder<Provider: CPUFeatureByteProvider>: ImageProcessBi
     memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
     protection: ImageProtectionPlanBuffers
   ) -> ImageLoadRegistration? {
-    bindPlainImageInPlace(
+    if let validated = validatedLink {
+      guard linkageProofIsForImage(validated, image: image, file: file),
+        linkageProofIsForPlacement(validated, placement: placement)
+      else { return nil }
+      return bindPlainLinkedImageInPlace(
+        validated,
+        memory: memory, placement: placement, imageRole: imageRole,
+        importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+        trustedFeatures: trustedFeatures, tls: tls, initializerContext: initializerContext,
+        dispatchScratch: dispatchScratch, featureScratch: featureScratch,
+        exceptionScratch: exceptionScratch, rollback: rollback, protection: protection,
+        provider: &provider)
+    }
+    return bindPlainImageInPlace(
       image, directory: directory, file: file, section: section, memory: memory,
       placement: placement, machine: machine, imageRole: imageRole,
       importAddresses: importAddresses, runtimeBindings: runtimeBindings,
@@ -120,6 +202,7 @@ public struct ArmImageBinder<Signer: StoragePointerSigner, Provider: CPUFeatureB
   public var rollback: UnsafeMutableRawBufferPointer
   public var signer: Signer
   public var provider: Provider
+  public private(set) var validatedLink: LinkValidatedImage?
 
   public init(
     directory: LoaderDirectory, section: UnsafeRawBufferPointer, imageRole: ImageLoadRole,
@@ -143,6 +226,15 @@ public struct ArmImageBinder<Signer: StoragePointerSigner, Provider: CPUFeatureB
     self.rollback = rollback
     self.signer = signer
     self.provider = provider
+    validatedLink = nil
+  }
+
+  public mutating func validateLinkage(_ validated: LinkValidatedImage) -> Bool {
+    guard linkageProofMatches(
+      validated, directory: directory, section: section, machine: machine)
+    else { return false }
+    validatedLink = validated
+    return true
   }
 
   public mutating func bind(
@@ -150,7 +242,19 @@ public struct ArmImageBinder<Signer: StoragePointerSigner, Provider: CPUFeatureB
     memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
     protection: ImageProtectionPlanBuffers
   ) -> ImageLoadRegistration? {
-    bindArmImageInPlace(
+    if let validated = validatedLink {
+      guard linkageProofIsForImage(validated, image: image, file: file),
+        linkageProofIsForPlacement(validated, placement: placement)
+      else { return nil }
+      return unsafe bindArmLinkedImageInPlace(
+        validated,
+        memory: memory, placement: placement, imageRole: imageRole,
+        importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+        trustedFeatures: trustedFeatures, tls: tls, initializerContext: initializerContext,
+        scratch: scratch, exceptionScratch: exceptionScratch, rollback: rollback,
+        protection: protection, signer: &signer, provider: &provider)
+    }
+    return bindArmImageInPlace(
       image, directory: directory, file: file, section: section, memory: memory,
       placement: placement, imageRole: imageRole, importAddresses: importAddresses,
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures, tls: tls,

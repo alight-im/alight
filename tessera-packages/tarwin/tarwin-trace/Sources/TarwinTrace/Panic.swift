@@ -1,4 +1,4 @@
-// Train-private panic format: commit byte, version, little-endian online-CPU
+// Train-private panic format: commit byte, version, little-endian CPU-slot
 // count:u16, length and CRC32 (little endian); payload TLVs: kind:u8, size:u32,
 // bytes. The checksum covers the CPU count followed by the payload. The writer
 // can only address the reserved region through the composition-provided accessors.
@@ -9,6 +9,10 @@ public enum PanicLayout {
   public static let causeKind: UInt8 = 5
   public static let causeBytes: UInt64 = 12
   public static let causeRecordBytes: UInt64 = 5 + causeBytes
+  public static let capturedStopSourceLowest: UInt8 = 1
+  public static let capturedStopSourceHighest: UInt8 = 4
+  public static let offlineStatus: UInt8 = 0xfe
+  public static let unresponsiveStatus: UInt8 = 0xff
 }
 
 func panicDiagnosticAtHeader(_ get: (UInt64) -> UInt8) -> TarwinDiagnostic? {
@@ -70,7 +74,7 @@ public struct PanicWriter {
     self.capacity = capacity
   }
 
-  /// Start a record for a machine with exactly `cpuCount` online CPUs. The
+  /// Start a record for a machine with exactly `cpuCount` CPU slots. The
   /// count is part of the fixed header so validation can prove that the dense
   /// register/backtrace sequence accounts for every CPU without trusting an
   /// external machine description or a mutable runtime count.
@@ -138,7 +142,7 @@ public struct PanicWriter {
 }
 
 /// Validate a committed panic record. Bytes 2...3 of the fixed header carry
-/// the little-endian online-CPU count bound by the writer. Section 28.4
+/// the little-endian CPU-slot count bound by the writer. Section 28.4
 /// requires registers and a backtrace for every CPU, so a dense pair sequence
 /// that stops before that count (or continues past it) is invalid even when
 /// its checksum is internally consistent.
@@ -190,6 +194,20 @@ public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
     let payload = i + 5
     if kind == 1 {
       if payloadLength <= 4 || panicLittleEndian32(get, payload) != nextCPU { return 0 }
+      // PN-006's payload is one status byte followed by architecture
+      // registers. A captured CPU has registers; the offline and
+      // unresponsive markers are the whole evidence for that CPU and carry
+      // no fake register bytes.
+      let status = get(payload + 4)
+      if status == PanicLayout.offlineStatus || status == PanicLayout.unresponsiveStatus {
+        if payloadLength != 5 { return 0 }
+      } else if status >= PanicLayout.capturedStopSourceLowest
+        && status <= PanicLayout.capturedStopSourceHighest
+      {
+        if payloadLength == 5 { return 0 }
+      } else {
+        return 0
+      }
       expectBacktrace = true
     } else {
       if payloadLength < 4 || (payloadLength - 4) % 8 != 0

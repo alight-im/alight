@@ -14,6 +14,8 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
     public var composite = false
     /// Whether the voice interface follows, with its isochronous settings.
     public var voice = true
+    /// Whether the configuration advertises remote wakeup.
+    public var remoteWake = false
     public var eventPacket: UInt16 = 16
     public var dataPacket: UInt16 = 64
     /// The largest data payload the controller takes (Read Buffer Size).
@@ -117,7 +119,10 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
             SimulatedEndpoint(address: 0x03, attributes: 1, maxPacket: 9, interval: 1),
           ], extra: []))
     }
-    super.init(speed: .full, configurations: [SimulatedConfiguration(interfaces: interfaces)])
+    super.init(speed: .full, configurations: [
+      SimulatedConfiguration(
+        attributes: options.remoteWake ? 0xa0 : 0x80, interfaces: interfaces)
+    ])
     deviceClass = options.composite ? 0xef : 0xe0
   }
 

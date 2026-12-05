@@ -36,10 +36,14 @@ specifications leave open.
   records in its ring. A packet the controller refused is reported lost
   and the transport goes on; a halted endpoint is recovered. `suspend`
   takes the transfers off the bus and `resume` puts them back, data that
-  was under way first.
+  was under way first. A controller that resumes itself by remote wakeup
+  is put back on the bus as soon as the USB core reports it, with packets
+  that waited while it slept following in order.
 - `UsbBluetoothNodeDriver` is the DeviceKit driver of the controller's
   node, the device's or the interface's: probe, start, the registered
-  `Bluetooth` endpoint, stop, suspend, resume and removal.
+  `Bluetooth` endpoint, stop, suspend, resume and removal. The node is
+  wake-capable when the controller's configuration advertises remote
+  wakeup, and the driver declares the Bluetooth wake event.
 - `UsbBluetoothSimulation` is a Swift model of such a controller for
   `UsbSimulation`'s controller: it checks every command's addressing and
   length and every data packet against its buffer size, answers Reset,
@@ -65,8 +69,6 @@ as at the start.
   and the interface stays in its default setting, which has no bandwidth.
   Voice the controller routes to a codec of its own (PCM, I2S) needs
   nothing of the transport.
-- Remote wakeup: the controller is suspended with no wake armed, so a
-  connection attempt does not wake a suspended system.
 - Vendor bring-up: controllers that need firmware or a patch loaded before
   they answer HCI (most combined Wi-Fi and Bluetooth radios) need a
   vendor's driver, which outranks this one by its match score.
