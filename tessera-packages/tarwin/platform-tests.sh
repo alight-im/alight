@@ -670,6 +670,7 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserFaultProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/InstructionCacheProbe/run.sh" aarch64-none-none-elf
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh" riscv64-none-none-eabi

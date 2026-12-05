@@ -96,17 +96,47 @@ struct LinkFixtureImage {
   static let validEntry = base + UInt64(textAt)
   static let roAt = 4096
   static let rwAt = 8192
-  static let rwBytes = 256
-  static let tlsAt = rwAt + 240
+  static let rwBytes = 1024
+  static let relroAt = rwAt + 256
+  static let importAt = relroAt
+  static let dispatchDataAt = rwAt + 512
+  static let dispatchDataBytes = 128
+  static let relroBytes = 512
   static let tlsBytes = 16
+  static let tlsAt = rwAt + rwBytes - tlsBytes
   static let notesAt = 12288
 
   let bytes: [UInt8]
 
-  /// The virtual address of word `index` of the RW segment.
+  /// The virtual address of word `index` of the writable data that is not
+  /// relocation-read-only storage.
   static func rwSlot(_ index: UInt64) -> UInt64 {
     base + UInt64(rwAt) + index * 8
   }
+
+  /// The virtual address of data-import slot `index` in `.tirimport`.
+  /// Fixture imports are data imports, so they follow the dispatch slots.
+  static func importSlot(_ index: UInt64, dispatchCount: UInt64 = 0) -> UInt64 {
+    base + UInt64(importAt) + 16 + (dispatchCount + index) * 8
+  }
+
+  /// The virtual address of dispatch slot `index` in `.tirimport`.
+  static func dispatchSlot(_ index: UInt64) -> UInt64 {
+    base + UInt64(importAt) + 16 + index * 8
+  }
+
+  /// The virtual address of word `index` of `.data.rel.ro`.
+  static func dispatchFieldSlot(_ index: UInt64) -> UInt64 {
+    base + UInt64(dispatchDataAt) + index * 8
+  }
+
+  /// The virtual address of byte `index` of the TLS template.
+  static func tlsByte(_ index: UInt64) -> UInt64 {
+    base + UInt64(tlsAt) + index
+  }
+
+  /// The virtual address of the `.tirimport` header.
+  static var importHeaderAddress: UInt64 { base + UInt64(importAt) }
 
   init(
     records: LinkRecords, includeTLS: Bool = false,
@@ -125,20 +155,28 @@ struct LinkFixtureImage {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(UInt64(includeTLS ? 5 : 4), 56, 2)
+    put(UInt64(includeTLS ? 6 : 5), 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
       put(type, at, 4)
       put(flags, at + 4, 4)
       put(UInt64(offset), at + 8, 8)
-      put(type == 1 ? Self.base + UInt64(offset) : 0, at + 16, 8)
+      put(type == 4 ? 0 : Self.base + UInt64(offset), at + 16, 8)
       put(UInt64(size), at + 32, 8)
-      put(type == 1 ? UInt64(size) : 0, at + 40, 8)
+      put(type == 4 ? 0 : UInt64(size), at + 40, 8)
       put(type == 1 ? 4096 : 4, at + 48, 8)
     }
     program(0, 1, 5, 0, Self.textAt + Self.textBytes)
     program(1, 1, 4, Self.roAt, section.count)
     program(2, 1, 6, Self.rwAt, Self.rwBytes)
+    program(3, 0x6474_e552, 4, Self.relroAt, Self.relroBytes)
+    // `.tirimport` starts as the A.2 header followed by zero slots. The
+    // zeroed image bytes already are the slots; write only the four counts.
+    let importBytes = 16 + (records.imports.count + records.dispatchSets.count) * 8
+    put(0, Self.importAt, 4)
+    put(UInt64(records.imports.count), Self.importAt + 4, 4)
+    put(0, Self.importAt + 8, 4)
+    put(UInt64(records.dispatchSets.count), Self.importAt + 12, 4)
     // A valid x64 tagged landing pad in the RX segment: mov eax, tag;
     // endbr64. Authenticated relocation slots below initially carry its RVA,
     // exactly as a producer leaves the target word before relocation.
@@ -162,7 +200,7 @@ struct LinkFixtureImage {
     if includeTLS {
       // The final sixteen bytes of the RW load are one aligned PT_TLS
       // template. Relocation slots used by the tests stay below them.
-      let at = 64 + 4 * 56
+      let at = 64 + 5 * 56
       put(7, at, 4)
       put(4, at + 4, 4)
       put(UInt64(Self.tlsAt), at + 8, 8)
@@ -181,26 +219,32 @@ struct LinkFixtureImage {
     note(1, [UInt8](repeating: 0, count: 32))
     for type: UInt64 in 2...5 { note(type, [0]) }
     note(7, [1, 1])
-    program(3, 4, 4, Self.notesAt, file.count - Self.notesAt)
+    program(4, 4, 4, Self.notesAt, file.count - Self.notesAt)
 
     func aligned() { file += [UInt8](repeating: 0, count: (8 - file.count % 8) % 8) }
     aligned()
-    let names = Array("\0.shstrtab\0.text\0.data\0.tirload\0".utf8)
+    let orderedNames = [".shstrtab", ".text", ".data.rel.ro", ".tirimport", ".data", ".tirload"]
+    var names: [UInt8] = [0]
+    var nameOffsets: [String: Int] = [:]
+    for name in orderedNames {
+      nameOffsets[name] = names.count
+      names += Array(name.utf8) + [0]
+    }
     let shstrAt = file.count
     file += names
     aligned()
     let tableAt = file.count
-    let sectionCount = 5
+    let sectionCount = 7
     file += [UInt8](repeating: 0, count: 64 * sectionCount)
     put(UInt64(tableAt), 40, 8)
     put(64, 58, 2)
     put(UInt64(sectionCount), 60, 2)
     put(1, 62, 2)
     func writeSection(
-      _ index: Int, _ name: Int, _ flags: UInt64, _ address: UInt64, _ offset: Int, _ size: Int
+      _ index: Int, _ name: String, _ flags: UInt64, _ address: UInt64, _ offset: Int, _ size: Int
     ) {
       let at = tableAt + index * 64
-      put(UInt64(name), at, 4)
+      put(UInt64(nameOffsets[name]!), at, 4)
       put(1, at + 4, 4)
       put(flags, at + 8, 8)
       put(address, at + 16, 8)
@@ -209,11 +253,18 @@ struct LinkFixtureImage {
       put(1, at + 48, 8)
     }
     // shstrtab is type 3, not 1: fix its type field.
-    writeSection(1, 1, 0, 0, shstrAt, names.count)
+    writeSection(1, ".shstrtab", 0, 0, shstrAt, names.count)
     put(3, tableAt + 64 + 4, 4)
-    writeSection(2, 11, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
-    writeSection(3, 17, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
-    writeSection(4, 23, 2, Self.base + UInt64(Self.roAt), Self.roAt, section.count)
+    writeSection(2, ".text", 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
+    writeSection(
+      3, ".data.rel.ro", 3, Self.base + UInt64(Self.dispatchDataAt), Self.dispatchDataAt,
+      Self.dispatchDataBytes)
+    writeSection(
+      4, ".tirimport", 3, Self.base + UInt64(Self.importAt), Self.importAt, importBytes)
+    // The plain writable data section is only the non-RELRO prefix. The RW
+    // load itself covers the RELRO sections and the TLS template as well.
+    writeSection(5, ".data", 3, Self.base + UInt64(Self.rwAt), Self.rwAt, 256)
+    writeSection(6, ".tirload", 2, Self.base + UInt64(Self.roAt), Self.roAt, section.count)
     mutateHeader?(&file)
     bytes = file
   }
@@ -250,7 +301,7 @@ final class LinkageValidationTests: XCTestCase {
     var records = LinkRecords()
     records.relativeSlots = [LinkFixtureImage.rwSlot(0)]
     records.authenticatedSlots = [(LinkFixtureImage.rwSlot(2), 0x1234)]
-    records.imports = [(LinkFixtureImage.rwSlot(4), "module", "symbol")]
+    records.imports = [(LinkFixtureImage.importSlot(0), "module", "symbol")]
     let image = LinkFixtureImage(records: records)
     guard let inspected = image.inspect() else {
       XCTFail("fixture does not inspect")
@@ -356,7 +407,7 @@ final class LinkageValidationTests: XCTestCase {
 
   func testResolveLinkedImageImportsReportsMissingModule() {
     var records = LinkRecords()
-    records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]
+    records.imports = [(LinkFixtureImage.importSlot(0), "module", "symbol")]
     let image = LinkFixtureImage(records: records)
     guard case .some(.some(let validated)) = validate(image) else {
       XCTFail("well-formed image refused")
@@ -380,7 +431,7 @@ final class LinkageValidationTests: XCTestCase {
 
   func testImportResolutionRollbackCannotOverwriteLoaderRecords() {
     var records = LinkRecords()
-    records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]
+    records.imports = [(LinkFixtureImage.importSlot(0), "module", "symbol")]
     let image = LinkFixtureImage(records: records)
     let fileCopy = UnsafeMutableRawBufferPointer.allocate(
       byteCount: image.bytes.count, alignment: 16)
@@ -429,7 +480,7 @@ final class LinkageValidationTests: XCTestCase {
 
   func testModuleImageViewCarriesTheSameSectionAndDirectory() {
     var records = LinkRecords()
-    records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]
+    records.imports = [(LinkFixtureImage.importSlot(0), "module", "symbol")]
     let image = LinkFixtureImage(records: records)
     guard case .some(.some(let validated)) = validate(image) else {
       XCTFail("well-formed image refused")
@@ -474,14 +525,14 @@ final class LinkageValidationTests: XCTestCase {
   private func dispatchRecords(field: Bool = true) -> LinkRecords {
     var records = LinkRecords()
     records.dispatchSets = [(
-      slot: LinkFixtureImage.rwSlot(10), tag: LinkFixtureImage.validTag,
+      slot: LinkFixtureImage.dispatchSlot(0), tag: LinkFixtureImage.validTag,
       candidates: [
         (entry: LinkFixtureImage.validEntry, features: ["sse4_2"]),
         (entry: LinkFixtureImage.validEntry, features: []),
       ])]
     if field {
       records.dispatchFields = [(
-        field: LinkFixtureImage.rwSlot(12), slot: LinkFixtureImage.rwSlot(10))]
+        field: LinkFixtureImage.dispatchFieldSlot(0), slot: LinkFixtureImage.dispatchSlot(0))]
     }
     return records
   }
@@ -514,7 +565,7 @@ final class LinkageValidationTests: XCTestCase {
 
   func testDispatchFieldMustReferenceADispatchSlot() {
     var records = dispatchRecords()
-    records.dispatchFields[0].slot = LinkFixtureImage.rwSlot(14)
+    records.dispatchFields[0].slot = LinkFixtureImage.dispatchFieldSlot(1)
     let image = LinkFixtureImage(records: records)
     if case .some(.some) = validate(image) {
       XCTFail("a dispatch field naming no dispatch slot validated")
@@ -523,7 +574,7 @@ final class LinkageValidationTests: XCTestCase {
 
   func testDispatchFieldOriginalWordMustBeTheFallback() {
     let image = LinkFixtureImage(records: dispatchRecords()) { file in
-      let offset = LinkFixtureImage.rwAt + 12 * 8
+      let offset = LinkFixtureImage.dispatchDataAt
       for byte in 0..<8 { file[offset + byte] = 0 }
     }
     if case .some(.some) = validate(image) {
@@ -533,7 +584,7 @@ final class LinkageValidationTests: XCTestCase {
 
   func testDispatchFieldInTLSIsRefused() {
     var records = dispatchRecords()
-    records.dispatchFields[0].field = LinkFixtureImage.rwSlot(30)
+    records.dispatchFields[0].field = LinkFixtureImage.tlsByte(0) & ~UInt64(7)
     let image = LinkFixtureImage(records: records, includeTLS: true)
     if case .some(.some) = validate(image) {
       XCTFail("a dispatch field inside the image's TLS template validated")
@@ -546,12 +597,67 @@ final class LinkageValidationTests: XCTestCase {
       (entry: LinkFixtureImage.validEntry, features: []),
     ]
     records.dispatchSets = [
-      (slot: LinkFixtureImage.rwSlot(12), tag: LinkFixtureImage.validTag, candidates: candidates),
-      (slot: LinkFixtureImage.rwSlot(10), tag: LinkFixtureImage.validTag, candidates: candidates),
+      (slot: LinkFixtureImage.dispatchSlot(1), tag: LinkFixtureImage.validTag, candidates: candidates),
+      (slot: LinkFixtureImage.dispatchSlot(0), tag: LinkFixtureImage.validTag, candidates: candidates),
     ]
     let image = LinkFixtureImage(records: records)
     if case .some(.some) = validate(image) {
       XCTFail("dispatch records outside ascending slot order validated")
+    }
+  }
+
+  func testImportSlotOutsideTirimportIsRefused() {
+    var records = LinkRecords()
+    records.imports = [(LinkFixtureImage.rwSlot(1), "module", "symbol")]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("an import slot outside .tirimport validated")
+    }
+  }
+
+  func testForeignRelocationCannotPatchTheImportHeader() {
+    var records = LinkRecords()
+    records.relativeSlots = [LinkFixtureImage.importHeaderAddress]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a relative relocation into the .tirimport header validated")
+    }
+  }
+
+  func testNonzeroInitialImportSlotIsRefused() {
+    var records = LinkRecords()
+    records.imports = [(LinkFixtureImage.importSlot(0), "module", "symbol")]
+    let image = LinkFixtureImage(records: records) { file in
+      file[LinkFixtureImage.importAt + 16] = 1
+    }
+    if case .some(.some) = validate(image) {
+      XCTFail("an initially nonzero .tirimport slot validated")
+    }
+  }
+
+  func testImportSectionWithoutRelroIsRefused() {
+    var records = LinkRecords()
+    records.imports = [(LinkFixtureImage.importSlot(0), "module", "symbol")]
+    let image = LinkFixtureImage(records: records) { file in
+      // Program header 3 is the fixture's PT_GNU_RELRO.
+      for byte in 0..<4 { file[64 + 3 * 56 + byte] = 0 }
+    }
+    if case .some(.some) = validate(image) {
+      XCTFail("a .tirimport section outside PT_GNU_RELRO validated")
+    }
+  }
+
+  func testDispatchFieldOutsideDataRelroIsRefused() {
+    var records = dispatchRecords()
+    records.dispatchFields[0].field = LinkFixtureImage.rwSlot(4)
+    let image = LinkFixtureImage(records: records) { file in
+      let fallback = records.dispatchFallback(for: LinkFixtureImage.dispatchSlot(0))!
+      for byte in 0..<8 {
+        file[LinkFixtureImage.rwAt + 4 * 8 + byte] = UInt8(truncatingIfNeeded: fallback >> (byte * 8))
+      }
+    }
+    if case .some(.some) = validate(image) {
+      XCTFail("a dispatch field outside .data.rel.ro validated")
     }
   }
 

@@ -48,6 +48,8 @@ struct ClosureFixture {
   static let roAt = 4096
   static let rwAt = 8192
   static let rwBytes = 256
+  static let importAt = rwAt + 128
+  static let relroBytes = 128
   static let notesAt = 12288
 
   let bytes: [UInt8]
@@ -56,6 +58,11 @@ struct ClosureFixture {
 
   static func rwSlot(_ index: UInt64) -> UInt64 {
     base + UInt64(rwAt) + index * 8
+  }
+
+  /// The virtual address of data-import slot `index` in `.tirimport`.
+  static func importSlot(_ index: UInt64) -> UInt64 {
+    base + UInt64(importAt) + 16 + index * 8
   }
 
   init(
@@ -74,15 +81,15 @@ struct ClosureFixture {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(4, 56, 2)
+    put(5, 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
       put(type, at, 4)
       put(flags, at + 4, 4)
       put(UInt64(offset), at + 8, 8)
-      put(type == 1 ? Self.base + UInt64(offset) : 0, at + 16, 8)
+      put(type == 4 ? 0 : Self.base + UInt64(offset), at + 16, 8)
       put(UInt64(size), at + 32, 8)
-      put(type == 1 ? UInt64(size) : 0, at + 40, 8)
+      put(type == 4 ? 0 : UInt64(size), at + 40, 8)
       put(type == 1 ? 4096 : 4, at + 48, 8)
     }
     // The RO segment holds `.tirload` and, 8-aligned behind it, one 8-byte
@@ -93,6 +100,12 @@ struct ClosureFixture {
     program(0, 1, 5, 0, Self.textAt + Self.textBytes)
     program(1, 1, 4, Self.roAt, roBytes)
     program(2, 1, 6, Self.rwAt, Self.rwBytes)
+    program(3, 0x6474_e552, 4, Self.importAt, Self.relroBytes)
+    // `.tirimport` is one zeroed data-import slot behind its A.2 counts.
+    put(0, Self.importAt, 4)
+    put(UInt64(imports.count), Self.importAt + 4, 4)
+    put(0, Self.importAt + 8, 4)
+    put(0, Self.importAt + 12, 4)
     for (index, byte) in records.enumerated() { file[Self.roAt + index] = byte }
 
     func note(_ type: UInt64, _ desc: [UInt8]) {
@@ -102,7 +115,7 @@ struct ClosureFixture {
     note(1, [UInt8](repeating: 0, count: 32))
     for type: UInt64 in 2...5 { note(type, [0]) }
     note(7, [1, 1])
-    program(3, 4, 4, Self.notesAt, file.count - Self.notesAt)
+    program(4, 4, 4, Self.notesAt, file.count - Self.notesAt)
 
     var symbols = [UInt8](repeating: 0, count: 24)
     var strings: [UInt8] = [0]
@@ -123,26 +136,33 @@ struct ClosureFixture {
     let stringsAt = file.count
     file += strings
     aligned()
-    let names = Array("\0.shstrtab\0.dynsym\0.dynstr\0.text\0.data\0.rodata\0.tirload\0".utf8)
-    // Name offsets: 1 .shstrtab, 11 .dynsym, 19 .dynstr, 27 .text, 33 .data,
-    // 39 .rodata, 47 .tirload.
+    let orderedNames = [
+      ".shstrtab", ".dynsym", ".dynstr", ".text", ".rodata", ".tirimport", ".data",
+      ".tirload",
+    ]
+    var names: [UInt8] = [0]
+    var nameOffsets: [String: Int] = [:]
+    for name in orderedNames {
+      nameOffsets[name] = names.count
+      names += Array(name.utf8) + [0]
+    }
     let shstrAt = file.count
     file += names
     aligned()
     let tableAt = file.count
-    let sectionCount = 8
+    let sectionCount = 9
     file += [UInt8](repeating: 0, count: 64 * sectionCount)
     put(UInt64(tableAt), 40, 8)
     put(64, 58, 2)
     put(UInt64(sectionCount), 60, 2)
     put(1, 62, 2)
     func writeSection(
-      _ index: Int, _ name: Int, _ type: UInt64, _ flags: UInt64, _ address: UInt64,
+      _ index: Int, _ name: String, _ type: UInt64, _ flags: UInt64, _ address: UInt64,
       _ offset: Int, _ size: Int, link: UInt64 = 0, info: UInt64 = 0, align: UInt64 = 1,
       entry: UInt64 = 0
     ) {
       let at = tableAt + index * 64
-      put(UInt64(name), at, 4)
+      put(UInt64(nameOffsets[name]!), at, 4)
       put(type, at + 4, 4)
       put(flags, at + 8, 8)
       put(address, at + 16, 8)
@@ -153,18 +173,20 @@ struct ClosureFixture {
       put(align, at + 48, 8)
       put(entry, at + 56, 8)
     }
-    writeSection(1, 1, 3, 0, 0, shstrAt, names.count)
+    writeSection(1, ".shstrtab", 3, 0, 0, shstrAt, names.count)
     writeSection(
-      2, 11, 11, 0, 0, symbolsAt, symbols.count, link: 3, info: 1, align: 8, entry: 24)
-    writeSection(3, 19, 3, 0, 0, stringsAt, strings.count)
-    // Sections are in the TVISA 18.2 order the inventory validation requires:
-    // .text before .rodata before .data.
-    writeSection(4, 27, 1, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
+      2, ".dynsym", 11, 0, 0, symbolsAt, symbols.count, link: 3, info: 1, align: 8, entry: 24)
+    writeSection(3, ".dynstr", 3, 0, 0, stringsAt, strings.count)
+    // Sections are in the TVISA 18.2 order the inventory validation requires.
+    writeSection(4, ".text", 1, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
     writeSection(
-      5, 39, 1, 2, Self.base + UInt64(objectsAt), objectsAt, objectBytes)
-    writeSection(6, 33, 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
+      5, ".rodata", 1, 2, Self.base + UInt64(objectsAt), objectsAt, objectBytes)
     writeSection(
-      7, 47, 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
+      6, ".tirimport", 1, 3, Self.base + UInt64(Self.importAt), Self.importAt,
+      16 + imports.count * 8)
+    writeSection(7, ".data", 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, 128)
+    writeSection(
+      8, ".tirload", 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
     bytes = file
   }
 
@@ -374,7 +396,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testClosureResolvesImportsAgainstClosureFramework() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -409,7 +431,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testMissingSymbolRefusesAndLeavesNothingBound() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "absent")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "absent")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -436,7 +458,7 @@ final class LinkClosureResolutionTests: XCTestCase {
 
   func testModuleAbsentFromClosureAndProcessRefuses() {
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
     guard root.validated != nil else {
       XCTFail("fixture does not validate")
@@ -480,7 +502,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testImagesOutsideModuleNameOrderAreInvalid() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -503,7 +525,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testADuplicatedRootStepCannotOmitAFramework() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -527,7 +549,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testADuplicatedReusedStepCannotOmitTheRoot() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -565,7 +587,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testSuccessfulResolutionReturnsHandlesByImageIndexForInstallRollback() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -599,7 +621,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testInstallRollbackSweepWithdrawsEveryHandleExactlyOnceForAMalformedOrder() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -647,7 +669,7 @@ final class LinkClosureResolutionTests: XCTestCase {
 
   func testFlatImportAddressStartsMustBeZeroBased() {
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
     guard root.validated != nil else {
       XCTFail("fixture does not validate")
@@ -662,7 +684,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testFlatImportAddressSlicesMustMatchImportRecordCounts() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
@@ -681,7 +703,7 @@ final class LinkClosureResolutionTests: XCTestCase {
 
   func testFlatImportAddressWordsCannotOverlapTheirStartTable() {
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
     guard root.validated != nil else {
       XCTFail("fixture does not validate")
@@ -704,7 +726,7 @@ final class LinkClosureResolutionTests: XCTestCase {
   func testAlreadyLoadedModuleIsNotBoundAgain() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = PinnedClosureImage(
       fixture: frameworkFixture, reservationBytes: reservationBytes)
     let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)

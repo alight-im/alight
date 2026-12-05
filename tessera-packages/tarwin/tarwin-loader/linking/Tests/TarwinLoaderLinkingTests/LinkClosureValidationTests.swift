@@ -106,7 +106,7 @@ final class LinkClosureValidationTests: XCTestCase {
   func testWellFormedClosureValidatesAndPlansDependencyFirst() {
     // Sorted input order: the empty-named root first, then the framework.
     let root = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
     let framework = ClosureFixture(imports: [], exports: ["object"])
     let (result, order) = run([
       (root, "", false),
@@ -146,7 +146,7 @@ final class LinkClosureValidationTests: XCTestCase {
 
   func testImportOfAbsentModuleIsMissingModule() {
     let root = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "absent", "object")])
+      imports: [(ClosureFixture.importSlot(0), "absent", "object")])
     let (result, _) = run([(root, "", false)])
     guard case .missingModule(let image) = result else {
       XCTFail("an import of an absent module planned: \(result)")
@@ -157,9 +157,9 @@ final class LinkClosureValidationTests: XCTestCase {
 
   func testDependencyCycleHasNoOrder() {
     let first = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "b", "object")], exports: ["object"])
+      imports: [(ClosureFixture.importSlot(0), "b", "object")], exports: ["object"])
     let second = ClosureFixture(
-      imports: [(ClosureFixture.rwSlot(0), "a", "object")], exports: ["object"])
+      imports: [(ClosureFixture.importSlot(0), "a", "object")], exports: ["object"])
     let (result, _) = run([
       (first, "a", false),
       (second, "b", false),

@@ -151,6 +151,12 @@ as the namespace and data operations; a backing file system that cannot
 perform one truthfully answers unsupported rather than emulating it. FAT
 and exFAT therefore answer unsupported for links, extended attributes,
 allocation modes their formats cannot represent, cloning and exchange.
+Atomic append keeps the sentinel through the kernel mount: scatter buffers
+and memory-object bytes are first gathered into the mount's contiguous
+bounce, then sent as one write whose offset remains `UInt64.max`. An append
+the bounce and wire stage cannot carry as one request fails out of range
+before the server is asked, so no prefix is published and no other append
+can interleave between pieces.
 
 A `File` carries the Map right: the kernel caches a server file's data in
 memory objects as it caches a TRFS file's (ST-067). `acquireFileMemory`

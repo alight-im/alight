@@ -41,6 +41,8 @@ let package = Package(
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-time"),
     .package(path: "../../tarwin-trace"),
+    .package(path: "../../tarwin-update"),
+    .package(path: "../../tarwin-image"),
   ],
   targets: [
     .target(
@@ -81,6 +83,12 @@ let package = Package(
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinUpdate", package: "tarwin-update"),
+        .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+        .product(name: "TarwinUpdateHosted", package: "tarwin-update"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
+        .product(name: "TarwinImageLink", package: "tarwin-image"),
+        .product(name: "TarbootSet", package: "Tarboot"),
         .product(name: "KCore", package: "kcore"),
       ]),
     .executableTarget(

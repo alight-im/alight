@@ -377,7 +377,10 @@ public func validateLinkImage(
     guard writableFileBacked(image, file: file, start: write.start, bytes: write.bytes)
     else { return nil }
   }
-  guard authenticatedRelocationTargetsValid(
+  guard linkSlotPlacementsValid(
+    image, file: file, directory: directory, section: section,
+    reservationBytes: reservationBytes),
+    authenticatedRelocationTargetsValid(
     image, file: file, directory: directory, section: section, machine: machine),
     tlsRelocationSymbolsValid(
       image, file: file, directory: directory, section: section),

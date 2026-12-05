@@ -98,24 +98,40 @@ public struct KernelWakeSourceSpace: ~Copyable, @unchecked Sendable {
     withRegistry { $0.sources(after: cursor, limit: limit, yield) }
   }
 
+  /// Arm one admitted suspend token through a whole-registry composition.
+  /// `operation` runs under the registry lock with the registry and the
+  /// rollback scratch pinned in this space, so a dispatcher such as a fixed
+  /// packet-wake device table can perform exactly one arming pass without
+  /// owning a second copy of either. It receives the same token, so the
+  /// composition cannot arm another sleep by mistake. It must not retain the
+  /// scratch, sleep or reenter this space.
+  // Invariant: `state` is the pinned state; the lock makes registry and
+  // scratch access exclusive. `scratch` is pinned with the state.
+  public func armForSleep(
+    token: UInt64,
+    through operation: (inout WakeSourceRegistry, UnsafeMutableBufferPointer<UInt64>, UInt64) -> Bool
+  ) -> Bool {
+    lock.lock()
+    let scratch = unsafe state.pointee.scratch
+    let result = unsafe operation(&state.pointee.registry, scratch, token)
+    lock.unlock()
+    return result
+  }
+
   /// Arm every enabled live registration for one admitted suspend token.
   /// The board's per-source operations run under the registry lock because
   /// that lock is the registry serialization `WakeSourceRegistry.armForSleep`
   /// requires; they are bounded register/timer operations and must not sleep
   /// or reenter this space. A refusal rolls the armed prefix back before the
   /// first device of the power plane is touched.
-  // Invariant: `state` is the pinned state; the lock makes registry and
-  // scratch access exclusive. `scratch` is pinned with the state.
+  // Invariant: As for the whole-registry arming composition.
   public func armForSleep(
     token: UInt64,
     arm: (WakeSource, UInt64) -> Bool, disarm: (WakeSource, UInt64) -> Void
   ) -> Bool {
-    lock.lock()
-    let scratch = unsafe state.pointee.scratch
-    let result = unsafe state.pointee.registry.armForSleep(
-      token: token, scratch: scratch, arm: arm, disarm: disarm)
-    lock.unlock()
-    return result
+    armForSleep(token: token) { registry, scratch, sleep in
+      registry.armForSleep(token: sleep, scratch: scratch, arm: arm, disarm: disarm)
+    }
   }
 
   /// Disarm exactly what this suspend token still has armed. A platform

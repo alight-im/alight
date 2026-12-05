@@ -292,13 +292,16 @@ public struct MachinePciRouting: Equatable, Sendable {
 /// coverage rules apply and a malformed table or root complex uncovers the
 /// whole host. `vtd` is x64 ACPI DMAR evidence: legacy VT-d translation
 /// keeps the requester identifier itself, so coverage joins no additional
-/// aliases, while uncovered or malformed coverage still fails closed.
+/// aliases, while uncovered or malformed coverage still fails closed. `ivrs`
+/// is x64 ACPI AMD IOMMU evidence: aliases firmware names are device-table
+/// identities, so requesters arriving under one index are inseparable.
 public enum MachinePciIommu: Equatable, Sendable {
   case unspecified
   case none
   case map(FirmwareIommuNexus)
   case iort(FirmwareIortSet)
   case vtd(FirmwareVtdSet)
+  case ivrs(FirmwareIvrsSet)
 }
 
 /// One PCI host bridge: an ECAM segment window and what firmware says of it.
@@ -741,6 +744,21 @@ public func enumerateMachine<A: PciEnumerationAccess>(
         switch table.translation(segment: host.segment, requester: item.requester) {
         case .covered:
           break
+        case .untranslated, .malformed:
+          directCoverage[index] = false
+        }
+      }
+    } else if case .ivrs(let table) = host.iommu {
+      var firstStreamRequester: [MachinePciStreamKey: Int] = [:]
+      for (index, item) in evidence.enumerated() {
+        switch table.translation(segment: host.segment, requester: item.requester) {
+        case .translated(let unit, let deviceIndex):
+          let key = MachinePciStreamKey(controllerNode: unit, streamId: UInt32(deviceIndex))
+          if let first = firstStreamRequester[key] {
+            aliasPairs.append((evidence[first].requester, item.requester))
+          } else {
+            firstStreamRequester[key] = index
+          }
         case .untranslated, .malformed:
           directCoverage[index] = false
         }

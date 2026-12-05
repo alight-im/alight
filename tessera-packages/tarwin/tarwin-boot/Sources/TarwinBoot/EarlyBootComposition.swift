@@ -165,6 +165,32 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// handout would copy the machine's boot secret into a second owner, so
   /// the composition refuses exactly rather than aliasing it.
   case bootSeedAlreadyTaken
+  /// The complete measured-boot artifact already exists. Re-verification
+  /// cannot replace it because the boot's authority is the first log
+  /// proven against the live machine, not whichever bytes a later caller
+  /// pins.
+  case measuredBootAlreadyAdmitted
+  /// The immutable admitted block carries no event log. A Tarwin boot
+  /// measures its boot set, so the absent extent is exact machine evidence
+  /// of an unmeasured boot, never an empty artifact.
+  case measuredBootLogAbsentInHandoff
+  /// The log bytes presented for verification do not begin at, or do not
+  /// exactly cover, the extent the admitted boot information block
+  /// published. The block's evidence is immutable, so a mismatch is never
+  /// a second opinion about where the log lives: it is corruption or
+  /// caller substitution.
+  case measuredBootLogExtentMismatch(
+    admittedAddress: UInt64, admittedBytes: UInt64,
+    presentedAddress: UInt64, presentedBytes: UInt64)
+  /// The boot-set bytes presented for verification do not begin at, or do
+  /// not exactly cover, the extent the admitted boot information block
+  /// published, for the same immutable-evidence reason.
+  case measuredBootSetExtentMismatch(
+    admittedAddress: UInt64, admittedBytes: UInt64,
+    presentedAddress: UInt64, presentedBytes: UInt64)
+  /// The unchanged failure evidence of measured-boot log verification
+  /// against the handed boot set and the machine's live PCRs.
+  case measuredBootVerification(MeasuredBootVerificationFailure)
 }
 
 /// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
@@ -317,6 +343,11 @@ public struct EarlyBootComposition {
   private var startupDriveConsumed = false
   /// The established heap layout, present once the heap is established.
   public private(set) var heapLayout: KernelHeapLayout?
+  /// The verified measured-boot evidence, present once the handed-off
+  /// event log has been proven against the immutable boot-set extent and
+  /// the machine's live PCRs. Boots whose immutable block carries no log
+  /// never carry this artifact.
+  public private(set) var measuredBootEvidence: MeasuredBootEvidence?
 
   public init() {}
 
@@ -581,6 +612,48 @@ public struct EarlyBootComposition {
     bootEntropySeedHeld = false
     bootSeedConsumed = true
     return .success(seed)
+  }
+
+  /// Admit the measured-boot evidence of the immutable handoff: the pinned
+  /// event log must exactly cover the extent the admitted block published,
+  /// the pinned boot-set bytes must exactly cover its immutable boot-set
+  /// extent, and the log must verify against those bytes and the machine's
+  /// live PCRs. Replay alone authenticates nothing — a substituted log
+  /// replays to substituted values — so PCRs 8 and 9 are replayed over the
+  /// complete log and compared with the caller's live reads; only equality
+  /// proves the machine's measurements are what the handed log records.
+  /// Admission is one-shot and changes no machine state beyond the reads,
+  /// so it is not an IM-044 phase; a handoff whose immutable block carries
+  /// no log is exact absent evidence rather than an empty artifact.
+  /// `readPCR` answers the live SHA-256 register value for indices 8 and 9
+  /// or nothing when the TPM read fails.
+  @unsafe public mutating func admitMeasuredBoot(
+    log: UnsafeRawBufferPointer, at logAddress: UInt64,
+    bootSet: UnsafeRawBufferPointer, at bootSetAddress: UInt64,
+    readPCR: (UInt8) -> InlineArray<32, UInt8>?
+  ) -> Result<MeasuredBootEvidence, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard measuredBootEvidence == nil else { return .failure(.measuredBootAlreadyAdmitted) }
+    guard info.logSize != 0 else { return .failure(.measuredBootLogAbsentInHandoff) }
+    guard info.logAddress == logAddress, UInt64(log.count) == info.logSize else {
+      return .failure(
+        .measuredBootLogExtentMismatch(
+          admittedAddress: info.logAddress, admittedBytes: info.logSize,
+          presentedAddress: logAddress, presentedBytes: UInt64(log.count)))
+    }
+    guard info.bootSet == bootSetAddress, UInt64(bootSet.count) == info.bootSetSize else {
+      return .failure(
+        .measuredBootSetExtentMismatch(
+          admittedAddress: info.bootSet, admittedBytes: info.bootSetSize,
+          presentedAddress: bootSetAddress, presentedBytes: UInt64(bootSet.count)))
+    }
+    switch verifyMeasuredBootLog(log, bootSet: bootSet, readPCR: readPCR) {
+    case .failure(let failure):
+      return .failure(.measuredBootVerification(failure))
+    case .success(let evidence):
+      measuredBootEvidence = evidence
+      return .success(evidence)
+    }
   }
 
   /// Copy one usable-memory region out of the admitted inventory. The copy
