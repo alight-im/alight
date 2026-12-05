@@ -444,6 +444,22 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return slot
   }
 
+  /// The generation-qualified kernel name of the address space in `slot`,
+  /// whether it is live or in teardown. Translation coordination uses this
+  /// exact consumer identity rather than the bare slot: a slot can be reused
+  /// only after teardown has withdrawn every translation relation, but the
+  /// generation-qualified name is what CPU and device fault requests, shared
+  /// virtual bindings and reverse-index consumers all agree on. Nil outside
+  /// the slots or while the slot has never been adopted.
+  @_semantics("tarwin.context.any")
+  public func addressSpaceName(slot: Int) -> UInt64? {
+    guard slot >= 0, slot < spaceRecords.count else { return nil }
+    gate.lock()
+    defer { gate.unlock() }
+    guard spaceRecords[slot].state != AddressSpaceRecord.free else { return nil }
+    return UInt64(spaceRecords[slot].generation) << 32 | UInt64(slot + 1)
+  }
+
   /// The process over `map` has ended and none of its threads will run
   /// again (`CallMachine.terminated`). Queues the address space's teardown;
   /// false when `map` names no live address space. Never sleeps.

@@ -90,6 +90,29 @@ final class VirtShareIndexTests: XCTestCase {
     }
   }
 
+  func testScopedPermissionRevocationKeepsTheBackingRelationIndexed() {
+    withIndex { index in
+      insert(index, virtualAddress: 0x1000, write: true)
+      insert(index, virtualAddress: 0x2000, execute: true)
+      insert(index, virtualAddress: 0x2800)
+
+      XCTAssertEqual(
+        index.revokePermissionsAll(
+          consumer: consumer, virtualBase: 0x1000, virtualSize: 0x2000,
+          scope: .writableOrExecuteConsumers), 2)
+      guard let writeRevoked = index.lookup(backingID, consumer: consumer, virtualAddress: 0x1000),
+        let executeRevoked = index.lookup(backingID, consumer: consumer, virtualAddress: 0x2000),
+        let untouched = index.lookup(backingID, consumer: consumer, virtualAddress: 0x2800)
+      else { return XCTFail("scoped permission revocation removed a relation") }
+      XCTAssertFalse(writeRevoked.writePublished)
+      XCTAssertFalse(writeRevoked.executePublished)
+      XCTAssertFalse(executeRevoked.writePublished)
+      XCTAssertFalse(executeRevoked.executePublished)
+      XCTAssertFalse(untouched.writePublished)
+      XCTAssertFalse(untouched.executePublished)
+    }
+  }
+
   func testRemovalReleasesCapacityForReuse() {
     withIndex(capacity: 2) { index in
       insert(index, virtualAddress: 0x1000)

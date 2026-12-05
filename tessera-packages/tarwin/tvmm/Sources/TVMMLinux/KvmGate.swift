@@ -756,9 +756,12 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       }
       regs[16] = words[0]
       regs[17] = flags
-      // Writing the program state abandons a pending completion.
+      // Writing the program state abandons a pending completion, including
+      // the scalar elements of a string instruction KVM has not re-entered.
       cpu.loadPending = false
       cpu.loadSupplied = false
+      cpu.loadByteOffset = nil
+      cpu.stringIOActive = false
     }
     let set = regs.withUnsafeMutableBytes { KVM.call(cpu.fd, KVM.setRegs, $0.baseAddress!) == 0 }
     return set ? done() : fail(Status.invalidArgument)

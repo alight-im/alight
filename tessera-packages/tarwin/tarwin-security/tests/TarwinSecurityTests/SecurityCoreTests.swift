@@ -543,14 +543,36 @@ final class SecurityCoreTests: XCTestCase {
     }
 
     transcriptStorage.withUnsafeMutableBytes { whole in
-      let transcript = UnsafeMutableRawBufferPointer(rebasing: whole[0..<200])
+      let nonce = attestationNonce(1)
+      let transcriptBytes = attestationTranscriptByteCount(
+        nonceBytes: nonce.count, identityCertificateBytes: 1)!
+      whole.initializeMemory(as: UInt8.self, repeating: 0x5a)
+      let transcript = UnsafeMutableRawBufferPointer(rebasing: whole[0..<transcriptBytes])
       let overlappingQuote = UnsafeMutableRawBufferPointer(rebasing: whole[100..<108])
+      backendCalls = 0
       XCTAssertNil(
         issueAttestationStatement(
-          currentMeasurements: measurements, challengerNonce: attestationNonce(1),
+          currentMeasurements: measurements, challengerNonce: nonce,
           deviceIdentityCertificate: [1], installation: mode,
           transcriptStorage: transcript, quoteStorage: overlappingQuote,
-          quoteBackend: { _, _ in 1 }))
+          quoteBackend: { _, _ in
+            backendCalls += 1
+            return 1
+          }))
+      XCTAssertEqual(backendCalls, 0)
+      XCTAssertTrue(whole.allSatisfy { $0 == 0x5a })
+
+      let adjacentQuote = UnsafeMutableRawBufferPointer(
+        rebasing: whole[transcriptBytes..<(transcriptBytes + 8)])
+      let adjacentStatement = issueAttestationStatement(
+        currentMeasurements: measurements, challengerNonce: nonce,
+        deviceIdentityCertificate: [1], installation: mode,
+        transcriptStorage: transcript, quoteStorage: adjacentQuote,
+        quoteBackend: { _, output in
+          output[0] = 1
+          return 1
+        })
+      XCTAssertEqual(adjacentStatement?.quote, [1])
     }
   }
 }

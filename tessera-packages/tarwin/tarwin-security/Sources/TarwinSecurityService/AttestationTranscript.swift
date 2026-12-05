@@ -208,9 +208,10 @@ public func validBoundAttestation(
 /// The TPM/DICE backend receives the canonical transcript and only the
 /// canonical transcript as its quote input, then writes the quote into
 /// caller-owned `quoteStorage` and returns its nonzero length. Transcript and
-/// quote storage must be disjoint. No partial or empty quote produces a
-/// statement. The returned arrays are the service
-/// boundary's immutable copies of the variable-length evidence.
+/// quote storage must be disjoint; that proof runs before the first transcript
+/// byte, so an overlap refusal writes neither storage and never invokes the
+/// backend. No partial or empty quote produces a statement. The returned arrays
+/// are the service boundary's immutable copies of the variable-length evidence.
 public func issueAttestationStatement(
   currentMeasurements: BootMeasurements,
   challengerNonce: [UInt8],
@@ -220,7 +221,12 @@ public func issueAttestationStatement(
   quoteStorage: UnsafeMutableRawBufferPointer,
   quoteBackend: (UnsafeRawBufferPointer, UnsafeMutableRawBufferPointer) -> Int?
 ) -> AttestationStatement? {
-  guard attestationNonceAdmissible(challengerNonce.count), !deviceIdentityCertificate.isEmpty
+  guard attestationNonceAdmissible(challengerNonce.count), !deviceIdentityCertificate.isEmpty,
+    let transcriptRange = transcriptMemoryRange(
+      UnsafeRawPointer(transcriptStorage.baseAddress), transcriptStorage.count),
+    let quoteRange = transcriptMemoryRange(
+      UnsafeRawPointer(quoteStorage.baseAddress), quoteStorage.count),
+    transcriptRangesDisjoint(transcriptRange, quoteRange)
   else { return nil }
   var transcriptCount: Int?
   challengerNonce.withUnsafeBytes { nonce in
@@ -231,13 +237,7 @@ public func issueAttestationStatement(
         into: transcriptStorage)
     }
   }
-  guard let transcriptCount, transcriptCount <= transcriptStorage.count,
-    let transcriptRange = transcriptMemoryRange(
-      UnsafeRawPointer(transcriptStorage.baseAddress), transcriptStorage.count),
-    let quoteRange = transcriptMemoryRange(
-      UnsafeRawPointer(quoteStorage.baseAddress), quoteStorage.count),
-    transcriptRangesDisjoint(transcriptRange, quoteRange)
-  else { return nil }
+  guard let transcriptCount, transcriptCount <= transcriptStorage.count else { return nil }
   let transcript = UnsafeRawBufferPointer(
     start: transcriptStorage.baseAddress, count: transcriptCount)
   guard let quoteCount = quoteBackend(transcript, quoteStorage),
