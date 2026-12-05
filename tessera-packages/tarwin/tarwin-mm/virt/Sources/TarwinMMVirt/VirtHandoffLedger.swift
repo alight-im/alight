@@ -19,6 +19,11 @@ public struct VirtHandoffRecord {
   /// coordination storage.
   fileprivate var admissions = 0
   fileprivate var mutation: VirtBackingMutation? = nil
+  /// Distinguishes successive transfer attempts of one backing epoch. An
+  /// authority-only mutation reopens the same record rather than closing it,
+  /// so the backing generation alone cannot make a revocation scan cursor
+  /// safe across cancellation or completion and a later transfer.
+  fileprivate var transferSerial: UInt64 = 0
   fileprivate var generation: UInt64 = 0
   fileprivate var previous = -1
   fileprivate var next = -1
@@ -49,6 +54,14 @@ public struct VirtHandoffIndexState {
   public fileprivate(set) var freeHead = -1
   public fileprivate(set) var activeCount = 0
   public init() {}
+}
+
+/// Identity of one transfer attempt in a backing handoff record. Unlike a
+/// hash, carrying the record generation and transfer serial separately makes
+/// cursor validation exact rather than probabilistic.
+struct VirtHandoffTransferKey: Equatable, Sendable {
+  let generation: UInt64
+  let serial: UInt64
 }
 
 public enum VirtTransferStatus: Equatable, Sendable {
@@ -422,6 +435,7 @@ public struct VirtHandoffLedger: ~Copyable {
     if records[slot].state != .open, records[slot].mutation != mutation { return .conflict }
     if records[slot].state == .open {
       records[slot].mutation = mutation
+      records[slot].transferSerial &+= 1
       records[slot].state = requiredConsumers(slot) == 0 ? .readyForMutation : .transferRequested
     }
     if records[slot].mutation != mutation { return .conflict }
@@ -439,6 +453,24 @@ public struct VirtHandoffLedger: ~Copyable {
     return found
   }
 
+  /// Opaque key of the active transfer whose revocation class is exactly
+  /// `scope`, or nil when no such transfer is open. Bounded revocation uses
+  /// the key to keep resume cursors bound to one transfer attempt rather than
+  /// trusting caller bookkeeping across cancellation or authority-only
+  /// completion, both of which can reopen the same backing record.
+  borrowing func revocationTransferKey(
+    _ identity: VirtBackingIdentity, scope: VirtRevocationScope
+  ) -> VirtHandoffTransferKey? {
+    var probes = 0
+    guard let found = slot(for: identity, probes: &probes),
+      records[found].state == .transferRequested || records[found].state == .readyForMutation,
+      let mutation = records[found].mutation,
+      virtBackingMutationRevocationScope(mutation) == scope
+    else { return nil }
+    return VirtHandoffTransferKey(
+      generation: records[found].generation, serial: records[found].transferSerial)
+  }
+
   /// Cancel a transfer after revocation but before mutation. Consumers that
   /// were already revoked will fault again and republish; those still present
   /// remain exact. This is the correct failure path for a copy that could not
@@ -453,6 +485,7 @@ public struct VirtHandoffLedger: ~Copyable {
     else { return false }
     records[found].state = .open
     records[found].mutation = nil
+    records[found].transferSerial &+= 1
     return true
   }
 
@@ -486,6 +519,7 @@ public struct VirtHandoffLedger: ~Copyable {
     if !virtBackingMutationHandsOffStorage(mutation) {
       records[found].mutation = nil
       records[found].state = .open
+      records[found].transferSerial &+= 1
       return VirtBackingRelease(identity: identity, lease: nil)
     }
     guard records[found].consumers == 0 else { return nil }

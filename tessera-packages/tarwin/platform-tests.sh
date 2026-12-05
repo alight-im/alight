@@ -516,6 +516,7 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserFaultProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
@@ -530,6 +531,7 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdl
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/WiredInterruptProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
 
 # Memory-management, security, syscall, panic, probe-toolchain, counter and
@@ -1127,8 +1129,31 @@ if [ -n "$firmware_probe_archs" ]; then
     run_script "$root/tarwin-syscall/tests/ExecutionProbe/run.sh" $firmware_probe_archs
     # shellcheck disable=SC2086
     run_script "$root/tarwin-device/tests/FirmwarePCI/run.sh" $firmware_probe_archs
+    # The virtio guest controller probe boots the VirtioGuest driver sources
+    # as an EFI application under the same EDK II firmware harness and drives
+    # the emulated virtio-blk controller after ExitBootServices: boot
+    # integration evidence of the real driver against a real controller,
+    # beside the table, syscall and PCI interop probes above. Its firmware
+    # requirements are exactly those of the interop probes, so the
+    # architecture selection is reused; beside them it needs the host
+    # swiftc for its drive and fixture programs and the embedded
+    # toolchain's own clang, lld-link and ld.lld. A host whose firmware
+    # harness is set up but whose embedded toolchain misses those
+    # companions is reported rather than failed, as everywhere above.
+    if have swiftc; then
+        virtio_bin=$(CDPATH= cd -- "$(dirname -- "$EMBEDDED_SWIFTC")" && pwd)
+        if [ -x "$virtio_bin/clang" ] && [ -x "$virtio_bin/lld-link" ] && [ -x "$virtio_bin/ld.lld" ]; then
+            # The architecture list is a deliberate word split: one argument per ISA.
+            # shellcheck disable=SC2086
+            run_script "$root/drivers/virtio/tests/GuestController/run.sh" $firmware_probe_archs
+        else
+            echo "virtio guest controller probe: not run on this host (clang, lld-link or ld.lld is not beside EMBEDDED_SWIFTC)" >&2
+        fi
+    else
+        echo "virtio guest controller probe: not run on this host (no host swiftc for its drive programs)" >&2
+    fi
 else
-    echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI): not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images or per-ISA QEMU is missing)" >&2
+    echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images or per-ISA QEMU is missing)" >&2
 fi
 
 # tarboot's x64 and rv64 transfer probes boot tarboot's real UEFI application
@@ -1254,9 +1279,6 @@ fi
 
 # Deliberately not wired here:
 #
-# - the virtio guest controller probe hard-requires machine-local firmware
-#   images that no portable default exists for, so it runs where a developer
-#   sets that environment up rather than in every platform-tests invocation.
 # - tarwin-hv's StageTwoHarness is the parameterized monitor harness behind
 #   conformance/check-guest-entry.sh, whose full matrix additionally needs
 #   Bochs for the VMX/EPT diagnostic; the portable stage-two probes of each

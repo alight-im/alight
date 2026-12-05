@@ -19,9 +19,9 @@ private func fullSet(slot: String = "A") -> [BootSetMember] {
 }
 
 /// tarboot's own admission of an archive, with its real member digest.
-private func admit(_ bytes: [UInt8]) -> BootSetAuthentication {
+private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> BootSetAuthentication {
   let archive = ArchiveBytes(data: bytes, size: UInt64(bytes.count))
-  let name = Array("drivers/nvme".utf8)
+  let name = Array(driverPath.utf8)
   return name.withUnsafeBytes { driver in
     [driver].withUnsafeBufferPointer { drivers in
       var scratch = [UInt8](repeating: 0, count: 4096)
@@ -65,6 +65,22 @@ private func admit(_ bytes: [UInt8]) -> BootSetAuthentication {
     let members = fullSet()
     #expect(try packBootSetArchive(members) == packBootSetArchive(members.reversed()))
     #expect(try packBootSetArchive(members) != packBootSetArchive(fullSet(slot: "B")))
+  }
+
+  @Test func completePackingCarriesLongArchivePaths() throws {
+    // Driver policy admits paths through 256 bytes. The archive's canonical
+    // variable-length path encoding must carry them rather than only the
+    // single-byte lengths below 128.
+    let longDriver = "drivers/" + String(repeating: "a", count: 240)
+    let members = fullSet().filter { $0.path != "drivers/nvme" }
+      + [BootSetMember(path: longDriver, bytes: [21, 22])]
+    let bytes = try packCompleteBootSetArchive(members, driverNames: [longDriver])
+    guard case .authenticated(let bootSet) = admit(bytes, driverPath: longDriver) else {
+      Issue.record("the packed set with a long driver path was refused")
+      return
+    }
+    #expect(bootSet.inventory.driverCount == 1)
+    #expect(bootSet.inventory.bootDriver(0)?.size == 2)
   }
 
   @Test func whatTheReaderWouldRefuseIsNotPacked() {

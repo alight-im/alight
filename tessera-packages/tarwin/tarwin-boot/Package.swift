@@ -7,7 +7,9 @@ let package = Package(
   products: [.library(name: "TarwinBoot", targets: ["TarwinBoot"])],
   dependencies: [.package(path: "../kcore")],
   targets: [
-    .target(name: "TarwinBoot", dependencies: [.product(name: "KCore", package: "kcore")]),
+    .target(
+      name: "TarwinBoot", dependencies: [.product(name: "KCore", package: "kcore")],
+      swiftSettings: [.enableExperimentalFeature("Volatile")]),
     .testTarget(
       name: "TarwinBootTests", dependencies: ["TarwinBoot"], path: "tests/TarwinBootTests"),
   ]
