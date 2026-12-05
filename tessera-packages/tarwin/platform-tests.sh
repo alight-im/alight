@@ -30,6 +30,29 @@ run_script() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Swift compiles, builds and tests are machine-wide queue work. TARWIN_SWIFTQ
+# names the queue command where it is not `swiftq` on PATH; without the queue
+# the host integration gates are missing harness evidence rather than runs
+# that bypass the shared-machine limit.
+have_swiftq() {
+    if [ -n "${TARWIN_SWIFTQ:-}" ]; then
+        case $TARWIN_SWIFTQ in
+            */*) [ -x "$TARWIN_SWIFTQ" ] ;;
+            *) have "$TARWIN_SWIFTQ" ;;
+        esac
+    else
+        have swiftq
+    fi
+}
+
+run_swiftq() {
+    if [ -n "${TARWIN_SWIFTQ:-}" ]; then
+        "$TARWIN_SWIFTQ" run "$@"
+    else
+        swiftq run "$@"
+    fi
+}
+
 # LLVM's inspection and object tools are machine-local harness equipment.
 # Xcode keeps some of them out of PATH and Homebrew's LLVM formula does not
 # link every one into PATH either. Discover both forms without naming a
@@ -107,13 +130,13 @@ embedded_swift_capable() {
         compiler=${EMBEDDED_SWIFTC:-swiftc}
         compiler_path=$(command -v "$compiler" 2>/dev/null || true)
         capability=no
-        if [ -n "$compiler_path" ]; then
+        if [ -n "$compiler_path" ] && have_swiftq; then
             probe_source=$out/embedded-capability.swift
             if [ ! -f "$probe_source" ]; then
                 printf '%s\n' 'func tarwinEmbeddedCapabilityProbe() {}' >"$probe_source"
             fi
             probe_object=$out/embedded-capability-$target.o
-            if "$compiler_path" -wmo -target "$target" \
+            if run_swiftq "$compiler_path" -wmo -target "$target" \
                 -enable-experimental-feature Embedded \
                 -enable-experimental-feature Extern \
                 -enable-experimental-feature RawLayout \
@@ -257,6 +280,10 @@ run_embedded_probe() {
     qemu=$1
     script=$2
     target=$3
+    if ! have_swiftq; then
+        echo "$script: not run on this host (the swiftq compile queue is not available)" >&2
+        return 0
+    fi
     if ! have "$qemu" || ! have timeout; then
         echo "$script: not run on this host ($qemu or timeout is not on PATH)" >&2
         return 0
@@ -274,6 +301,10 @@ run_embedded_probe() {
 run_embedded_script() {
     script=$1
     shift
+    if ! have_swiftq; then
+        echo "$script: not run on this host (the swiftq compile queue is not available)" >&2
+        return 0
+    fi
     embedded_missing_targets=""
     for embedded_target in "$@"; do
         if ! embedded_swift_capable "$embedded_target"; then
@@ -777,17 +808,21 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SMPScheduling
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh" riscv64-none-none-eabi
 
-for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
-    swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
-done
-swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
+if have_swiftq; then
+    for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
+        run_swiftq swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
+    done
+    run_swiftq swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
 
-# Release packaging validation: the independent check release automation runs
-# before a publication directory is served, the reproducible train package
-# archive format and the release metadata contract. Host artifact evidence
-# beside the composition builds above; its benchmark is the operation-level
-# performance signal of the validation pass.
-swift test --package-path "$root/packaging" --scratch-path "$out/host-packaging"
+    # Release packaging validation: the independent check release automation runs
+    # before a publication directory is served, the reproducible train package
+    # archive format and the release metadata contract. Host artifact evidence
+    # beside the composition builds above; its benchmark is the operation-level
+    # performance signal of the validation pass.
+    run_swiftq swift test --package-path "$root/packaging" --scratch-path "$out/host-packaging"
+else
+    echo "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)" >&2
+fi
 
 # Conformance guest scripts boot one machine for every ISA this host's
 # emulators cover. Missing harness tools are machine-local absence, never a
@@ -1113,8 +1148,10 @@ fi
 # The hosted composition and sandboxed task preflight are macOS integration
 # paths. They boot Tarwind in user mode, exercise its syscall gate and start
 # the real tarwin-task executable; they are not native-boot evidence.
-if [ "$(uname -s)" = Darwin ]; then
-    swift test --package-path "$root/conformance/tarwind-hosted" \
+if [ "$(uname -s)" = Darwin ] && ! have_swiftq; then
+    echo "hosted user-mode Tarwin and macOS integration: not run on this host (the swiftq compile queue is not available)" >&2
+elif [ "$(uname -s)" = Darwin ]; then
+    run_swiftq swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
     run_script "$root/conformance/hosted-e2e/check.sh"
     # Hosted user-mode package integration: exercise the production hosted
@@ -1151,7 +1188,7 @@ if [ "$(uname -s)" = Darwin ]; then
     do
         package=${hosted_package%%:*}
         scratch=${hosted_package#*:}
-        swift test --package-path "$root/$package" \
+        run_swiftq swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-package-$scratch"
     done
     # macOS platform integration: the host device wire, capture and driver
@@ -1168,7 +1205,7 @@ if [ "$(uname -s)" = Darwin ]; then
     do
         package=${macos_package%%:*}
         scratch=${macos_package#*:}
-        swift test --package-path "$root/$package" \
+        run_swiftq swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-macos-$scratch"
     done
     # Hosted user-mode conformance execution: the kernel conformance suites of
@@ -1181,9 +1218,9 @@ if [ "$(uname -s)" = Darwin ]; then
     # (boot, devices, scheduling, security, syscall, time and trace); the
     # conformance package's runner boots one machine per case and its suite
     # execution tests score the kernel behavior those boots observe.
-    swift test --package-path "$root/tarwin-arch-hosted/kernel-ports" \
+    run_swiftq swift test --package-path "$root/tarwin-arch-hosted/kernel-ports" \
         --scratch-path "$out/host-kernel-ports"
-    swift test --package-path "$root/tarwin-arch-hosted/conformance" \
+    run_swiftq swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
     # Malformed-input and massive-scale host conformance. The fuzz harnesses
     # feed valid, tampered and arbitrary bytes to the kernel's input surfaces
@@ -1198,9 +1235,9 @@ if [ "$(uname -s)" = Darwin ]; then
     # that the boundaries the limits suite admits stay correct at full
     # population. Both are host component evidence over the same production
     # packages the guests boot, never on-target acceptance.
-    swift test --package-path "$root/conformance/fuzz" \
+    run_swiftq swift test --package-path "$root/conformance/fuzz" \
         --scratch-path "$out/host-fuzz"
-    swift test --package-path "$root/conformance/scale" \
+    run_swiftq swift test --package-path "$root/conformance/scale" \
         --scratch-path "$out/host-scale"
     # Hosted Metal presentation validation: the guest-driver presentation
     # encoder, TVMM and MosaicMetal run against this Mac's actual Metal queue
@@ -1211,7 +1248,7 @@ else
     echo "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)" >&2
 fi
 
-if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
+if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
     composition="$root/../tessera/build/tarwin"
     bin=$(CDPATH= cd -- "$(dirname -- "$EMBEDDED_SWIFTC")" && pwd)
     for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
@@ -1221,11 +1258,11 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
         # higher-level device registries allocate; the checked roots below cannot.
         set -- --package-path "$composition" --scratch-path "$dest/build" \
             --triple "$target" --toolchain "$bin/.." -c release
-        "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
+        run_swiftq "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
             -Xswiftc -enable-experimental-feature -Xswiftc Embedded \
             -Xswiftc -enable-experimental-feature -Xswiftc Extern \
             -Xswiftc -enable-experimental-feature -Xswiftc Volatile
-        modules=$("$bin/swift" build "$@" --show-bin-path)/Modules
+        modules=$(run_swiftq "$bin/swift" build "$@" --show-bin-path)/Modules
         for src in "$root/kcore/Sources/KCore" "$root/tarwin-boot/Sources/TarwinBoot" \
             "$root/tarboot/Sources/Tarboot" "$root/tarwin-arch-aarch64/Sources/TarwinArchAarch64" \
             "$root/tarwin-arch-x64/Sources/TarwinArchX64" "$root/tarwin-arch-rv64/Sources/TarwinArchRv64" \
@@ -1233,7 +1270,7 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
             "$root/tarwin-sched/Sources/TarwinSched" "$root/tarwin-loader/Sources/TarwinLoader" \
             "$composition"/Sources/*; do
             module=$(basename "$src")
-            "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
+            run_swiftq "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
                 -enable-experimental-feature Extern -enable-experimental-feature Volatile \
                 -enable-experimental-feature RawLayout \
                 -no-allocations -wmo -Osize -parse-as-library -module-name "$module" \
@@ -1247,6 +1284,8 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
     run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh" x86_64-unknown-none-elf
     run_embedded_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh" riscv64-none-none-eabi
     run_embedded_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh" aarch64-none-none-elf
+elif [ -n "${EMBEDDED_SWIFTC:-}" ]; then
+    echo "Embedded Swift composition and deadline probes: not run on this host (the swiftq compile queue is not available)" >&2
 fi
 
 # Firmware interop probes: tarboot's FirmwareProbe, tarwin-syscall's

@@ -59,6 +59,11 @@
  */
 .equ TARWIN_X64_FRAME_USER_CET, 224
 .equ TARWIN_X64_FRAME_USER_SSP, 232
+/* IA32_XFD_ERR copied out of the per-CPU MSR for a user #NM. The MSR is then
+ * zeroed: the frame is the only copy the exception composition may consume,
+ * and a stale or later first-use trap cannot rewrite this thread's evidence.
+ */
+.equ TARWIN_X64_FRAME_XFD_ERROR, 240
 .equ TARWIN_X64_FRAME_XSAVE, 256
 .equ TARWIN_X64_FRAME_IRET, 1280
 .equ TARWIN_X64_FRAME_ALLOC, 1408
@@ -112,6 +117,7 @@
 
 .equ TARWIN_X64_MSR_U_CET, 0x6a0
 .equ TARWIN_X64_MSR_PL3_SSP, 0x6a7
+.equ TARWIN_X64_MSR_XFD_ERR, 0x1c5
 /* X64UserCET.tarwinUser: shadow stacks and indirect-branch tracking, with
  * WRSS, legacy interworking and NOTRACK all clear.
  */
@@ -1880,6 +1886,40 @@ tarwin_x64_exception_common:
     or %rdx, %rax
     mov %rax, TARWIN_X64_FRAME_USER_SSP(%rsp)
 52:
+
+    /* A user device-not-available trap can be the architectural first-use
+     * request for a dynamic extended-vector component. IA32_XFD_ERR is
+     * per-CPU machine evidence and can be overwritten by the next such trap,
+     * so copy it into this frame before dispatch and then clear it. CPUID
+     * leaf D subleaf 1 bit 4 is the architectural evidence that the MSR
+     * exists; machines without XFD, kernel entries and every other vector
+     * keep a zero frame word. The integer registers have already been saved,
+     * making the CPUID/MSR scratch use exact.
+     */
+    movq $0, TARWIN_X64_FRAME_XFD_ERROR(%rsp)
+    cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    je 53f
+    cmpq $7, TARWIN_X64_FRAME_VECTOR(%rsp)
+    jne 53f
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb 53f
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x10, %eax               /* CPUID.D.1:EAX.XFD */
+    je 53f
+    mov $TARWIN_X64_MSR_XFD_ERR, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, TARWIN_X64_FRAME_XFD_ERROR(%rsp)
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $TARWIN_X64_MSR_XFD_ERR, %ecx
+    wrmsr
+53:
 
     /* Save eager ordinary x87/SSE/AVX state.  The frame base is 64-byte
      * aligned and the xsave offset is 256, satisfying XSAVE alignment.

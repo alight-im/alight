@@ -28,13 +28,21 @@ Files at the top:
   renamed it, or the export itself is inconsistent, so detection fails the
   run and names the package and the missing dependency rather than letting
   the broken dependents pass green by omission. The allow list rather than
-  the push diff is the oracle, so the verdict holds on the everything-dirty
-  fallback paths where no diff exists. Matrix filtering itself fails closed:
-  a missing detector output, a malformed entry, a matrix package whose own
-  manifest is absent, duplicate Linux artifact names or a product set wider
-  than the explicit upload fanout fail detection rather than becoming a
-  no-work pass, an untested build, one binary overwriting another or a built
-  product with no artifact upload. Build and release-binary legs restore
+  the push diff is the oracle, so the verdict holds on every everything-dirty
+  fallback, whatever its cause. One fallback is deliberate even when a diff
+  exists: a push that deletes or renames any `Package.swift` removes the
+  current-checkout graph node that would map the deletion back to its package
+  and reverse-close over the dependents the removal may have broken, so
+  detection treats every covered package as dirty rather than risking a green
+  run that exercises none of them. Matrix filtering itself fails closed:
+  a missing detector output, a malformed entry, an unsupported Linux
+  runner/architecture pair, a cache slug shared by two packages, a matrix
+  package whose own manifest is absent, a release-product name outside the
+  artifact and shell-word contract, duplicate Linux artifact names or a
+  product set wider than the explicit upload fanout fail detection rather
+  than becoming a no-work pass, cross-package cache contamination, an
+  untested build, one binary overwriting another or a built product with no
+  artifact upload. Build and release-binary legs restore
   SwiftPM object caches keyed by toolchain, purpose, architecture and a
   fingerprint of the package's local dependency closure. An unchanged input
   reuses its newest generation without saving a duplicate; a changed input

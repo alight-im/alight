@@ -875,11 +875,16 @@ public struct VirtFaultDirector: ~Copyable {
 
   /// Drop every indexed translation of a consumer after the caller has
   /// invalidated the whole CPU context or device PASID. Returns the number of
-  /// backing consumers removed. The work is exactly that consumer's chain,
-  /// never unrelated mappings.
+  /// backing consumers removed. The work is one pass over exactly that
+  /// consumer's chain, never unrelated mappings and never a repeated head
+  /// scan that multiplies collision fan-out by the number of translations
+  /// being dropped.
   public borrowing func dropConsumer(_ consumer: VirtConsumer) -> Int {
     var count = 0
-    while let removed = shares.removeFirst(consumer: consumer) {
+    _ = shares.removeAll(
+      consumer: consumer, virtualBase: 0, virtualSize: UInt64.max,
+      scope: .allConsumers
+    ) { removed in
       if handoffs.unpublishOne(
         removed.identity, write: removed.writePublished, execute: removed.executePublished)
       {
@@ -887,6 +892,14 @@ public struct VirtFaultDirector: ~Copyable {
       }
     }
     return count
+  }
+
+  /// Consumer-chain nodes inspected by the most recent scoped teardown.
+  /// Diagnostic scale evidence for `dropConsumer` and `dropRange`: wholesale
+  /// removal is one exact-chain pass, not backing history or repeated scans
+  /// of collisions already proved foreign to the consumer being dropped.
+  public borrowing func consumerTeardownProbeCount() -> Int {
+    shares.consumerRemovalProbeCount()
   }
 
   /// Drop the indexed translations of one consumer inside one virtual

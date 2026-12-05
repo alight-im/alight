@@ -97,8 +97,12 @@ name: CI
 # - Matrix filtering fails closed rather than converting detector or wiring
 #   defects into no-work passes: absent matrix outputs, malformed entries and
 #   a matrix package whose own manifest is missing are detection failures.
-#   Duplicate Linux artifact names are refused before upload retries can
-#   overwrite one published binary with another.
+#   Unknown runner/architecture pairs and colliding cache slugs are refused
+#   before they can strand a leg in a runner queue or share one package's
+#   incremental objects with another. Product names outside the artifact and
+#   shell-list contract are refused for the same reason. Duplicate Linux
+#   artifact names are refused before upload retries can overwrite one
+#   published binary with another.
 # - Deleting or renaming a package manifest removes the current-checkout
 #   graph node whose files would otherwise map the deletion back to that
 #   package. Detection cannot know which dependents the removed node used to
@@ -512,18 +516,47 @@ jobs:
           func validateMatrix(_ matrixName: String, _ entries: [[String: Any]],
                               requiresProduct: Bool) {
               var artifactOwners: [String: String] = [:]
+              var slugOwners: [String: String] = [:]
+              let runnerArchitectures: [String: String] = [
+                  "ubuntu-24.04": "x86_64",
+                  "ubuntu-24.04-arm": "aarch64",
+              ]
               for (index, entry) in entries.enumerated() {
                   for key in ["name", "path", "slug", "runner", "arch"] {
                       _ = requiredString(entry, key, matrixName, index)
                   }
+                  let path = requiredString(entry, "path", matrixName, index)
+                  let slug = requiredString(entry, "slug", matrixName, index)
+                  let runner = requiredString(entry, "runner", matrixName, index)
+                  let arch = requiredString(entry, "arch", matrixName, index)
+                  guard runnerArchitectures[runner] == arch else {
+                      fatalError("\(matrixName) matrix entry \(index) has unsupported runner/architecture \(runner)/\(arch)")
+                  }
+                  // Cache keys namespace a package by slug and architecture.
+                  // Slugs are not injective — `a/b` and `a-b` both become
+                  // `a-b` — so equal namespaces must belong to the same
+                  // package. Refusing a collision here keeps one package's
+                  // incremental object tree from being restored into another.
+                  let cacheNamespace = arch + "\u{1f}" + slug
+                  if let owner = slugOwners[cacheNamespace], owner != path {
+                      fatalError("\(matrixName) matrix uses cache slug \(slug) on \(arch) for both \(owner) and \(path)")
+                  }
+                  slugOwners[cacheNamespace] = path
                   guard entry["tests"] is Bool else {
                       fatalError("\(matrixName) matrix entry \(index) has no boolean tests")
                   }
                   if requiresProduct {
                       let product = requiredString(
                           entry, "product", matrixName, index)
-                      let path = requiredString(entry, "path", matrixName, index)
-                      let arch = requiredString(entry, "arch", matrixName, index)
+                      // Products are joined into one shell word list and then
+                      // become artifact and file names. Keep the accepted
+                      // contract explicit; widening it is a deliberate
+                      // workflow change, not silent matrix input.
+                      if product.range(
+                          of: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#,
+                          options: .regularExpression) == nil {
+                          fatalError("\(matrixName) matrix entry \(index) has invalid product \(product)")
+                      }
                       let artifact = product + "-linux-" + arch
                       if let owner = artifactOwners[artifact] {
                           fatalError("\(matrixName) matrix publishes \(artifact) from both \(owner) and \(path)")

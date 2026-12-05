@@ -1,5 +1,15 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#elseif canImport(Bionic)
+  import Bionic
+#endif
+
 /// Foundation-backed random-access access to one KwiftDB file.
 ///
 /// Files are kept open only while their owning `Store` is active. The write-ahead
@@ -10,9 +20,10 @@ internal final class StorageFile: @unchecked Sendable {
   private let handle: FileHandle
   private let writable: Bool
   private var closed = false
-  /// `FileHandle` keeps one file offset, so a positional read is really a
-  /// seek followed by a read. Immutable tables are read concurrently through
-  /// store snapshots; this narrow lock protects only that seek/read pair.
+  /// `FileHandle` keeps one file offset, so a positional read through it is
+  /// really a seek followed by a read. Platforms without a positional read
+  /// call use this narrow lock for that pair; POSIX reads use `pread`, which
+  /// never moves the shared offset and therefore runs concurrently.
   /// Writers are serialized by the owning store, and table lifetime rules
   /// keep a read snapshot's file open for the snapshot's life.
   private let readLock = NSLock()
@@ -73,21 +84,98 @@ internal final class StorageFile: @unchecked Sendable {
 
   /// Reads exactly `count` bytes beginning at `offset`.
   func read(at offset: UInt64, count: Int) throws -> Data {
-    readLock.lock()
-    defer { readLock.unlock() }
     guard !closed else { throw KwiftDBError.io("file is closed") }
     guard count >= 0 else { throw KwiftDBError.io("negative read length") }
-    do {
-      try handle.seek(toOffset: offset)
-      let data = try Self.draining { try handle.read(upToCount: count) } ?? Data()
-      guard data.count == count else { throw KwiftDBError.corruptStorage("truncated file read") }
-      return data
-    } catch let error as KwiftDBError {
-      throw error
-    } catch {
-      throw KwiftDBError.io("\(url.path): \(error)")
-    }
+    guard count > 0 else { return Data() }
+    #if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+      return try positionalRead(at: offset, count: count)
+    #else
+      return try lockedRead(at: offset, count: count)
+    #endif
   }
+
+  #if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    /// Reads without touching the file handle's shared offset. Immutable tables
+    /// are one file per table but every snapshot reader shares that handle;
+    /// serializing their block reads behind the seek lock made concurrent
+    /// hosted replicas cost their readers in lock wait rather than file work.
+    private func positionalRead(at offset: UInt64, count: Int) throws -> Data {
+      guard let position = off_t(exactly: offset),
+            UInt64(count) <= UInt64(off_t.max) - UInt64(position) + 1
+      else {
+        throw KwiftDBError.io("read range is outside this platform's file offsets")
+      }
+
+      var data = Data(count: count)
+      var read = 0
+      var failure: Int32?
+      data.withUnsafeMutableBytes { buffer in
+        guard let base = buffer.baseAddress else {
+          failure = EFAULT
+          return
+        }
+        while read < count {
+          let result = Self.pread(
+            handle.fileDescriptor,
+            base.advanced(by: read),
+            count - read,
+            position + off_t(read)
+          )
+          if result > 0 {
+            read += result
+          } else if result == 0 {
+            break
+          } else if errno != EINTR {
+            failure = errno
+            break
+          }
+        }
+      }
+      if let code = failure {
+        throw KwiftDBError.io("\(url.path): positional read failed with errno \(code)")
+      }
+      guard read == count else { throw KwiftDBError.corruptStorage("truncated file read") }
+      return data
+    }
+
+    /// One positional read through the process C library. Interruption is
+    /// retried by the caller; partial reads are normal file behavior and are
+    /// completed by the same loop.
+    private static func pread(
+      _ descriptor: Int32,
+      _ buffer: UnsafeMutableRawPointer,
+      _ count: Int,
+      _ offset: off_t
+    ) -> Int {
+      #if canImport(Darwin)
+        return Darwin.pread(descriptor, buffer, count, offset)
+      #elseif canImport(Glibc)
+        return Glibc.pread(descriptor, buffer, count, offset)
+      #elseif canImport(Musl)
+        return Musl.pread(descriptor, buffer, count, offset)
+      #elseif canImport(Bionic)
+        return Bionic.pread(descriptor, buffer, count, offset)
+      #endif
+    }
+  #else
+    /// Reads through `FileHandle` where no positional file-descriptor call is
+    /// part of the platform's portable surface. The lock keeps the seek and
+    /// read indivisible; this path is correctness-first for Windows and WASI.
+    private func lockedRead(at offset: UInt64, count: Int) throws -> Data {
+      readLock.lock()
+      defer { readLock.unlock() }
+      do {
+        try handle.seek(toOffset: offset)
+        let data = try Self.draining { try handle.read(upToCount: count) } ?? Data()
+        guard data.count == count else { throw KwiftDBError.corruptStorage("truncated file read") }
+        return data
+      } catch let error as KwiftDBError {
+        throw error
+      } catch {
+        throw KwiftDBError.io("\(url.path): \(error)")
+      }
+    }
+  #endif
 
   /// Runs `body` in its own autorelease pool where Foundation hands file
   /// reads and writes autoreleased objects (Darwin). A scan or compaction reads

@@ -11,10 +11,12 @@ public enum X64TrapLayout {
   public static let fred = 192, fredEventInfo = 200, fredEventData = 208
   public static let fredCS = 216
   /// IA32_U_CET and IA32_PL3_SSP captured from a ring-3 entry and restored
-  /// before that thread returns to ring three. They occupy the otherwise
-  /// reserved words between the architectural event evidence and the aligned
-  /// XSAVE image, so the frame allocation and alignment contract are unchanged.
-  public static let userCET = 224, userSSP = 232
+  /// before that thread returns to ring three. IA32_XFD_ERR is the exact
+  /// first-use vector evidence of a user #NM; entry copies it here and clears
+  /// the per-CPU MSR before dispatch so a later trap cannot overwrite it.
+  /// These occupy otherwise reserved words before the aligned XSAVE image,
+  /// so the frame allocation and alignment contract are unchanged.
+  public static let userCET = 224, userSSP = 232, xfdError = 240
   public static let xsave = 256
   public static let xsaveBytes = 1024
   public static let iretTail = 1280
@@ -159,6 +161,27 @@ public struct X64TrapFrame: ~Copyable {
   public func validUserControlFlow(la57: Bool) -> Bool {
     guard let control = userControlFlow, let pointer = userShadowStackPointer else { return false }
     return x64ValidUserControlFlowState(control: control, shadowStackPointer: pointer, la57: la57)
+  }
+
+  /// The IA32_XFD_ERR evidence captured for a user device-not-available
+  /// trap, or nil for every other frame. Entry zeroes the architectural MSR
+  /// after copying it, so this word—not a second MSR read by composition—is
+  /// the complete evidence for the lazy extended-vector admission decision.
+  @_semantics("tarwin.context.any")
+  public var extendedFeatureDisableError: UInt64? {
+    guard isUserException, exceptionVector == .deviceNotAvailable else { return nil }
+    return loadWord(X64TrapLayout.xfdError)
+  }
+
+  /// Classify this exact frame with the architecture dispatcher. XFD evidence
+  /// comes from the frame because the entry assembly has already consumed the
+  /// per-CPU architectural MSR.
+  @_semantics("tarwin.context.any")
+  public func disposition(copyFaults: X64ExpectedUserCopyFaults) -> X64ExceptionDisposition {
+    x64ExceptionDisposition(
+      vector: vector, errorCode: errorCode, instructionPointer: instructionPointer,
+      fromUser: isUserException, xfdError: extendedFeatureDisableError ?? 0,
+      copyFaults: copyFaults)
   }
 
   /// Replace the stopped user frame's control-flow state. This is deliberately

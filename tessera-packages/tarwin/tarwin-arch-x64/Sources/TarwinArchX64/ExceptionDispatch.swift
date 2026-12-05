@@ -95,10 +95,10 @@ private func x64LowerUserExceptionKind(
 }
 
 /// Classify one architectural vector without allocating or consulting mutable
-/// global state. `xfdError` is the IA32_XFD_ERR value sampled by composition
-/// for a user #NM; pass zero when XFD is absent or the vector is not #NM.
-/// The frame still owns exact registers and error state; this result says
-/// which kernel path may consume them.
+/// global state. `xfdError` is the IA32_XFD_ERR value preserved in the trap
+/// frame by entry for a user #NM; pass zero when XFD is absent or the vector
+/// is not #NM. The frame still owns exact registers and error state; this
+/// result says which kernel path may consume them.
 @_semantics("tarwin.context.any")
 public func x64ExceptionDisposition(
   vector rawVector: UInt64,
