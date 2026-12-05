@@ -554,7 +554,12 @@ the source belongs to the table, `arm` and `disarm` invoke the device's own
 binding, and lookup follows only that device's hash chain rather than every
 interface or empty capacity. Hardware-matching network devices and every
 non-network source keep their board operations beside this table. A device
-cannot be removed while a sleep still needs its tap.
+cannot be removed while a sleep still needs its tap. The set's
+`armForSleep` and `disarmForSleep` run the registry's whole arming and
+resume dispatch (PW-143): table-owned network patterns go through their
+device bindings while interrupts, wake timers, hardware-matching network
+devices and unbound patterns go to the board operations the composition
+supplies, with rollback using the same routing.
 
 In `net-wake/`, `swift test --filter TarwinPowerNetWakeTests` delivers
 datagrams to a real worker beside a real registry, gate and watch: a match
@@ -564,6 +569,8 @@ wake, an earlier wake is kept, refusals leave nothing behind, several
 patterns of one device share one tap across arming, rollback and resume, and
 patterns of several devices dispatch through one table to the right worker
 and binding, including rollback, removal refusal and unknown-device refusal.
+The registry dispatch test proves table and board sources reach their own
+operations in one armed cycle and are disarmed through the same routes.
 A tapped packet is measured with 16 and 4,096 devices holding patterns, and
 table lookup at 16 and 4,096 registered devices. No network driver registers
 with `wakeOnPattern` set yet, and no production kernel composition consumes

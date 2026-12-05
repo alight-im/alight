@@ -257,7 +257,7 @@ public enum I2cAddress: Equatable, Sendable {
   case tenBit(UInt16)
 
   public init?(sevenBit value: UInt16) {
-    guard value <= 0x7f, value > 0x07 else { return nil }
+    guard (0x08...0x77).contains(value) else { return nil }
     self = .sevenBit(value)
   }
 
@@ -355,14 +355,18 @@ public struct I2cTransferPlan: Equatable, Sendable {
 // MARK: - I3C
 
 /// I3C target addressing for private transfers. Dynamic addresses are seven
-/// bits; 0x7E is the broadcast address and is never a target of a private
-/// transfer, and the I2C-reserved group remains excluded because legacy
-/// devices share the bus.
+/// bits. The low group 0x00...0x07 is reserved, 0x7E is the broadcast
+/// address and is never a target of a private transfer, and every address
+/// one bit away from broadcast is excluded as well: a single-bit addressing
+/// error must never deliver a private transfer to the wrong device.
 public struct I3cAddress: Equatable, Sendable {
   public let dynamic: UInt8
 
   public init?(dynamic: UInt8) {
-    guard dynamic <= 0x7d, dynamic > 0x07 else { return nil }
+    guard dynamic <= 0x7f, dynamic > 0x07 else { return nil }
+    let broadcastDifference = dynamic ^ 0x7e
+    guard broadcastDifference != 0 else { return nil }
+    guard (broadcastDifference & (broadcastDifference - 1)) != 0 else { return nil }
     self.dynamic = dynamic
   }
 }
@@ -452,7 +456,7 @@ public enum SpiRefusal: String, Equatable, Sendable, Error {
 
 /// One validated SPI transfer against a controller shape. SPI has no wire
 /// addressing beyond the chip select, so admission is the whole contract:
-  /// mode, word length, clock, select and an exact byte count that ends on a
+/// mode, word length, clock, select and an exact byte count that ends on a
 /// word boundary.
 public struct SpiTransferPlan: Equatable, Sendable {
   public let chipSelect: UInt8
@@ -528,13 +532,38 @@ public enum SdioRefusal: String, Equatable, Sendable, Error {
   case functionOutOfRange = "functionOutOfRange"
   /// The register address exceeds the 17-bit direct-access space.
   case registerOutOfRange = "registerOutOfRange"
-  /// An extended transfer's byte or block count is zero where the encoding
-  /// reads zero as unbounded; the family admits only bounded transfers.
+  /// Byte mode was submitted with no payload at all.
+  case empty = "empty"
+  /// Block mode's zero count is the wire encoding's unbounded form; the
+  /// family admits only bounded transfers.
   case unbounded = "unbounded"
-  /// The block size exceeds the 512-byte function block-size ceiling.
+  /// The block size exceeds the trusted effective function/host block-size
+  /// limit.
   case blockSizeOutOfRange = "blockSizeOutOfRange"
-  /// Byte mode carries more than the 512-byte single-transfer ceiling.
+  /// Byte mode carries more than the trusted effective byte-transfer
+  /// limit.
   case byteCountOutOfRange = "byteCountOutOfRange"
+  /// Block mode carries more than the 511 bounded blocks representable in
+  /// the nine-bit count field; zero is already the unbounded encoding.
+  case blockCountOutOfRange = "blockCountOutOfRange"
+}
+
+/// The trusted effective transfer shape of one SDIO function after
+/// intersecting the function's own evidence with the host controller's.
+/// SDIO byte mode may reach 512 bytes and block sizes may reach 2,048
+/// bytes; smaller host or function limits are hardware evidence, never
+/// client input.
+public struct SdioTransferShape: Equatable, Sendable {
+  public let maximumByteCount: UInt16
+  public let maximumBlockSize: UInt16
+
+  public init?(maximumByteCount: UInt16, maximumBlockSize: UInt16) {
+    guard (1...512).contains(maximumByteCount),
+      (1...2048).contains(maximumBlockSize)
+    else { return nil }
+    self.maximumByteCount = maximumByteCount
+    self.maximumBlockSize = maximumBlockSize
+  }
 }
 
 /// One validated SDIO transfer admission. The host controller driver owns
@@ -548,7 +577,10 @@ public enum SdioTransferPlan: Equatable, Sendable {
   /// IO_RW_EXTENDED in byte mode: 1...512 bytes at a fixed or incrementing
   /// address.
   case extendedBytes(function: UInt8, register: UInt32, byteCount: UInt16, incrementing: Bool, write: Bool)
-  /// IO_RW_EXTENDED in block mode: exact bounded blocks of an exact size.
+  /// IO_RW_EXTENDED in block mode: one to 511 exact bounded blocks of an
+  /// exact size. Wire encoding of count zero as 512 bytes in byte mode, or
+  /// as an unbounded block transfer in block mode, belongs to the controller
+  /// driver; this plan carries semantic counts.
   case extendedBlocks(function: UInt8, register: UInt32, blockSize: UInt16, blockCount: UInt16, incrementing: Bool, write: Bool)
 
   public static func validateDirect(
@@ -560,12 +592,13 @@ public enum SdioTransferPlan: Equatable, Sendable {
   }
 
   public static func validateExtendedBytes(
-    function: UInt8, register: UInt32, byteCount: UInt16, incrementing: Bool, write: Bool
+    function: UInt8, register: UInt32, byteCount: UInt16, incrementing: Bool, write: Bool,
+    shape: SdioTransferShape
   ) -> Result<SdioTransferPlan, SdioRefusal> {
     guard function != 0, function <= 7 else { return .failure(.functionOutOfRange) }
     guard register < (1 << 17) else { return .failure(.registerOutOfRange) }
-    guard byteCount != 0 else { return .failure(.unbounded) }
-    guard byteCount <= 512 else { return .failure(.byteCountOutOfRange) }
+    guard byteCount != 0 else { return .failure(.empty) }
+    guard byteCount <= shape.maximumByteCount else { return .failure(.byteCountOutOfRange) }
     return .success(.extendedBytes(
       function: function, register: register, byteCount: byteCount,
       incrementing: incrementing, write: write))
@@ -573,12 +606,14 @@ public enum SdioTransferPlan: Equatable, Sendable {
 
   public static func validateExtendedBlocks(
     function: UInt8, register: UInt32, blockSize: UInt16, blockCount: UInt16,
-    incrementing: Bool, write: Bool
+    incrementing: Bool, write: Bool, shape: SdioTransferShape
   ) -> Result<SdioTransferPlan, SdioRefusal> {
     guard function != 0, function <= 7 else { return .failure(.functionOutOfRange) }
     guard register < (1 << 17) else { return .failure(.registerOutOfRange) }
-    guard blockSize != 0, blockSize <= 512 else { return .failure(.blockSizeOutOfRange) }
+    guard blockSize != 0, blockSize <= shape.maximumBlockSize
+    else { return .failure(.blockSizeOutOfRange) }
     guard blockCount != 0 else { return .failure(.unbounded) }
+    guard blockCount <= 511 else { return .failure(.blockCountOutOfRange) }
     return .success(.extendedBlocks(
       function: function, register: register, blockSize: blockSize,
       blockCount: blockCount, incrementing: incrementing, write: write))

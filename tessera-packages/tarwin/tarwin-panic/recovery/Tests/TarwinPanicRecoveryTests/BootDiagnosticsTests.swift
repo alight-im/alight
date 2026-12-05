@@ -19,6 +19,16 @@ private func validLogTail() -> [UInt8] {
     encodeKernelLogRecord(entry) { record[Int($0)] = $1 }
     bytes += record
   }
+  // The panic composition's appended cause record ends the tail. The trace
+  // validator proves its fixed shape; recovery decodes this payload as the
+  // lockup the record's fixed cause section names.
+  let terminal = KernelLogEntry(
+    monotonicNanos: 300, category: .panic, level: .fault, length: 56, truncated: false)
+  var record = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  encodeKernelLogRecord(terminal) { record[Int($0)] = $1 }
+  let cause = PanicCause.lockup(.hard, cpu: 1, detectedBy: 0, stalledNanoseconds: 900)
+  PanicCauseEncoding.encode(cause, time: 300) { record[32 + $0] = $1 }
+  bytes += record
   return bytes
 }
 

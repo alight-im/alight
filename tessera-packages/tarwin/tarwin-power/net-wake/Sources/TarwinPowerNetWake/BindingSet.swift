@@ -207,4 +207,62 @@ public struct PacketWakeBindingSet: ~Copyable {
       source, device: source.device, token: token, worker: worker,
       watch: UnsafePointer(watch))
   }
+
+  /// Arm one admitted sleep in `registry`, routing every source this table
+  /// handles through its device's binding and every other source to the
+  /// board's operation. The board operation owns interrupts, wake timers,
+  /// hardware-matching network devices and any network pattern whose device
+  /// is not in this table; it answers false when it cannot arm that source.
+  /// A refusal is rolled back by the registry in reverse order with the same
+  /// routing, so one device's shared tap is never removed while another of
+  /// its armed patterns still depends on it.
+  ///
+  /// `scratch` is the registry's pinned rollback storage, with at least its
+  /// live registration count. `kick`, `match` and `woke` are retained by a
+  /// worker tap for the length of the sleep and have the synchronization
+  /// contract of `arm`: `match` must answer `registry.matchPacket` for the
+  /// device the table supplies, under the composition's registry lock.
+  @discardableResult
+  public func armForSleep(
+    registry: inout WakeSourceRegistry,
+    token: UInt64,
+    scratch: UnsafeMutableBufferPointer<UInt64>,
+    kick: @escaping () -> Void,
+    match: @escaping PacketWakeDeviceMatch,
+    woke: ((WakeEvent) -> Void)? = nil,
+    armOther: (WakeSource, UInt64) -> Bool,
+    disarmOther: (WakeSource, UInt64) -> Void
+  ) -> Bool {
+    registry.armForSleep(
+      token: token, scratch: scratch,
+      arm: { source, token in
+        guard handles(source) else { return armOther(source, token) }
+        return arm(
+          source, token: token, kick: kick, match: match, woke: woke)
+      },
+      disarm: { source, token in
+        guard handles(source) else {
+          disarmOther(source, token)
+          return
+        }
+        _ = disarm(source, token: token)
+      })
+  }
+
+  /// Disarm one sleep in `registry` with the same routing as
+  /// `armForSleep`. Network patterns this table handles end through their
+  /// device bindings; every other source is the board operation's. The
+  /// answer is the registry's: false while any platform disarm still has to
+  /// be retried by the serialized recovery path.
+  @discardableResult
+  public func disarmForSleep(
+    registry: inout WakeSourceRegistry,
+    token: UInt64,
+    disarmOther: (WakeSource, UInt64) -> Bool
+  ) -> Bool {
+    registry.disarmForSleep(token: token) { source, token in
+      guard handles(source) else { return disarmOther(source, token) }
+      return disarm(source, token: token)
+    }
+  }
 }

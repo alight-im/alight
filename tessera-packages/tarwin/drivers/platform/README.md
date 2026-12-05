@@ -14,6 +14,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `acpiDeviceProperties` | Decodes the Device Properties pairs of `_DSD` into ordered typed values, keeping key bytes and namespace references exact while leaving other well-formed device-data UUIDs to their owners |
 | `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
 | `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt resource to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt` |
+| `PlatformI2CRegistry` | Joins a consumer node's I2C bus connection to the controller's registry node and scopes the controller implementation to exactly the address and speed firmware assigned, refusing absent, ambiguous or unbound controller evidence |
 | `PlatformPowerRegistry` | Joins a consumer node's power-plane dependencies — clocks, resets, power domains, interconnect paths and supplies — to the registry nodes of the controllers firmware names, so the manager learns exactly which dependencies the implementation it connects answers for; GPIO lines and pin-control states are dependencies of their own families, not of this index |
 | `PlatformPinControlRegistry` | Joins every state a consumer's `pinctrl-N` properties list to the registry node of the pin controller below which the state is described, preserving the property position, name, firmware handle and state path so the manager can select exactly the states one controller implementation answers for |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
@@ -38,6 +39,16 @@ HID over I2C device (`PNP0C50`, `hid-over-i2c`),
 `PlatformNode.hidDescriptorRegister` is the register its HID descriptor is
 read from: function 1 of the device's `_DSM`, or `hid-descr-addr`
 (decision PD-039). This is what `drivers/i2c-hid` needs from firmware.
+
+`PlatformI2C`'s `PlatformI2CRegistry` is the indexed family-connection view
+of that resource. `devices(of:)` answers every I2C connection of a consumer
+in resource order, each joined to its controller's registry node;
+`device(of:on:)` selects the one connection an undiscriminated family
+connection can mean, refusing zero or several on that controller. Evidence
+of a controller firmware names but the binding does not hold is refused
+rather than dropped, and `scopedDevice(for:controller:)` narrows the
+implementation the manager connected to the exact `I2CTarget`, so the
+consumer can name no other address or speed.
 
 A device behind a SPI or UART controller carries `.spi` or `.uart` the same
 way: the controller's firmware path and everything the driver needs to speak

@@ -98,6 +98,8 @@ final class DeviceKitLowSpeedTests: XCTestCase {
     XCTAssertNil(I2cAddress(sevenBit: 0x07))
     XCTAssertNotNil(I2cAddress(sevenBit: 0x08))
     XCTAssertNotNil(I2cAddress(sevenBit: 0x77))
+    XCTAssertNil(I2cAddress(sevenBit: 0x78))
+    XCTAssertNil(I2cAddress(sevenBit: 0x7f))
     XCTAssertNil(I2cAddress(sevenBit: 0x80))
     XCTAssertNil(I2cAddress(tenBit: 0x400))
     XCTAssertNotNil(I2cAddress(tenBit: 0x3ff))
@@ -150,8 +152,19 @@ final class DeviceKitLowSpeedTests: XCTestCase {
   // MARK: I3C
 
   func testI3cAdmission() {
-    XCTAssertNil(I3cAddress(dynamic: 0x7e))
     XCTAssertNil(I3cAddress(dynamic: 0x07))
+    XCTAssertNil(I3cAddress(dynamic: 0x80))
+    // Broadcast and every one-bit-away collision address refuse private
+    // transfers; other seven-bit addresses above the low reserved group are
+    // valid dynamic targets.
+    let collisionAddresses: [UInt8] = [0x3e, 0x5e, 0x6e, 0x76, 0x7a, 0x7c, 0x7e, 0x7f]
+    for address in collisionAddresses {
+      XCTAssertNil(I3cAddress(dynamic: address))
+    }
+    let validAddresses: [UInt8] = [0x08, 0x20, 0x77, 0x78, 0x79, 0x7b, 0x7d]
+    for address in validAddresses {
+      XCTAssertNotNil(I3cAddress(dynamic: address))
+    }
     let target = I3cAddress(dynamic: 0x20)!
     XCTAssertEqual(
       I3cTransferPlan.validate(target: target, kind: .read, byteCount: 0, payloadByteLimit: 256),
@@ -242,6 +255,12 @@ final class DeviceKitLowSpeedTests: XCTestCase {
   // MARK: SDIO
 
   func testSdioAdmission() {
+    let shape512 = SdioTransferShape(maximumByteCount: 512, maximumBlockSize: 512)!
+    let shape2048 = SdioTransferShape(maximumByteCount: 512, maximumBlockSize: 2048)!
+    XCTAssertNil(SdioTransferShape(maximumByteCount: 0, maximumBlockSize: 512))
+    XCTAssertNil(SdioTransferShape(maximumByteCount: 513, maximumBlockSize: 512))
+    XCTAssertNil(SdioTransferShape(maximumByteCount: 512, maximumBlockSize: 0))
+    XCTAssertNil(SdioTransferShape(maximumByteCount: 512, maximumBlockSize: 2049))
     XCTAssertEqual(
       SdioTransferPlan.validateDirect(function: 0, register: 0, write: nil),
       .failure(.functionOutOfRange))
@@ -254,22 +273,56 @@ final class DeviceKitLowSpeedTests: XCTestCase {
     XCTAssertEqual(direct, .direct(function: 2, register: 0x1234, write: 0xff))
     XCTAssertEqual(
       SdioTransferPlan.validateExtendedBytes(
-        function: 1, register: 0, byteCount: 0, incrementing: true, write: false),
-      .failure(.unbounded))
+        function: 1, register: 0, byteCount: 0, incrementing: true, write: false, shape: shape512),
+      .failure(.empty))
+    guard case .success(let bytes512) = SdioTransferPlan.validateExtendedBytes(
+      function: 1, register: 0, byteCount: 512, incrementing: true, write: false, shape: shape512)
+    else { return XCTFail("maximum bounded byte transfer refused") }
+    XCTAssertEqual(
+      bytes512, .extendedBytes(
+        function: 1, register: 0, byteCount: 512, incrementing: true, write: false))
     XCTAssertEqual(
       SdioTransferPlan.validateExtendedBytes(
-        function: 1, register: 0, byteCount: 513, incrementing: true, write: false),
+        function: 1, register: 0, byteCount: 513, incrementing: true, write: false, shape: shape512),
+      .failure(.byteCountOutOfRange))
+    let narrowBytes = SdioTransferShape(maximumByteCount: 128, maximumBlockSize: 2048)!
+    XCTAssertEqual(
+      SdioTransferPlan.validateExtendedBytes(
+        function: 1, register: 0, byteCount: 129, incrementing: true, write: false, shape: narrowBytes),
       .failure(.byteCountOutOfRange))
     XCTAssertEqual(
       SdioTransferPlan.validateExtendedBlocks(
-        function: 1, register: 0, blockSize: 513, blockCount: 1, incrementing: false, write: false),
+        function: 1, register: 0, blockSize: 513, blockCount: 1,
+        incrementing: false, write: false, shape: shape512),
       .failure(.blockSizeOutOfRange))
+    guard case .success(let largeBlock) = SdioTransferPlan.validateExtendedBlocks(
+      function: 1, register: 0, blockSize: 1024, blockCount: 1,
+      incrementing: false, write: false, shape: shape2048)
+    else { return XCTFail("hardware-shaped large block refused") }
+    XCTAssertEqual(
+      largeBlock, .extendedBlocks(
+        function: 1, register: 0, blockSize: 1024, blockCount: 1,
+        incrementing: false, write: false))
     XCTAssertEqual(
       SdioTransferPlan.validateExtendedBlocks(
-        function: 1, register: 0, blockSize: 512, blockCount: 0, incrementing: false, write: false),
+        function: 1, register: 0, blockSize: 512, blockCount: 0,
+        incrementing: false, write: false, shape: shape512),
       .failure(.unbounded))
+    XCTAssertEqual(
+      SdioTransferPlan.validateExtendedBlocks(
+        function: 1, register: 0, blockSize: 512, blockCount: 512,
+        incrementing: false, write: false, shape: shape512),
+      .failure(.blockCountOutOfRange))
+    guard case .success(let maximum) = SdioTransferPlan.validateExtendedBlocks(
+      function: 1, register: 0, blockSize: 512, blockCount: 511,
+      incrementing: false, write: false, shape: shape512)
+    else { return XCTFail("maximum bounded block transfer refused") }
+    XCTAssertEqual(
+      maximum, .extendedBlocks(
+        function: 1, register: 0, blockSize: 512, blockCount: 511, incrementing: false, write: false))
     guard case .success(let blocks) = SdioTransferPlan.validateExtendedBlocks(
-      function: 1, register: 4, blockSize: 256, blockCount: 3, incrementing: true, write: true)
+      function: 1, register: 4, blockSize: 256, blockCount: 3,
+      incrementing: true, write: true, shape: shape512)
     else { return XCTFail("valid block transfer refused") }
     XCTAssertEqual(
       blocks, .extendedBlocks(

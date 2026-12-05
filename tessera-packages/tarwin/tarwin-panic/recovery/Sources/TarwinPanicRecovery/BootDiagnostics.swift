@@ -35,13 +35,25 @@ public struct NoDiagnosticBytes: DiagnosticBytes {
   }
 }
 
+/// Whether a panic code's canonical spelling is the diagnostic spelling in
+/// the record's fixed cause section. This package is one bridge between the
+/// panic and trace packages, so the comparison goes through the spelling
+/// (decision PN-031) without adding a package dependency.
+private func samePanicDiagnostic(_ code: PanicCode, _ diagnostic: TarwinDiagnostic) -> Bool {
+  var same = true
+  code.spell { index, value in
+    same = same && diagnostic.codeByte(UInt64(index)) == value
+  }
+  return same
+}
+
 /// The diagnostic artifacts of a device started by `tarboot`.
 ///
 /// The panic record is exported only when it is a committed record whose
 /// fixed format, CPU evidence and complete log and trace tail records all
-/// validate (`validatePanicRecordEvidence`, the format owner's exact
-/// evidence proof, §28.4), and then as exactly the record's bytes: a region
-/// that holds none, a torn one, one whose checksum fails or one whose tails
+/// validate (`validatePanicRecordEvidence` plus the terminal cause payload's
+/// canonical panic encoding, §28.4), and then as exactly the record's bytes:
+/// a region that holds none, a torn one, one whose checksum fails or one whose tails
 /// are not canonical evidence is reported absent, and nothing outside the
 /// memory map's panic-record extent is read on the
 /// block's word. The record is validated once, when its size is first asked,
@@ -136,25 +148,33 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     let capacity = recordCapacity
     // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
     let size = withUnsafeMutableBytes(of: &window) { raw in
-      validatePanicRecordEvidence(
-        capacity,
-        byte: { offset in
-          guard readable, offset < capacity else { return 0 }
-          let start = offset & ~127
-          if start != windowStart {
-            let count = Int(min(128, capacity - start))
-            guard
-              unsafe memory.read(
-                physical: base + start,
-                into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
-            else {
-              readable = false
-              return 0
-            }
-            windowStart = start
+      let recordByte: (UInt64) -> UInt8 = { offset in
+        guard readable, offset < capacity else { return 0 }
+        let start = offset & ~127
+        if start != windowStart {
+          let count = Int(min(128, capacity - start))
+          guard
+            unsafe memory.read(
+              physical: base + start,
+              into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
+          else {
+            readable = false
+            return 0
           }
-          return unsafe raw[Int(offset - start)]
-        })?.length ?? 0
+          windowStart = start
+        }
+        return unsafe raw[Int(offset - start)]
+      }
+      guard
+        let validation = validatePanicRecordEvidence(capacity, byte: recordByte),
+        let terminal = panicLogTailEntry(
+          length: validation.tails.logBytes, fromNewest: 0,
+          byte: { recordByte(validation.tails.logOffset + $0) }),
+        let terminalCause = PanicCauseEncoding.decode(
+          byteCount: Int(terminal.length), { terminal.bytes[$0] }),
+        samePanicDiagnostic(terminalCause.cause.code, validation.cause)
+      else { return 0 }
+      return validation.length
     }
     let bytes = readable ? size : 0
     recordBytes = bytes

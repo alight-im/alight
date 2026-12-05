@@ -2,6 +2,24 @@ import Testing
 
 @testable import TarwinTrace
 
+/// The fixed-shape log record the panic composition appends after the live
+/// ring's own tail. These tests of the trace tail format need only the
+/// record's shape; the panic package owns and tests the payload's encoding.
+private func terminalCauseRecord() -> [UInt8] {
+  guard var writer = KernelLogProducer(capacity: 64) else {
+    preconditionFailure("a one-record producer must exist")
+  }
+  var record = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  let result = writer.recordBytes(
+    .panic, .fault, filter: KernelLogFilter(defaultLevel: .trace), monotonic: { 900 },
+    length: 56, readByte: { _ in 0 }, tail: { 0 },
+    writeByte: { slot, index, value in
+      if slot == 0, index < KernelLogWireLayout.recordBytes { record[Int(index)] = value }
+    }, publish: { _ in })
+  guard case .stored = result else { preconditionFailure("the terminal record must compose") }
+  return record
+}
+
 /// A stopped two-ring machine: the live kernel log and trace rings behind the
 /// snapshot interface the panic record is written from.
 private final class Machine: PanicSnapshots {
@@ -9,6 +27,7 @@ private final class Machine: PanicSnapshots {
   let rings: TestRings
   var trace: KernelTraceTail
   let cpus: UInt32
+  let terminalLogRecord = terminalCauseRecord()
 
   init?(cpus: UInt64, logCapacity: UInt64 = 64, traceCapacity: UInt64 = 64) {
     guard let log = TestLog(capacity: logCapacity),
@@ -36,9 +55,13 @@ private final class Machine: PanicSnapshots {
   }
   func frameCount(cpu: UInt32) -> UInt16 { 1 }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0000_0000 }
-  var logBytes: UInt64 { log.log.tailBytes }
+  var ringLogBytes: UInt64 { log.log.tailBytes }
+  var logBytes: UInt64 { ringLogBytes + UInt64(terminalLogRecord.count) }
   var traceBytes: UInt64 { trace.byteCount }
-  func logByte(_ offset: UInt64) -> UInt8 { log.log.tailByte(offset) }
+  func logByte(_ offset: UInt64) -> UInt8 {
+    if offset < ringLogBytes { return log.log.tailByte(offset) }
+    return terminalLogRecord[Int(offset - ringLogBytes)]
+  }
   func traceByte(_ offset: UInt64) -> UInt8 { trace.byte(offset) }
 
   /// The panic record written into `capacity` bytes, and its log and trace
@@ -84,8 +107,11 @@ private func threads(in tail: [UInt8], cpus: Int) -> [[UInt64]] {
 private func texts(in tail: [UInt8]) -> [String] {
   let length = UInt64(tail.count)
   return (0..<panicLogTailEntries(length: length)).compactMap { index in
-    panicLogTailEntry(length: length, fromNewest: index, byte: { tail[Int($0)] }).map { entry in
-      String(decoding: (0..<Int(entry.length)).map { entry.bytes[$0] }, as: UTF8.self)
+    panicLogTailEntry(length: length, fromNewest: index, byte: { tail[Int($0)] }).flatMap { entry in
+      if index == 0, entry.category == .panic, entry.level == .fault, entry.length == 56 {
+        return nil
+      }
+      return String(decoding: (0..<Int(entry.length)).map { entry.bytes[$0] }, as: UTF8.self)
     }
   }
 }
@@ -264,6 +290,14 @@ private func resealPanicRecord(_ bytes: inout [UInt8]) {
   resealPanicRecord(&malformedLog)
   #expect(panicSize(UInt64(malformedLog.count), { malformedLog[Int($0)] }) != 0)
   #expect(validatePanicRecordEvidence(UInt64(malformedLog.count), { malformedLog[Int($0)] }) == nil)
+
+  // A structurally valid log tail whose last record is not the appended
+  // panic-cause record is not the record composition's exact evidence.
+  var wrongTerminal = bytes
+  wrongTerminal[logRecord + 1] = KernelCategory.boot.rawValue
+  resealPanicRecord(&wrongTerminal)
+  #expect(panicSize(UInt64(wrongTerminal.count), { wrongTerminal[Int($0)] }) != 0)
+  #expect(validatePanicRecordEvidence(UInt64(wrongTerminal.count), { wrongTerminal[Int($0)] }) == nil)
 
   var began = false
   var finished = false

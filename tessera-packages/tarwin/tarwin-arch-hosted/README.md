@@ -18,21 +18,33 @@ Registration, cancellation and readiness dispatch look up the registration
 (or the one descriptor's registrations) directly: their cost does not grow
 with the number of registrations the queue holds.
 
-`HostMachTransport` is the owned simple-message path beneath hosted gates
-and task-host command channels. Sending borrows a send right and copies it;
+`HostMachTransport` is the owned message path beneath hosted gates and
+task-host command channels. Sending borrows a send right and copies it;
 a request may carry a send-once right made from a borrowed receive right.
 A received send-once right is owned by `HostSendOnceRight`: a successful
 answer moves it into the reply, while a failed answer, cancellation or
 destruction releases it, exactly once even under concurrent attempts.
 `HostPortSet` owns one port set while its members remain owned by their
-callers. Simple-message sends use Mach's wire granularity exactly: a size
-the user ABI cannot represent fails locally rather than being padded or
-truncated. Receiving copies only the payload arrived with, rejects complex
-messages before trusting their bytes (descriptor ownership is never
-half-parsed), reads audit trailers at Mach's rounded message boundary for
-messages not aligned to a 64-bit word and can expose the audited sender
-process identity. Linux has no Mach ports, so the same interface fails
-closed there rather than imitating kernel rights with file descriptors.
+callers. Sends use Mach's byte granularity exactly: a size the user ABI
+cannot represent fails locally rather than being padded, aligned or
+truncated. Receiving copies only the payload arrived with and reads audit
+trailers at Mach's rounded message boundary, including after payloads whose
+size is not a multiple of Mach's trailer word. Linux has no Mach ports, so
+the same interface fails closed there rather than imitating kernel rights
+with file descriptors.
+
+The complex-message path carries port descriptors beside byte-exact inline
+payloads. Its sender-side forms are non-destructive: copy a send right
+(including a `HostMemory` memory-entry right), or make a send or send-once
+right from a borrowed receive right. Received rights are owned by
+`HostMachReceivedPort` in descriptor order. Dropping or closing that owner
+releases the right exactly once; `adoptPort` moves it into `HostPort`, and
+`adoptMemoryEntry` moves a send right into `HostMemory` after validating the
+byte count and maximum access the message's own protocol supplied. Mach does
+not distinguish memory entries from other send rights at this boundary, so
+that metadata is part of the higher-level protocol. Out-of-line and other
+descriptor flavors are not half-parsed: a message carrying one is destroyed
+as invalid rather than exposing bytes without their ownership.
 
 `HostMemory` adopts exactly one Mach memory-entry send reference. Anonymous
 entries are page-rounded and carry a maximum access; with `purgeable` they
