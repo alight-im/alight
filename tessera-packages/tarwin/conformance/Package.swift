@@ -137,7 +137,8 @@ let package = Package(
       ],
       path: "tests/SecurityConformanceTests"),
     .testTarget(
-      name: "QemuMatrixTests", dependencies: ["QemuMatrix"], path: "tests/QemuMatrixTests"),
+      name: "QemuMatrixTests", dependencies: ["ProcessControl", "QemuMatrix"],
+      path: "tests/QemuMatrixTests"),
     .testTarget(
       name: "QemuSuiteAdapterTests", dependencies: ["QemuSuiteAdapter", "ProcessControl"],
       path: "tests/QemuSuiteAdapterTests"),

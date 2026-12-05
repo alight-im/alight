@@ -23,6 +23,7 @@ let package = Package(
         .product(name: "TarwinFsWire", package: "trfs"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinBlockHosted", package: "tarwin-block-hosted"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
       ]),
     .target(
       name: "TarwinHostFolder",

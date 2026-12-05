@@ -25,8 +25,12 @@ struct HostSuiteEntry: Equatable, Sendable {
   let relatedCases: [String]
   let requirements: [HostSuiteRequirement]
   /// Whether the script takes, as its first argument, a directory to build
-  /// and run in. The runner makes an empty one for the run and removes it.
+  /// and run in. The runner makes an empty one for the run.
   let takesWorkDirectory: Bool
+  /// Machine-readable evidence files inside that work directory, relative to
+  /// its root. The runner copies them into the entry's evidence directory
+  /// before removing the compile or boot scratch around them.
+  let workEvidenceFiles: [String]
 
   // Compatibility projections used by the machine-readable wiring report.
   // For a script they identify the containing package area and script name;
@@ -63,20 +67,21 @@ struct HostSuiteEntry: Equatable, Sendable {
   init(
     script id: String, suite: String, path: String, relatedCases: [String],
     additionalSuites: [String] = [], requirements: [HostSuiteRequirement] = [],
-    takesWorkDirectory: Bool = false
+    takesWorkDirectory: Bool = false, workEvidenceFiles: [String] = []
   ) {
     self.init(
       id, suite: suite, execution: .script(path: path), relatedCases: relatedCases,
       additionalSuites: additionalSuites, requirements: requirements,
-      takesWorkDirectory: takesWorkDirectory)
+      takesWorkDirectory: takesWorkDirectory, workEvidenceFiles: workEvidenceFiles)
   }
 
   private init(
     _ id: String, suite: String, execution: HostSuiteExecution, relatedCases: [String],
     additionalSuites: [String], requirements: [HostSuiteRequirement],
-    takesWorkDirectory: Bool = false
+    takesWorkDirectory: Bool = false, workEvidenceFiles: [String] = []
   ) {
     self.takesWorkDirectory = takesWorkDirectory
+    self.workEvidenceFiles = workEvidenceFiles
     self.id = id
     self.suite = suite
     self.additionalSuites = additionalSuites
@@ -1933,19 +1938,19 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/e2e/check-section6-boot-chain.sh",
     relatedCases: ["boot.rollback", "boot.recovery", "security.measured-firmware"],
     additionalSuites: ["platform"], requirements: [.qemu, .timeout],
-    takesWorkDirectory: true),
+    takesWorkDirectory: true, workEvidenceFiles: ["section6-validation.tsv"]),
   HostSuiteEntry(
     script: "boot.section6-scenarios", suite: "boot-update",
     path: "conformance/e2e/check-section6-scenarios.sh",
     relatedCases: ["boot.ab-fallback", "boot.rollback", "boot.recovery"],
     additionalSuites: ["platform"], requirements: [.qemu, .timeout],
-    takesWorkDirectory: true),
+    takesWorkDirectory: true, workEvidenceFiles: ["section6-validation.tsv"]),
   HostSuiteEntry(
     script: "boot.section6-probes", suite: "boot-update",
     path: "conformance/e2e/check-section6-probes.sh",
     relatedCases: ["boot.soft-reboot", "boot.recovery", "sched.heterogeneous-placement"],
     additionalSuites: ["platform", "scheduling"], requirements: [.qemu, .timeout],
-    takesWorkDirectory: true),
+    takesWorkDirectory: true, workEvidenceFiles: ["section6-validation.tsv"]),
   HostSuiteEntry(
     script: "probe.aarch64.hard-lockup", suite: "devices",
     path: "tarwin-arch-aarch64/tests/HardLockupProbe/run.sh",

@@ -830,3 +830,69 @@ private func writeExecutable(_ text: String, at url: URL) throws {
   #expect(!hostExactCaseFileExists(atPath: nested.appendingPathComponent("absent.sh").path))
   #expect(!hostExactCaseFileExists(atPath: root.appendingPathComponent("absent-dir/run.sh").path))
 }
+
+@Test func section6EntriesDeclareTheirValidationReportAsEvidence() throws {
+  let entries = try ["boot.section6-chain", "boot.section6-scenarios", "boot.section6-probes"]
+    .map { try #require(hostSuiteEntry(id: $0)) }
+  #expect(entries.allSatisfy { $0.workEvidenceFiles == ["section6-validation.tsv"] })
+}
+
+@Test func declaredScriptEvidenceIsCopiedBeforeScratchIsRemoved() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let output = root.appendingPathComponent("output")
+  try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+  let script = root.appendingPathComponent("evidence.sh")
+  try """
+    #!/bin/sh
+    printf 'area\\tchain\\tarch\\tpassed\\n' > "$1/section6-validation.tsv"
+    echo evidence-complete
+    """.write(to: script, atomically: true, encoding: .utf8)
+  let entry = HostSuiteEntry(
+    script: "test.evidence", suite: "boot-update", path: "conformance/e2e/check-section6-boot-chain.sh",
+    relatedCases: ["boot.rollback"], takesWorkDirectory: true,
+    workEvidenceFiles: ["section6-validation.tsv"])
+  let nice = root.appendingPathComponent("nice")
+  try writeExecutable("""
+    #!/bin/sh
+    shift 2
+    exec "$@"
+    """, at: nice)
+  let result = runScript(
+    entry: entry, script: script.path, output: output, nice: nice.path,
+    environment: ProcessInfo.processInfo.environment)
+  #expect(
+    result.status == .pass
+      && !FileManager.default.fileExists(
+        atPath: output.appendingPathComponent("test.evidence.work").path)
+      && FileManager.default.fileExists(
+        atPath: output.appendingPathComponent(
+          "test.evidence.evidence/section6-validation.tsv").path))
+}
+
+@Test func aPassWithoutDeclaredEvidenceIsNotVerified() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let output = root.appendingPathComponent("output")
+  try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+  let script = root.appendingPathComponent("silent-evidence.sh")
+  try """
+    #!/bin/sh
+    echo the-script-finished
+    """.write(to: script, atomically: true, encoding: .utf8)
+  let entry = HostSuiteEntry(
+    script: "test.missing-evidence", suite: "boot-update",
+    path: "conformance/e2e/check-section6-boot-chain.sh",
+    relatedCases: ["boot.rollback"], takesWorkDirectory: true,
+    workEvidenceFiles: ["section6-validation.tsv"])
+  let nice = root.appendingPathComponent("nice")
+  try writeExecutable("""
+    #!/bin/sh
+    shift 2
+    exec "$@"
+    """, at: nice)
+  let result = runScript(
+    entry: entry, script: script.path, output: output, nice: nice.path,
+    environment: ProcessInfo.processInfo.environment)
+  #expect(result.status == .notVerified && result.reason == "missing-work-evidence")
+}

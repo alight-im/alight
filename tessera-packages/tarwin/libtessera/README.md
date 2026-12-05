@@ -342,7 +342,11 @@ port, posts packets until the queue is full, takes them back in order as
 user completions stamped by the kernel, finds an empty port by poll and by
 a deadline that has passed, sees a completion kept when its destination
 cannot be written, and posts and waits through duplicates that hold only
-the right for one of the two. It creates memory over the kernel's memory
+the right for one of the two. Over a ring-backed port it reads posted
+packets and signal completions out of the completion ring with no kernel
+entry, and a ring channel write and read are parked in the submission turn,
+carried out after its locks drop and completed as Io ring records with the
+event handle moved across the channel. It creates memory over the kernel's memory
 manager, reads and writes it across pages, resizes it, takes shared and
 copy-on-write slices, locks and unlocks it, narrows a duplicate's rights,
 reads exact `MemoryInfo` records for the parent and slice through generic

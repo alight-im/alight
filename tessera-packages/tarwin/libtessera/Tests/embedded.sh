@@ -61,14 +61,16 @@ target_of() {
 }
 
 # compile <swiftc arguments>: Embedded Swift, no allocation, modules in $dir.
-compile() {
+compile_swift() {
     # shellcheck disable=SC2086
-    nice -n 10 "$swiftc" -target "$target" -wmo -parse-as-library -O -no-allocations \
+    nice -n 10 "$swiftc" -target "$target" -wmo -parse-as-library -O \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
         -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
         -enable-builtin-module -Xfrontend -disable-stack-protector \
         -Xfrontend -function-sections $archflags -I "$dir" "$@"
 }
+compile() { compile_swift -no-allocations "$@"; }
+compile_without_allocation_check() { compile_swift "$@"; }
 
 # library_sources <directory entry>: the Swift files of one library module.
 library_sources() {
