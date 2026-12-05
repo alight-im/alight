@@ -22,7 +22,10 @@ private func rspPacket(_ text: String) -> [UInt8] {
 
 private func unpackTransportReply(_ output: [UInt8]) -> String? {
   guard output.first == 43 else { return nil }
-  let packet = Array(output.dropFirst())
+  return unpackFramedReply(Array(output.dropFirst()))
+}
+
+private func unpackFramedReply(_ packet: [UInt8]) -> String? {
   guard packet.count >= 4, packet[0] == 36, packet[packet.count - 3] == 35 else { return nil }
   return String(decoding: packet[1..<(packet.count - 3)], as: UTF8.self)
 }
@@ -101,6 +104,87 @@ private func feed(
   #expect(result == nil)
   #expect(output == [45])
   #expect(machine.registerReads == 0 && machine.memoryWrites == 0)
+}
+
+@Test func noAcknowledgeNegotiationSuppressesOnlyLaterAcknowledgements() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(
+    verifiedDebug: true, exclusiveTransport: true, reliableTransport: true, stopAll: { true })
+  #expect(connected)
+  let beforeNegotiation = transport.noAcknowledge
+  #expect(!beforeNegotiation)
+
+  var result = feed(rspPacket("QStartNoAckMode"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .startedNoAcknowledge)
+  let negotiated = transport.noAcknowledge
+  #expect(negotiated)
+  #expect(output.first == 43)
+  #expect(unpackTransportReply(output) == "OK")
+
+  // GDB's final acknowledgement of the OK is inert. It is not the start of a
+  // packet and produces no output of its own.
+  let afterNegotiation = output.count
+  result = feed([43], &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == nil)
+  #expect(output.count == afterNegotiation)
+
+  output.removeAll()
+  result = feed(rspPacket("g"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(output.first == 36)
+  #expect(unpackFramedReply(output) == "abcd")
+  #expect(machine.registerReads == 2)
+
+  // Framing and checksums still gate dispatch. Without negative
+  // acknowledgements a damaged packet is dropped silently rather than
+  // retransmitted, which is exact for a reliable ordered transport.
+  let beforeDamage = output.count
+  result = feed([36, 103, 35, 48, 48], &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == nil)
+  #expect(output.count == beforeDamage)
+  #expect(machine.registerReads == 2)
+
+  output.removeAll()
+  result = feed(rspPacket("D"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .detached)
+  #expect(output.first == 36)
+  let stillConnected = transport.connected
+  let stillNoAcknowledge = transport.noAcknowledge
+  #expect(!stillConnected && !stillNoAcknowledge)
+
+  // Acknowledgements are the default of every new connection, including one
+  // over the same reliable transport.
+  let reconnected = transport.connect(
+    verifiedDebug: true, exclusiveTransport: true, reliableTransport: true, stopAll: { true })
+  #expect(reconnected)
+  output.removeAll()
+  result = feed(rspPacket("g"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(output.first == 43)
+}
+
+@Test func noAcknowledgeModeIsRefusedOnAnUnreliableTransport() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0xab], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  var result = feed(rspPacket("QStartNoAckMode"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  let refused = transport.noAcknowledge
+  #expect(!refused)
+  #expect(unpackTransportReply(output) == "")
+
+  output.removeAll()
+  result = feed(rspPacket("g"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .replied)
+  #expect(output.first == 43)
+  #expect(unpackTransportReply(output) == "ab")
 }
 
 @Test func transportUnescapesBinaryMemoryWritesBeforeDispatch() {

@@ -79,7 +79,7 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
     guard
       transport.connect(
         verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
-        stopAll: stopAll)
+        reliableTransport: false, stopAll: stopAll)
     else { return false }
   }
 

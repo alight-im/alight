@@ -217,7 +217,11 @@ delivers, in arming order, to the ports the observers name; a completion
 raises `READABLE` on the port and wakes one `Port.wait` sleeper, as a post
 does. The context settles before `Object.waitAsync` returns; a kernel calls
 `settle` on its way out of every other call and from its timer tick while
-`pendingCount` is nonzero.
+`pendingCount` is nonzero. Exhausting either the fixed observer storage or
+the destination port's completion reservations refuses `Object.waitAsync`
+with OutOfMemory; it is never TooManyHandles, which names handle-namespace
+capacity. A signal wait submitted through a port ring is the same operation
+and its refusal completion carries the same error.
 
 ```sh
 cd kernel

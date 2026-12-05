@@ -94,6 +94,18 @@ as always. The enforcement path allocates nothing: every answer is a
 function of the machine's state at the moment of submission, and the only
 stateful projection is fixed caller-pinned process-ceiling storage.
 
+`kernel` (`TarwinBlockQosKernel`) binds that projection to the native
+kernel. `BlockQosKernelExecution` reads the running thread's effective class
+under the scheduler lock and translates the scheduler's internal numbering —
+whose zero is the idle context — into the six-class ABI scale enforcement
+uses. `BlockQosProcessThreading.apply(standing:process:)` publishes the I/O
+rank of a job-tree standing under the process object's KOID, with a
+terminating gate unauthenticating new mediated work immediately, and
+`applyStanding(of:tasks:)` is the lifecycle-kick consumer that rereads the
+standing outside the job-tree lock. The composing kernel still chooses where
+that lock order permits block submission to enter the scheduler and removes
+the exact process projection at teardown.
+
 ## Boundary
 
 The package depends on `tarwin-block` for the queue types, class mapping

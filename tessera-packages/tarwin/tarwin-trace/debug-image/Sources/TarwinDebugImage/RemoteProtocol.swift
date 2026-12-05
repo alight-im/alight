@@ -8,6 +8,9 @@ public enum DebugPacketResult {
   /// The debugger sent the interrupt byte while the machine was running:
   /// the composition stops every processor and reports the stop.
   case interrupted
+  /// The OK reply to `QStartNoAckMode` has been emitted. The transport
+  /// owning the connection turns acknowledgements off only after this point.
+  case startedNoAcknowledge
 }
 
 public enum DebugBreakpointType: UInt8, Sendable {
@@ -102,7 +105,7 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
   out.finish(send)
 }
 
-func replyPacketSize(_ send: (UInt8) -> Void, targetXml: Bool) {
+func replyPacketSize(_ send: (UInt8) -> Void, targetXml: Bool, reliableTransport: Bool) {
   // "PacketSize=1000" in hexadecimal, with target-description transfer only
   // when the verified composition actually supplied XML. The input reader
   // accepts the trailing checksum after a 4,096-byte payload.
@@ -116,11 +119,15 @@ func replyPacketSize(_ send: (UInt8) -> Void, targetXml: Bool) {
   let vcont: InlineArray<16, UInt8> = [
     59, 118, 67, 111, 110, 116, 83, 117, 112, 112, 111, 114, 116, 101, 100, 43,
   ]  // ;vContSupported+
+  let noAcknowledge: InlineArray<17, UInt8> = [
+    59, 81, 83, 116, 97, 114, 116, 78, 111, 65, 99, 107, 77, 111, 100, 101, 43,
+  ]  // ;QStartNoAckMode+
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
   if targetXml { for i in 0..<21 { out.byte(xfer[i], send) } }
   for i in 0..<16 { out.byte(vcont[i], send) }
+  if reliableTransport { for i in 0..<17 { out.byte(noAcknowledge[i], send) } }
   out.finish(send)
 }
 
@@ -310,6 +317,7 @@ public func handleDebugPacket(
   selectRunThread: (UInt64) -> Bool = { _ in true },
   textOffset: UInt64? = nil,
   dataOffset: UInt64? = nil,
+  reliableTransport: Bool = false,
   send: (UInt8) -> Void
 ) -> DebugPacketResult {
   if n == 0 || n > 4096 { return .ignored }
@@ -335,8 +343,20 @@ public func handleDebugPacket(
     && get(4) == 112 && get(5) == 111 && get(6) == 114 && get(7) == 116
     && get(8) == 101 && get(9) == 100 && (n == 10 || get(10) == 58)
   {  // qSupported, with any client capability list after ':'
-    replyPacketSize(send, targetXml: targetXmlBytes != 0)
+    replyPacketSize(send, targetXml: targetXmlBytes != 0, reliableTransport: reliableTransport)
     return .replied
+  }
+  if n == 15 && command == 81 && get(1) == 83 && get(2) == 116 && get(3) == 97
+    && get(4) == 114 && get(5) == 116 && get(6) == 78 && get(7) == 111
+    && get(8) == 65 && get(9) == 99 && get(10) == 107 && get(11) == 77
+    && get(12) == 111 && get(13) == 100 && get(14) == 101
+  {  // QStartNoAckMode
+    guard reliableTransport else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    finishSimpleReply(1, send)
+    return .startedNoAcknowledge
   }
   if n > 31 && command == 113 && get(1) == 88 && get(2) == 102 && get(3) == 101
     && get(4) == 114 && get(5) == 58 && get(6) == 102 && get(7) == 101

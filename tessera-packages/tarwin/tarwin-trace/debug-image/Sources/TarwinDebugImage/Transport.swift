@@ -6,6 +6,14 @@ public struct DebugTransport: ~Copyable {
   public private(set) var reader = PacketReader()
   public private(set) var stop = RemoteStop()
   public private(set) var connected = false
+  /// Whether the current connection has completed QStartNoAckMode
+  /// negotiation. Checksum framing remains in force; only the protocol's
+  /// positive and negative acknowledgement bytes are suppressed.
+  public private(set) var noAcknowledge = false
+  /// Whether the composition's transport makes retransmission-free ordered
+  /// delivery proof enough for no-acknowledgement mode. TCP does; a serial
+  /// line does not.
+  private var reliableTransport = false
   /// A protocol interrupt byte received while the machine was running and
   /// whose synchronous all-CPU stop has not yet been published.
   private var interruptRequested = false
@@ -16,11 +24,14 @@ public struct DebugTransport: ~Copyable {
   /// before the connection becomes visible to the byte pump; a partial stop is
   /// no connection at all.
   public mutating func connect(
-    verifiedDebug: Bool, exclusiveTransport: Bool, stopAll: () -> Bool
+    verifiedDebug: Bool, exclusiveTransport: Bool, reliableTransport: Bool = false,
+    stopAll: () -> Bool
   ) -> Bool {
     if connected { return false }
     if !stop.connect(verifiedDebug, exclusiveTransport, stopAll) { return false }
     connected = true
+    self.reliableTransport = reliableTransport
+    noAcknowledge = false
     reader = PacketReader()
     return true
   }
@@ -30,6 +41,8 @@ public struct DebugTransport: ~Copyable {
   public mutating func disconnect(resumeAll: () -> Void) {
     if !connected { return }
     connected = false
+    reliableTransport = false
+    noAcknowledge = false
     interruptRequested = false
     stop.disconnect(resumeAll)
     reader = PacketReader()
@@ -55,9 +68,11 @@ public struct DebugTransport: ~Copyable {
   /// Consume one byte from the serial or network stream. The scratch callbacks
   /// must denote the same composition-owned 4,096-byte packet buffer for the
   /// whole connection; nothing is allocated or copied outside that buffer.
-  /// A well-formed packet is acknowledged before dispatch, a malformed one is
-  /// negatively acknowledged without touching machine state, and a detach
-  /// closes the transport after its protocol reply has been emitted.
+  /// Before no-acknowledgement negotiation a well-formed packet is
+  /// acknowledged before dispatch and a malformed one is negatively
+  /// acknowledged without touching machine state. After it, neither byte is
+  /// emitted while checksum validation still gates dispatch. A detach closes
+  /// the transport after its protocol reply has been emitted.
   public mutating func receive(
     _ byte: UInt8,
     savePacketByte: (UInt64, UInt8) -> Void,
@@ -95,10 +110,10 @@ public struct DebugTransport: ~Copyable {
     case .more, .ack:
       return nil
     case .reject:
-      send(45)  // '-'
+      if !noAcknowledge { send(45) }  // '-'
       return nil
     case .packet:
-      send(43)  // '+'
+      if !noAcknowledge { send(43) }  // '+'
       let result = handleDebugPacket(
         &stop, reader.length, packetByte,
         registerBytes: registerBytes,
@@ -119,7 +134,9 @@ public struct DebugTransport: ~Copyable {
         selectRunThread: selectRunThread,
         textOffset: textOffset,
         dataOffset: dataOffset,
+        reliableTransport: reliableTransport,
         send: send)
+      if case .startedNoAcknowledge = result { noAcknowledge = true }
       if case .detached = result { disconnect(resumeAll: resumeAll) }
       return result
     }
