@@ -1,4 +1,4 @@
-# Hosted task command protocol, version 1
+# Hosted task command protocol, version 3
 
 `TarwinTaskProtocol` is shared between the hosted kernel and the task host.
 Each request is one Mach message (`TaskCommand.messageID`) with a
@@ -8,7 +8,7 @@ right in the header. `map` and staged live-memory requests are complex: a Mach m
 payload. The payload starts after that descriptor, or immediately after the
 Mach header for simple messages. The receive trailer is not part of it.
 
-All payloads start with version (u32, 1) and opcode (u32). All fields are
+All payloads start with version (u32, 3) and opcode (u32). All fields are
 little-endian; there is no implicit padding. Addresses, lengths, offsets,
 Tarwin thread IDs and register values are u64 unless otherwise noted.
 
@@ -27,9 +27,13 @@ Tarwin thread IDs and register values are u64 unless otherwise noted.
 | 11 | Read memory | address, size |
 | 12 | Write memory | address, size, inline bytes (if not staged) |
 | 13 | Terminate thread | thread ID |
-| 14 | Set thread policy | thread ID, policy (u32), reserved zero (u32), period nanoseconds, computation nanoseconds |
+| 14 | Set thread policy | thread ID, policy (u32), reserved zero (u32), period nanoseconds, computation nanoseconds, constraint nanoseconds |
 
 The TLS field is a Tarwin virtual address, not a host register selector.
+A created thread's entry PC, stack pointer and TLS/TCB address, and the PC
+and stack pointer installed by `setThreadState`, must name bytes inside the
+task window below the gate page; the task host refuses out-of-window or
+gate-page execution state before touching the Mach thread.
 On macOS 26.6.2, the task-side probe could write `TPIDR_EL0` but did not
 retain the value across a blocking `nanosleep`. Hosted TLS must use the
 gate-page TCB access path from TarwinHosted §5.3, not `TPIDR_EL0`.
@@ -56,9 +60,10 @@ thread and before its first resume.
 `terminate` acknowledges before exiting; process exit is observed separately.
 Thread policy values are 0 user-interactive, 1 realtime time constraint,
 2 default, 3 background, 4 user-initiated and 5 utility. Non-realtime
-policies carry zero period and computation. A realtime policy requires a
-nonzero computation no larger than the period; both are scaled to Mach
-absolute-time units by the task host. Terminating a thread unregisters its
+policies carry zero period, computation and constraint. A realtime policy
+requires a nonzero computation no larger than its constraint, which is no
+larger than the period; all three are scaled to Mach absolute-time units by
+the task host. Terminating a thread unregisters its
 gate slot and destroys its per-thread reply receive right, so rollback cannot
 exhaust the fixed thread table or leak a port per attempt.
 

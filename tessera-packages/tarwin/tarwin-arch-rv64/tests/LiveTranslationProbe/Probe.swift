@@ -71,6 +71,10 @@ let transitionTables: UInt64 = 0x8110_0000
 let transitionTablePages = 8
 let directMapStart: UInt64 = 0x8200_0000
 let directMapEnd: UInt64 = 0x1_0000_0000
+// One word at the start of the direct-mapped RAM extent records the ASID
+// width discovered before translation was first enabled. It is width + 1,
+// so zero can only mean the physical-mode measurement never ran.
+let bootASIDEvidence: UInt64 = directMapStart
 let userTables: UInt64 = 0x8400_0000
 let userTablePages = 8
 let secondUserTables: UInt64 = 0x8410_0000
@@ -211,6 +215,18 @@ public func probeBoot() -> UInt64 {
   else { return 13 }
   guard let finishedKernel = kernel.finish(), let finishedTransition = transition.finish()
   else { return 9 }
+
+  // Discover ASIDLEN once at the exact state section 6.6 describes: satp is
+  // Bare. The production primitive writes the all-ones ASID field into that
+  // live word, reads what the hart keeps, restores zero and fences what the
+  // trial may have cached; translation is still off here.
+  // Invariant: `bootASIDEvidence` is one aligned word of RAM inside the
+  // direct-mapped extent and outside every page-table, frame and alias word
+  // the probe otherwise writes.
+  guard let bootWidth = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(bootASIDEvidence))
+  else { return 14 }
+  unsafe bootWidth.initialize(to: UInt64(rv64ProbeASIDBits()) + 1)
+  guard rv64Satp() == 0 else { return 15 }
 
   // A refusal must leave translation off: a continuation in the lower half.
   // Invariant: The kernel half built above maps the image, with the
@@ -418,7 +434,12 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   // Finding the width leaves satp as it was and the address space readable.
   let live = rv64Satp()
   let bits = rv64ProbeASIDBits()
-  guard rv64Satp() == live, read(userVA) == markA else { return 40 }
+  // The width measured at the Bare boot state must be the width measured
+  // with translation live: boot admission may probe before the first root is
+  // published, while scheduler setup may probe afterwards.
+  guard rv64Satp() == live, read(userVA) == markA,
+    read(directMapOffset + bootASIDEvidence) == UInt64(bits) + 1
+  else { return 40 }
 
   // The form for a machine without ASIDs: each root is installed under
   // ASID 0 and reads its own frame.

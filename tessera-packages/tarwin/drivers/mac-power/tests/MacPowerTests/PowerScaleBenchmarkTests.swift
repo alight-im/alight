@@ -1,5 +1,6 @@
 import XCTest
 import HostedDeviceWire
+import IOKit.pwr_mgt
 import MacPowerWire
 @testable import MacPowerHost
 import MacPowerDriver
@@ -154,6 +155,24 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       storage.withUnsafeMutableBytes { sample.encode(into: $0) }
       storage.withUnsafeBytes { XCTAssertNotNil(PowerSourceSample($0)) }
     }
+  }
+
+  /// Assertion state transitions are rare but sit on the hosted machine's
+  /// power-policy path. Each transition is one fixed dictionary insertion or
+  /// removal and one IOKit call; repeated policy refreshes must not scan or
+  /// retain assertion history.
+  func testPowerAssertionTransitionCostDoesNotGrowAtScale() {
+    var nextID = IOPMAssertionID(1)
+    let controller = MacPowerAssertionController(create: { _, _, _, output in
+      output.pointee = nextID
+      nextID += 1
+      return kIOReturnSuccess
+    }, release: { _ in kIOReturnSuccess })
+    assertConstantCost("power assertion transitions", iterations: 100_000, batch: 5_000) {
+      try? controller.setActive(true, kind: .userIdleSystemSleep)
+      try? controller.setActive(false, kind: .userIdleSystemSleep)
+    }
+    XCTAssertEqual(controller.unreleasedCount, 0)
   }
 
   /// Root power messages arrive on the host's power-notification thread and

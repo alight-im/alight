@@ -215,12 +215,8 @@ struct TransientStreamTests {
 
   @available(anyAppleOS 27, *)
   private static func loopbackTLS() throws -> (SyncHostCertificate, SyncTrust) {
-    let fixtures = try #require(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
-    let certificate = SyncHostCertificate(
-      serverName: "localhost",
-      chainPath: fixtures.appending(path: "loopback-chain.pem").path,
-      privateKeyPath: fixtures.appending(path: "loopback-key.pem").path)
-    return (certificate, .roots(path: fixtures.appending(path: "loopback-root.pem").path))
+    let material = try LoopbackTLSFixture.credentials()
+    return (material.certificate, material.trust)
   }
 
   private static func temporaryRoot(_ name: String) throws -> URL {

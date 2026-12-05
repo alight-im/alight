@@ -236,12 +236,12 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
   ) {
     let end: HostedRemovableServerWorkerEnd
     switch mounted {
-    case .fat(var server):
+    case .fat(let server):
       end = drive(
         server: server, state: state,
         loadShare: loadShare, storeShare: storeShare,
         signalSpace: signalSpace, signalReply: signalReply)
-    case .exFat(var server):
+    case .exFat(let server):
       end = drive(
         server: server, state: state,
         loadShare: loadShare, storeShare: storeShare,

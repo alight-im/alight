@@ -11,6 +11,8 @@
 
 ## Fixed
 
+- The QUIC transport tests generate their loopback P-256 root and server certificates in Swift when the test process starts, so end-to-end TLS coverage no longer depends on committed private-key material, expiring PEM fixtures or a shell regeneration script.
+
 - Range scans now stream through the same bounded merge as `scanEach` instead of materializing every version in the range before sorting it, and scan/verification block reads use the separate scan cache rather than evicting hot point-read blocks.
 
 - Database verification and table scrubbing read one sorted-table block at a time rather than materializing whole tables, so migration preflight and damage scrubbing stay bounded on databases larger than memory; validation also rejects entries ordered wrongly across a block boundary.

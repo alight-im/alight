@@ -744,7 +744,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
   private func runBatch(
     installer: inout ProcessImageMemoryInstaller<ArrayPort, ClosureProvider>,
     closure: inout [LinkClosureImage], slots: [Int], order: [LoaderImageLoadStep],
-    starts: [UInt64], modules: inout ImageModuleTable
+    starts: [UInt64], moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
+    modules: inout ImageModuleTable, overlapModuleRecordsWithWords: Bool = false
   ) -> (ProcessImageClosureInstall, [ProcessImageInstalled?], [UInt64], [ImageModuleHandle?]) {
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
     words.initialize(repeating: 0)
@@ -760,14 +761,22 @@ final class ProcessImageClosureLoadTests: XCTestCase {
             handles.withUnsafeMutableBufferPointer { handleBuffer in
               marks.withUnsafeMutableBufferPointer { markBuffer in
                 installed.withUnsafeMutableBufferPointer { installedBuffer in
+                  let recordEvidence: UnsafeMutableBufferPointer<ImageModuleRecord>
+                  if overlapModuleRecordsWithWords, let base = words.baseAddress {
+                    recordEvidence = UnsafeMutableBufferPointer(
+                      start: UnsafeMutableRawPointer(base).assumingMemoryBound(
+                        to: ImageModuleRecord.self), count: 1)
+                  } else {
+                    recordEvidence = moduleRecords
+                  }
                   result = installer.installLinkClosure(
                     images: imageBuffer, slots: slotBuffer, order: orderBuffer,
                     addresses: LinkClosureImportAddresses(
                       words: UnsafeMutableBufferPointer(
                         start: words.baseAddress, count: Int(starts.last ?? 0)),
                       starts: startBuffer),
-                    handles: handleBuffer, orderMarks: markBuffer, modules: &modules,
-                    installed: installedBuffer)
+                    handles: handleBuffer, orderMarks: markBuffer, moduleRecords: recordEvidence,
+                    modules: &modules, installed: installedBuffer)
                 }
               }
             }
@@ -811,7 +820,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: slots, order: order,
-      starts: starts, modules: &modules)
+      starts: starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
@@ -841,7 +850,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
@@ -988,14 +997,44 @@ final class ProcessImageClosureLoadTests: XCTestCase {
                     words: UnsafeMutableBufferPointer(
                       start: words.baseAddress, count: Int(starts.last ?? 0)),
                     starts: startBuffer),
-                  handles: handleBuffer, orderMarks: markBuffer, modules: &modules,
-                  installed: installedBuffer)
+                  handles: handleBuffer, orderMarks: markBuffer, moduleRecords: records,
+                  modules: &modules, installed: installedBuffer)
               }
             }
           }
         }
       }
     }
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertEqual(closure[0].base, 0)
+    XCTAssertEqual(closure[1].base, 0)
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+  }
+
+
+  // The module table's backing records are rollback state written while the
+  // batch is still reading and writing its resolution storage. Passing record
+  // storage that overlaps the flat import words is therefore malformed before
+  // the first placement, exactly like overlapping the installer's own frame.
+  func testModuleRecordStorageOverlappingResolutionOutputIsInvalidBeforePlacement() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, moduleRecords: records, modules: &modules,
+      overlapModuleRecordsWithWords: true)
 
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
@@ -1021,7 +1060,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     guard case .installRefused = result else {
       XCTFail("expected the binder-less install to be refused, got \(result)")
@@ -1059,7 +1098,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     guard case .resolution = result else {
       XCTFail("expected resolution to refuse the missing import, got \(result)")
@@ -1089,7 +1128,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     guard case .noPlacement(let image) = result else {
       XCTFail("expected the second placement to fail, got \(result)")
@@ -1123,7 +1162,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .installed)
     XCTAssertEqual(harness.provider.lateTLSCalls, 2)
@@ -1146,7 +1185,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     guard case .installRefused(let image) = result else {
       XCTFail("expected late TLS initialization to refuse the first install, got \(result)")
@@ -1188,7 +1227,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, words, handles) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .installed)
     XCTAssertEqual(installed.count, 2)
@@ -1206,7 +1245,9 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var boundHandles = handles
     opened.order.withUnsafeBufferPointer { orderBuffer in
       boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
-        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: orderBuffer, moduleRecords: records,
+          modules: &modules)
       }
     }
     for step in opened.order.reversed() {
@@ -1242,7 +1283,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, _, _, handles) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .installed)
     var finished = harness.layout.pointee
@@ -1251,7 +1292,9 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var boundHandles = handles
     opened.order.withUnsafeBufferPointer { orderBuffer in
       boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
-        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: orderBuffer, moduleRecords: records,
+          modules: &modules)
       }
     }
     for step in opened.order.reversed() {
@@ -1277,13 +1320,15 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, _, _, handles) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .installed)
 
     var boundHandles = handles
     opened.order.withUnsafeBufferPointer { orderBuffer in
       boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
-        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: orderBuffer, moduleRecords: records,
+          modules: &modules)
       }
     }
     for step in opened.order.reversed() {
@@ -1316,7 +1361,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, _, _, handles) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .installed)
     let slot = opened.slots[0]
     let base = closure[0].base
@@ -1374,7 +1419,9 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var boundHandles = handles
     opened.order.withUnsafeBufferPointer { orderBuffer in
       boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
-        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: orderBuffer, moduleRecords: records,
+          modules: &modules)
       }
     }
     for step in opened.order.reversed() {
@@ -1398,7 +1445,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .installRefused(image: 1))
     for evidence in installed { XCTAssertNil(evidence) }
@@ -1429,7 +1476,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var modules = ImageModuleTable(records: records)
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: [], order: [], starts: [0],
-      modules: &modules)
+      moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
   }
@@ -1450,7 +1497,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var modules = ImageModuleTable(records: records)
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
     XCTAssertEqual(installer.openCount, 2)
@@ -1470,7 +1517,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var modules = ImageModuleTable(records: records)
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: [0, 0], modules: &modules)
+      starts: [0, 0], moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
     XCTAssertEqual(installer.openCount, 2)
@@ -1490,7 +1537,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var modules = ImageModuleTable(records: records)
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: [0, 0, 0], modules: &modules)
+      starts: [0, 0, 0], moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
     XCTAssertEqual(installer.openCount, 2)
@@ -1514,13 +1561,15 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var modules = ImageModuleTable(records: records)
     let (result, _, _, handles) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .installed)
 
     var boundHandles = handles
     opened.order.withUnsafeBufferPointer { orderBuffer in
       boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
-        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: orderBuffer, moduleRecords: records,
+          modules: &modules)
       }
     }
     for step in opened.order.reversed() {
@@ -1547,7 +1596,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var modules = ImageModuleTable(records: records)
     let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
     XCTAssertEqual(result, .invalid)
     XCTAssertTrue(harness.provider.events.isEmpty)
     // Nothing was touched: both images are still open.
@@ -1586,7 +1635,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
     let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
-      starts: opened.starts, modules: &modules)
+      starts: opened.starts, moduleRecords: records, modules: &modules)
 
     XCTAssertEqual(result, .finishRefused)
     // No install was refused: every image bound and sealed before the
@@ -1629,14 +1678,16 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var retryClosure = retried.closure
     let (retryResult, _, _, handles) = runBatch(
       installer: &installer, closure: &retryClosure, slots: retried.slots, order: retried.order,
-      starts: retried.starts, modules: &modules)
+      starts: retried.starts, moduleRecords: records, modules: &modules)
     XCTAssertEqual(retryResult, .installed)
     XCTAssertTrue(harness.layout.pointee.hasSurplus)
 
     var boundHandles = handles
     retried.order.withUnsafeBufferPointer { orderBuffer in
       boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
-        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: orderBuffer, moduleRecords: records,
+          modules: &modules)
       }
     }
     for step in retried.order.reversed() {

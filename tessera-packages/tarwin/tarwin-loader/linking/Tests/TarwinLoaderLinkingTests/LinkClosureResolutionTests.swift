@@ -368,16 +368,21 @@ private final class ChainClosureCycle {
   /// One complete resolution of the closure against `modules` followed by
   /// the exact install-rollback withdrawal. False when the resolution was
   /// not exact; a false return leaves the measurement meaningless.
-  func cycle(modules: inout ImageModuleTable) -> Bool {
+  func cycle(
+    moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
+    modules: inout ImageModuleTable
+  ) -> Bool {
     let result = resolveLinkClosure(
       images: UnsafeBufferPointer(imageStorage),
       order: UnsafeBufferPointer(stepStorage),
       addresses: LinkClosureImportAddresses(
         words: wordStorage, starts: UnsafeBufferPointer(startStorage)),
-      handles: handleStorage, orderMarks: markStorage, modules: &modules)
+      handles: handleStorage, orderMarks: markStorage,
+        moduleRecords: moduleRecords, modules: &modules)
     guard result == .resolved else { return false }
     withdrawLinkClosureBindings(
-      handles: handleStorage, order: UnsafeBufferPointer(stepStorage), modules: &modules)
+      handles: handleStorage, order: UnsafeBufferPointer(stepStorage),
+        moduleRecords: moduleRecords, modules: &modules)
     return true
   }
 
@@ -414,11 +419,13 @@ final class LinkClosureResolutionTests: XCTestCase {
     markCount: Int? = nil,
     firstStart: UInt64 = 0,
     overlapStartsWithWords: Bool = false,
+    overlapModuleRecordsWithWords: Bool = false,
     startsOverride: [UInt64]? = nil
   ) -> (LinkClosureResolution, [[UInt64]]) {
     let detailed = resolveDetailed(
       images: images, modules: modules, steps: explicitSteps, markCount: markCount,
       firstStart: firstStart, overlapStartsWithWords: overlapStartsWithWords,
+      overlapModuleRecordsWithWords: overlapModuleRecordsWithWords,
       startsOverride: startsOverride)
     return (detailed.result, detailed.lists)
   }
@@ -433,6 +440,7 @@ final class LinkClosureResolutionTests: XCTestCase {
     markCount: Int? = nil,
     firstStart: UInt64 = 0,
     overlapStartsWithWords: Bool = false,
+    overlapModuleRecordsWithWords: Bool = false,
     startsOverride: [UInt64]? = nil
   ) -> (
     result: LinkClosureResolution, lists: [[UInt64]], handles: [ImageModuleHandle?],
@@ -498,10 +506,19 @@ final class LinkClosureResolutionTests: XCTestCase {
         steps.withUnsafeBufferPointer { stepBuffer in
           handleStorage.withUnsafeMutableBufferPointer { handles in
             marks.withUnsafeMutableBufferPointer { orderMarks in
+              let recordEvidence: UnsafeMutableBufferPointer<ImageModuleRecord>
+              if overlapModuleRecordsWithWords, let base = wordAllocation.baseAddress {
+                recordEvidence = UnsafeMutableBufferPointer(
+                  start: UnsafeMutableRawPointer(base).assumingMemoryBound(
+                    to: ImageModuleRecord.self), count: 1)
+              } else {
+                recordEvidence = modules.records
+              }
               result = resolveLinkClosure(
                 images: imageBuffer, order: stepBuffer,
                 addresses: LinkClosureImportAddresses(words: words, starts: startBuffer),
-                handles: handles, orderMarks: orderMarks, modules: &modules.table)
+                handles: handles, orderMarks: orderMarks, moduleRecords: recordEvidence,
+                modules: &modules.table)
             }
           }
         }
@@ -742,7 +759,7 @@ final class LinkClosureResolutionTests: XCTestCase {
     handles.withUnsafeMutableBufferPointer { handleBuffer in
       resolved.steps.withUnsafeBufferPointer { order in
         withdrawLinkClosureBindings(
-          handles: handleBuffer, order: order, modules: &modules.table)
+          handles: handleBuffer, order: order, moduleRecords: modules.records, modules: &modules.table)
       }
     }
     XCTAssertTrue(handles.allSatisfy { $0 == nil })
@@ -781,7 +798,7 @@ final class LinkClosureResolutionTests: XCTestCase {
     handles.withUnsafeMutableBufferPointer { handleBuffer in
       malformed.withUnsafeBufferPointer { order in
         withdrawLinkClosureBindings(
-          handles: handleBuffer, order: order, modules: &modules.table)
+          handles: handleBuffer, order: order, moduleRecords: modules.records, modules: &modules.table)
       }
     }
     XCTAssertTrue(handles.allSatisfy { $0 == nil })
@@ -793,7 +810,7 @@ final class LinkClosureResolutionTests: XCTestCase {
     handles.withUnsafeMutableBufferPointer { handleBuffer in
       malformed.withUnsafeBufferPointer { order in
         withdrawLinkClosureBindings(
-          handles: handleBuffer, order: order, modules: &modules.table)
+          handles: handleBuffer, order: order, moduleRecords: modules.records, modules: &modules.table)
       }
     }
     XCTAssertTrue(handles.allSatisfy { $0 == nil })
@@ -847,6 +864,23 @@ final class LinkClosureResolutionTests: XCTestCase {
       images: [(root, "", 0x8000_0000, false)], modules: modules,
       overlapStartsWithWords: true)
     XCTAssertEqual(result, .invalid)
+  }
+
+
+  func testModuleRecordStorageCannotOverlapResolutionOutput() {
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.importSlot(0), "framework", "object")])
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard root.validated != nil else {
+      XCTFail("fixture does not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [(root, "", 0x8000_0000, false)], modules: modules,
+      overlapModuleRecordsWithWords: true)
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(modules.table.count, 0)
   }
 
   func testEmptyClosureIsInvalid() {
@@ -992,10 +1026,12 @@ final class LinkClosureResolutionTests: XCTestCase {
         order: UnsafeBufferPointer(stepStorage),
         addresses: LinkClosureImportAddresses(
           words: wordStorage, starts: UnsafeBufferPointer(startStorage)),
-        handles: handleStorage, orderMarks: markStorage, modules: &table)
+        handles: handleStorage, orderMarks: markStorage,
+          moduleRecords: moduleRecords, modules: &table)
       guard result == .resolved else { return false }
       withdrawLinkClosureBindings(
-        handles: handleStorage, order: UnsafeBufferPointer(stepStorage), modules: &table)
+        handles: handleStorage, order: UnsafeBufferPointer(stepStorage),
+        moduleRecords: moduleRecords, modules: &table)
       return true
     }
     // The first cycle's binding is exact before any repetition: the root's
@@ -1016,11 +1052,13 @@ final class LinkClosureResolutionTests: XCTestCase {
       order: UnsafeBufferPointer(stepStorage),
       addresses: LinkClosureImportAddresses(
         words: wordStorage, starts: UnsafeBufferPointer(startStorage)),
-      handles: handleStorage, orderMarks: markStorage, modules: &table)
+      handles: handleStorage, orderMarks: markStorage,
+          moduleRecords: moduleRecords, modules: &table)
     XCTAssertEqual(check, .resolved)
     XCTAssertEqual(wordStorage[0], lastBase + object)
     withdrawLinkClosureBindings(
-      handles: handleStorage, order: UnsafeBufferPointer(stepStorage), modules: &table)
+      handles: handleStorage, order: UnsafeBufferPointer(stepStorage),
+        moduleRecords: moduleRecords, modules: &table)
     XCTAssertEqual(table.count, 0)
     func round(_ repetitions: Int) -> Duration {
       ContinuousClock().measure {
@@ -1062,7 +1100,7 @@ final class LinkClosureResolutionTests: XCTestCase {
       var table = ImageModuleTable(records: moduleRecords)
       // Warm up before measuring so first-touch costs do not count.
       for _ in 0..<2 {
-        guard assembly.cycle(modules: &table) else {
+        guard assembly.cycle(moduleRecords: moduleRecords, modules: &table) else {
           XCTFail("a chain closure resolution cycle did not resolve exactly")
           return nil
         }
@@ -1070,7 +1108,7 @@ final class LinkClosureResolutionTests: XCTestCase {
       var exact = true
       let elapsed = ContinuousClock().measure {
         for _ in 0..<repetitions {
-          guard assembly.cycle(modules: &table) else {
+          guard assembly.cycle(moduleRecords: moduleRecords, modules: &table) else {
             XCTFail("a chain closure resolution cycle did not resolve exactly")
             exact = false
             return
