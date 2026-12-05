@@ -340,6 +340,49 @@ final class RestartPathTests: XCTestCase {
     XCTAssertEqual(rig.machine.events.filter { $0 == "block-resumed-40" }.count, 1)
   }
 
+  func testAStreamPathWaitsForTheGapAndRunsAgainWithoutARingAttachment() {
+    let rig = Rig()
+    guard let path = rig.paths.pointee.attachStream(group: 11, name: 66, kind: .audio) else {
+      return XCTFail("the stream path was not attached")
+    }
+    XCTAssertEqual(rig.paths.pointee.budget(of: 11), .audio)
+    XCTAssertNil(rig.paths.pointee.attachStream(group: 11, name: 67, kind: .block))
+    XCTAssertEqual(rig.admit(11, epoch: 1), .tracked)
+    rig.tearDown(11)
+    XCTAssertEqual(rig.paths.pointee.phase(of: path), .kept)
+    rig.machine.gapReady = false
+    XCTAssertEqual(rig.admit(11, epoch: 2), .resuming)
+    XCTAssertEqual(rig.paths.pointee.phase(of: path), .kept)
+    XCTAssertTrue(rig.machine.reports.isEmpty)
+    rig.machine.gapReady = true
+    rig.poll()
+    XCTAssertEqual(rig.paths.pointee.phase(of: path), .running)
+    XCTAssertEqual(rig.machine.reports.count, 1)
+    XCTAssertEqual(rig.machine.events.filter { $0 == "gap-11" }.count, 2)
+  }
+
+  func testAStreamPathHasTheShortestFamilyBudgetAndEndsWithItsDevice() {
+    let rig = Rig()
+    _ = rig.interface(3, group: 12)
+    guard let display = rig.paths.pointee.attachStream(group: 12, name: 70, kind: .display),
+      let audio = rig.paths.pointee.attachStream(group: 12, name: 71, kind: .audio),
+      let input = rig.paths.pointee.attachStream(group: 12, name: 72, kind: .input)
+    else { return XCTFail("a stream path was not attached") }
+    XCTAssertEqual(rig.paths.pointee.budget(of: 12), .audio)
+    XCTAssertNotNil(rig.paths.pointee.attachStream(group: 13, name: 73, kind: .display))
+    XCTAssertNotNil(rig.paths.pointee.attachStream(group: 14, name: 74, kind: .input))
+    XCTAssertEqual(rig.paths.pointee.budget(of: 13), .display)
+    XCTAssertEqual(rig.paths.pointee.budget(of: 14), .input)
+    XCTAssertEqual(rig.admit(12, epoch: 1), .tracked)
+    XCTAssertTrue(rig.restarts.pointee.removed(node: 112, hardware: &rig.hardware))
+    XCTAssertEqual(rig.paths.pointee.phase(of: display), .ended)
+    XCTAssertEqual(rig.paths.pointee.phase(of: audio), .ended)
+    XCTAssertEqual(rig.paths.pointee.phase(of: input), .ended)
+    XCTAssertEqual(
+      Set(rig.machine.events.filter { $0.hasPrefix("stream-ended") }),
+      ["stream-ended-70-display", "stream-ended-71-audio", "stream-ended-72-input"])
+  }
+
   func testADeviceWithStorageBehindItIsHeldToTheShorterBudget() {
     let rig = Rig()
     _ = rig.interface(3, group: 9)

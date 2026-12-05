@@ -392,11 +392,12 @@ tables; `DeviceSpaceBenchmarkTests` holds a whole restart and a failure
 declaration flat beside 4,000 tracked groups.
 
 `restart-paths/` (`TarwinDeviceRestartPaths`, decisions DV-104 and DV-105)
-carries those steps to the queues themselves: its `DeviceDataPathHardware`
-is the `DeviceRestartHardware` a composing kernel passes, over
-`PortBlockQueue` of `tarwin-block` and `InterfaceTxQueue`,
-`InterfaceRxQueue` and `InterfaceRegistration` of `tarwin-net`. See
-[its README](restart-paths/README.md).
+carries those steps to the queues and stream-service ownership themselves:
+its `DeviceDataPathHardware` is the `DeviceRestartHardware` a composing
+kernel passes, over `PortBlockQueue` of `tarwin-block`, `InterfaceTxQueue`,
+`InterfaceRxQueue` and `InterfaceRegistration` of `tarwin-net`, and
+display/audio/input stream paths whose kind also selects the exact restart
+budget. See [its README](restart-paths/README.md).
 
 Limits: no linked kernel composes the two yet, and no restart time has
 been measured on hardware.

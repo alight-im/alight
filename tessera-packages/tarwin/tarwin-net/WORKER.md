@@ -385,7 +385,13 @@ already knows how to refuse).
 
 Conversion order inside the file, each step compile-verified against the
 kernel-profile list plus its forms:
-1. `rx`: TcpReceiveWindow → TcpReassembly over slab bytes/runs.
+1. `rx`: TcpReceiveWindow → TcpReassembly over slab bytes/runs — LANDED
+   (NET-105): `TcpReceiveSlab` holds the core over memory fixed at
+   creation, the SYN-SENT placeholder window reforms in the same memory
+   when the handshake answer fixes scaling and base, and the hosted
+   array-owning `TcpReceiveWindow` remains only for tests. The memory is
+   the connection's own until the output and flight sides join it, when
+   the whole slab becomes owner-supplied.
 2. `output`: TcpOutputQueue → TcpOutputRing over slab.
 3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
 4. `referenceHolds`: → TcpReferenceHolds over slab words.

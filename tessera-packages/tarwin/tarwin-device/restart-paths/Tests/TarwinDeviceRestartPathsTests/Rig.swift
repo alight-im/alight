@@ -83,6 +83,9 @@ final class Machine: DeviceDataPathMachine {
   func networkAttached(_ name: UInt64) -> Bool { attached.contains(name) }
   func networkResumed(_ name: UInt64) { events.append("net-resumed-\(name)") }
   func networkEnded(_ name: UInt64) { events.append("net-ended-\(name)") }
+  func streamEnded(_ name: UInt64, kind: DeviceDataPathKind) {
+    events.append("stream-ended-\(name)-\(kind)")
+  }
   func signalStreamGap(group: UInt64) -> Bool {
     events.append("gap-\(group)")
     return gapReady

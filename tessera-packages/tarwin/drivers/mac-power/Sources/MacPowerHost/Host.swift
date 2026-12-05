@@ -69,27 +69,41 @@ public final class MacPowerHost: @unchecked Sendable {
     guard minutes > 0, UInt64(minutes) <= UInt64.max / 60_000_000_000 else { return 0 }
     return UInt64(minutes) * 60_000_000_000
   }
+  static func sourceSample(id: UInt32, description: [String: Any]) -> PowerSourceSample? {
+    guard let type = description[kIOPSTypeKey] as? String else { return nil }
+    let kind: PowerSourceKind
+    switch type {
+    case kIOPSInternalBatteryType: kind = .battery
+    case kIOPSUPSType: kind = .ups
+    default: return nil
+    }
+    let present = description[kIOPSIsPresentKey] as? Bool ?? true
+    let state = description[kIOPSPowerSourceStateKey] as? String
+    let online = state == kIOPSACPowerValue
+    let discharging = state == kIOPSBatteryPowerValue
+    let charging = description[kIOPSIsChargingKey] as? Bool ?? false
+    let current = (description[kIOPSCurrentCapacityKey] as? NSNumber)?.doubleValue ?? -1
+    let maximum = (description[kIOPSMaxCapacityKey] as? NSNumber)?.doubleValue ?? 0
+    let percent: UInt32 = current.isFinite && maximum.isFinite && current >= 0 && maximum > 0
+      ? UInt32(max(0,min(100,(current / maximum * 100).rounded()))) : .max
+    let timeToEmptyMinutes = (description[kIOPSTimeToEmptyKey] as? NSNumber)?.intValue ?? 0
+    let timeToFullMinutes = (description[kIOPSTimeToFullChargeKey] as? NSNumber)?.intValue ?? 0
+    return PowerSourceSample(
+      id: id, kind: kind, percent: percent, isPresent: present,
+      online: online, charging: charging,
+      full: description[kIOPSIsChargedKey] as? Bool ?? false,
+      timeToEmpty: discharging && !charging ? nanoseconds(minutes: timeToEmptyMinutes) : 0,
+      timeToFull: charging ? nanoseconds(minutes: timeToFullMinutes) : 0)
+  }
   public static func readSources() -> [PowerSourceSample] {
     guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
       let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return [.mains] }
     var samples: [PowerSourceSample] = []
     for (index, item) in list.enumerated() {
-      guard let description = IOPSGetPowerSourceDescription(info,item)?.takeUnretainedValue() as? [String:Any] else { continue }
-      let type = description[kIOPSTypeKey] as? String
-      let kind: PowerSourceKind = type == kIOPSUPSType ? .ups : .battery
-      let present = description[kIOPSIsPresentKey] as? Bool ?? true
-      let online = (description[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
-      let charging = description[kIOPSIsChargingKey] as? Bool ?? false
-      let current = (description[kIOPSCurrentCapacityKey] as? NSNumber)?.doubleValue ?? -1
-      let maximum = (description[kIOPSMaxCapacityKey] as? NSNumber)?.doubleValue ?? 0
-      let percent: UInt32 = current.isFinite && maximum.isFinite && current >= 0 && maximum > 0
-        ? UInt32(max(0,min(100,(current / maximum * 100).rounded()))) : .max
-      if let sample = PowerSourceSample(id: UInt32(index), kind: kind, percent: percent, isPresent: present,
-        online: online, charging: charging, full: online && !charging && percent == 100,
-        timeToEmpty: nanoseconds(minutes: (description[kIOPSTimeToEmptyKey] as? NSNumber)?.intValue ?? 0),
-        timeToFull: nanoseconds(minutes: (description[kIOPSTimeToFullChargeKey] as? NSNumber)?.intValue ?? 0)) {
-        samples.append(sample)
-      }
+      guard let description = IOPSGetPowerSourceDescription(info,item)?.takeUnretainedValue() as? [String:Any],
+        let sample = sourceSample(id: UInt32(index), description: description)
+      else { continue }
+      samples.append(sample)
     }
     return normalizedSources(samples)
   }

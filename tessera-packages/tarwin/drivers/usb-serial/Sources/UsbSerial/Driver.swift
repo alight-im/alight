@@ -533,13 +533,17 @@ public final class UsbSerialDriver {
       return
     }
     failures[endpoint.address] = nil
-    if function.dialect == .ch34x {
+    let pl2303: Bool
+    if case .pl2303 = function.dialect { pl2303 = true } else { pl2303 = false }
+    if function.dialect == .ch34x || pl2303 {
       // Every packet is the chip's status, whole.
       let packet =
         region.read(
           offset: UInt32(UsbSerialLayout.notification),
           count: min(Int(completion.transferred), UsbSerialLayout.notificationBytes)) ?? []
-      if let report = function.ch34xStatus(packet) { told(report) }
+      let report =
+        function.dialect == .ch34x ? function.ch34xStatus(packet) : function.pl2303Status(packet)
+      if let report { told(report) }
       return submitIdle()
     }
     notificationBytes +=

@@ -18,6 +18,20 @@ Registration, cancellation and readiness dispatch look up the registration
 (or the one descriptor's registrations) directly: their cost does not grow
 with the number of registrations the queue holds.
 
+`HostMemory` adopts exactly one Mach memory-entry send reference. Anonymous
+entries are page-rounded and carry a maximum access; entries captured from an
+existing mapping either share its pages or hold a copy-on-write snapshot.
+`clone` adds an owned send reference rather than aliasing ownership. A
+subentry shares a page-aligned subrange of its parent with no greater maximum
+access; it is a restriction, never a copy. Access rejects unknown bits and
+never combines write with execute. Mapping is in whole pages, anywhere or at
+a fixed address with explicit overwrite, and copy mappings are copy-on-write.
+A `HostMemoryMapping` deallocates its range exactly once, can change its
+current protection within the entry's maximum (including none), and can
+replace itself with inaccessible reserved address space for a later fixed
+overwriting map. Linux has no Mach memory entries, so the same interface
+fails closed there rather than imitating kernel authority.
+
 Workers set a background pthread QoS baseline and use owned pthread QoS
 overrides for remote class changes, releasing overrides on change and exit.
 On Linux the CPU counts are the calling thread's affinity mask (falling back

@@ -9,7 +9,7 @@ import PackageDescription
 // independent of the syscall, object and process layers.
 let package = Package(
   name: "TarwinMMVirt",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinMMVirt", targets: ["TarwinMMVirt"])],
   dependencies: [
     .package(path: ".."),

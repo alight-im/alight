@@ -55,6 +55,7 @@ for symbol in \
   tarwin_rv64_install_percpu_base \
   tarwin_rv64_read_tp \
   tarwin_rv64_write_stimecmp \
+  tarwin_rv64_fence_i \
   tarwin_rv64_mask_interrupts \
   tarwin_rv64_restore_interrupts \
   tarwin_rv64_read_sstatus \
@@ -64,6 +65,8 @@ for symbol in \
   tarwin_rv64_wfi \
   tarwin_rv64_pause \
   tarwin_sbi_model_identity \
+  tarwin_sbi_rfence_present \
+  tarwin_sbi_remote_fence_i \
   tarwin_sbi_hsm_present \
   tarwin_sbi_hsm_status \
   tarwin_sbi_hsm_start \
@@ -146,6 +149,46 @@ grep -q ssrdp "$out/disassembly"
 grep -q "csrr.*ssp" "$out/disassembly"
 grep -q "csrw.*ssp" "$out/disassembly"
 grep -q "csrw.*stimecmp" "$out/disassembly"
+# Written-instruction synchronization is the architecture's exact operations:
+# local FENCE.I and SBI RFNC function zero, with no invented cache geometry or
+# replacement firmware contract.
+grep -Eq '(^|[[:space:]])fence\.i([[:space:]]|$)' "$out/disassembly"
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+def instructions(fragment):
+    lines = []
+    for line in fragment.splitlines():
+        line = re.sub(r'/\*.*?\*/', '', line).split('#')[0].strip()
+        if line and not line.endswith(':'):
+            lines.append(line)
+    return lines
+start = text.index('tarwin_rv64_fence_i:')
+end = text.index('.globl tarwin_rv64_write_stimecmp', start)
+body = instructions(text[start:end])
+if body != ['fence.i', 'ret']:
+    raise SystemExit('local instruction-cache synchronization is not exactly fence.i then ret')
+start = text.index('tarwin_sbi_rfence_present:')
+end = text.index('.globl tarwin_sbi_remote_fence_i', start)
+probe = instructions(text[start:end])
+if probe.count('ecall') != 1 or not any(line.startswith('li a0, 0x52464e43') for line in probe) \
+    or not any(line.startswith('li a7, 16') for line in probe) \
+    or not any(line.startswith('li a6, 3') for line in probe):
+    raise SystemExit('RFENCE presence is not the BASE probe of RFNC')
+start = text.index('tarwin_sbi_remote_fence_i:')
+end = text.index('/* SBI PMU wrappers', start)
+remote = instructions(text[start:end])
+try:
+    extension = remote.index('li a7, 0x52464e43')
+    selector = remote.index('li a6, 0')
+    call = remote.index('ecall')
+except ValueError as error:
+    raise SystemExit('remote instruction fence is missing its RFENCE operands') from error
+if not extension < selector < call or remote.count('ecall') != 1 or remote[-1] != 'ret':
+    raise SystemExit('remote instruction fence does not make exactly RFENCE FID zero')
+if any(line.startswith(('li a0,', 'li a1,', 'mv a0,', 'mv a1,')) for line in remote):
+    raise SystemExit('remote instruction fence replaces the caller hart-list arguments')
+PY
 # Kernel per-CPU installation publishes tp and clears sscratch as one
 # transition; no standalone write-ssscratch primitive may remain.
 grep -Eq 'mv[[:space:]]+tp,[[:space:]]*a0' "$out/disassembly"

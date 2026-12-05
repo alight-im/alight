@@ -2,10 +2,11 @@
 import PackageDescription
 
 // Transparent driver restart joined to the kernel's data paths (Tarwin
-// section 19.6): the block layer's queues and the network stack's interface
-// queues behind each IOMMU group, as the restart table of
-// tarwin-device/kernel asks for them. It is a package of its own because
-// tarwin-block and tarwin-net are above tarwin-device.
+// section 19.6): the block layer's queues, the network stack's interface
+// queues and the display/audio/input stream services behind each IOMMU
+// group, as the restart table of tarwin-device/kernel asks for them. It is
+// a package of its own because tarwin-block and tarwin-net are above
+// tarwin-device.
 // Tarwin section 8.1 rule 1: compiled with strict memory safety.
 let package = Package(
   name: "TarwinDeviceRestartPaths", platforms: [.macOS(.v26)],

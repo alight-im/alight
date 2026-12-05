@@ -155,8 +155,9 @@ extended-vector state) and two native Time cases (the published clock page and
 architectural timer delivery), the three Allocator cases, the seven Memory
 cases, the Probes cases (verifier positive and negative, hook semantics,
 map and ring behavior, helper isolation, measured native-probe overhead
-and the eight hook types), the six Loader and code signing cases, `security.capability-only`
-of the Security suite, six
+and the eight hook types), the six Loader and code signing cases, the four
+implemented Security cases (capability-only admission, CPU admission,
+per-model speculative mitigation admission and key isolation), six
 Trace cases and `boot.ab-fallback` of the Boot and update suite (`sh
 conformance/check-boot-guest.sh`: the §6.5 slot selection, confirmation,
 arming and refusal charge over a protected variable in guest memory that
@@ -168,6 +169,7 @@ conformance/check-allocator-guest.sh`, `sh
 conformance/check-memory-guest.sh`, `sh
 conformance/check-probes-guest.sh`, `sh
 conformance/check-loader-guest.sh`, `sh
+conformance/check-security-guest.sh`, `sh
 conformance/check-trace-guest.sh` and `sh
 conformance/check-storage-suite-guest.sh` build it, boot it on all three QEMU machines and score every capture with the
 adapter's parser and the controller's checker for each key. The cases drive

@@ -25,6 +25,25 @@ public API.
   link object but never opens or follows its target. Read-only grants refuse
   every change. `HostFolderServer` is the
   ring loop, with the same contract as `ReadOnlyServer`.
+- Server-originated watching (ST-078): on macOS `HostFolderWatcher` runs an
+  FSEvents stream over the granted tree — its path recovered from the
+  granted descriptor with `F_GETPATH`, so a folder handed over XPC is
+  watched exactly like one opened by name. The server holds one parked
+  long-poll `watch` request while the tree is unchanged and answers it,
+  immediately or when a change batch arrives, with the one overflow record:
+  the host does not supply an ordering the wire could carry, so the volume's
+  watches rescan, and no change is ever dropped or invented because the
+  coalesced pending state is cleared only when the record is written.
+  Ordinary requests are answered while the watch is parked. Each batch also
+  writes one byte to a nonblocking pipe; `HostFolderVolume.watchWakeupFD`
+  is the read end, and the driving process polls it beside the ring's wait
+  and steps the server when it reads bytes, so a parked watch completes
+  promptly rather than waiting for unrelated traffic. The pipe is a latency
+  hint only; correctness never depends on it. Where the host cannot watch
+  the folder — creation failure, or Linux, which has no truthful recursive
+  watcher here yet — the volume answers `unsupported` once, exactly what
+  the wire reserves for a server with nothing outside the kernel's
+  mediation to report.
 - Shared-folder handoff (agreed with H1 and H7): Tessera.app keeps the
   bookmark, opens the folder (`HostFolderGrant.directoryFD()`) and sends the
   descriptor over XPC to `Tarwind.shareFolder(name:directoryFD:readOnly:)`;

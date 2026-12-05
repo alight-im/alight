@@ -49,6 +49,96 @@ public enum TcpFastOpenStart: Equatable {
   case disabled, requestCookie, cookie(TcpOptionBytes)
 }
 
+/// Receive half of one connection over slab storage (decision NET-105, the
+/// first step of the kernel-profile conversion program in WORKER.md). The
+/// reassembly is `TcpReassembly` exactly; the ring bytes and run words it
+/// works over are fixed memory made once at creation, never arrays the
+/// hosted window sized and grew. While the output and flight sides still
+/// allocate their own storage, this memory is the connection's own; once
+/// they join it the whole slab is the owner-supplied layout of
+/// `TcpConnectionLayout` and nothing here allocates. The operations are the
+/// hosted window's, each forwarding onto the core with the slab passed.
+private struct TcpReceiveSlab: ~Copyable {
+  private var core: TcpReassembly
+  private let ring: UnsafeMutableRawBufferPointer
+  private let runs: UnsafeMutableBufferPointer<UInt64>
+
+  init?(
+    next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool, swsMss: Int? = nil
+  ) {
+    guard
+      let core = TcpReassembly(
+        next: next, capacity: capacity, maxGaps: maxGaps, sackNegotiated: sackNegotiated,
+        swsMss: swsMss)
+    else { return nil }
+    self.core = core
+    ring = .allocate(byteCount: capacity, alignment: 8)
+    runs = .allocate(capacity: maxGaps)
+    runs.initialize(repeating: 0)
+  }
+
+  deinit {
+    // The words are trivial; deallocation needs no deinitialization.
+    runs.deallocate()
+    ring.deallocate()
+  }
+
+  /// Form the window afresh in the same memory, as the handshake's answer
+  /// fixes the scaling, base and SWS avoidance the placeholder SYN-SENT
+  /// window was made without. False when the capacity asked for exceeds
+  /// the memory made at creation, which no handshake answer can do: an
+  /// active opener never widens past its own offer.
+  @discardableResult
+  mutating func reform(
+    next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool, swsMss: Int? = nil
+  ) -> Bool {
+    guard capacity <= ring.count, maxGaps <= runs.count,
+      let fresh = TcpReassembly(
+        next: next, capacity: capacity, maxGaps: maxGaps, sackNegotiated: sackNegotiated,
+        swsMss: swsMss)
+    else { return false }
+    core = fresh
+    return true
+  }
+
+  var acknowledgement: TcpReceiveAck {
+    core.acknowledgement(runs: UnsafeBufferPointer(runs))
+  }
+  var readable: Int { core.readable }
+  var firstSequence: UInt32 { core.firstSequence }
+  var capacity: Int { core.capacity }
+  var finished: Bool { core.finished }
+  var atEnd: Bool { core.atEnd }
+
+  func peek(upTo: Int, view: (PacketBytes) -> Void) -> Int {
+    core.peek(upTo: upTo, ring: UnsafeRawBufferPointer(ring), copy: view)
+  }
+
+  /// The pieces of `peek(upTo:)` at once: the second is empty unless the
+  /// bytes cross the ring's end.
+  func withReadable<R>(upTo: Int, _ body: (PacketBytes, PacketBytes) -> R) -> R {
+    core.withReadable(upTo: upTo, ring: UnsafeRawBufferPointer(ring), body)
+  }
+
+  mutating func acceptInitialContiguous(_ initial: PacketBytes) {
+    core.acceptInitialContiguous(initial, ring: ring)
+  }
+
+  /// Take one segment's payload; false, changing nothing, for flags
+  /// `TcpReassembly.takes(flags:)` refuses.
+  @discardableResult
+  mutating func receive(sequence: UInt32, flags: UInt8, payload: PacketBytes) -> Bool {
+    core.receive(sequence: sequence, flags: flags, payload: payload, ring: ring, runs: runs)
+  }
+
+  /// Hand up to `upTo` in-order bytes to `copy` where they lie and take
+  /// each piece it accepts.
+  @discardableResult
+  mutating func read(upTo: Int, view: (PacketBytes) -> Bool) -> Int {
+    core.read(upTo: upTo, ring: UnsafeRawBufferPointer(ring), runs: runs, copy: view)
+  }
+}
+
 /// Conservative active opener: one unacknowledged segment. Serialize on
 /// one lock; callbacks never reenter. The caller authorizes the interface
 /// and epoch at ingress and on *every* egress, including retransmissions.
@@ -64,7 +154,7 @@ public struct TcpConnection: ~Copyable {
   private let capacity: Int, retryLimit: Int
   private var next: UInt32, una: UInt32, wl1: UInt32 = 0, wl2: UInt32 = 0, peerWindow = 0,
     peerMss = 0
-  private var rx: TcpReceiveWindow, flights = TcpFlightQueue(), ackPending = false, clock: UInt64 = 0,
+  private var rx: TcpReceiveSlab, flights = TcpFlightQueue(), ackPending = false, clock: UInt64 = 0,
     expires: UInt64 = 0
   /// A previously attempted ACK was rejected by the egress queue.
   private var ackRetryPending = false
@@ -369,7 +459,7 @@ public struct TcpConnection: ~Copyable {
   ) {
     guard multipathKey == nil || multipathJoin == nil, !multipathRequireChecksum || multipathKey != nil,
       (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
-      let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
+      let window = TcpReceiveSlab(next: 0, capacity: receiveBytes, sackNegotiated: false)
     else { return nil }
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
@@ -418,7 +508,7 @@ public struct TcpConnection: ~Copyable {
       expectHandshakeAce = true
     }
     guard let accepted = payload.slice(0, peer.fastOpenAcceptedBytes),
-      let window = TcpReceiveWindow(
+      let window = TcpReceiveSlab(
         next: peer.sequence &+ 1,
         capacity: peer.scale == nil ? min(65535, capacity) : capacity, sackNegotiated: peer.sack,
         swsMss: min(Int(peer.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss))
@@ -2219,12 +2309,11 @@ public struct TcpConnection: ~Copyable {
         return true
       }
       guard p.flags & 0x3f == (ack ? 18 : 2), p.payload.isEmpty, let f = flights.first,
-        let w = TcpReceiveWindow(
+        rx.reform(
           next: p.sequence &+ 1, capacity: p.options.scale == nil ? min(capacity, 65535) : capacity,
           sackNegotiated: p.options.sackPermitted,
           swsMss: min(Int(p.options.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss))
       else { return false }
-      rx = w
       mpRecvBase = p.sequence &+ 1
       peerMss = Int(p.options.mss ?? (path.ip == 20 ? 536 : 1220))
       peerWindow = Int(p.window)

@@ -10,7 +10,7 @@ import PackageDescription
 // tests cover ownership invariants directly.
 let package = Package(
   name: "TarwinLoaderMemory",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinLoaderMemory", targets: ["TarwinLoaderMemory"])],
   dependencies: [
     .package(path: ".."),
@@ -37,6 +37,7 @@ let package = Package(
         "TarwinLoaderMemory",
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ])
   ],
   swiftLanguageModes: [.v6])

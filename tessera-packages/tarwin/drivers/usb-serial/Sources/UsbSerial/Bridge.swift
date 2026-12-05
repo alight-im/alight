@@ -23,6 +23,25 @@ public enum UsbSerialDialect: Equatable, Sendable {
   case ftdi(highSpeed: Bool)
   /// WCH CH340 and CH341 in serial mode.
   case ch34x
+  /// Prolific PL2303-family single-port chips. The releases differ in
+  /// their clocking and in whether the older divisor encoding exists.
+  case pl2303(PL2303Variant)
+}
+
+/// A release of the PL2303 family, told apart by the device descriptor.
+/// The TA release is not here: its descriptor is the GT's, and telling it
+/// from the newer HXN behaviour takes a control transfer rather than
+/// descriptor evidence alone.
+public enum PL2303Variant: Equatable, Sendable {
+  /// The original H release, with the legacy initialisation divisor.
+  case h
+  /// HX, or HXD whose ceiling is higher.
+  case hx(hxd: Bool)
+  /// TB, with the alternate divisor encoding.
+  case tb
+  /// The GC, GT, GL, GE, GS, GR and later releases with no divisor
+  /// encoding; every rate is written directly.
+  case hxn
 }
 
 /// One control request of a line change.
@@ -41,7 +60,7 @@ public struct UsbSerialBridge: Equatable, Sendable {
   public let product: UInt16
   public let family: Family
 
-  public enum Family: Equatable, Sendable { case cp210x, ftdi, ch34x }
+  public enum Family: Equatable, Sendable { case cp210x, ftdi, ch34x, pl2303 }
 
   /// Whether the chip's requests are addressed to the device: its driver
   /// is the device node's, where an interface's session may not send them.
@@ -60,6 +79,14 @@ public struct UsbSerialBridge: Equatable, Sendable {
     UsbSerialBridge(vendor: 0x1a86, product: 0x7523, family: .ch34x),  // CH340
     UsbSerialBridge(vendor: 0x1a86, product: 0x7522, family: .ch34x),  // CH340K
     UsbSerialBridge(vendor: 0x1a86, product: 0x5523, family: .ch34x),  // CH341, serial mode
+    UsbSerialBridge(vendor: 0x067b, product: 0x2303, family: .pl2303),  // PL2303
+    UsbSerialBridge(vendor: 0x067b, product: 0x2304, family: .pl2303),  // PL2303TB
+    UsbSerialBridge(vendor: 0x067b, product: 0x23a3, family: .pl2303),  // PL2303GC
+    UsbSerialBridge(vendor: 0x067b, product: 0x23b3, family: .pl2303),  // PL2303GB
+    UsbSerialBridge(vendor: 0x067b, product: 0x23c3, family: .pl2303),  // PL2303GT
+    UsbSerialBridge(vendor: 0x067b, product: 0x23d3, family: .pl2303),  // PL2303GL
+    UsbSerialBridge(vendor: 0x067b, product: 0x23e3, family: .pl2303),  // PL2303GE
+    UsbSerialBridge(vendor: 0x067b, product: 0x23f3, family: .pl2303),  // PL2303GS
   ]
 
   public static func known(vendor: UInt16, product: UInt16) -> UsbSerialBridge? {
@@ -72,6 +99,29 @@ public struct UsbSerialBridge: Equatable, Sendable {
     switch family {
     case .cp210x: return .cp210x
     case .ch34x: return .ch34x
+    case .pl2303:
+      // The releases are told apart as their maker's driver does: the
+      // original H predates the 64-byte control endpoint and USB 1.1
+      // releases are HX or HXD; USB 2 releases name the newer families
+      // in bcdDevice. Releases 3.00 and 5.00 are two families under one
+      // number there; the product identity separates the GT and TB from
+      // the GE and the HXN releases. A release 3.00 chip under the
+      // original product identity is ambiguous with the TA and is
+      // declined rather than spoken to with the wrong clocking.
+      if device.deviceClass == 0x02 || device.maxPacketZeroBytes != 64 { return .pl2303(.h) }
+      switch device.usbVersion {
+      case 0x0101, 0x0110: return .pl2303(.hx(hxd: device.deviceVersion == 0x0400))
+      case 0x0200:
+        switch device.deviceVersion {
+        case 0x0100, 0x0105, 0x0305, 0x0400, 0x0405, 0x0505, 0x0600, 0x0605, 0x0700,
+          0x0705, 0x0905, 0x1005:
+          return .pl2303(.hxn)
+        case 0x0300: return device.product == 0x23c3 ? .pl2303(.hxn) : nil
+        case 0x0500: return .pl2303(device.product == 0x2304 ? .tb : .hxn)
+        default: return nil
+        }
+      default: return nil
+      }
     case .ftdi:
       // bcdDevice names the chip generation (AN232B-05 and the data
       // sheets): 4.00 FT232B, 6.00 FT232R, 9.00 FT232H, 10.00 FT-X. The
@@ -98,10 +148,25 @@ extension UsbSerialFunction {
     bridge: UsbSerialBridge, device: UsbDeviceDescriptor,
     configuration: UsbConfigurationDescription, interface: UInt8
   ) {
-    guard let dialect = bridge.dialect(of: device),
-      let setting = configuration.interfaces.first(where: {
+    guard let dialect = bridge.dialect(of: device) else { return nil }
+    // A PL2303 driven from its device node finds the vendor interface
+    // that carries the UART: some early releases put only their interrupt
+    // endpoint on interface zero and the bulk pair on another interface.
+    let setting: UsbInterfaceDescription?
+    if case .pl2303 = dialect {
+      let candidates = configuration.interfaces.filter {
+        $0.alternateSetting == 0 && $0.interfaceClass == 0xff
+          && $0.endpoints.contains { $0.isInput && $0.transferType == .bulk }
+          && $0.endpoints.contains { !$0.isInput && $0.transferType == .bulk }
+      }
+      setting = candidates.first { $0.number == interface }
+        ?? (interface == 0 ? candidates.first : nil)
+    } else {
+      setting = configuration.interfaces.first {
         $0.number == interface && $0.alternateSetting == 0
-      }), setting.interfaceClass == 0xff,
+      }
+    }
+    guard let setting, setting.interfaceClass == 0xff,
       let input = setting.endpoints.first(where: { $0.isInput && $0.transferType == .bulk }),
       let output = setting.endpoints.first(where: { !$0.isInput && $0.transferType == .bulk }),
       input.maxPacketBytes > 0, output.maxPacketBytes > 0
@@ -109,13 +174,27 @@ extension UsbSerialFunction {
     // An FTDI packet is two status bytes and then data.
     if case .ftdi = dialect, input.maxPacketBytes <= 2 { return nil }
     self.init(
-      dialect: dialect, controlInterface: interface, dataInterface: interface, dataSetting: 0,
-      // Only the CH34x says what its input lines do on an interrupt
-      // endpoint.
-      notification: dialect == .ch34x
-        ? setting.endpoints.first {
-          $0.isInput && $0.transferType == .interrupt && $0.maxPacketBytes >= 4
-        } : nil, bulkIn: input, bulkOut: output, capabilities: 0)
+      dialect: dialect, controlInterface: setting.number, dataInterface: setting.number,
+      dataSetting: 0,
+      notification: {
+        switch dialect {
+        case .ch34x:
+          return setting.endpoints.first {
+            $0.isInput && $0.transferType == .interrupt && $0.maxPacketBytes >= 4
+          }
+        case .pl2303:
+          // The UART status is the packet's ninth byte. Early releases
+          // can keep that endpoint on interface zero while another
+          // interface carries the bulk pair.
+          return setting.endpoints.first {
+            $0.isInput && $0.transferType == .interrupt && $0.maxPacketBytes >= 9
+          } ?? configuration.interfaces.first { $0.number == 0 && $0.alternateSetting == 0 }?
+            .endpoints.first {
+              $0.isInput && $0.transferType == .interrupt && $0.maxPacketBytes >= 9
+            }
+        default: return nil
+        }
+      }(), bulkIn: input, bulkOut: output, capabilities: 0)
   }
 
   // MARK: Requests
@@ -141,6 +220,25 @@ extension UsbSerialFunction {
         UsbSerialControl(requestType: 0xc0, request: 0x5f, inputLength: 2),
         UsbSerialControl(requestType: 0x40, request: 0xa1),
       ] + line + lineRequests([])
+    case .pl2303(let variant):
+      // HXN releases need no initialisation. The older ones take the
+      // family-specific dance that ends with register 2 holding the
+      // chip's divisor mode; their replies are not values the host uses.
+      var requests: [UsbSerialControl] = []
+      if variant != .hxn {
+        func read(_ value: UInt16) -> UsbSerialControl {
+          UsbSerialControl(requestType: 0xc0, request: 1, value: value, inputLength: 1)
+        }
+        func write(_ value: UInt16, _ index: UInt16) -> UsbSerialControl {
+          UsbSerialControl(requestType: 0x40, request: 1, value: value, index: index)
+        }
+        requests = [
+          read(0x8484), write(0x0404, 0), read(0x8484), read(0x8383), read(0x8484),
+          write(0x0404, 1), read(0x8484), read(0x8383), write(0, 1), write(1, 0),
+          write(2, variant == .h ? 0x24 : 0x44),
+        ]
+      }
+      return requests + line + lineRequests([])
     }
   }
 
@@ -212,6 +310,15 @@ extension UsbSerialFunction {
         UsbSerialControl(requestType: 0x40, request: 0x9a, value: 0x1312, index: divisor | 0x80),
         UsbSerialControl(requestType: 0x40, request: 0x9a, value: 0x2518, index: control),
       ]
+    case .pl2303(let variant):
+      guard let encoded = Self.pl2303Rate(bitsPerSecond: rate, variant: variant) else {
+        return nil
+      }
+      return [
+        UsbSerialControl(
+          requestType: 0x21, request: 0x20, index: port,
+          output: encoded + [coding.stopBits.rawValue, coding.parity.rawValue, coding.dataBits])
+      ]
     }
   }
 
@@ -219,7 +326,8 @@ extension UsbSerialFunction {
   func lineRequests(_ lines: SerialControlLines) -> [UsbSerialControl] {
     let bits = UInt16(lines.rawValue & 0b11)
     switch dialect {
-    case .acm: return [UsbSerialControl(requestType: 0x21, request: 0x22, value: bits, index: port)]
+    case .acm, .pl2303:
+      return [UsbSerialControl(requestType: 0x21, request: 0x22, value: bits, index: port)]
     case .cp210x:
       // SET_MHS: the levels, and above them which of the two to change.
       return [UsbSerialControl(requestType: 0x41, request: 0x07, value: 0x0300 | bits, index: port)]
@@ -267,6 +375,71 @@ extension UsbSerialFunction {
     // The chip's two special values: 0 is a divisor of 1, 1 is 1.5.
     if scaled == 8 { divisor = 0 } else if scaled == 12 { divisor = 1 }
     return fast ? divisor | 1 << 17 : divisor
+  }
+
+  /// The four rate bytes of a PL2303 line coding. Rates the family names
+  /// directly are little-endian; other rates use the divisor encoding
+  /// with bit 31 set. Nil when the release cannot reach the rate within
+  /// the tolerance of an asynchronous line, or the rate is above its
+  /// ceiling.
+  static func pl2303Rate(bitsPerSecond rate: UInt32, variant: PL2303Variant) -> [UInt8]? {
+    guard rate > 0 else { return nil }
+    let maximum: UInt32
+    switch variant {
+    case .h: maximum = 1_228_800
+    case .hx(let hxd): maximum = hxd ? 12_000_000 : 6_000_000
+    case .tb, .hxn: maximum = 12_000_000
+    }
+    guard rate <= maximum else { return nil }
+    func direct(_ value: UInt32) -> [UInt8] {
+      [
+        UInt8(value & 0xff), UInt8(value >> 8 & 0xff), UInt8(value >> 16 & 0xff),
+        UInt8(value >> 24),
+      ]
+    }
+    if variant == .hxn { return direct(rate) }
+    // The direct rates the older encoding has. A requested rate not among
+    // them is divided down from the chip's 384 MHz baseline.
+    let directRates: [UInt32] = [
+      75, 150, 300, 600, 1200, 1800, 2400, 3600, 4800, 7200, 9600, 14_400, 19_200,
+      28_800, 38_400, 57_600, 115_200, 230_400, 460_800, 614_400, 921_600, 1_228_800,
+      2_457_600, 3_000_000, 6_000_000,
+    ]
+    if directRates.contains(rate) { return direct(rate) }
+    let baseline: UInt64 = 384_000_000
+    var mantissa = max(baseline / UInt64(rate), 1)
+    var exponent: UInt64 = 0
+    var bytes: [UInt8]
+    var actual: UInt64
+    if variant == .tb {
+      // TB: rate = baseline / (mantissa * 2^exponent), with eleven
+      // mantissa bits and a five-bit exponent split over bytes 1 and 2.
+      while mantissa >= 2048, exponent < 15 {
+        mantissa >>= 1
+        exponent += 1
+      }
+      if mantissa >= 2048 { mantissa = 2047 }
+      bytes = [
+        UInt8(mantissa & 0xff),
+        UInt8((exponent & ~1) << 4 | mantissa >> 8),
+        UInt8(exponent & 1), 0x80,
+      ]
+      actual = (baseline / mantissa) >> exponent
+    } else {
+      // H, HX and HXD: rate = baseline / (mantissa * 4^exponent), with
+      // nine mantissa bits and a three-bit exponent.
+      while mantissa >= 512, exponent < 7 {
+        mantissa >>= 2
+        exponent += 1
+      }
+      if mantissa >= 512 { mantissa = 511 }
+      bytes = [
+        UInt8(mantissa & 0xff), UInt8(exponent << 1 | mantissa >> 8), 0, 0x80,
+      ]
+      actual = (baseline / mantissa) >> (exponent * 2)
+    }
+    guard close(actual, to: rate) else { return nil }
+    return bytes
   }
 
   /// The CH34x's rate registers for a rate, as one word: the divisor
@@ -334,6 +507,23 @@ extension UsbSerialFunction {
       at = end
     }
     return (bytes, report)
+  }
+
+  /// What a packet of a PL2303's interrupt endpoint says in its ninth
+  /// byte: the modem lines below the UART errors. CTS has no serial-port
+  /// signal here and is left out.
+  func pl2303Status(_ packet: [UInt8]) -> LineReport? {
+    guard packet.count >= 9 else { return nil }
+    let status = packet[8]
+    var report = LineReport()
+    if status & 0x01 != 0 { report.levels.insert(.carrierDetect) }
+    if status & 0x02 != 0 { report.levels.insert(.dataSetReady) }
+    report.ring = status & 0x08 != 0
+    if status & 0x04 != 0 { report.occurred.insert(.breakReceived) }
+    if status & 0x10 != 0 { report.occurred.insert(.framingError) }
+    if status & 0x20 != 0 { report.occurred.insert(.parityError) }
+    if status & 0x40 != 0 { report.occurred.insert(.overrun) }
+    return report
   }
 
   /// What a packet of the CH34x's interrupt endpoint says: its third byte

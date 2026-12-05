@@ -11,9 +11,14 @@ name: Release
 # workflow is for pinning a tag to them.
 #
 # Reliability rules baked in here:
+# - every job carries a bounded timeout, so one hung compile or upload can
+#   never occupy a runner for the six-hour default (same rule as ci.yml);
 # - the plan job refuses unknown packages, malformed tags and tags that
 #   conflict with another commit, so a bad invocation fails in seconds instead
 #   of after the whole build matrix has run;
+# - stored release notes are validated before the matrix starts; Tarwin
+#   releases cite the exact train section named by the tag instead of using
+#   generated notes that omit the release record;
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
 #   be picked up;
@@ -54,6 +59,7 @@ jobs:
     name: Release plan
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
+    timeout-minutes: 10
     outputs:
       macos: ${{ steps.info.outputs.macos }}
       linux: ${{ steps.info.outputs.linux }}
@@ -68,12 +74,21 @@ jobs:
       - id: info
         run: swift .github/scripts/detect_dirty.swift \
           --release-info "${{ inputs.package }}" --tag "${{ inputs.tag }}"
+      - name: Validate the stored release notes
+        env:
+          PKG: ${{ inputs.package }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          bash .github/scripts/prepare_release_notes.sh \
+            "$PKG" "$TAG" "$RUNNER_TEMP/release-notes.md" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
 
   build-macos:
     name: ${{ matrix.bin.product }} (macOS)
     needs: plan
     if: needs.plan.outputs.macos != '[]'
     runs-on: xcode-27
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +123,7 @@ jobs:
     if: needs.plan.outputs.linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -140,6 +156,7 @@ jobs:
     needs: [plan, build-macos, build-linux]
     if: ${{ always() && !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -187,11 +204,27 @@ jobs:
           done
           (cd dist && sha256sum ./* > checksums.txt)
           cat dist/checksums.txt
+      - id: notes
+        name: Prepare the stored release notes
+        env:
+          PKG: ${{ inputs.package }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          rm -f "$notes_file"
+          bash .github/scripts/prepare_release_notes.sh \
+            "$PKG" "$TAG" "$notes_file" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
+          if [ -f "$notes_file" ]; then
+            echo "file=$notes_file" >> "$GITHUB_OUTPUT"
+          else
+            echo "file=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-          PKG: ${{ inputs.package }}
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
           EXPECTED_ARTIFACTS: ${{ needs.plan.outputs.artifacts }}
         run: |
           set -euo pipefail
@@ -214,9 +247,9 @@ jobs:
               fi
             done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             gh release upload "$TAG" dist/* --clobber
-          elif [ -f "$PKG/RELEASE.md" ]; then
+          elif [ -n "$NOTES_FILE" ]; then
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
-              --notes-file "$PKG/RELEASE.md" dist/*
+              --notes-file "$NOTES_FILE" dist/*
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
               --generate-notes dist/*

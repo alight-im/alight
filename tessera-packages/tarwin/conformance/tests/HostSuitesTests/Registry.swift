@@ -95,10 +95,10 @@ private func tarwinRoot() -> URL {
     "integration.qemu-allocator-guest", "integration.qemu-memory-guest",
     "integration.qemu-gpu-guest",
     "integration.qemu-probes-guest", "integration.qemu-loader-guest",
-    "integration.qemu-trace-guest", "integration.qemu-devices-guest",
-    "integration.qemu-device-restart-guest", "integration.qemu-device-hotplug-guest",
-    "integration.qemu-storage-suite-guest", "integration.qemu-dump-guest",
-    "integration.qemu-stop-guest",
+    "integration.qemu-security-guest", "integration.qemu-trace-guest",
+    "integration.qemu-devices-guest", "integration.qemu-device-restart-guest",
+    "integration.qemu-device-hotplug-guest", "integration.qemu-storage-suite-guest",
+    "integration.qemu-dump-guest", "integration.qemu-stop-guest",
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
