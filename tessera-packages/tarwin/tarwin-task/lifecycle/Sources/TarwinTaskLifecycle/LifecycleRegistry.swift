@@ -132,6 +132,9 @@ public struct LifecycleStandingDrain: Equatable, Sendable {
   public var popped: Int = 0
   public var applied: Int = 0
   public var missing: Int = 0
+  /// Applications whose current job standing was terminal and whose
+  /// job-killed termination was accepted by the task space.
+  public var terminationRequested: Int = 0
   public var remaining = false
 
   public init() {}
@@ -650,9 +653,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
 
   /// Pop one termination-publication entry. The slot cannot have been
   /// recycled while queued, so its koid is still the exact dead process's
-  /// identity. Publication is infallible level-state removal, therefore the
-  /// entry is retired at the pop; when it was the last outstanding teardown
-  /// half the fixed record is recycled here.
+  /// identity. Publication is infallible level-state removal, but the fixed
+  /// record remains owned by the dead generation until the consumer has
+  /// returned from that removal.
   @_semantics("tarwin.context.any")
   mutating func takeTermination() -> (koid: UInt64, token: LifecycleProcessToken)? {
     gate.lock()
@@ -663,15 +666,11 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       guard unsafe records[slot].terminationQueued else { continue }
       let koid = unsafe records[slot].koid
       let generation = unsafe records[slot].generation
-      unsafe records[slot].terminationQueued = false
+      // Keep the publication bit set until `finishTerminationPublication`:
+      // it is the fixed record's ownership proof while the consumer runs, so
+      // a concurrent memory completion cannot recycle the slot underneath the
+      // death notice. Only the chain link is finished here.
       unsafe records[slot].nextTermination = -1
-      let retired = unsafe records[slot].state == LifecycleProcessRecord.retired
-      let pressureDone = unsafe records[slot].pressureRetired
-      let hasMemoryMap = unsafe records[slot].hasMap
-      let releaseQueued = unsafe records[slot].memoryReleaseQueued
-      if retired && pressureDone && !(hasMemoryMap && releaseQueued) {
-        recycleLocked(slot)
-      }
       gate.unlock()
       return (koid, LifecycleProcessToken(slot: slot, generation: generation))
     }
@@ -684,6 +683,29 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     gate.lock()
     defer { gate.unlock() }
     return terminationHead != -1
+  }
+
+  /// Finish the fixed record after its death removal has been published.
+  /// Recycling is deliberately separate from `takeTermination`: the slot must
+  /// remain owned by the dead generation across the consumer call, or another
+  /// processor could admit a new process into it before policy removal became
+  /// visible.
+  @_semantics("tarwin.context.any")
+  mutating func finishTerminationPublication(_ token: LifecycleProcessToken) {
+    gate.lock()
+    guard unsafe records[token.slot].generation == token.generation,
+      unsafe records[token.slot].state == LifecycleProcessRecord.retired,
+      unsafe records[token.slot].terminationQueued
+    else {
+      gate.unlock()
+      return
+    }
+    unsafe records[token.slot].terminationQueued = false
+    let pressureDone = unsafe records[token.slot].pressureRetired
+    let hasMemoryMap = unsafe records[token.slot].hasMap
+    let releaseQueued = unsafe records[token.slot].memoryReleaseQueued
+    if pressureDone && !(hasMemoryMap && releaseQueued) { recycleLocked(token.slot) }
+    gate.unlock()
   }
 
   /// Queue exactly one death-publication notice while `gate` is held. This is
@@ -1119,34 +1141,82 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       guard let termination = takeTermination() else { break }
       result.popped += 1
       consumer.remove(process: termination.koid)
+      finishTerminationPublication(termination.token)
     }
     result.remaining = hasTerminations()
     return result
   }
 
-  /// Drain at most `maximum` queued standing synchronizations. The bound is
-  /// explicit because the worker often runs beneath a memory or scheduler
-  /// deadline; every unpopped process remains queued and no kick is lost.
-  /// Dead entries cost one constant-time pop each and are not counted in the
-  /// caller's live-work bound.
+  /// Turn a terminal job standing into the first claimant's death
+  /// attribution. `Job.kill` itself only changes the tree and kicks members;
+  /// the lifecycle worker is the bounded composition edge that accepts the
+  /// process termination as `.jobKilled`. If exit, a direct kill, a crash or
+  /// jetsam won first, the task space refuses this claimant and its existing
+  /// attribution remains authoritative.
+  // Invariant: `tasks` is the kernel's pinned task space.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  mutating func terminateForTerminalStanding<M: CallMachine>(
+    _ application: LifecycleStandingApplication, token: LifecycleProcessToken,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
+  ) -> Bool {
+    guard application.current.gate == .terminate else { return false }
+    gate.lock()
+    guard isLive(token) else { gate.unlock(); return false }
+    let address = unsafe records[token.slot].process
+    gate.unlock()
+    guard address != 0,
+      let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: address)
+    else { return false }
+    return unsafe tasks.pointee.terminate(
+      process, cause: TaskExit(.jobKilled, code: 0), machine: machine)
+  }
+
+  /// Drain standing synchronizations, invoking `publish` for each application
+  /// before terminal attribution is accepted. The publication therefore never
+  /// uses a process pointer after termination can release its object
+  /// reference.
   // Invariant: `tasks` is the kernel's pinned task space.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func drainStandingKicks(
-    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int
+  mutating func drainStandingKicks<M: CallMachine>(
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M,
+    publish: (LifecycleStandingApplication) -> Void
   ) -> LifecycleStandingDrain {
     var result = LifecycleStandingDrain()
     while result.popped < maximum {
       guard let kick = unsafe takeStandingKick() else { break }
       result.popped += 1
-      if unsafe applyCurrentStanding(of: kick.token, process: kick.process, tasks: tasks) != nil {
-        result.applied += 1
-      } else {
+      guard let application = unsafe applyCurrentStanding(
+        of: kick.token, process: kick.process, tasks: tasks)
+      else {
         result.missing += 1
+        continue
+      }
+      result.applied += 1
+      publish(application)
+      if unsafe terminateForTerminalStanding(
+        application, token: kick.token, tasks: tasks, machine: machine)
+      {
+        result.terminationRequested += 1
       }
     }
     result.remaining = hasStandingKicks()
     return result
+  }
+
+  /// Drain at most `maximum` queued standing synchronizations without a
+  /// policy listener. The bound is explicit because the worker often runs
+  /// beneath a memory or scheduler deadline; every unpopped process remains
+  /// queued and no kick is lost. Dead entries cost one constant-time pop each
+  /// and are not counted in the caller's live-work bound.
+  // Invariant: `tasks` is the kernel's pinned task space.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func drainStandingKicks<M: CallMachine>(
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M
+  ) -> LifecycleStandingDrain {
+    drainStandingKicks(tasks: tasks, maximum: maximum, machine: machine) { _ in }
   }
 
   /// Drain at most `maximum` queued job-footprint refusals. The worker first

@@ -1,6 +1,7 @@
 import Foundation
 import KCore
 @testable import TarwinMM
+import TarwinMMTestSupport
 import Testing
 
 // Section 14.4, "Allocations larger than 64 KiB are mapped individually with
@@ -269,24 +270,14 @@ private struct Live {
   }
 
   /// Run one store in a child process and report whether it faulted. The
-  /// child does nothing but the store and `_exit`.
+  /// child does nothing but the store and `_exit`; the probe itself is C
+  /// because Swift's Darwin module no longer exposes `fork` to test code.
   private func storeFaults(_ address: UnsafeMutableRawPointer) -> Bool? {
-    let child = fork()
-    if child == 0 {
-      // The fault is the answer; the test runner's crash reporter stays out.
-      signal(SIGSEGV, SIG_DFL)
-      signal(SIGBUS, SIG_DFL)
-      address.storeBytes(of: 1, as: UInt8.self)
-      _exit(0)
+    switch tarwinMMStoreFaults(UInt(bitPattern: address)) {
+    case 0: return false
+    case 1: return true
+    default: return nil
     }
-    guard child > 0 else { return nil }
-    var status: Int32 = 0
-    while waitpid(child, &status, 0) < 0 {
-      if errno != EINTR { return nil }
-    }
-    let signal = status & 0x7f
-    if signal == 0 { return false }
-    return signal == SIGSEGV || signal == SIGBUS ? true : nil
   }
 
   private final class Settled { var count = 0 }

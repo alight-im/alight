@@ -25,7 +25,7 @@ final class WaitQueuePerformanceTests: XCTestCase {
       tail.deinitialize(count: 1)
       tail.deallocate()
     }
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+    guard var queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
       return XCTFail("wait queue setup")
     }
 
@@ -42,13 +42,17 @@ final class WaitQueuePerformanceTests: XCTestCase {
     XCTAssertEqual(queue.queuedCount(), capacity - 1)
 
     var failed = false
-    measure {
-      for round in 0..<4096 {
-        guard let churn = queue.prepare(thread: 20_000, context: UInt64(round)) else {
-          failed = true
-          continue
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable queue rather than the queue itself.
+    withUnsafeMutablePointer(to: &queue) { queuePointer in
+      measure {
+        for round in 0..<4096 {
+          guard let churn = queuePointer.pointee.prepare(thread: 20_000, context: UInt64(round)) else {
+            failed = true
+            continue
+          }
+          if !queuePointer.pointee.cancel(churn) { failed = true }
         }
-        if !queue.cancel(churn) { failed = true }
       }
     }
     XCTAssertFalse(failed)
@@ -83,16 +87,18 @@ final class WaitQueuePerformanceTests: XCTestCase {
       tail.deinitialize(count: 1)
       tail.deallocate()
     }
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+    guard var queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
       return XCTFail("wait queue setup")
     }
     for i in 0..<capacity {
       XCTAssertNotNil(queue.prepare(thread: UInt64(i + 1), context: 0))
     }
     var wrong = false
-    measure {
-      for _ in 0..<16_384 {
-        if queue.queuedCount() != capacity { wrong = true }
+    withUnsafeMutablePointer(to: &queue) { queuePointer in
+      measure {
+        for _ in 0..<16_384 {
+          if queuePointer.pointee.queuedCount() != capacity { wrong = true }
+        }
       }
     }
     XCTAssertFalse(wrong)

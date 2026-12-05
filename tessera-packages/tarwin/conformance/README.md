@@ -305,10 +305,11 @@ requires the exact guest verdict in addition to console completion. Set `CAPTURE
 to retain both UART logs for each ISA. These plaintext fixture runs are neither block
 controller tests nor signed boot, encrypted storage, physical I/O or W5 acceptance.
 
-On a Metal-capable Mac, `swift run --package-path conformance/metal-integration metal-present-check`
-checks the guest presentation encoder, TVMM and MosaicMetal against actual offscreen pixels.
-The package normally uses the device owner's `drivers/tvgpu`; set `TVGPU_PACKAGE` to an
-absolute peer checkout when testing an offline stack. Missing Metal is a nonzero exit, not a pass.
+On a Metal-capable Mac, `sh conformance/check-metal-host.sh` builds and runs the hosted
+`metal-present-check` and requires its pixel-exact pass for both operations: the guest
+presentation encoder, TVMM and MosaicMetal against actual offscreen pixels. Missing Metal
+is a nonzero exit, not a pass. The package normally uses the device owner's `drivers/tvgpu`;
+set `TVGPU_PACKAGE` to an absolute peer checkout when testing an offline stack.
 
 Run `sh conformance/check-metal-guest.sh` to link the Embedded guest-driver encoder into
 the separate Arm, x64 and RV64 debug kernels. Each boots, submits both operations through a

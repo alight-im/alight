@@ -27,7 +27,7 @@ final class AddressQueuePerformanceTests: XCTestCase {
       buckets.deallocate()
       sleepers.deallocate()
     }
-    guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+    guard var queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
       return XCTFail("address queue setup")
     }
 
@@ -41,17 +41,21 @@ final class AddressQueuePerformanceTests: XCTestCase {
     }
 
     var nextSlot = 0
-    measure {
-      for _ in 0..<4096 {
-        XCTAssertEqual(queue.wake(key, count: 1, change: noChange), 1)
-        guard case .blocked = queue.arm(
-          slot: nextSlot, key: key, width: 4, expected: 0, deadline: .max,
-          load: { 0 }, now: { 0 }, change: noChange)
-        else {
-          XCTFail("woken waiter \(nextSlot) did not rearm")
-          return
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable queue rather than the queue itself.
+    withUnsafeMutablePointer(to: &queue) { queuePointer in
+      measure {
+        for _ in 0..<4096 {
+          XCTAssertEqual(queuePointer.pointee.wake(key, count: 1, change: noChange), 1)
+          guard case .blocked = queuePointer.pointee.arm(
+            slot: nextSlot, key: key, width: 4, expected: 0, deadline: .max,
+            load: { 0 }, now: { 0 }, change: noChange)
+          else {
+            XCTFail("woken waiter \(nextSlot) did not rearm")
+            return
+          }
+          nextSlot = (nextSlot + 1) % sleeperCount
         }
-        nextSlot = (nextSlot + 1) % sleeperCount
       }
     }
   }
@@ -80,7 +84,7 @@ final class AddressQueuePerformanceTests: XCTestCase {
       buckets.deallocate()
       sleepers.deallocate()
     }
-    guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+    guard var queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
       return XCTFail("address queue setup")
     }
 
@@ -95,14 +99,16 @@ final class AddressQueuePerformanceTests: XCTestCase {
     }
 
     var forward = true
-    measure {
-      for _ in 0..<4096 {
-        let result = forward
-          ? queue.requeue(from: source, wake: 0, to: target, move: 1, change: noChange)
-          : queue.requeue(from: target, wake: 0, to: source, move: 1, change: noChange)
-        XCTAssertEqual(result?.woken, 0)
-        XCTAssertEqual(result?.moved, 1)
-        forward.toggle()
+    withUnsafeMutablePointer(to: &queue) { queuePointer in
+      measure {
+        for _ in 0..<4096 {
+          let result = forward
+            ? queuePointer.pointee.requeue(from: source, wake: 0, to: target, move: 1, change: noChange)
+            : queuePointer.pointee.requeue(from: target, wake: 0, to: source, move: 1, change: noChange)
+          XCTAssertEqual(result?.woken, 0)
+          XCTAssertEqual(result?.moved, 1)
+          forward.toggle()
+        }
       }
     }
   }
@@ -130,7 +136,7 @@ final class AddressQueuePerformanceTests: XCTestCase {
       buckets.deallocate()
       sleepers.deallocate()
     }
-    guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+    guard var queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
       return XCTFail("address queue setup")
     }
 
@@ -144,16 +150,18 @@ final class AddressQueuePerformanceTests: XCTestCase {
     }
 
     let slot = sleeperCount - 1
-    measure {
-      for _ in 0..<4096 {
-        guard case .blocked(let ticket) = queue.armObject(
-          slot: slot, key: key, objectMask: 0x4, deadline: .max,
-          load: { 0 }, now: { 0 }, change: noChange)
-        else {
-          XCTFail("object waiter did not rearm")
-          return
+    withUnsafeMutablePointer(to: &queue) { queuePointer in
+      measure {
+        for _ in 0..<4096 {
+          guard case .blocked(let ticket) = queuePointer.pointee.armObject(
+            slot: slot, key: key, objectMask: 0x4, deadline: .max,
+            load: { 0 }, now: { 0 }, change: noChange)
+          else {
+            XCTFail("object waiter did not rearm")
+            return
+          }
+          XCTAssertTrue(queuePointer.pointee.finish(ticket, reason: .cancelled, change: noChange))
         }
-        XCTAssertTrue(queue.finish(ticket, reason: .cancelled, change: noChange))
       }
     }
   }

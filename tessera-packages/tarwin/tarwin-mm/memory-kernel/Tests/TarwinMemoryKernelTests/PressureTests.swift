@@ -135,6 +135,39 @@ final class PressureTests: XCTestCase {
     XCTAssertEqual(host.pressureLog.terminated.count, 1)
   }
 
+  func testLoweringTheFootprintLimitFindsProcessesThatNeverChangeAgain() {
+    let host = Host()
+    let pressure = Pressure(host, events: 1)
+    pressure.value.setFootprintLimit(1000)
+    let small = pressure.value.admit(koid: 81, band: 0, bytes: 650)!
+    _ = pressure.value.admit(koid: 82, band: 4, bytes: 900)!
+    _ = pressure.value.admit(koid: 83, band: 5, bytes: 800)!
+    _ = pressure.value.admit(koid: 84, band: 6, bytes: 5000)!
+    pressure.settle()
+    XCTAssertTrue(host.pressureLog.terminated.isEmpty)
+
+    // Neither victim's footprint changes after policy lowers the limit. The
+    // scan must still find them, and must look past band 0 without treating
+    // its largest member as over-limit merely because a later band is.
+    pressure.value.setFootprintLimit(700)
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.map(\.koid), [82])
+    XCTAssertEqual(host.pressureLog.terminated.first?.reason, .footprintLimit)
+    XCTAssertEqual(pressure.value.jetsamEvent(pressure.value.oldestJetsamSerial() ?? 0)?.bytes, 900)
+
+    // The second over-limit process waits only for event-ledger room; the
+    // scan does not spin or forget the policy generation while the ledger is
+    // full. The under-limit band-0 process and the system-critical process
+    // are never terminated.
+    XCTAssertEqual(pressure.value.acknowledgeJetsam(through: .max), 1)
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.map(\.koid), [82, 83])
+    XCTAssertEqual(host.pressureLog.terminated.last?.reason, .footprintLimit)
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.count, 2)
+    XCTAssertEqual(pressure.value.stated(small)?.bytes, 650)
+  }
+
   func testAProcessThatHadAlreadyEndedIsNotRecordedAsJetsam() {
     let host = Host()
     let pressure = Pressure(host)

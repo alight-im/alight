@@ -26,8 +26,19 @@ fixture() {
       "$2/init.elf" "$2/root.der"
   else
     if [ ! -x "$out/build/release/probe-fixture" ]; then
+      # TarwinSecurity uses Swift 26 runtime types on the host; without an
+      # explicit macOS 26 target SwiftPM still uses the dependency package's
+      # older deployment floor for this host-only fixture build.
+      if [ "$(uname)" = Darwin ]; then
+        hosttriple="--triple $(uname -m)-apple-macosx26.0"
+      else
+        hosttriple=
+      fi
+      # Word splitting is deliberate: the optional pair expands to two
+      # arguments on Darwin and to nothing elsewhere.
+      # shellcheck disable=SC2086
       nice -n 10 swift build --package-path "$loader" --scratch-path "$out/build" \
-        -c release -j 2 --product probe-fixture </dev/null >"$out/build.log" 2>&1 || {
+        -c release -j 2 --product probe-fixture $hosttriple </dev/null >"$out/build.log" 2>&1 || {
         cat "$out/build.log" >&2
         exit 1
       }
@@ -59,7 +70,7 @@ for isa in "$@"; do
   esac
   work="$out/$isa"
   mkdir "$work"
-  compile="nice -n 10 swiftc -wmo -parse-as-library -target $triple \
+  compile="nice -n 10 ${SWIFTC:-swiftc} -wmo -parse-as-library -target $triple \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -O -no-allocations $flags -Xfrontend -disable-stack-protector \
     -Xfrontend -function-sections -I $work"

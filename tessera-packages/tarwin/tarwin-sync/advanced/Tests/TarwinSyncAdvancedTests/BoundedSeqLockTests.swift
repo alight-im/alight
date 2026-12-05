@@ -140,12 +140,16 @@ final class BoundedSeqLockTests: XCTestCase {
   /// The uncontended fast read must stay a sequence read even as the retry
   /// bound varies; fallback is an exception after writer losses.
   func testUncontendedReadBenchmark() {
-    let lock = KernelBoundedSeqLock()
+    var lock = KernelBoundedSeqLock()
     var payload = 1
-    measure {
-      for _ in 0..<20_000 {
-        let read = lock.read(retryLimit: 1) { payload }
-        payload = read.value
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable lock rather than the lock itself.
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<20_000 {
+          let read = lockPointer.pointee.read(retryLimit: 1) { payload }
+          payload = read.value
+        }
       }
     }
   }
@@ -153,14 +157,16 @@ final class BoundedSeqLockTests: XCTestCase {
   /// Supplying a backoff port must not cost the uncontended reader anything:
   /// no pause closure runs unless a sequence attempt has already been lost.
   func testUncontendedBackoffReadBenchmark() {
-    let lock = KernelBoundedSeqLock()
+    var lock = KernelBoundedSeqLock()
     var payload = 1
-    measure {
-      for _ in 0..<20_000 {
-        let read = lock.read(
-          retryLimit: 1, backoff: 1,
-          pause: { _ in XCTFail("uncontended read paused") }, copy: { payload })
-        payload = read.value
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<20_000 {
+          let read = lockPointer.pointee.read(
+            retryLimit: 1, backoff: 1,
+            pause: { _ in XCTFail("uncontended read paused") }, copy: { payload })
+          payload = read.value
+        }
       }
     }
   }

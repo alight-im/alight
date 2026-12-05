@@ -221,12 +221,16 @@ final class EpochReclaimTests: XCTestCase {
     // Every CPU the kernel supports has a slot: the grace-period scan is the
     // only step that grows with it, and it runs once per batch, not per node.
     let slots = EpochSlots(4096)
-    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    var reclaimer = EpochReclaimer(slots: slots.buffer)!
     var handed = 0
-    measure {
-      for i in 0..<count { reclaimer.retire(nodes + i) }
-      while reclaimer.outstandingCount != 0 {
-        handed += reclaimer.advance(limit: 256) { _ in }
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable reclaimer rather than the reclaimer itself.
+    withUnsafeMutablePointer(to: &reclaimer) { reclaimerPointer in
+      measure {
+        for i in 0..<count { reclaimerPointer.pointee.retire(nodes + i) }
+        while reclaimerPointer.pointee.outstandingCount != 0 {
+          handed += reclaimerPointer.pointee.advance(limit: 256) { _ in }
+        }
       }
     }
     XCTAssertEqual(handed % count, 0)

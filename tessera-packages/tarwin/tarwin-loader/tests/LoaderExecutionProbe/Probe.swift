@@ -58,6 +58,12 @@ struct ProcessKeySigner: StoragePointerSigner {
 }
 #endif
 
+/// The probe fixture carries no CPU-feature byte records, so this provider
+/// is present only to satisfy the complete binding composition's interface.
+struct ProbeFeatureProvider: CPUFeatureByteProvider {
+  mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? { nil }
+}
+
 /// Bump storage over the harness's zeroed arena.  Nothing is returned to it.
 struct Arena {
   var next: UnsafeMutableRawPointer
@@ -531,6 +537,123 @@ public func probeMain(
   } else {
     probe.record("loader-page", "page-index", "built", false)
   }
+
+  // --- Binding the signed image's own records (section 7.2 step 3). --------
+  // On x64 and rv64 the admitted fixture carries a writable data segment
+  // with RELR, authenticated and function-import slots. AArch64's independent
+  // W1 image carries its one eager LibTessera function import. Stage exactly
+  // the authenticated bytes, validate the signed write set and apply the
+  // machine's complete binding composition.
+  var signedImageBindings = false
+  var reservationBytes: UInt64 = 0
+  let probePage = imagePage(ownMachine)
+  header = inspected.programHeaders.lowerBound
+  while header + 56 <= inspected.programHeaders.upperBound {
+    if word(pristine, header, 4) == 1 {
+      let end = word(pristine, header + 16, 8) + word(pristine, header + 40, 8)
+      let rounded = end + ((probePage - end % probePage) % probePage)
+      if rounded > reservationBytes { reservationBytes = rounded }
+    }
+    header += 56
+  }
+  if let loaderRecordBytes = inspected.loaderRecords,
+    reservationBytes != 0, reservationBytes <= UInt64(Int.max)
+  {
+    let signedSection = UnsafeRawBufferPointer(rebasing: pristine[loaderRecordBytes])
+    if let signedDirectory = inspectLoaderRecords(signedSection, addressLimit: reservationBytes),
+      let writeCount = loaderWriteSetEntryCount(
+        signedDirectory, section: signedSection, imageSize: reservationBytes),
+      let writeScratch = arena.values(LoaderWriteDestination.self, writeCount),
+      let signedMemory = arena.bytes(Int(reservationBytes)),
+      let rollbackBytes = plainImageBindingRollbackByteCount(
+        inspected, file: pristine, memoryBytes: reservationBytes),
+      rollbackBytes <= UInt64(Int.max),
+      let rollback = arena.bytes(Int(rollbackBytes)),
+      let importResolution = arena.values(UInt64.self, 1)
+    {
+      importResolution[0] = 0x0000_007f_0000_0000
+      var provider = ProbeFeatureProvider()
+      let signedImageBase: UInt64 = 0x0000_0040_0000_0000
+      let emptyScratch = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+      let emptyImport = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+      let trustedFeatureSet = UnsafeRawBufferPointer(rebasing: features[0..<featureBytes])
+      let staged = installImageSegments(inspected, file: pristine, memory: signedMemory)
+      let writeSet = validateLoaderWriteSet(
+        signedDirectory, section: signedSection, imageSize: reservationBytes,
+        scratch: writeScratch)
+      let boundMemory = UnsafeRawBufferPointer(signedMemory)
+      #if arch(arm64)
+      let emptyRuntime = UnsafeBufferPointer<ResolvedArmRuntimeBinding>(start: nil, count: 0)
+      if signedDirectory[.imports].count == 1,
+        let bindingScratchBytes = armImageBindingScratchByteCount(signedDirectory),
+        let bindingScratch = arena.bytes(bindingScratchBytes)
+      {
+        var signer = ProcessKeySigner()
+        func bind(_ addresses: UnsafeBufferPointer<UInt64>) -> Bool {
+          unsafe applyArmImageBindings(
+            inspected, directory: signedDirectory, file: pristine, section: signedSection,
+            memory: signedMemory, imageBase: signedImageBase,
+            importAddresses: addresses,
+            runtimeBindings: emptyRuntime, trustedFeatures: trustedFeatureSet, tlsBlockOffset: 0,
+            scratch: bindingScratch, rollback: rollback, signer: &signer, provider: &provider)
+        }
+        let importRecord = signedDirectory[.imports].bytes.lowerBound
+        let slot = word(signedSection, importRecord, 8)
+        let tag = word(signedSection, importRecord + 26, 4)
+        let slotIndex = Int(slot)
+        // A missing resolution refuses before the import write; the writable
+        // file-backed bytes return to their signed image state.
+        let rolledBack = staged && writeSet && !bind(emptyImport)
+          && word(boundMemory, slotIndex, 8) == 0
+        let restaged = rolledBack
+          && installImageSegments(inspected, file: pristine, memory: signedMemory)
+        let applied = restaged && bind(UnsafeBufferPointer(importResolution))
+        let slotAddress = signedImageBase + slot
+        let modifier = (slotAddress & 0x0000_ffff_ffff_ffff) | ((tag & 0xffff) << 48)
+        let stored = word(boundMemory, slotIndex, 8)
+        signedImageBindings = applied && signer.signatures == 1 && stored != importResolution[0]
+          && authenticatePointer(stored, modifier) == importResolution[0]
+      }
+      #else
+      let emptyRuntime = UnsafeBufferPointer<ResolvedRuntimeBinding>(start: nil, count: 0)
+      func bind(_ addresses: UnsafeBufferPointer<UInt64>) -> Bool {
+        applyPlainImageBindings(
+          inspected, directory: signedDirectory, file: pristine, section: signedSection,
+          memory: signedMemory, imageBase: signedImageBase, machine: ownMachine,
+          importAddresses: addresses,
+          runtimeBindings: emptyRuntime, trustedFeatures: trustedFeatureSet, tlsBlockOffset: 0,
+          dispatchScratch: emptyScratch, featureScratch: emptyScratch,
+          rollback: rollback, provider: &provider)
+      }
+      // A missing resolution refuses after RELR and authenticated writes;
+      // every writable file-backed byte returns to its signed image state.
+      let rolledBack = staged && writeSet && !bind(emptyImport)
+        && word(boundMemory, 0x8100, 8) == inspected.entry
+        && word(boundMemory, 0x8108, 8) == inspected.entry + 4
+        && word(boundMemory, 0x8200, 8) == inspected.entry + 0x10
+        && word(boundMemory, 0x8208, 8) == inspected.entry + 0x20
+        && word(boundMemory, 0x8010, 8) == 0
+      let restaged = rolledBack
+        && installImageSegments(inspected, file: pristine, memory: signedMemory)
+      let applied = restaged && bind(UnsafeBufferPointer(importResolution))
+      signedImageBindings = applied
+        && word(boundMemory, 0x8100, 8) == signedImageBase + inspected.entry
+        && word(boundMemory, 0x8108, 8) == signedImageBase + inspected.entry + 4
+        && word(boundMemory, 0x8200, 8) == signedImageBase + inspected.entry + 0x10
+        && word(boundMemory, 0x8208, 8) == signedImageBase + inspected.entry + 0x20
+        && word(boundMemory, 0x8010, 8) == 0x0000_007f_0000_0000
+      #endif
+    }
+  }
+  #if arch(arm64)
+  probe.record(
+    "loader-binding", "signed-image-records", "process-key-import-applied-refusal-rolled-back",
+    signedImageBindings)
+  #else
+  probe.record(
+    "loader-binding", "signed-image-records", "relr-authenticated-import-applied",
+    signedImageBindings)
+  #endif
 
   // --- Every relocation kind (section 7.3). --------------------------------
   let imageBase: UInt64 = 0x0000_0040_0000_0000

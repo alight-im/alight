@@ -57,13 +57,17 @@ final class SpinLockTests: XCTestCase {
   }
 
   func testUncontendedLockBenchmark() {
-    let lock = KernelSpinLock()
+    var lock = KernelSpinLock()
     var taken = 0
-    measure {
-      for _ in 0..<1_000_000 {
-        lock.lock()
-        taken &+= 1
-        lock.unlock()
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable lock rather than the lock itself.
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<1_000_000 {
+          lockPointer.pointee.lock()
+          taken &+= 1
+          lockPointer.pointee.unlock()
+        }
       }
     }
     XCTAssertGreaterThan(taken, 0)

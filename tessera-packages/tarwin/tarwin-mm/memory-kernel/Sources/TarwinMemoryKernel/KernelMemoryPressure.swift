@@ -119,10 +119,18 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   public let compaction: BackgroundCompactionOutcome?
   /// Aging-epoch notices still waiting after this step.
   public let maintenancePending: Bool
+  /// Whether the scan caused by lowering the footprint limit still has a
+  /// process it can terminate. A scan blocked only by a full jetsam-event
+  /// ledger is not pending work for the run loop: acknowledging an event
+  /// wakes it again.
+  public let footprintLimitScanPending: Bool
 
   /// Whether the thread has nothing to do until it is woken. A step that only
-  /// aged or compacted rests; one that left aging epochs pending does not.
-  public var rests: Bool { pressure.rests && settled == 0 && !maintenancePending }
+  /// aged or compacted rests; one that left aging epochs or footprint-limit
+  /// terminations pending does not.
+  public var rests: Bool {
+    pressure.rests && settled == 0 && !maintenancePending && !footprintLimitScanPending
+  }
 }
 
 /// The kernel's memory-pressure thread over `KernelMemorySpace` (Tarwin
@@ -163,6 +171,11 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   private let changedHead = Atomic<Int>(-1)
   private let admitted = Atomic<Int>(0)
   private let limit = Atomic<UInt64>(.max)
+  /// Counts footprint-limit decreases. The pressure thread compares it with
+  /// the scan it last completed, so one policy publication can never be lost
+  /// against the scan's completion store.
+  private let footprintLimitScans = KernelAtomicUInt64(0)
+  private let footprintLimitScansDone = KernelAtomicUInt64(0)
   private let wakes = KernelAtomicUInt64(0)
   private let answers = KernelAtomicUInt64(0)
   /// Aging-epoch notices not yet consumed. The composition's timer adds one;
@@ -327,11 +340,23 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   // MARK: The footprint limit
 
   /// The footprint limit of this device class (Tarwin section 13.10 rule
-  /// 4), which system policy sets; `UInt64.max` is no limit. Processes
-  /// already over a lowered limit are found as their footprints next change.
+  /// 4), which system policy sets; `UInt64.max` is no limit. Lowering the
+  /// limit wakes one bounded scan of the victim-order trees, so a process
+  /// already over the new limit is terminated even when its footprint never
+  /// changes again.
   @_semantics("tarwin.context.any")
   public func setFootprintLimit(_ bytes: UInt64) {
-    limit.store(bytes, ordering: .relaxed)
+    while true {
+      let old = limit.load(ordering: .relaxed)
+      guard old != bytes else { return }
+      let exchanged = limit.compareExchange(
+        expected: old, desired: bytes, ordering: .sequentiallyConsistent)
+      guard exchanged.exchanged else { continue }
+      guard bytes < old else { return }
+      _ = footprintLimitScans.wrappingAddSeqCst(1)
+      kick()
+      return
+    }
   }
 
   public var footprintLimit: UInt64 { limit.load(ordering: .relaxed) }
@@ -489,6 +514,65 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     unsafe state.pointee.limitHead = slot
   }
 
+  /// The largest process in the first band that has any member over the
+  /// current footprint limit. Because each band tree is footprint ordered,
+  /// inspecting its rightmost member proves the whole band without scanning
+  /// the process population. Under the turn.
+  // Invariant: `state` is the pinned state the initializer was promised,
+  // under the turn.
+  @_semantics("tarwin.context.any")
+  private func footprintLimitVictim() -> (candidate: PressureCandidate, limit: UInt64)? {
+    let current = limit.load(ordering: .sequentiallyConsistent)
+    guard current != .max else { return nil }
+    var band: UInt8 = 0
+    while band < 6 {
+      if let candidate = unsafe state.pointee.victims.largest(in: band),
+        exceedsFootprint(candidate.band, bytes: candidate.bytes, limit: current)
+      {
+        return (candidate, current)
+      }
+      band += 1
+    }
+    return nil
+  }
+
+  /// Enforce at most one termination discovered because the footprint limit
+  /// was lowered. Returns whether more scan work can make progress now. The
+  /// scan generation is completed only when no victim-index member is over
+  /// the current limit; a full event ledger leaves it unfinished for the
+  /// acknowledgement kick rather than spinning the pressure thread.
+  // Invariant: `state` is the pinned state the initializer was promised,
+  // under the turn.
+  @_semantics("tarwin.context.sleepable")
+  private func enforceLoweredFootprintLimit<Host: MemoryPressureHost>(
+    host: Host
+  ) -> (terminated: Int, pending: Bool) {
+    let generation = footprintLimitScans.loadSeqCst()
+    guard generation != footprintLimitScansDone.loadSeqCst() else { return (0, false) }
+    var terminated = 0
+    if let found = footprintLimitVictim(),
+      unsafe state.pointee.events.canRecord(
+        koid: found.candidate.koid, band: found.candidate.band),
+      let victim = unsafe state.pointee.victims.removeLargest(in: found.candidate.band)
+    {
+      // The limit is the one that classified the victim. A concurrent policy
+      // publication is ordered after this scan step; reloading it here could
+      // otherwise consume victim-index membership without terminating.
+      let outcome = unsafe enforceFootprintLimit(
+        victim, limit: found.limit, events: &state.pointee.events
+      ) { process in host.terminateForMemory(process.koid, reason: .footprintLimit) }
+      if case .terminated = outcome { terminated = 1 }
+    }
+    guard let next = footprintLimitVictim() else {
+      footprintLimitScansDone.storeSeqCst(generation)
+      return (terminated, false)
+    }
+    return (
+      terminated,
+      unsafe state.pointee.events.canRecord(koid: next.candidate.koid, band: next.candidate.band)
+    )
+  }
+
   /// Bring the victim index to what one record now says and enforce the
   /// footprint limit on it. Returns whether the process was terminated for
   /// its footprint. Under the turn.
@@ -565,7 +649,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   /// waiting. nil when the caller is not a thread that may sleep.
   ///
   /// The work besides signalling is the records that changed since the last
-  /// step; it does not grow with the number of processes.
+  /// step plus the fixed six band tree spines of a footprint-limit scan; it
+  /// is never proportional to accumulated process history.
   // Invariant: `state` is the pinned state the initializer was promised,
   // under the turn; its service, index and ledger are separate fields, so
   // the three accesses the service's step is given do not overlap.
@@ -614,6 +699,9 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       slot = next
     }
 
+    let loweredLimit = enforceLoweredFootprintLimit(host: host)
+    overLimit += loweredLimit.terminated
+
     var machine = PressureStepMachine(pressure: self, host: host)
     let report = unsafe state.pointee.service.step(
       machine: &machine, victims: &state.pointee.victims, events: &state.pointee.events)
@@ -656,7 +744,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     }
     return KernelMemoryPressureStep(
       settled: settled, overLimit: overLimit, pressure: report,
-      aged: aged, compaction: compaction, maintenancePending: agingEpochs.loadSeqCst() != 0)
+      aged: aged, compaction: compaction, maintenancePending: agingEpochs.loadSeqCst() != 0,
+      footprintLimitScanPending: loweredLimit.pending)
   }
 
   /// The body of the pressure thread (Tarwin section 14.5: jetsam "runs in
