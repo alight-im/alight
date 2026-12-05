@@ -102,7 +102,7 @@ final class PowerTests: XCTestCase {
     let center = NotificationCenter(), workspace = NotificationCenter()
     var environment: (UInt32,Bool) = (2,true)
     let host = MacPowerHost(channel: a, center: center, workspaceCenter: workspace, sources: { [battery] },
-      environment: { environment })
+      environment: { environment }, systemPower: { nil })
     defer { host.stop() }
     var publications = 0
     driver.onPublished = {
@@ -194,5 +194,88 @@ final class PowerTests: XCTestCase {
     }
     wait(for: [received], timeout: 2)
     withExtendedLifetime((registry,provider,host)) {}
+  }
+
+  @MainActor func testRootPowerRegistrationAndMessageHandling() throws {
+    let live = try XCTUnwrap(MacSystemPowerController())
+    live.stop()
+
+    var acknowledgements: [(String, Int)] = []
+    let controller = MacSystemPowerController(
+      registering: false,
+      allowPowerChange: { _, id in acknowledgements.append(("allow", id)); return 0 },
+      cancelPowerChange: { _, id in acknowledgements.append(("cancel", id)); return 0 })
+    var events: [PowerSystemEvent] = []
+    controller.onEvent = { events.append($0) }
+
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.willSleep, notificationID: 10)
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.willPowerOn, notificationID: 11)
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.hasPoweredOn, notificationID: 12)
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.willNotSleep, notificationID: 13)
+    XCTAssertEqual(events, [.sleep, .willPowerOn, .wake, .sleepCancelled])
+    XCTAssertEqual(acknowledgements.map { $0.0 }, ["allow"])
+    XCTAssertEqual(acknowledgements.map { $0.1 }, [10])
+
+    acknowledgements.removeAll()
+    controller.permitsIdleSleep = { false }
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.canSleep, notificationID: 20)
+    controller.permitsIdleSleep = { true }
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.canSleep, notificationID: 21)
+    controller.permitsIdleSleep = nil
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.canSleep, notificationID: 22)
+    XCTAssertEqual(acknowledgements.map { $0.0 }, ["cancel", "allow", "allow"])
+    XCTAssertEqual(acknowledgements.map { $0.1 }, [20, 21, 22])
+  }
+
+  func testExtendedSystemEventFramesReachDriver() {
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    let (host, channel) = LoopbackChannel.pair()
+    let driver = MacPowerDriver(channel: channel, initializing: page)!
+    var events: [PowerSystemEvent] = []
+    driver.onSystemEvent = { event, _ in events.append(event) }
+    PowerWire.send(host, kind: PowerKind.willPowerOn, timestampNs: 20,
+      payload: .init(start: nil, count: 0))
+    PowerWire.send(host, kind: PowerKind.sleepCancelled, timestampNs: 21,
+      payload: .init(start: nil, count: 0))
+    XCTAssertEqual(events, [.willPowerOn, .sleepCancelled])
+    withExtendedLifetime(driver) {}
+  }
+
+  @MainActor func testHostForwardsRootPowerEventsAndVetoPolicy() {
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    let (hostChannel, driverChannel) = LoopbackChannel.pair()
+    let driver = MacPowerDriver(channel: driverChannel, initializing: page)!
+    var acknowledgements: [String] = []
+    let controller = MacSystemPowerController(
+      registering: false,
+      allowPowerChange: { _, _ in acknowledgements.append("allow"); return 0 },
+      cancelPowerChange: { _, _ in acknowledgements.append("cancel"); return 0 })
+    let host = MacPowerHost(
+      channel: hostChannel, sources: { [] }, environment: { (0, false) },
+      systemPower: { controller })
+    defer { host.stop() }
+    var events: [PowerSystemEvent] = []
+    driver.onSystemEvent = { event, _ in events.append(event) }
+
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.willPowerOn, notificationID: 1)
+    host.permitsIdleSleep = { false }
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.canSleep, notificationID: 2)
+    controller.receiveRootPowerMessage(
+      messageType: MacSystemPowerMessage.willNotSleep, notificationID: 3)
+
+    XCTAssertEqual(events, [.willPowerOn, .sleepCancelled])
+    XCTAssertEqual(acknowledgements, ["cancel"])
+    withExtendedLifetime(driver) {}
   }
 }

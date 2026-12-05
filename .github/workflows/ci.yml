@@ -408,7 +408,10 @@ jobs:
           # comments after the reference carry the human-readable action
           # version and are not part of the machine-checked field.
           action_refs=.ci-action-refs
-          awk '$1 == "uses:" { print $2 }' "$workflow" > "$action_refs"
+          awk '
+            $1 == "uses:" { print $2; next }
+            $1 == "-" && $2 == "uses:" { print $3 }
+          ' "$workflow" > "$action_refs"
           if [ ! -s "$action_refs" ]; then
             echo "ci.yml declares no action uses" >&2
             exit 1

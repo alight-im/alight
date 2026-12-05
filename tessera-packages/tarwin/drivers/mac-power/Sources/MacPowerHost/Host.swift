@@ -11,24 +11,36 @@ public final class MacPowerHost: @unchecked Sendable {
   private let workspaceCenter: NotificationCenter
   private let sampleSources: () -> [PowerSourceSample]
   private let sampleEnvironment: () -> (UInt32, Bool)
+  private let makeSystemPower: @MainActor () -> MacSystemPowerController?
   private var tokens: [(NotificationCenter, NSObjectProtocol)] = []
   private var source: CFRunLoopSource?
+  private var systemPower: MacSystemPowerController?
   private var sequence: UInt64 = 0
+  /// Answer false while the hosted machine cannot tolerate host idle sleep.
+  /// The default nil answer preserves normal macOS power policy. Set this on
+  /// the main actor before traffic starts; it is evaluated synchronously when
+  /// the root power domain asks whether idle sleep may proceed.
+  public var permitsIdleSleep: (@MainActor () -> Bool)?
   @MainActor public init(channel: any HostedDeviceChannel, center: NotificationCenter = .default,
     workspaceCenter: NotificationCenter? = nil, sources: (() -> [PowerSourceSample])? = nil,
-    environment: (() -> (UInt32, Bool))? = nil, observe: Bool = true) {
+    environment: (() -> (UInt32, Bool))? = nil,
+    systemPower makeSystemPower: (@MainActor () -> MacSystemPowerController?)? = nil,
+    observe: Bool = true) {
     self.channel = channel; self.center = center
     self.workspaceCenter = workspaceCenter ?? NSWorkspace.shared.notificationCenter
     sampleSources = sources ?? Self.readSources
     sampleEnvironment = environment ?? {
       (Self.thermalRawValue(ProcessInfo.processInfo.thermalState), ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
+    self.makeSystemPower = makeSystemPower ?? { MacSystemPowerController() }
     if observe { start() }
   }
   deinit { cleanup() }
   private func cleanup() {
     for (center, token) in tokens { center.removeObserver(token) }; tokens.removeAll()
     if let source { CFRunLoopSourceInvalidate(source); self.source = nil }
+    systemPower?.stop()
+    systemPower = nil
   }
   @MainActor public func start() {
     guard tokens.isEmpty else { return }
@@ -38,14 +50,26 @@ public final class MacPowerHost: @unchecked Sendable {
       }
       tokens.append((center,token))
     }
-    for (name, event) in [(NSWorkspace.willSleepNotification,PowerSystemEvent.sleep), (NSWorkspace.didWakeNotification,.wake)] {
-      let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated {
-          self?.sendSystemEvent(event)
-          if event == .wake { self?.refresh() }
-        }
+    if systemPower == nil {
+      systemPower = self.makeSystemPower()
+      systemPower?.onEvent = { [weak self] event in
+        self?.sendSystemEvent(event)
+        if event == .wake { self?.refresh() }
       }
-      tokens.append((workspaceCenter,token))
+      systemPower?.permitsIdleSleep = { [weak self] in
+        self?.permitsIdleSleep?() ?? true
+      }
+    }
+    if systemPower == nil {
+      for (name, event) in [(NSWorkspace.willSleepNotification,PowerSystemEvent.sleep), (NSWorkspace.didWakeNotification,.wake)] {
+        let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+          MainActor.assumeIsolated {
+            self?.sendSystemEvent(event)
+            if event == .wake { self?.refresh() }
+          }
+        }
+        tokens.append((workspaceCenter,token))
+      }
     }
     if let source = IOPSNotificationCreateRunLoopSource({ context in
       guard let context else { return }
@@ -148,7 +172,7 @@ public final class MacPowerHost: @unchecked Sendable {
   }
   @MainActor public func sendSystemEvent(_ event: PowerSystemEvent) {
     sequence &+= 1
-    PowerWire.send(channel, kind: event == .sleep ? PowerKind.sleep : PowerKind.wake,
+    PowerWire.send(channel, kind: event.kind,
       sequence: sequence, payload: .init(start: nil, count: 0))
   }
 }

@@ -1,6 +1,7 @@
 import XCTest
 import HostedDeviceWire
 import MacPowerWire
+@testable import MacPowerHost
 import MacPowerDriver
 import TarwinPower
 
@@ -152,6 +153,28 @@ final class PowerScaleBenchmarkTests: XCTestCase {
     assertConstantCost("power source record codec", iterations: 400_000, batch: 20_000) {
       storage.withUnsafeMutableBytes { sample.encode(into: $0) }
       storage.withUnsafeBytes { XCTAssertNotNil(PowerSourceSample($0)) }
+    }
+  }
+
+  /// Root power messages arrive on the host's power-notification thread and
+  /// must be answered immediately. Handling one question or transition is a
+  /// fixed decision plus at most one acknowledgement, with no scan of the
+  /// notification history.
+  @MainActor func testSystemPowerMessageCostDoesNotGrowAtScale() {
+    let controller = MacSystemPowerController(
+      registering: false,
+      allowPowerChange: { _, _ in 0 },
+      cancelPowerChange: { _, _ in 0 })
+    controller.permitsIdleSleep = { true }
+    assertConstantCost("power root-message handling", iterations: 200_000, batch: 10_000) {
+      controller.receiveRootPowerMessage(
+        messageType: MacSystemPowerMessage.canSleep, notificationID: 1)
+      controller.receiveRootPowerMessage(
+        messageType: MacSystemPowerMessage.willSleep, notificationID: 2)
+      controller.receiveRootPowerMessage(
+        messageType: MacSystemPowerMessage.willPowerOn, notificationID: 3)
+      controller.receiveRootPowerMessage(
+        messageType: MacSystemPowerMessage.hasPoweredOn, notificationID: 4)
     }
   }
 }

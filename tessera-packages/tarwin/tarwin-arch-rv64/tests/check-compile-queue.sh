@@ -34,6 +34,10 @@ queue_count() {
 }
 
 test_path=$fakebin:/usr/bin:/bin
+unset RV64_CLANG RV64_COMPILE_REAL_CLANG RV64_COMPILE_REAL_SWIFT
+unset RV64_COMPILE_REAL_SWIFTC RV64_COMPILE_REAL_LD_LLD
+unset RV64_COMPILE_REAL_LLVM_NM RV64_COMPILE_REAL_LLVM_OBJDUMP
+unset RV64_COMPILE_REAL_LLVM_OBJCOPY TARWIN_SCRIPT_QUEUE SWIFTQ_HELD TARWIN_SWIFTQ
 export RV64_TEST_DIR=$here
 
 # Toolchain selection itself is compile work, so the capability probe is the

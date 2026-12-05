@@ -2,10 +2,15 @@
 
 Swift 6.2, macOS 26. `MacPowerHost` reads IOPowerSources and ProcessInfo and
 observes IOPS changes on the main run loop, thermal/low-power notifications,
-and NSWorkspace willSleep/didWake. Construct/start/stop/refresh it on the main
-actor. Observation starts and publishes immediately by default. `stop()` removes
-notifications and invalidates the IOPS run-loop source. Sampling closures and
-notification centers are injectable for tests; normal use reads the real APIs.
+and the root power domain's sleep/wake lifecycle. Root-domain registration
+supplies the vetoable idle-sleep question, non-abortable will-sleep, early
+power-on, completed power-on and idle-sleep cancellation; NSWorkspace
+willSleep/didWake is only the fallback when root registration is unavailable.
+Construct/start/stop/refresh it on the main actor. Observation starts and
+publishes immediately by default. `stop()` removes notifications, deregisters
+root power observation and invalidates the IOPS run-loop source. Sampling
+closures, notification centers and the root-power factory are injectable for
+tests; normal use reads the real APIs.
 
 `MacPowerDriver` depends on `../../tarwin-power`. Supply a fresh pinned,
 4096-byte-aligned 4096-byte page to its failable initializer. It uses the actual
@@ -43,11 +48,23 @@ so battery removal cannot leave stale slots behind. Snapshots support up to 32
 sources; host truncates beyond that. No-battery VM tests also exercise the real
 IOPS query, not only a fixture.
 
-Sleep/wake frames call `onSystemEvent` for the power service. TarwinPower's
+Sleep/wake frames call `onSystemEvent` for the power service. `.sleep` is the
+root domain's non-abortable will-sleep transition, `.willPowerOn` is early
+wake before most hardware is usable, `.wake` is completed power-on, and
+`.sleepCancelled` means a vetoed idle-sleep attempt did not proceed. A
+completed-power-on frame also refreshes sources and environment. TarwinPower's
 `SystemSleep` requires a topology, policy lock, armed wake token, and platform
 park transaction; it exposes no safe host-notification hook. We deliberately do
 not fake those prerequisites or call suspend from a macOS notification. The
 composition/power service must connect these events to its policy.
+
+`MacPowerHost.permitsIdleSleep` is the synchronous host-policy answer to the
+root domain's idle-sleep question. Its default allows sleep, preserving normal
+macOS behavior. Return false only while the hosted machine's own policy cannot
+tolerate host idle sleep; `MacSystemPowerController` then uses
+`IOCancelPowerChange`, otherwise it uses `IOAllowPowerChange`. Non-abortable
+will-sleep is always acknowledged after the transition has been published to
+the power wire, never silently left for the 30-second timeout.
 
 ## Family 3 wire format
 
@@ -61,8 +78,10 @@ and duplicate source IDs. Invalid snapshots do not partially update publication.
 |---|---|
 | 1 sources | count u32 (1…32), then count × 40-byte source records |
 | 2 environment | thermal u32 (0 nominal, 1 fair, 2 serious, 3 critical), lowPower u32 (0/1) |
-| 3 sleep | empty |
-| 4 wake | empty; host also refreshes sources/environment after wake |
+| 3 sleep | empty; non-abortable will-sleep |
+| 4 wake | empty; completed power-on; host also refreshes sources/environment after wake |
+| 5 sleep-cancelled | empty; a vetoed idle-sleep attempt did not proceed |
+| 6 will-power-on | empty; early wake before most hardware is usable |
 | 0xffff ping | empty |
 | 0xfffe pong | empty, echoing ping sequence and timestamp |
 
@@ -101,9 +120,11 @@ swift build && swift test
 Tests cover thermal mappings, power-draw measurement math and fixtures, source
 codec round trips and reserved-field rejection, real/no-battery IOPS samples,
 page publication,
-notifications→frames→page, sleep/wake service events, malformed/stale frames,
+notifications→frames→page, root power registration and acknowledgement policy,
+sleep/wake service events, malformed/stale frames,
 ping/pong, and registry open/bad-slot plus Mach endpoint delivery. They do not
 physically sleep the machine or claim battery/thermal hardware endurance.
 `PowerScaleBenchmarkTests` repeats full 32-source snapshot publication,
-environment publication, duplicate-rejection walks and record codec round trips
-over tens of thousands of frames and rejects cost growth with frame history.
+environment publication, duplicate-rejection walks, record codec round trips
+and root power-message handling over tens of thousands of frames or messages
+and rejects cost growth with frame history.
