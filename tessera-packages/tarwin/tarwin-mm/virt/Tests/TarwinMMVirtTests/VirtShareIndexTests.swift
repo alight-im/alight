@@ -16,6 +16,7 @@ final class VirtShareIndexTests: XCTestCase {
     }
   }
 
+  @discardableResult
   private func insert(
     _ index: borrowing VirtShareIndex, virtualAddress: UInt64,
     write: Bool = false, execute: Bool = false, consumer: VirtConsumer? = nil

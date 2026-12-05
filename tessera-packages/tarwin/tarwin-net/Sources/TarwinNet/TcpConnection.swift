@@ -622,6 +622,7 @@ public struct TcpConnection: ~Copyable {
   /// pins never outlive it.
   deinit {
     referenceHolds.each { referenceRelease?($0, false) }
+    if let slabOwnerWord { slabOwnerWord.pointee = 0 }
     if slabOwned {
       slabBytes.deallocate()
       slabWords.deallocate()
@@ -636,9 +637,21 @@ public struct TcpConnection: ~Copyable {
   private let slabWords: UnsafeMutableBufferPointer<UInt64>
   private let slabBytes: UnsafeMutableRawBufferPointer
   private let slabOwned: Bool
+  /// Owner slab-state word a connection table lends with this slab. The
+  /// connection clears it at destruction, so a table slot cannot be lent
+  /// again while a moved-out or never-inserted connection still uses it.
+  private var slabOwnerWord: UnsafeMutablePointer<UInt64>?
   /// Slab base addresses, internal owner evidence for the connection table.
   var slabWordBase: UnsafeMutablePointer<UInt64>? { slabWords.baseAddress }
   var slabByteBase: UnsafeMutableRawPointer? { slabBytes.baseAddress }
+
+  /// Bind the owner state word after creation. Creation itself cannot take
+  /// it through the public slab initializer without exposing table policy;
+  /// the table installs it immediately, before the connection can escape.
+  mutating func adoptSlabOwner(_ word: UnsafeMutablePointer<UInt64>) {
+    precondition(slabOwnerWord == nil)
+    slabOwnerWord = word
+  }
   public private(set) var state: TcpState = .idle
   public private(set) var path: TcpPath
   private let capacity: Int, retryLimit: Int

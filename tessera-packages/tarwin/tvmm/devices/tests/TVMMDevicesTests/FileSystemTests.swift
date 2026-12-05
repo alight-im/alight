@@ -324,6 +324,80 @@ final class FileSystemTests: XCTestCase {
     try harness.memory.readUInt16(at: address)
   }
 
+  func testWaitingRequestKeepsImmutableWireBytes() throws {
+    var device = try XCTUnwrap(makeDevice())
+    try initializedDevice(&device)
+    let backend = RecordingFileSystemBackend()
+    let harness = QueueHarness()
+    _ = try negotiate(&device, harness, backend: backend)
+
+    let original = fuseInput(opcode: 1, unique: 21, payload: [1])
+    try harness.publish(input: original, chain: 0, availableIndex: 2)
+    backend.answers = [.wait]
+    XCTAssertEqual(
+      try device.process(queue: 1, layout: harness.layout, memory: harness.memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.requests.count, 1)
+    XCTAssertEqual(backend.requests[0].unique, 21)
+    XCTAssertEqual(backend.requests[0].payload, [1])
+
+    // Guest writes after the first wait cannot rewrite the operation that is
+    // already inside the device. The replacement is deliberately the same
+    // chain length, so only the immutable snapshot distinguishes them.
+    let rewritten = fuseInput(opcode: 1, unique: 99, payload: [9])
+    XCTAssertEqual(rewritten.count, original.count)
+    try harness.memory.writeBytes(at: 0x4000, bytes: rewritten)
+
+    backend.answers = [.reply([0x11])]
+    XCTAssertEqual(
+      try device.process(queue: 1, layout: harness.layout, memory: harness.memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.requests.count, 2)
+    XCTAssertEqual(backend.requests[1].unique, 21)
+    XCTAssertEqual(backend.requests[1].payload, [1])
+    let reply = try harness.outputBytes(17)
+    XCTAssertEqual(le64(reply[8..<16]), 21)
+  }
+
+  func testRetainedRequestNeverJoinsALaterSession() throws {
+    var device = try XCTUnwrap(makeDevice())
+    try initializedDevice(&device)
+    let backend = RecordingFileSystemBackend()
+    let firstHarness = QueueHarness()
+    _ = try negotiate(&device, firstHarness, backend: backend)
+
+    try firstHarness.publish(
+      input: fuseInput(opcode: 1, unique: 31, payload: [1]), chain: 0, availableIndex: 2)
+    backend.answers = [.wait]
+    XCTAssertEqual(
+      try device.process(
+        queue: 1, layout: firstHarness.layout, memory: firstHarness.memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.requests.count, 1)
+    let requestsBeforeDestroy = backend.requests.count
+
+    let secondHarness = QueueHarness()
+    try secondHarness.publish(input: fuseInput(opcode: 38, unique: 32))
+    backend.answers = [.reply([])]
+    XCTAssertEqual(
+      try device.process(
+        queue: 2, layout: secondHarness.layout, memory: secondHarness.memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertFalse(device.sessionInitialized)
+
+    // The first operation never started, so it cannot execute as work of a
+    // reinitialized session or restart the backend operation now. It receives
+    // the original session's EIO completion and ownership leaves the device.
+    XCTAssertEqual(
+      try device.process(
+        queue: 1, layout: firstHarness.layout, memory: firstHarness.memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.requests.count, requestsBeforeDestroy + 1)
+    let reply = try firstHarness.outputBytes(16)
+    XCTAssertEqual(le64(reply[8..<16]), 31)
+    XCTAssertEqual(le32(reply[4..<8]), UInt32(0) &- 5)
+  }
+
   func testHighPriorityOneWayMessagesCompleteWithoutOutputAndOnlyOnHiprio() throws {
     var device = try XCTUnwrap(makeDevice())
     try initializedDevice(&device)

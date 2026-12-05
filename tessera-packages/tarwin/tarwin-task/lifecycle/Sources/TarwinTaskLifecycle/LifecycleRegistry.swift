@@ -1149,18 +1149,6 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   }
 
   @_semantics("tarwin.context.any")
-  @discardableResult
-  public mutating func setFootprint(of token: LifecycleProcessToken, to bytes: UInt64) -> Bool {
-    gate.lock()
-    guard isLive(token) else { gate.unlock(); return false }
-    unsafe records[token.slot].footprint = bytes
-    let pressureToken = unsafe records[token.slot].pressure
-    gate.unlock()
-    guard let pressureToken else { return false }
-    return unsafe pressure.pointee.setFootprint(pressureToken, to: bytes)
-  }
-
-  @_semantics("tarwin.context.any")
   private func noteLifecycleChange() {
     _ = lifecycleChanges.wrappingAddSeqCst(1)
     _ = unsafe backend.wake(wordAddress: lifecycleChanges.waitQueueAddress, count: UInt32.max)

@@ -611,7 +611,6 @@ public func frameResult(
   // real-device compatibility, while a count above one positively reports a
   // split packet outside this negotiation. RSC_INFO changes the checksum fields
   // and is valid only with RSC_EXT, which this single-buffer driver never
-  // is valid only with RSC_EXT, which this single-buffer driver never
   // negotiates; bits outside the virtio-defined flag set remain ignored.
   guard bufferCount <= 1, flags & 4 == 0 else { return .invalid }
 

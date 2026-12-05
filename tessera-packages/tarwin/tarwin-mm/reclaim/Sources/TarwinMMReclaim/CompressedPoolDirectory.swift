@@ -97,8 +97,9 @@ public struct CompressedPoolDirectory: ~Copyable {
   // structure is used (the initializer's contract). It is kept as given, and
   // anything written to it here is at positions inside its own count.
   public init(records: UnsafeMutableBufferPointer<SegmentRecord>) {
-    for i in records.indices { records[i] = SegmentRecord() }
-    self.records = ReclaimRecords(records)
+    let table = unsafe ReclaimRecords(records)
+    for i in table.indices { table[i] = SegmentRecord() }
+    self.records = table
   }
 
   /// Bring a segment into the pool as active. Answers the record index the
@@ -143,7 +144,7 @@ public struct CompressedPoolDirectory: ~Copyable {
   /// caller filters by state itself. Never nil for an in-range index.
   public borrowing func slotRecord(_ index: Int) -> SegmentRecord? {
     guard records.indices.contains(index) else { return nil }
-    return unsafe records[index]
+    return records[index]
   }
 
   /// The segment a new compressed page is stored into (decision RC-006):

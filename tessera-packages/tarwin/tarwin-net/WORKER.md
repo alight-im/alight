@@ -530,8 +530,11 @@ slot in owner memory and lends every slot a uniform slab laid out by
 `TcpConnectionLayout`. Its active and passive creation operations use the
 slab of the exact slot the next insertion will take; a creation whose
 receive or emission sizing exceeds that uniform layout answers nil before
-touching table state. The hosted `ConnectionTable` allocates object bytes,
-slab storage and flow-index words once at capacity. NetPump's joined
+touching table state. One owner state word per slab keeps that memory lent
+until the connection over it ends, so moving a connection out of its object
+slot never lets a later creation alias its live rings. The hosted
+`ConnectionTable` allocates object bytes, slab storage and flow-index words
+once at capacity. NetPump's joined
 subflows and listener promotions and NetWorker's active opens now create
 on that memory, so the pump's connection-creation paths make no
 per-connection object box or slab allocation. Direct hosted insertion of a

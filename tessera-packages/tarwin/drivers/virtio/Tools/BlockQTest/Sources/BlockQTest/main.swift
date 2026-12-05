@@ -117,8 +117,8 @@ final class QTest {
     blockQueueCount: UInt16 = 1, networkTapFdSets: [[Int32]]? = nil
   ) throws {
     if let networkTapFdSets {
-      guard networkTapFdSets.count == 2, networkTapFdSets.allSatisfy({ !$0.isEmpty })
-      else { throw Failure("Software network backend needs two fd sets") }
+      guard networkTapFdSets.count == 2, networkTapFdSets.allSatisfy({ $0.count == 1 })
+      else { throw Failure("Software network backend needs one fd for each NIC") }
     }
     process.executableURL = URL(fileURLWithPath: binary)
     process.arguments = [
@@ -155,13 +155,8 @@ final class QTest {
       let device =
         machine == .x64 ? "virtio-net-pci,disable-legacy=on,addr=0\(5+i).0" : "virtio-net-device"
       let backend: String
-      var options = ""
       if let networkTapFdSets {
-        backend = "tap,id=nic\(i),fds="
-          + networkTapFdSets[i].map(String.init).joined(separator: ":")
-        if i == 0 && networkTapFdSets[i].count > 1 {
-          options = machine == .x64 ? ",mq=on,vectors=\(networkTapFdSets[i].count * 2 + 2)" : ",mq=on"
-        }
+        backend = "tap,id=nic\(i),fds=\(networkTapFdSets[i][0])"
       } else {
         backend =
           neighbors
@@ -172,7 +167,7 @@ final class QTest {
       }
       process.arguments! += [
         "-netdev", backend,
-        "-device", device + ",netdev=nic\(i),iommu_platform=on,host_mtu=1500,mac=52:54:00:00:00:0\(i+1)" + options,
+        "-device", device + ",netdev=nic\(i),iommu_platform=on,host_mtu=1500,mac=52:54:00:00:00:0\(i+1)",
       ]
     }
     if machine != .x64 { process.arguments! += ["-global", "virtio-mmio.force-legacy=off"] }
@@ -940,7 +935,7 @@ func run() throws {
     return
   }
   if netTap {
-    let bridge = try NetSocketBridge(pairs: 1)
+    let bridge = try NetSocketBridge()
     let q = try QTest(
       binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: false,
       neighbors: false, networkTapFdSets: bridge.qemuFdSets)

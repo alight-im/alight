@@ -290,13 +290,13 @@ public func executeVirtSwapVictimRung(
   // of this one serialized call; it never escapes the call, because every
   // port here runs inside it and none is stored.
   return withoutActuallyEscaping(invalidate) { invalidate in
-    withoutActuallyEscaping(swapOutput) { swapOutput in
+    unsafe withoutActuallyEscaping(swapOutput) { swapOutput in
       executeSwapVictimRung(
         directory: &directory, thresholds: thresholds, pages: pages
       ) { victim, coldThreshold, budget in
         var evidence: SwapVictimBatchEvidence? = nil
         let accessed = withPoolSegment(victim) { segment in
-          let batch = executeVirtSwapBatch(
+          let batch = unsafe executeVirtSwapBatch(
             space: space, pool: &segment, coldThreshold: coldThreshold, blocks: budget,
             ledger: &ledger, key: key, compressedScratch: compressedScratch,
             swapOutput: swapOutput, nonceScratch: nonceScratch,

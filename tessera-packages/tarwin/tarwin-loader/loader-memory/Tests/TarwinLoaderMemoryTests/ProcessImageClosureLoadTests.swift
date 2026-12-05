@@ -55,9 +55,9 @@ struct ClosureImageFixture {
   static let textBytes = 16
   static let roAt = 4096
   static let rwAt = 8192
-  static let rwBytes = 256
+  static let rwBytes = 4096
   static let importAt = rwAt + 128
-  static let relroBytes = 128
+  static let relroBytes = rwBytes
   static let notesAt = 12288
 
   let bytes: [UInt8]
@@ -108,7 +108,7 @@ struct ClosureImageFixture {
     program(0, 1, 5, 0, Self.textAt + Self.textBytes)
     program(1, 1, 4, Self.roAt, roBytes)
     program(2, 1, 6, Self.rwAt, Self.rwBytes)
-    program(3, 0x6474_e552, 4, Self.importAt, Self.relroBytes)
+    program(3, 0x6474_e552, 4, Self.rwAt, Self.relroBytes)
     // `.tirimport` is the A.2 header followed by its zeroed data-import slots.
     put(0, Self.importAt, 4)
     put(UInt64(imports.count), Self.importAt + 4, 4)
@@ -971,11 +971,12 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
 
-    let (result, _, _, _) = runBatch(
+    let (result, installed, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: opened.starts, modules: &modules)
 
     XCTAssertEqual(result, .installRefused(image: 1))
+    for evidence in installed { XCTAssertNil(evidence) }
     // aaa was really installed before bbb was refused: rollback withdrew both
     // placements, released both instance holds and closed both opens.
     let unplaces = harness.provider.events.compactMap { event -> UInt64? in

@@ -69,7 +69,7 @@ final class HostedSectorMediaTests: XCTestCase {
   /// that the independent format layout requires; every other root and data
   /// byte is the zero state of the fresh hosted image.
   private func writeEmptyFat12(
-    to media: inout SectorVolumeMedia<HostedBlockSectorMedia>
+    to media: inout SectorVolumeMedia<HostedBlockSectorMedia>, at: UInt64 = 0
   ) {
     func put(_ bytes: inout [UInt8], _ at: Int, _ value: Int, _ count: Int) {
       for index in 0..<count {
@@ -90,12 +90,12 @@ final class HostedSectorMediaTests: XCTestCase {
     put(&boot, 22, 1, 2)
     boot[510] = 0x55
     boot[511] = 0xaa
-    XCTAssertTrue(media.write(at: 0, bytes: boot))
+    XCTAssertTrue(media.write(at: at, bytes: boot))
     var table = [UInt8](repeating: 0, count: 512)
     table[0] = 0xf8
     table[1] = 0xff
     table[2] = 0xff
-    XCTAssertTrue(media.write(at: 512, bytes: table))
+    XCTAssertTrue(media.write(at: at + 512, bytes: table))
   }
 
   func testWritableFatServerMountsAVolumeOnTheHostedBlockImage() throws {
@@ -118,6 +118,70 @@ final class HostedSectorMediaTests: XCTestCase {
     var shares = NoShares()
     XCTAssertEqual(
       server.step(shares: &shares, signalSpace: {}, signalReply: {}), .waitRequest)
+  }
+
+  private func writeMBR(
+    to media: inout SectorVolumeMedia<HostedBlockSectorMedia>, entries: [(UInt8, UInt32, UInt32)]
+  ) {
+    func put32(_ bytes: inout [UInt8], _ at: Int, _ value: UInt32) {
+      for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+    }
+    var sector = media.read(at: 0, count: 512) ?? [UInt8](repeating: 0, count: 512)
+    for (index, entry) in entries.prefix(4).enumerated() {
+      let at = 446 + index * 16
+      sector[at + 4] = entry.0
+      put32(&sector, at + 8, entry.1)
+      put32(&sector, at + 12, entry.2)
+    }
+    sector[510] = 0x55
+    sector[511] = 0xaa
+    XCTAssertTrue(media.write(at: 0, bytes: sector))
+  }
+
+  func testAutomaticServerMountsTheFATPartitionOfAnMBRHostedImage() throws {
+    let path = dir + "/partitioned-fat.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13)])
+
+    let probed = HostedRemovableProbe.volumes(device: device)
+    XCTAssertEqual(probed.map(\.format), [.fat])
+    XCTAssertEqual(probed.first?.range.source, .mbr(1))
+    XCTAssertEqual(probed.first?.range.offset, 4096)
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    let requests = mapping.endpoint(completion: false, producer: false)!
+    let replies = mapping.endpoint(completion: true, producer: true)!
+    guard let mounted = HostedRemovableServer.mount(
+      device: device, epoch: 17, requests: requests, replies: replies)
+    else {
+      XCTFail("a valid FAT partition did not mount automatically")
+      return
+    }
+    XCTAssertEqual(mounted.format, .fat)
+  }
+
+  func testAutomaticServerDoesNotFallThroughAMalformedMBRToWholeMediaBytes() throws {
+    let path = dir + "/malformed-partitioned-fat.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media)
+    writeMBR(to: &media, entries: [(0x0b, 1, 8), (0x0c, 7, 8)])
+
+    XCTAssertEqual(HostedRemovableProbe.volumes(device: device), [])
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    let requests = mapping.endpoint(completion: false, producer: false)!
+    let replies = mapping.endpoint(completion: true, producer: true)!
+    if case .some = HostedRemovableServer.mount(
+      device: device, epoch: 17, requests: requests, replies: replies)
+    {
+      XCTFail("overlapping MBR partitions exposed the whole medium as FAT")
+    }
   }
 
   func testRemovableServerRefusesABlankHostedImage() throws {

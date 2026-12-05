@@ -37,7 +37,11 @@ name: CI
 #   `concurrency` group, because even `cancel-in-progress: false` retires a
 #   queued run when another arrives. Bounded `timeout-minutes` on every job
 #   keeps one hung compile or test from occupying a runner for the six-hour
-#   default and starving the uncancelled queue behind it.
+#   default and starving the uncancelled queue behind it. Detection enforces
+#   that structure on every run: a reintroduced concurrency key, an unbounded
+#   job or an implicit matrix fail-fast policy fails before validation can
+#   become a checkpoint, so the uncancelled queue contract cannot silently
+#   regress while remaining green evidence for later ranges.
 # - The `ci` job aggregates every matrix into one stable check name — the
 #   matrix legs have dynamic names branch protection cannot require — and
 #   fails whenever any leg fails or is cancelled, so a red run can never
@@ -222,6 +226,81 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 2
+      - name: Enforce the uncancelled workflow contract
+        run: |
+          workflow=.github/workflows/ci.yml
+          # GitHub has two cancellation surfaces relevant to this workflow:
+          # a workflow- or job-level concurrency group retires queued runs
+          # even when cancel-in-progress is false, and a matrix strategy's
+          # default fail-fast policy cancels sibling legs after one failure.
+          # Neither is compatible with complete verdicts. Validate the shape
+          # rather than grepping comments: in this workflow valid concurrency
+          # keys can occur only at column zero or at job-property indentation,
+          # while every strategy must explicitly opt out of fail-fast
+          # cancellation.
+          if grep -nE '^(    )?concurrency:' "$workflow"; then
+            echo "a concurrency group cannot appear in uncancelled mirror CI" >&2
+            exit 1
+          fi
+          awk '
+            /^jobs:[[:space:]]*$/ { in_jobs = 1; next }
+            !in_jobs { next }
+            /^  [A-Za-z0-9_-]+:/ {
+              if (job != "" && !timeout_seen) {
+                print "job " job " has no bounded timeout-minutes" > "/dev/stderr"
+                missing = 1
+              }
+              job = $1
+              sub(/:$/, "", job)
+              timeout_seen = 0
+              job_count++
+              next
+            }
+            job != "" && /^    timeout-minutes: [0-9]+[[:space:]]*$/ {
+              timeout_seen = 1
+            }
+            END {
+              if (job != "" && !timeout_seen) {
+                print "job " job " has no bounded timeout-minutes" > "/dev/stderr"
+                missing = 1
+              }
+              if (job_count == 0) {
+                print "workflow declares no jobs" > "/dev/stderr"
+                missing = 1
+              }
+              exit missing
+            }
+          ' "$workflow"
+          awk '
+            /^    strategy:[[:space:]]*$/ {
+              if (in_strategy && !fail_fast_disabled) {
+                print "matrix strategy " strategy_count " does not disable fail-fast" > "/dev/stderr"
+                missing = 1
+              }
+              in_strategy = 1
+              fail_fast_disabled = 0
+              strategy_count++
+              next
+            }
+            in_strategy && /^      fail-fast: false[[:space:]]*$/ {
+              fail_fast_disabled = 1
+              next
+            }
+            in_strategy && /^      matrix:/ {
+              if (!fail_fast_disabled) {
+                print "matrix strategy " strategy_count " does not disable fail-fast" > "/dev/stderr"
+                missing = 1
+              }
+              in_strategy = 0
+            }
+            END {
+              if (in_strategy && !fail_fast_disabled) {
+                print "matrix strategy " strategy_count " does not disable fail-fast" > "/dev/stderr"
+                missing = 1
+              }
+              exit missing
+            }
+          ' "$workflow"
       - id: validation-base
         name: Choose the validation base
         env:

@@ -48,26 +48,28 @@ extension TcpFlow {
 /// owner memory, beside the `FlowTable` that names the slots and the uniform
 /// slab memory each slot lends its connection. This is the converted
 /// connection table's storage owner: neither the connection object nor its
-/// rings are heap boxes, and slot memory is reused only after the old
-/// occupant has been moved out or destroyed. Copies of this value name the
-/// same storage; the owner serializes every mutation.
+/// rings are heap boxes. An object slot can be reused when its occupant
+/// moves out; the slab that occupant borrowed stays lent until the
+/// connection ends, so reuse never aliases live ring memory. Copies of this
+/// value name the same storage; the owner serializes every mutation and
+/// owner memory outlives every connection made over it.
 ///
 /// `objects` is `objectStride` bytes per slot, aligned for `TcpConnection`;
-/// `slabWords` is `layout.wordCount` words per slot; `slabBytes` is the
-/// layout's byte count per slot, stride-aligned to eight bytes; `flowWords`
-/// is `FlowTable.storageWords(capacity:)` words. Object memory starts
-/// uninitialized and slab memory starts unformatted. Formatting only formats
-/// the flow index — it does not write either — and attachment trusts the
-/// same invariant the table maintains: every occupied flow slot holds an
-/// initialized object, every free slot holds none. Slab memory needs no
-/// empty state because a connection formats every ring inside it when the
-/// object is created.
+/// `slabWords` is one owner state word plus `layout.wordCount` words per
+/// slot; `slabBytes` is the layout's byte count per slot, stride-aligned to
+/// eight bytes; `flowWords` is `FlowTable.storageWords(capacity:)` words.
+/// Object memory starts uninitialized. Formatting formats the flow index
+/// and zeroes every slab state word; attachment trusts the invariant the
+/// table maintains: every occupied flow slot holds an initialized object,
+/// every free flow slot holds none, and a nonzero slab state word names
+/// ring memory a live connection still uses.
 public struct TcpConnectionObjectTable {
   private let objects: UnsafeMutableRawBufferPointer
   private let slabWords: UnsafeMutableBufferPointer<UInt64>
   private let slabBytes: UnsafeMutableRawBufferPointer
   private let flows: FlowTable
   private let layout: TcpConnectionLayout
+  private let wordStride: Int
   private let byteStride: Int
 
   /// Byte stride of one object slot, aligned so every slot is a valid
@@ -96,10 +98,17 @@ public struct TcpConnectionObjectTable {
 
   /// Words of slab storage for `capacity` connections under `layout`.
   public static func slabWords(capacity: Int, layout: TcpConnectionLayout) -> Int? {
-    guard capacity >= 1, capacity <= FlowTable.capacityLimit, layout.wordCount > 0,
-      capacity <= Int.max / layout.wordCount
+    guard capacity >= 1, capacity <= FlowTable.capacityLimit,
+      let stride = slabWordStride(layout: layout), capacity <= Int.max / stride
     else { return nil }
-    return capacity * layout.wordCount
+    return capacity * stride
+  }
+
+  /// Words in one slab slot: one owner state word, then the connection's
+  /// layout words. The state word is zero exactly while the slab may be lent.
+  private static func slabWordStride(layout: TcpConnectionLayout) -> Int? {
+    guard layout.wordCount > 0, layout.wordCount < Int.max else { return nil }
+    return layout.wordCount + 1
   }
 
   /// Bytes of slab storage for `capacity` connections under `layout`.
@@ -147,6 +156,7 @@ public struct TcpConnectionObjectTable {
       objects: objects, slabWords: slabWords, slabBytes: slabBytes,
       capacity: capacity, layout: layout),
       let stride = Self.slabByteStride(layout: layout),
+      let wordsStride = Self.slabWordStride(layout: layout),
       let flows = FlowTable(formatting: flowWords, capacity: capacity, key: key)
     else { return nil }
     self.objects = objects
@@ -154,7 +164,9 @@ public struct TcpConnectionObjectTable {
     self.slabBytes = slabBytes
     self.flows = flows
     self.layout = layout
+    wordStride = wordsStride
     byteStride = stride
+    for slot in 0..<capacity { slabWords[slot * wordsStride] = 0 }
   }
 
   /// Attach existing table memory. The object-placement invariant cannot be
@@ -171,13 +183,15 @@ public struct TcpConnectionObjectTable {
       Self.valid(
         objects: objects, slabWords: slabWords, slabBytes: slabBytes,
         capacity: flows.capacity, layout: layout),
-      let stride = Self.slabByteStride(layout: layout)
+      let stride = Self.slabByteStride(layout: layout),
+      let wordsStride = Self.slabWordStride(layout: layout)
     else { return nil }
     self.objects = objects
     self.slabWords = slabWords
     self.slabBytes = slabBytes
     self.flows = flows
     self.layout = layout
+    wordStride = wordsStride
     byteStride = stride
   }
 
@@ -200,7 +214,7 @@ public struct TcpConnectionObjectTable {
     words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer
   ) {
     precondition(slot >= 0 && slot < capacity)
-    let wordBase = slabWords.baseAddress!.advanced(by: slot * layout.wordCount)
+    let wordBase = slabWords.baseAddress!.advanced(by: slot * wordStride + 1)
     let byteBase = slabBytes.baseAddress!.advanced(by: slot * byteStride)
     return (
       UnsafeMutableBufferPointer(start: wordBase, count: layout.wordCount),
@@ -208,15 +222,24 @@ public struct TcpConnectionObjectTable {
     )
   }
 
-  /// The slab of the slot the next successful insertion will use. Nil means
-  /// the table is full. The memory is borrowed only long enough to create a
-  /// connection which is then inserted without any intervening table
-  /// mutation; the owner serialization already requires exactly that.
-  public func nextFreeSlab() -> (
-    words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer
+  private func slabOwner(_ slot: Int) -> UnsafeMutablePointer<UInt64> {
+    precondition(slot >= 0 && slot < capacity)
+    return slabWords.baseAddress!.advanced(by: slot * wordStride)
+  }
+
+  /// The slab of the slot the next successful insertion will use when it is
+  /// not lent. A lent slot answers nil even though the flow slot is free:
+  /// lending it again would alias a connection that was moved out or has not
+  /// been inserted yet.
+  private func nextFreeSlab() -> (
+    words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer,
+    owner: UnsafeMutablePointer<UInt64>
   )? {
     guard let slot = flows.nextFreeSlot else { return nil }
-    return slab(slot)
+    let owner = slabOwner(slot)
+    guard owner.pointee == 0 else { return nil }
+    let memory = slab(slot)
+    return (memory.words, memory.bytes, owner)
   }
 
   /// Whether `connection` works over one of this table's slab slots. This is
@@ -231,14 +254,17 @@ public struct TcpConnectionObjectTable {
     let wordOrigin = UInt(UInt(bitPattern: firstWord))
     let byteOrigin = UInt(UInt(bitPattern: firstByte))
     guard wordAddress >= wordOrigin, byteAddress >= byteOrigin else { return false }
-    let wordStride = UInt(layout.wordCount) * UInt(MemoryLayout<UInt64>.stride)
+    let wordStride = UInt(self.wordStride) * UInt(MemoryLayout<UInt64>.stride)
     let byteStride = UInt(self.byteStride)
     let wordOffset = wordAddress - wordOrigin
     let byteOffset = byteAddress - byteOrigin
-    guard wordStride > 0, byteStride > 0, wordOffset % wordStride == 0,
+    let ownerWordBytes = UInt(MemoryLayout<UInt64>.stride)
+    guard wordOffset >= ownerWordBytes else { return false }
+    let connectionWordOffset = wordOffset - ownerWordBytes
+    guard wordStride > 0, byteStride > 0, connectionWordOffset % wordStride == 0,
       byteOffset % byteStride == 0
     else { return false }
-    let wordSlot = wordOffset / wordStride
+    let wordSlot = connectionWordOffset / wordStride
     let byteSlot = byteOffset / byteStride
     return wordSlot == byteSlot && wordSlot < UInt(capacity)
   }
@@ -256,31 +282,42 @@ public struct TcpConnectionObjectTable {
   }
 
   /// Create an active-open connection over the slab of the slot the next
-  /// insertion will use. Nil means the table is full, the creation parameters
-  /// are invalid or they need more than the uniform slot layout holds. A nil
-  /// creation touches no table state.
+  /// insertion will use. Nil means the table is full, that slab is still lent,
+  /// the creation parameters are invalid or they need more than the uniform
+  /// slot layout holds. A nil creation touches no table state. The returned
+  /// connection borrows table memory: insert it promptly and never let it
+  /// outlive the owner memory.
   public func makeConnection(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
     timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
     multipathKey: UInt64? = nil, multipathRequireChecksum: Bool = false,
     multipathJoin: MpJoinHandshake? = nil
   ) -> TcpConnection? {
-    guard let slab = nextFreeSlab(),
-      let needed = TcpConnectionLayout(
-        sendBudget: TcpConnection.outputByteCapacity, receiveBytes: receiveBytes,
-        scratchBytes: TcpConnection.segmentScratchBytes(path: path)),
-      Self.fits(needed, in: layout)
+    guard let needed = TcpConnectionLayout(
+      sendBudget: TcpConnection.outputByteCapacity, receiveBytes: receiveBytes,
+      scratchBytes: TcpConnection.segmentScratchBytes(path: path)),
+      Self.fits(needed, in: layout),
+      let slab = nextFreeSlab()
     else { return nil }
-    return TcpConnection(
-      path: path, initialSequence: initialSequence, receiveBytes: receiveBytes,
-      retries: retries, timestampOffset: timestampOffset, control: control,
-      multipathKey: multipathKey, multipathRequireChecksum: multipathRequireChecksum,
-      multipathJoin: multipathJoin, slabWords: slab.words, slabBytes: slab.bytes,
-      ownsSlab: false)
+    slab.owner.pointee = 1
+    guard
+      var connection = TcpConnection(
+        path: path, initialSequence: initialSequence, receiveBytes: receiveBytes,
+        retries: retries, timestampOffset: timestampOffset, control: control,
+        multipathKey: multipathKey, multipathRequireChecksum: multipathRequireChecksum,
+        multipathJoin: multipathJoin, slabWords: slab.words, slabBytes: slab.bytes,
+        ownsSlab: false)
+    else {
+      slab.owner.pointee = 0
+      return nil
+    }
+    connection.adoptSlabOwner(slab.owner)
+    return connection
   }
 
   /// Create a promoted passive connection over the slab of the slot the
-  /// next insertion will use, with the same nil contract as active creation.
+  /// next insertion will use, with the same nil and ownership contract as
+  /// active creation.
   func makeConnection(
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn,
     payload: PacketBytes = PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)), capacity: Int,
@@ -289,18 +326,26 @@ public struct TcpConnectionObjectTable {
     multipathJoinResponder: MpJoinResponder? = nil,
     earlySynReceived: Bool = false
   ) -> TcpConnection? {
-    guard let slab = nextFreeSlab(),
-      let needed = TcpConnectionLayout(
-        sendBudget: TcpConnection.outputByteCapacity, receiveBytes: capacity,
-        scratchBytes: TcpConnection.segmentScratchBytes(path: path)),
-      Self.fits(needed, in: layout)
+    guard let needed = TcpConnectionLayout(
+      sendBudget: TcpConnection.outputByteCapacity, receiveBytes: capacity,
+      scratchBytes: TcpConnection.segmentScratchBytes(path: path)),
+      Self.fits(needed, in: layout),
+      let slab = nextFreeSlab()
     else { return nil }
-    return TcpConnection(
-      accepted: path, localNext: localNext, peer: peer, payload: payload,
-      capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
-      multipathResponder: multipathResponder, multipathJoinResponder: multipathJoinResponder,
-      earlySynReceived: earlySynReceived, slabWords: slab.words, slabBytes: slab.bytes,
-      ownsSlab: false)
+    slab.owner.pointee = 1
+    guard
+      var connection = TcpConnection(
+        accepted: path, localNext: localNext, peer: peer, payload: payload,
+        capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
+        multipathResponder: multipathResponder, multipathJoinResponder: multipathJoinResponder,
+        earlySynReceived: earlySynReceived, slabWords: slab.words, slabBytes: slab.bytes,
+        ownsSlab: false)
+    else {
+      slab.owner.pointee = 0
+      return nil
+    }
+    connection.adoptSlabOwner(slab.owner)
+    return connection
   }
 
   /// Move a connection into a free slot and register its tuple. Nil means
@@ -316,7 +361,9 @@ public struct TcpConnectionObjectTable {
   }
 
   /// Move the connection `id` names out of the table. Nil means the id is
-  /// stale; object destruction is then the returned value's ordinary end.
+  /// stale; object destruction is then the returned value's ordinary end. A
+  /// connection over table slab memory keeps that slab lent until it ends,
+  /// and owner memory must outlive it.
   public func remove(_ id: UInt64) -> TcpConnection? {
     guard let slot = flows.remove(id) else { return nil }
     return object(slot).move()

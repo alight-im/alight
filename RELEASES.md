@@ -57,6 +57,24 @@ macOS adds to browsed or copied directories. The fixed namespace means a
 stale or unrelated file beside the train fails release validation instead of
 being published unnoticed.
 
+The release directory is the install contract, but macOS user-mode tools
+move directories poorly: Finder copies can add metadata files and ordinary
+file transfer does not preserve artifact boundaries. `tarwin-package-pack
+macosarchive` turns an authenticated release layout into one canonical
+uncompressed ZIP64 transport archive that Finder, Archive Utility and
+`ditto` unpack natively. Emission validates the complete layout first, then
+streams each artifact once while recomputing its SHA-256 against the
+authenticated inventory, so a file replaced after validation cannot ride
+through the copy. Entries are exactly the six release artifacts followed by
+`release.trl` encoded from that inventory, in that order, at the archive
+root: no directory entries, comments, padding, permissions, host timestamps
+or compression, so one authenticated input produces one byte sequence on
+every host. `tarwin-package-pack macosarchivecheck` requires that exact
+canonical spelling, checks every member's CRC-32 while extracting into a
+private directory and validates the extraction exactly as `releasecheck`
+validates a release layout. The ZIP checksums are transport integrity only;
+installation trust still comes from the signed train and recovery boot set.
+
 `tarwin-package-pack metadata` writes the canonical `TRM1` format-version-2
 release metadata record: the train and security versions, target system root,
 kernel architecture, kernel and system-call-table digests, package size and
@@ -109,26 +127,38 @@ Day-to-day binaries do not come from tagged releases, and main mirror pushes
 do not each start CI. They are synthetic Cairn backports that can arrive
 seconds apart, so `ci.yml` validates main in batches. Once a green checkpoint
 exists, an hourly scheduled batch (or a manual dispatch whose `full` input is
-false) diffs the newest successful scheduled or manual validation on the same
-branch to the current head. A failed checkpointed batch never becomes a
-checkpoint, so the next delta still contains that batch's range. Before the
-first green checkpoint the chain restarts from the parent of the oldest
-scheduled or manual batch found in the bounded scan of GitHub's batch
-history, so a failed first batch remains inside every later range; only when
-no earlier batch is visible does a genuinely first batch bootstrap from the
-tested commit's parent. If that checkpoint scan cannot be completed,
-detection treats every package as dirty rather than risking an unvalidated
-gap. The weekly full matrix is the whole-tree backstop. A manual dispatch
+false) diffs the newest reachable green scheduled or manual validation on the
+same branch to the current head: a checkpoint is accepted only when GitHub's
+comparison API proves the tested head descends from it, the scan walks green
+batched runs newest-first, and a green run left behind on rewritten or
+force-pushed mirror history is skipped rather than diffed backwards. When
+the comparison instead proves the tested head is interior to a range a newer
+green batch already validated, the checkpoint chain already covers every
+change up to that head, so the validation range is deliberately empty: the
+batch passes as an empty-matrix green no-op without aborting or skipping
+anything in flight, and is itself a sound checkpoint. A failed checkpointed
+batch never becomes a checkpoint, so the next delta still contains that
+batch's range. Before the first green checkpoint the chain restarts from the
+parent of the oldest scheduled or manual batch found in the bounded scan of
+GitHub's batch history, so a failed first batch remains inside every later
+range; only when no earlier batch is visible does a genuinely first batch
+bootstrap from the tested commit's parent. If that checkpoint scan cannot be
+completed — an API outage, a scan that overruns its hard time budget or a
+base that cannot be confirmed as an ancestor of the tested head — detection
+treats every package as dirty rather than risking an unvalidated gap, while
+a scan that produces no deliberate answer at all is a detector defect that
+fails the run instead of silently paying the full matrix on every batch. The weekly full matrix is the whole-tree backstop. A manual dispatch
 defaults to the full matrix. Pull requests still receive an independent
 verdict against their own base. When a main validation range dirties a package
 registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its
 registered executable products release-mode and upload them as Actions
 artifacts for both Linux x86_64 and Linux aarch64. Those artifacts belong to
 the run that built them and expire after 30 days. The matrix groups a
-package's products by architecture into one build job so they share the
-checkout and incremental release object tree, but the distribution contract
-is unchanged: upload fans out into one `<product>-linux-<arch>` artifact per
-product. An incremental run does not carry artifacts for packages its range
+package's products by architecture into build-job chunks sized to the fixed
+upload fanout, so the products of one chunk share the checkout and
+incremental release object tree and every chunk reuses the package's shared
+cache namespace, but the distribution contract is unchanged: upload fans out
+into one `<product>-linux-<arch>` artifact per product. An incremental run does not carry artifacts for packages its range
 did not dirty, so the current binary for an undisturbed package is on the
 latest main validation run whose dirty closure included it and whose binary
 leg for that product succeeded, not automatically on the newest validation
@@ -190,10 +220,11 @@ the mirror boundary. An unsupported Linux runner/architecture pair, a cache
 slug shared by two packages or a release-product name outside the artifact
 and shell-word contract is refused before a leg can strand in a runner queue,
 one package's incremental objects can be restored into another or a product
-can break artifact and file naming. Duplicate Linux artifact names and a
-product set wider than the workflow's explicit upload fanout are refused
-before one binary can overwrite another or a product can be built with no
-artifact upload.
+can break artifact and file naming. Duplicate Linux artifact names are
+refused before one binary can overwrite another, while a product set wider
+than the workflow's fixed upload fanout is chunked into another matrix row
+that fits the upload slots rather than refused, so a product can never be
+built with no artifact upload.
 
 The dependency boundary currently keeps Cairn out of the Linux build and
 binary-artifact matrices even though its source is published, and the
@@ -371,7 +402,10 @@ Reproducibility is enforced at the linker as well as at comparison time:
 debug symbols carrying object paths are stripped at link time and macOS links
 omit the otherwise random `LC_UUID`, so the two independent scratch exports
 can differ only through a genuine nondeterminism defect rather than through
-metadata nobody checked.
+metadata nobody checked. Linux release binaries link the Swift standard
+library statically, so a downloaded tool runs on a machine that carries no
+Swift installation of its own rather than depending on the release
+container's private standard-library install.
 
 Tarwin packages carry no manifest version: the numeric version in their tag
 must have a nonempty train section in

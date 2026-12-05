@@ -31,7 +31,12 @@ public API.
   merges and the hosted full-sync flush. `HostedRemovableServer.fat` and
   `.exFat` mount such an image before constructing its A.5 ring server;
   malformed media constructs no server rather than answering a request from
-  a partial mount.
+  a partial mount. `HostedRemovableProbe` scans the image as a whole medium,
+  an MBR disk or an authenticated primary GPT, in disk order, and
+  `HostedRemovableServer.mount` mounts the first valid FAT or exFAT range it
+  finds. A malformed or overlapping table never falls through to interpreting
+  its bytes as a whole-disk file system, and a malformed candidate constructs
+  no partial server before a later valid partition is tried.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the

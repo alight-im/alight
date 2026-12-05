@@ -225,19 +225,16 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
 }
 /// A frame-preserving, totally isolated Ethernet backend. QEMU's tap-fd
 /// backend does not inspect that these are datagram socket pairs rather
-/// than a kernel tap: every fd is one backend queue. The fixture owns the
-/// other end of each pair and moves frames between the first NIC and its
-/// one-pair peer whenever QTest is already waiting on the model. With two
-/// pairs on the first NIC, injection alternates its receive lanes.
+/// than a kernel tap: each fd is one backend queue. The fixture owns the
+/// other end of each pair and moves frames between the two NICs whenever
+/// QTest is already waiting on the model.
 final class NetSocketBridge {
   private(set) var qemuFdSets: [[Int32]] = []
   private var qemuOwned: [Int32] = []
-  private var hostMulti: [Int32] = []
+  private var hostFirst: Int32 = -1
   private var hostReference: Int32 = -1
-  private var nextInjectedLane = 0
 
-  init(pairs: Int) throws {
-    guard (1...2).contains(pairs) else { throw Failure("The network fixture uses one or two pairs") }
+  init() throws {
     func socketPair() throws -> (qemu: Int32, host: Int32) {
       var fds: [Int32] = [0, 0]
       guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds) == 0 else {
@@ -246,23 +243,19 @@ final class NetSocketBridge {
       // The custom posix_spawn launch explicitly retains the model end under
       // CLOEXEC_DEFAULT; the host end is never inherited intentionally.
       _ = fcntl(fds[0], F_SETFD, 0)
-      _ = fcntl(fds[1], F_SETFD, 1)
+      _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
       return (fds[0], fds[1])
     }
     do {
-      var multiQemu: [Int32] = []
-      for _ in 0..<pairs {
-        let pair = try socketPair()
-        multiQemu.append(pair.qemu)
-        qemuOwned.append(pair.qemu)
-        hostMulti.append(pair.host)
-      }
+      let first = try socketPair()
+      qemuOwned.append(first.qemu)
+      hostFirst = first.host
       let reference = try socketPair()
       qemuOwned.append(reference.qemu)
       hostReference = reference.host
-      qemuFdSets = [multiQemu, [reference.qemu]]
+      qemuFdSets = [[first.qemu], [reference.qemu]]
     } catch {
-      for fd in qemuOwned + hostMulti + [hostReference] where fd >= 0 { close(fd) }
+      for fd in qemuOwned + [hostFirst, hostReference] where fd >= 0 { close(fd) }
       throw error
     }
   }
@@ -287,29 +280,20 @@ final class NetSocketBridge {
     }
   }
 
-  /// Move every immediately available frame once. The first direction is
-  /// one of the multi-queue NIC's transmit queues to the peer NIC; the
-  /// reverse direction alternates the multi-queue receive lane into which
-  /// the peer frame is injected.
+  /// Move every immediately available frame once in each direction.
   func pump() {
-    let all = hostMulti + [hostReference]
-    guard hostReference >= 0 else { return }
-    var descriptors = all.map {
-      pollfd(fd: $0, events: Int16(POLLIN), revents: 0)
-    }
+    guard hostFirst >= 0, hostReference >= 0 else { return }
+    var descriptors = [
+      pollfd(fd: hostFirst, events: Int16(POLLIN), revents: 0),
+      pollfd(fd: hostReference, events: Int16(POLLIN), revents: 0),
+    ]
     guard poll(&descriptors, UInt32(descriptors.count), 0) > 0 else { return }
-    for lane in hostMulti.indices where descriptors[lane].revents & Int16(POLLIN) != 0 {
-      forward(from: hostMulti[lane], to: hostReference)
-    }
-    if descriptors[hostMulti.count].revents & Int16(POLLIN) != 0 {
-      let lane = nextInjectedLane
-      nextInjectedLane = (nextInjectedLane + 1) % hostMulti.count
-      forward(from: hostReference, to: hostMulti[lane])
-    }
+    if descriptors[0].revents & Int16(POLLIN) != 0 { forward(from: hostFirst, to: hostReference) }
+    if descriptors[1].revents & Int16(POLLIN) != 0 { forward(from: hostReference, to: hostFirst) }
   }
 
   deinit {
-    for fd in qemuOwned + hostMulti + [hostReference] where fd >= 0 { close(fd) }
+    for fd in qemuOwned + [hostFirst, hostReference] where fd >= 0 { close(fd) }
   }
 }
 

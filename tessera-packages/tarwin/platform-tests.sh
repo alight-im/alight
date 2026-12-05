@@ -1635,6 +1635,18 @@ elif [ "$(uname -s)" = Darwin ]; then
         run_swiftq swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-macos-$scratch"
     done
+    # Hosted Metal presentation integration: the same checker the booted
+    # Metal guests relay to exercises the guest-driver encoder, TVMM grant
+    # sequencing, MosaicMetal execution and pixel readback on this Mac's real
+    # Metal queue. Its hosted-only half is the bounded failure-recovery and
+    # adversarial-input evidence the guest relay does not drive; it is macOS
+    # integration evidence beside the booted guest, never physical scanout or
+    # acceptance evidence.
+    if have nice; then
+        run_script "$root/conformance/check-metal-host.sh"
+    else
+        echo "hosted Metal presentation validation: not run on this host (nice is not on PATH)" >&2
+    fi
     # Hosted user-mode conformance execution: the kernel conformance suites of
     # section 34.1 run natively, every case booting its own
     # TarwinArchHostedMachine and driving the kernel packages' production code
