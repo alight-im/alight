@@ -138,6 +138,167 @@ private struct TcpOutputSlab: ~Copyable {
   func removeAll() { withRing { $0.removeAll() } }
 }
 
+/// The transmitted ranges of one connection not yet acknowledged, over slab
+/// storage (decision NET-108, a step of the kernel-profile conversion
+/// program in WORKER.md). The flights are a `TcpFlightRing` exactly: records
+/// and owned payload bytes in memory fixed at creation and never grown. The
+/// record capacity is `TcpConnectionLayout.flightRecords`; when every record
+/// is taken the connection emits nothing further until acknowledgments free
+/// one, which is transport backpressure rather than failure. The byte ring
+/// is sized to the endpoint-standard initial send budget. Output owned bytes
+/// plus flight owned bytes never exceed that budget together, so either side
+/// can independently hold it all and neither needs more memory. While the
+/// multipath queues and emission scratch still allocate their own storage
+/// this memory is the connection's own; once they join the whole slab is the
+/// owner-supplied layout of `TcpConnectionLayout` and nothing here
+/// allocates.
+private struct TcpFlightSlab: ~Copyable {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let bytes: UnsafeMutableRawBufferPointer
+
+  init(
+    byteCapacity: Int = TcpConnection.outputByteCapacity,
+    flights: Int = TcpConnectionLayout.flightRecords
+  ) {
+    guard let needed = TcpFlightRing.storageWords(flights: flights),
+      byteCapacity >= 1, byteCapacity <= TcpFlightRing.byteBound
+    else { preconditionFailure("flight capacity out of range") }
+    words = .allocate(capacity: needed)
+    words.initialize(repeating: 0)
+    bytes = .allocate(byteCount: byteCapacity, alignment: 8)
+    precondition(
+      TcpFlightRing(formatting: words, bytes: bytes, flights: flights) != nil,
+      "fresh flight storage does not format")
+  }
+
+  deinit {
+    // The words are trivial; deallocation needs no deinitialization.
+    bytes.deallocate()
+    words.deallocate()
+  }
+
+  /// A view over the storage. The ring is a value because copies name the
+  /// same fixed memory, never owned storage of their own.
+  func ring() -> TcpFlightRing {
+    // Invariant: the storage was formatted at creation and never leaves.
+    TcpFlightRing(attaching: words, bytes: bytes)!
+  }
+
+  private func withRing<R>(_ body: (TcpFlightRing) -> R) -> R { body(ring()) }
+
+  var capacity: Int { withRing { $0.capacity } }
+  var count: Int { withRing { $0.count } }
+  var recordsAvailable: Int { capacity - count }
+  var isEmpty: Bool { count == 0 }
+  var outstanding: Int { withRing { $0.outstanding } }
+  var payloadBytes: Int { withRing { $0.payloadBytes } }
+  var ownedBytes: Int { withRing { $0.ownedBytes } }
+  var byteCapacity: Int { withRing { $0.byteCapacity } }
+  var first: TcpFlight? { withRing { $0.first } }
+  var last: TcpFlight? { withRing { $0.last } }
+
+  subscript(index: Int) -> TcpFlight {
+    get {
+      guard let flight = withRing({ $0.flight(index) }) else {
+        preconditionFailure("no flight \(index)")
+      }
+      return flight
+    }
+    nonmutating set {
+      let replaced = withRing { $0.replace(index, with: newValue) }
+      precondition(replaced, "no flight \(index)")
+    }
+  }
+
+  /// Whether one append of `flight` with `payloadBytes` owned bytes can
+  /// commit in the fixed rings. This mirrors `TcpFlightRing.append`'s
+  /// admission without changing anything, so emission can remain atomic:
+  /// first-transmission publication happens only after this proves the
+  /// flight can be recorded.
+  func canAppend(_ flight: TcpFlight, payloadBytes: Int) -> Bool {
+    withRing { ring in
+      let range = (flight.reference?.count ?? 0) > 0 ? flight.reference : nil
+      return ring.count < ring.capacity && (payloadBytes == 0 || range == nil)
+        && (range == nil ? payloadBytes : 0) <= ring.byteCapacity - ring.ownedBytes
+        && (range?.offset ?? 0) >= 0
+    }
+  }
+
+  /// Add `flight` as the newest. False when no record is free or the bytes
+  /// have no room; first-transmission callers probe with `canAppend` before
+  /// publishing so a refusal is ordinary backpressure and commits nothing.
+  @discardableResult
+  func append(_ flight: TcpFlight, payload: TcpPayload = TcpPayload()) -> Bool {
+    withRing { $0.append(flight, payload: payload) }
+  }
+
+  /// Run `body` over the owned payload of flight `index` where it lies, or
+  /// over `count` bytes of it from `from`; the payload is empty when the
+  /// flight owns none there.
+  func withPayload<R>(
+    _ index: Int, from: Int = 0, count: Int? = nil, _ body: (TcpPayload) -> R
+  ) -> R {
+    withRing { ring in
+      guard let flight = ring.flight(index) else { return body(TcpPayload()) }
+      let n = min(count ?? Int.max, max(0, flight.ownedBytes - from))
+      guard n > 0, let held = ring.payload(index, from: from, n) else {
+        return body(TcpPayload())
+      }
+      return body(TcpPayload(held.first, held.second))
+    }
+  }
+
+  /// Run `body` over the owned payload of flight `index`, in at most two
+  /// pieces; nil when the flight owns no payload.
+  func withPayload<R>(_ index: Int, _ body: (PacketBytes, PacketBytes) -> R) -> R? {
+    withRing { ring in
+      guard let flight = ring.flight(index),
+        let held = ring.payload(index, from: 0, flight.ownedBytes)
+      else { return nil }
+      return body(held.first, held.second)
+    }
+  }
+
+  func removeFirst() {
+    let removed = withRing { $0.removeFirst() }
+    precondition(removed)
+  }
+
+  /// Drop the first `n` payload bytes of the oldest flight.
+  func trimFirst(_ n: Int) {
+    let trimmed = withRing { $0.trimFirst(n) }
+    precondition(trimmed)
+  }
+
+  func removeAll() { withRing { $0.removeAll() } }
+
+  func index(ofSequence sequence: UInt32) -> Int? { withRing { $0.index(ofSequence: sequence) } }
+
+  func acknowledgeSelectively(left: UInt32, right: UInt32, each: (TcpFlight) -> Void) {
+    withRing { $0.acknowledgeSelectively(left: left, right: right, each: each) }
+  }
+
+  func markLost(
+    sentBefore advanced: UInt64, deliveredEnd: UInt32, now: UInt64, window: UInt64
+  ) -> Int {
+    withRing {
+      $0.markLost(sentBefore: advanced, deliveredEnd: deliveredEnd, now: now, window: window)
+    }
+  }
+
+  func firstLost(from index: Int = 0) -> Int? { withRing { $0.firstLost(from: index) } }
+
+  /// Replace the range of every flight naming `source` with owned copies of
+  /// its bytes. False when a range could not be read; the flights are then
+  /// unchanged. The byte ring is already sized to every payload byte the
+  /// send budget can commit, so capacity is never the reason.
+  func adopt(
+    _ source: UInt64, read: (Int, UnsafeMutableRawBufferPointer) -> Bool
+  ) -> Bool {
+    withRing { $0.adopt(source, read: read) }
+  }
+}
+
 /// The pinned sources one connection holds, over slab storage (decision
 /// NET-106, a step of the kernel-profile conversion program in WORKER.md).
 /// The records are a `TcpReferenceHolds` exactly, in words fixed at
@@ -296,8 +457,9 @@ public struct TcpConnection: ~Copyable {
   private let capacity: Int, retryLimit: Int
   private var next: UInt32, una: UInt32, wl1: UInt32 = 0, wl2: UInt32 = 0, peerWindow = 0,
     peerMss = 0
-  private var rx: TcpReceiveSlab, flights = TcpFlightQueue(), ackPending = false, clock: UInt64 = 0,
+  private var rx: TcpReceiveSlab, ackPending = false, clock: UInt64 = 0,
     expires: UInt64 = 0
+  private let flights = TcpFlightSlab()
   /// A previously attempted ACK was rejected by the egress queue.
   private var ackRetryPending = false
   /// RFC 1122 delayed-acknowledgement state. `delayedAcknowledgementDelay`
@@ -703,7 +865,8 @@ public struct TcpConnection: ~Copyable {
         sequence: una, flags: 18, deadline: tcpLater(now, rto), first: now,
         lastSent: now, stamp: localTimestamp)
       synAck.deliveredAtFirst = deliveredTotal
-      flights.append(synAck)
+      // A fresh fixed ring always has room for the handshake flight.
+      precondition(flights.append(synAck), "fresh flight ring has no SYN/ACK record")
     } else {
       armPassiveMultipath()
     }
@@ -735,6 +898,17 @@ public struct TcpConnection: ~Copyable {
   var outputStateAllowed: Bool {
     state == .established || state == .closeWait || fastOpenServerDataAllowed
   }
+  /// Apply fixed flight-record backpressure to an emission of `bytes`,
+  /// whose underlying MSS-sized records are `segment` bytes. TSO uses the
+  /// largest prefix the records can commit; ordinary emission needs one.
+  private func flightRecordEmission(_ bytes: Int, segment: Int) -> Int {
+    guard bytes > 0 else { return 0 }
+    if tcpSegmentationActive, bytes > segment {
+      return min(bytes, flights.recordsAvailable * segment)
+    }
+    return flights.recordsAvailable == 0 ? 0 : bytes
+  }
+
   /// Bytes a write() would accept right now: zero when corked, shut, or
   /// the congestion/peer windows close. Session composition sizes chunk
   /// assignments by this so writes always consume their full slice —
@@ -746,7 +920,8 @@ public struct TcpConnection: ~Copyable {
       deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
-    return nagleEmission(max(0, min(sendAllowance, payload, sendBufferRemaining)))
+    return flightRecordEmission(
+      nagleEmission(max(0, min(sendAllowance, payload, sendBufferRemaining))), segment: outputLimit)
   }
   /// Bytes a buffered endpoint write can accept into kernel ownership right
   /// now. Unlike `writableBytes` this is not a one-shot transmission size:
@@ -2154,14 +2329,19 @@ public struct TcpConnection: ~Copyable {
     reference: TcpReference? = nil
   ) -> Bool {
     let firstCapable = hasFirstCapableData(seq: next, data: bytes)
-    guard publish(next, flags, bytes, emit, reference: reference) else { return false }
     var flight = Flight(
       sequence: next, flags: flags, deadline: tcpLater(now, rto), first: now,
       lastSent: now, stamp: localTimestamp)
     flight.reference = reference
     flight.deliveredAtFirst = deliveredTotal
     flight.appLimited = output.isEmpty
-    flights.append(flight, payload: bytes)
+    // The fixed record ring is transport backpressure: nothing is emitted
+    // until its flight can certainly be recorded, keeping publication and
+    // sequence commitment atomic.
+    guard flights.canAppend(flight, payloadBytes: bytes.count),
+      publish(next, flags, bytes, emit, reference: reference)
+    else { return false }
+    precondition(flights.append(flight, payload: bytes), "probed flight record is not free")
     if mpSendIdsn != 0, (!bytes.isEmpty || reference != nil || flags & 1 != 0), flags & 2 == 0,
       mpMappings.mapping(startingAt: next) == nil
     {
@@ -2234,7 +2414,14 @@ public struct TcpConnection: ~Copyable {
     let segment = outputLimit
     let total = bytes.count + (reference?.count ?? 0)
     guard tcpSegmentationActive, segment > 0, total > segment,
-      total <= tcpSegmentationPayloadLimit,
+      total <= tcpSegmentationPayloadLimit
+    else { return false }
+    let records = (total + segment - 1) / segment
+    // One superframe commits one MSS-granular flight per segment beneath it.
+    // All must fit before publication: the ring's fixed capacity is
+    // backpressure, never a partially committed batch.
+    guard records <= flights.recordsAvailable,
+      reference != nil || total <= flights.byteCapacity - flights.ownedBytes,
       publish(next, 0x18, bytes, emit, segmentedChecksumSeed: true, reference: reference)
     else { return false }
     var offset = 0
@@ -2247,8 +2434,9 @@ public struct TcpConnection: ~Copyable {
       flight.reference = reference?.dropFirst(offset).prefix(count)
       flight.deliveredAtFirst = deliveredTotal
       flight.appLimited = offset + count == total
-      flights.append(
+      let committed = flights.append(
         flight, payload: reference == nil ? bytes.slice(offset, count) ?? TcpPayload() : TcpPayload())
+      precondition(committed, "probed TSO flight record is not free")
       offset += count
     }
     next = next &+ UInt32(total)
@@ -2288,7 +2476,11 @@ public struct TcpConnection: ~Copyable {
       }
     }
     let swsPermitted = permitted ? offered : 0
-    let n = nagleEmission(min(sendAllowance, swsPermitted))
+    // A superframe needs one fixed flight record for each MSS-sized
+    // range beneath it. Emit the largest prefix the records can commit
+    // rather than refusing useful transmission or committing partially.
+    let n = flightRecordEmission(
+      nagleEmission(min(sendAllowance, swsPermitted)), segment: outputLimit)
     guard n > 0 else { return 0 }
     if tcpSegmentationActive, n > outputLimit {
       guard let head = bytes.slice(0, n), startTsoBatch(TcpPayload(head), at: now, emit: emit)
@@ -3365,16 +3557,21 @@ public struct TcpConnection: ~Copyable {
     _ emit: (TcpEmission) -> Bool, omitFastOpen: Bool = false, reference: TcpReference? = nil,
     firstCapable: UnsafeMutablePointer<Bool>? = nil
   ) -> Bool {
-    // The queue's storage is held by this copy while the segment is put
+    // The ring view names the slab's fixed memory while the segment is put
     // together; publishing changes no flight.
-    let held = flights
-    return held.withPayload(index, from: from, count: owned) { payload in
-      if let firstCapable, hasFirstCapableData(seq: sequence, data: payload) {
-        firstCapable.pointee = true
+    let held = flights.ring()
+    var payload = TcpPayload()
+    if let flight = held.flight(index) {
+      let count = min(owned, max(0, flight.ownedBytes - from))
+      if count > 0, let pieces = held.payload(index, from: from, count) {
+        payload = TcpPayload(pieces.first, pieces.second)
       }
-      return publish(
-        sequence, flags, payload, emit, omitFastOpen: omitFastOpen, reference: reference)
     }
+    if let firstCapable, hasFirstCapableData(seq: sequence, data: payload) {
+      firstCapable.pointee = true
+    }
+    return publish(
+      sequence, flags, payload, emit, omitFastOpen: omitFastOpen, reference: reference)
   }
 
   /// Drain kernel-owned output as wire transmissions permit. Returning false
@@ -3409,7 +3606,10 @@ public struct TcpConnection: ~Copyable {
       let allowance = min(sendAllowance, tsoLimit, swsAllowance)
       // One segment is owned bytes or one source range, so emission stops
       // at the end of the head run.
-      let n = min(nagleEmission(min(allowance, output.count)), output.headRun)
+      // Use the records still free, but never invent a larger segment
+      // than the fixed ring can commit beneath one superframe.
+      let n = flightRecordEmission(
+        min(nagleEmission(min(allowance, output.count)), output.headRun), segment: payload)
       guard n > 0 else { break }
       let range = output.headReference
       if tcpSegmentationActive, n > payload {

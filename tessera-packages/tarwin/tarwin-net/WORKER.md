@@ -406,7 +406,18 @@ kernel-profile list plus its forms:
    silently truncated, the same answer unreadable memory already produced;
    the caller resets the connection either way. The growing
    `TcpOutputQueue` is retired.
-3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
+3. `flights`: TcpFlightQueue → TcpFlightRing over slab — LANDED
+   (NET-108): `TcpFlightSlab` holds the ring's records and owned payload
+   bytes over memory fixed at creation, sized to the layout's 128 records
+   and the endpoint-standard initial send budget. A full record ring is
+   probed before first-transmission publication, so refusal commits no
+   sequence space and simply leaves output for a later pump; ordinary and
+   TSO emission are both atomic at that boundary. Acknowledgments free
+   records, so this is backpressure rather than failure. `writableBytes`
+   and TSO emission both account for the records still free, so readiness
+   remains exactly what a write would accept. The connection no longer
+   reaches the growing `TcpFlightQueue`; deleting that dead hosted wrapper
+   is part of the later LegacyArrayForms retirement.
 4. `referenceHolds`: → TcpReferenceHolds over slab words — LANDED
    (NET-106): `TcpReferenceHoldSlab` holds the table over words fixed at
    creation at the layout's own `holdRecords` capacity. A full table

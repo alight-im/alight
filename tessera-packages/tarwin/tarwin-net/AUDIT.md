@@ -507,14 +507,21 @@ for connect to fail or GetOption to misreport. A referenced write finding
 every range record taken is refused before anything commits, and a
 withdrawal owing more memory than the byte ring has is refused rather than
 silently truncated — the caller resets the connection, exactly as it
-already did for unreadable memory, NET-107).
+already did for unreadable memory, NET-107). Its flights are the fourth
+(`TcpFlightSlab`: `TcpFlightRing` over records and owned payload bytes
+fixed at creation, sized to the layout's 128 records and the
+endpoint-standard initial send budget. First-transmission publication is
+probed against the fixed rings before anything is emitted, so a full
+record ring commits no sequence space and is ordinary backpressure until
+acknowledgments free records; TSO batches are atomic at the same boundary,
+NET-108).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (its state
-machine; the flights it has, the mappings it has bound and the events it
-reports to its MPTCP session are converted structures it reaches through
-growing wrappers; it writes each segment, options and all, through the
+machine; the mappings it has bound and the events it reports to its MPTCP
+session are converted structures it reaches through growing wrappers; it
+writes each segment, options and all, through the
 converted writers (NET-068), and its sending path takes payload and hands
 segments on as views, reading the rings in place (NET-069), and it takes
 each segment as a view of its packet and shows readers the receive ring in

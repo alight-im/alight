@@ -89,10 +89,15 @@ final class FirmwareBoardTreeTests: XCTestCase {
     XCTAssertFalse(uart.isProcessor)
     XCTAssertEqual(uart.registers, [DeviceRange(base: 0x900_0000, length: 0x1000)])
     let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
     XCTAssertTrue(
-      MachineFirmwareDevice(deviceTree: cpu, source: blob, controllers: controllers).kernelOwned)
+      MachineFirmwareDevice(
+        deviceTree: cpu, source: blob, controllers: controllers, interruptMaps: interruptMaps)
+        .kernelOwned)
     XCTAssertFalse(
-      MachineFirmwareDevice(deviceTree: uart, source: blob, controllers: controllers).kernelOwned)
+      MachineFirmwareDevice(
+        deviceTree: uart, source: blob, controllers: controllers, interruptMaps: interruptMaps)
+        .kernelOwned)
   }
 
   func testAControllerWithRangesTranslatesItsChildren() throws {
@@ -224,10 +229,12 @@ final class FirmwareBoardTreeTests: XCTestCase {
   private func machine(_ blob: Blob) throws -> [(path: String, device: MachineFirmwareDevice)] {
     let nodes = try XCTUnwrap(firmwarePlatformNodes(blob), "the inventory refuses the tree")
     let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
     return nodes.map {
       (
         String(decoding: $0.path, as: UTF8.self),
-        MachineFirmwareDevice(deviceTree: $0, source: blob, controllers: controllers)
+        MachineFirmwareDevice(
+          deviceTree: $0, source: blob, controllers: controllers, interruptMaps: interruptMaps)
       )
     }
   }

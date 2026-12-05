@@ -3,7 +3,7 @@ import KCore
 import TarwinBoot
 
 /// Offsets in the same immutable boot-validated FDT, not MMIO or DMA addresses.
-public struct FdtBytes: Equatable {
+public struct FdtBytes: Equatable, Sendable {
   public let at: UInt64, length: UInt64
   public init(at: UInt64, length: UInt64) {
     self.at = at
@@ -56,10 +56,14 @@ public struct FirmwarePlatformNode: Equatable {
   public let interruptParent: UInt32?
   public let interrupts: FdtBytes?
   public let interruptsExtended: FdtBytes?
-  /// Raw PCI interrupt-map evidence of an interrupt nexus node (the PCI bus
-  /// binding's `interrupt-map` and `interrupt-map-mask`). The trusted
-  /// interrupt owner resolves these before any pin is routed; they are
-  /// firmware evidence, never grants.
+  /// The unit-address cells of this node in its device-tree parent's child
+  /// address domain, taken from the first `reg` entry. Interrupt-map lookup
+  /// keys use this untranslated bus-local evidence, never the translated
+  /// physical register aperture. Empty when the node carries no unit address.
+  public let interruptUnitAddress: [UInt32]
+  /// Raw interrupt-map evidence of an interrupt nexus node (`interrupt-map`
+  /// and `interrupt-map-mask`). The trusted interrupt owner resolves these
+  /// before any specifier is decoded; they are firmware evidence, never grants.
   public let interruptMap: FdtBytes?
   public let interruptMapMask: FdtBytes?
   public let power: FirmwarePowerResources
@@ -98,7 +102,8 @@ public struct FirmwarePlatformNode: Equatable {
     iommuMap: FdtBytes?, iommuMapMask: UInt32?, dmaCoherent: Bool?, isSimpleBus: Bool,
     isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
     interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil, riscvNdev: UInt32? = nil,
-    isProcessor: Bool = false, interruptMap: FdtBytes? = nil, interruptMapMask: FdtBytes? = nil
+    isProcessor: Bool = false, interruptMap: FdtBytes? = nil, interruptMapMask: FdtBytes? = nil,
+    interruptUnitAddress: [UInt32] = []
   ) {
     self.node = node
     self.parent = parent
@@ -111,6 +116,7 @@ public struct FirmwarePlatformNode: Equatable {
     self.interruptsExtended = interruptsExtended
     self.interruptMap = interruptMap
     self.interruptMapMask = interruptMapMask
+    self.interruptUnitAddress = interruptUnitAddress
     self.power = power
     self.iommus = iommus
     self.iommuMap = iommuMap
@@ -143,6 +149,7 @@ private struct Frame {
   let name: FdtBytes
   var enabled: Bool, interruptParent: UInt32?
   var addressCells: UInt64, sizeCells: UInt64
+  var hasAddressCells = false
   var compatible: FdtBytes?
   var ranges: FdtBytes?, reg: FdtBytes?, interrupts: FdtBytes?, extended: FdtBytes?
   var powerDomains: FdtBytes?, clocks: FdtBytes?, resets: FdtBytes?, interconnects: FdtBytes?
@@ -250,6 +257,7 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
   } else if isName("#address-cells") {
     guard f.take(1 << 2), n == 4 else { return false }
     f.addressCells = number(s, p, 4)
+    f.hasAddressCells = true
   } else if isName("#size-cells") {
     guard f.take(1 << 3), n == 4 else { return false }
     f.sizeCells = number(s, p, 4)
@@ -472,17 +480,55 @@ private struct InventoryEntry {
   let depth: Int
 }
 
+/// Interrupt-tree metadata for every node, including bus and nexus nodes
+/// which are not platform devices because they carry no compatible list.
+struct FirmwareInterruptTreeNode: Equatable, Sendable {
+  let node: UInt64
+  let parent: UInt64?
+  let phandle: UInt32?
+  let addressCells: UInt64
+  let hasAddressCells: Bool
+  let interruptCells: UInt32?
+  let explicitInterruptParent: UInt32?
+  let interruptController: Bool
+  let interruptMap: FdtBytes?
+  let interruptMapMask: FdtBytes?
+}
+
+private struct InventoryResult {
+  let entries: [InventoryEntry]
+  let interruptNodes: [FirmwareInterruptTreeNode]
+}
+
+/// The first register entry's address cells in the immediate parent bus's
+/// child address domain. These are the child unit-address half of an
+/// interrupt-map lookup key; translation into root physical space is a
+/// separate MMIO concern and deliberately is not applied here.
+private func interruptUnitAddress<S: ByteSource>(_ s: S, _ stack: [Frame]) -> [UInt32]? {
+  let leaf = stack.count - 1
+  guard leaf > 0, let reg = stack[leaf].reg else { return [] }
+  let width = stack[leaf - 1].addressCells
+  guard width <= 4, reg.length >= 4 * width else { return nil }
+  var cells: [UInt32] = []
+  cells.reserveCapacity(Int(width))
+  for cell in 0..<width {
+    cells.append(UInt32(number(s, reg.at + 4 * cell, 4)))
+  }
+  return cells
+}
+
 /// Parse the complete immutable device-tree inventory in one pass. Enabled
 /// nodes with a compatible list are returned parent-before-child. Every
 /// recognized property that the inventory consumes is validated wherever it
 /// appears; malformed or contradictory firmware rejects the whole snapshot,
 /// never merely the one node a consumer happened to inspect.
-private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
+private func inventory<S: ByteSource>(_ s: S) -> InventoryResult? {
   guard s.byteCount() <= 16 * 1024 * 1024 else { return nil }
   var cursor = openTree(s)
   guard !cursor.failed else { return nil }
   var stack: [Frame] = []
   var entries: [InventoryEntry] = []
+  var interruptNodes: [FirmwareInterruptTreeNode] = []
   var canonicalPaths: Set<[UInt8]> = []
   var phandles: [UInt32] = []
   var nodeCount = 0
@@ -522,6 +568,14 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
       // example PCIe interrupt-map nodes) also carry #interrupt-cells without
       // being controllers themselves, so the width remains inventory evidence.
       guard !frame.interruptController || frame.interruptCells != nil else { return nil }
+      interruptNodes.append(
+        FirmwareInterruptTreeNode(
+          node: frame.node, parent: stack.count > 1 ? stack[stack.count - 2].node : nil,
+          phandle: phandle, addressCells: frame.addressCells,
+          hasAddressCells: frame.hasAddressCells, interruptCells: frame.interruptCells,
+          explicitInterruptParent: frame.interruptParent,
+          interruptController: frame.interruptController, interruptMap: frame.interruptMap,
+          interruptMapMask: frame.interruptMapMask))
       // DTSpec's interrupt-parent property is inherited down the device tree
       // until a nearer node overrides it. Walk outward from this node so an
       // explicit leaf property wins over a bus or root default.
@@ -533,7 +587,9 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
         }
       }
       if stack.count > 1, frame.enabled, let compatible = frame.compatible {
-        guard let registers = physicalEntries(s, stack) else { return nil }
+        guard let registers = physicalEntries(s, stack),
+          let unitAddress = interruptUnitAddress(s, stack)
+        else { return nil }
         entries.append(
           InventoryEntry(
             node: FirmwarePlatformNode(
@@ -550,7 +606,8 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
               phandle: phandle, interruptController: frame.interruptController,
               interruptCells: frame.interruptCells, riscvNumSources: frame.riscvNumSources,
               riscvNdev: frame.riscvNdev, isProcessor: frame.processor,
-              interruptMap: frame.interruptMap, interruptMapMask: frame.interruptMapMask),
+              interruptMap: frame.interruptMap, interruptMapMask: frame.interruptMapMask,
+              interruptUnitAddress: unitAddress),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed
@@ -591,7 +648,14 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
     if $0.depth != $1.depth { return $0.depth < $1.depth }
     return $0.node.node < $1.node.node
   }
-  return entries
+  return InventoryResult(entries: entries, interruptNodes: interruptNodes)
+}
+
+/// Interrupt-tree topology gathered by the same inventory pass. This remains
+/// module-internal evidence: platform callers receive device nodes, while the
+/// interrupt owner needs the otherwise deviceless nexus nodes between them.
+func firmwareInterruptTreeNodes<S: ByteSource>(_ s: S) -> [FirmwareInterruptTreeNode]? {
+  inventory(s)?.interruptNodes
 }
 
 /// The platform-device inventory of Tarwin.md section 19.1 for device-tree
@@ -599,7 +663,7 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
 /// interrupt controller, IOMMU and power-platform owners resolve the raw
 /// binding-specific cells before any DeviceSlot is created.
 public func firmwarePlatformNodes<S: ByteSource>(_ s: S) -> [FirmwarePlatformNode]? {
-  inventory(s)?.map(\.node)
+  inventory(s)?.entries.map(\.node)
 }
 
 /// A transactional registry snapshot for the virtio,mmio binding under
@@ -608,7 +672,7 @@ public func firmwarePlatformNodes<S: ByteSource>(_ s: S) -> [FirmwarePlatformNod
 /// virtio node below a bus without one has no register range and rejects the
 /// snapshot.
 public func firmwareVirtioMmio<S: ByteSource>(_ s: S) -> [FirmwareMmio]? {
-  guard let nodes = inventory(s) else { return nil }
+  guard let nodes = inventory(s)?.entries else { return nil }
   var devices: [FirmwareMmio] = []
   for entry in nodes where entry.node.isVirtioMmio {
     guard devices.count < 1024, entry.node.registers.count == 1 else { return nil }

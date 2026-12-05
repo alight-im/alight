@@ -1,0 +1,334 @@
+import TarwinBoot
+import Testing
+
+private struct CompositionFixture {
+  var info: BootInfo
+  var block: [UInt8]
+  var map: [UInt8]
+  var blockAddress: UInt64
+  var mapAddress: UInt64
+  var usableBytes: UInt64
+}
+
+private func compositionFixture(
+  usableRegions: [PhysicalRegion]
+) -> CompositionFixture {
+  var regions = [
+    PhysicalRegion(base: 0x10000, length: 0x1000, kind: 8, attributes: 0),
+    PhysicalRegion(base: 0x12000, length: 0x1000, kind: 8, attributes: 0),
+    PhysicalRegion(base: 0x20000, length: 0x1800, kind: 7, attributes: 0),
+    PhysicalRegion(base: 0x30000, length: 0x800, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x30800, length: 0x800, kind: 5, attributes: 0),
+    PhysicalRegion(base: 0x40000, length: 0x1000, kind: 1, attributes: 0),
+  ]
+  regions.append(contentsOf: usableRegions)
+  regions.sort { $0.base < $1.base }
+  var info = emptyBootInfo()
+  info.year = 26
+  info.month = 11
+  info.week = 1
+  info.mapAddress = 0x12000
+  info.deviceTree = 0x50000
+  info.mapCount = UInt64(regions.count)
+  info.bootSet = 0x20000
+  info.bootSetSize = 0x1800
+  info.logAddress = 0x30000
+  info.logSize = 0x1000
+  info.kernelVirtual = 0xffff_8000_0000_4000
+  info.kernelPhysical = 0x40000
+  info.slot = 1
+  info.security = 1
+  var map: [UInt8] = []
+  for region in regions {
+    for offset in 0..<32 { map.append(regionByte(region, offset: UInt64(offset))) }
+  }
+  let usable = usableRegions.reduce(UInt64(0)) { $0 + $1.length }
+  return CompositionFixture(
+    info: info, block: (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) },
+    map: map, blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: usable)
+}
+
+private func admitComposition(
+  _ fixture: CompositionFixture, into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  fixture.block.withUnsafeBytes { block in
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let failure) = composition.admitHandoff(
+        block: block, at: fixture.blockAddress, map: map, at: fixture.mapAddress)
+      { return failure }
+      return nil
+    }
+  }
+}
+
+private func twoUsableRegions() -> [PhysicalRegion] {
+  [
+    PhysicalRegion(base: 0x100000, length: 0x800000, kind: 0, attributes: 0),
+    PhysicalRegion(base: 0x900000, length: 0x800000, kind: 0, attributes: 0),
+  ]
+}
+
+private func startupController(
+  _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  body: (inout CPUStartupController) -> Void
+) {
+  inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        bootHardwareID: 11)
+      else { return }
+      body(&controller)
+    }
+  }
+}
+
+private func enteredController(
+  _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  publication: inout [PublishedCPU],
+  body: (CPUStartupController, UnsafeMutableBufferPointer<PublishedCPU>) -> Void
+) {
+  inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      publication.withUnsafeMutableBufferPointer { output in
+        guard var controller = CPUStartupController(
+          family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+          bootHardwareID: 11)
+        else { return }
+        let required = CPUStartupSecurityFeatureSet.required(for: .x64)
+        while let request = controller.nextStartup() {
+          guard controller.securityFeaturesReady(request, features: required),
+            controller.enterKernel(request)
+          else { return }
+        }
+        body(controller, output)
+      }
+    }
+  }
+}
+
+private func compositionInventory() -> [FirmwareProcessor] {
+  [
+    FirmwareProcessor(hardwareID: 11, acpiUID: 11),
+    FirmwareProcessor(hardwareID: 22, acpiUID: 22),
+  ]
+}
+
+private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
+  Array(
+    repeating: PublishedCPU(inventoryIndex: 0, hardwareID: 0, acpiUID: nil, role: .boot),
+    count: count)
+}
+
+@Test func compositionReachesTheEstablishedHeapWithInventoryDerivedSizing() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  #expect(admitComposition(fixture, into: &composition) == nil)
+  let usable: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return failure }
+    return nil
+  }
+  #expect(usable == nil && composition.usableMemoryBytes == fixture.usableBytes)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  #expect(published && composition.publishedProcessorCount == 2)
+
+  var capabilityStates = [UInt8](repeating: 0, count: 2)
+  let activated: BitsetCapabilityEvidence? = capabilityStates.withUnsafeMutableBufferPointer {
+    state in
+    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
+      .admit(population: 2, states: state)
+    else { return nil }
+    var first = MachineFeatureWords()
+    first.insert(bit: 3)
+    first.insert(bit: 40)
+    var second = MachineFeatureWords()
+    second.insert(bit: 3)
+    _ = reduction.publish(
+      inventoryIndex: 0,
+      evidence: BitsetCapabilityEvidence(
+        features: first, physicalAddressBits: 46, virtualAddressBits: 48))
+    _ = reduction.publish(
+      inventoryIndex: 1,
+      evidence: BitsetCapabilityEvidence(
+        features: second, physicalAddressBits: 42, virtualAddressBits: 48))
+    if case .success(let evidence) = composition.activateMachineSecurity(reduction: reduction) {
+      return evidence
+    }
+    return nil
+  }
+  #expect(
+    activated
+      == BitsetCapabilityEvidence(
+        features: {
+          var words = MachineFeatureWords()
+          words.insert(bit: 3)
+          return words
+        }(), physicalAddressBits: 42, virtualAddressBits: 48))
+
+  guard case .success(let layout) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  else { Issue.record("heap establishment refused"); return }
+  // 16 MiB of usable memory sizes the extent at the 4 MiB clamp: the sizing
+  // is the inventory's evidence, not a caller assertion.
+  #expect(
+    layout.heapExtent.length == 4 << 20 && composition.heapEstablished
+      && layout.heapExtent.base == 0xffff_8000_0000_0000 + 5 * 4096)
+}
+
+@Test func inventoryBeforeTheHandoffIsNamedExactly() {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  let failure: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  #expect(failure == .ordering(.handoffNotAdmitted))
+}
+
+@Test func inventoryEvidenceMutatedAfterAdmissionNamesTheEntry() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  // Corrupt one reserved byte of the first descriptor after admission.
+  fixture.map[24] = 1
+  let failure: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  #expect(failure == .inventoryMapMutated(entryIndex: 0))
+}
+
+@Test func inventoryAtAWrongAddressIsCallerSubstitutionEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let failure: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress + 0x1000)
+    { return exact }
+    return nil
+  }
+  #expect(
+    failure == .memoryMapAddressMismatch(admitted: fixture.mapAddress, presented: fixture.mapAddress + 0x1000))
+}
+
+@Test func anInventoryWithoutUsableMemoryCannotEstablishAnything() throws {
+  let fixture = compositionFixture(usableRegions: [])
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let failure: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  #expect(failure == .zeroUsableMemory)
+}
+
+@Test func anUnenteredSecondaryRefusesTheWholeCompositionPhase() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let admitted: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  try #require(admitted == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  startupController(compositionInventory(), states: &states) { controller in
+    var mutable = controller
+    _ = mutable.nextStartup()
+    publication.withUnsafeMutableBufferPointer { output in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: mutable, into: output)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorPublication(.secondaryNotEntered(inventoryIndex: 1, hardwareID: 22)))
+}
+
+@Test func securityActivationOverAWrongPopulationIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let admitted: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  try #require(admitted == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+
+  var capabilityStates = [UInt8](repeating: 0, count: 3)
+  let failure: EarlyBootCompositionFailure? = capabilityStates.withUnsafeMutableBufferPointer {
+    state in
+    guard case .success(let reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
+      .admit(population: 3, states: state)
+    else { return nil }
+    if case .failure(let exact) = composition.activateMachineSecurity(reduction: reduction) {
+      return exact
+    }
+    return nil
+  }
+  #expect(
+    failure == .capabilityPopulationMismatch(publishedProcessors: 2, capabilityPopulation: 3))
+}
+
+@Test func theHeapCannotPrecedeMachineSecurityActivation() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let admitted: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  try #require(admitted == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(failure == .ordering(.machineSecurityNotActivated))
+}

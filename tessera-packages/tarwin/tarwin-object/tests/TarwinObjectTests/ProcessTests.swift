@@ -585,6 +585,71 @@ final class ProcessTests: XCTestCase {
     }
   }
 
+  /// §11.5's cleanup effects commit in order and are fail-stop: handles
+  /// first, memory exactly once, then terminal observers, with job accounting
+  /// last. A memory refusal leaves every later effect untouched, and a retry
+  /// after success cannot issue the release again.
+  func testStrictCleanupCommitsMemoryOnceBeforeSignalAndAccounting() {
+    fixture { process, tree, _, _ in
+      guard case .installed = process.currentHandle(tree: tree) else { return XCTFail() }
+      XCTAssertTrue(tree.resizeFootprint(process.member, to: 4096))
+      XCTAssertTrue(
+        process.requestExit(TaskExit(.killed, code: 9), tree: tree, stop: { _ in XCTFail() }))
+
+      var events: [String] = []
+      XCTAssertTrue(
+        process.beginCleanup(
+          invalidate: { _ in events.append("handles") },
+          retire: { _ in XCTFail("the creator reference keeps every object alive") }))
+      XCTAssertEqual(events, ["handles"])
+      XCTAssertFalse(
+        process.finishCleanupAfterMemory(tree: tree, notify: { _ in XCTFail() }),
+        "terminal publication is refused while memory release is uncommitted")
+      XCTAssertEqual(tree.usage(tree.root)?.processes, 1)
+      XCTAssertEqual(process.header.pointee.signals & TarwinSignal.terminated, 0)
+
+      var releaseCalls = 0
+      XCTAssertFalse(
+        process.commitCleanupMemory {
+          releaseCalls += 1
+          events.append("memory-refused")
+          return false
+        })
+      XCTAssertFalse(
+        process.finishCleanupAfterMemory(tree: tree, notify: { _ in XCTFail() }),
+        "a refused memory release does not let later effects run")
+      XCTAssertTrue(
+        process.commitCleanupMemory {
+          releaseCalls += 1
+          events.append("memory")
+          XCTAssertEqual(tree.usage(tree.root)?.processes, 1)
+          XCTAssertEqual(tree.usage(tree.root)?.footprint, 4096)
+          return true
+        })
+      XCTAssertFalse(
+        process.commitCleanupMemory {
+          releaseCalls += 1
+          return true
+        }, "the committed memory effect is exactly once")
+      XCTAssertEqual(releaseCalls, 2)
+
+      XCTAssertTrue(
+        process.finishCleanupAfterMemory(
+          tree: tree,
+          notify: { header in
+            XCTAssertEqual(events, ["handles", "memory-refused", "memory"])
+            XCTAssertEqual(header.pointee.signals & TarwinSignal.terminated, TarwinSignal.terminated)
+            XCTAssertEqual(tree.usage(tree.root)?.processes, 1)
+            events.append("process")
+          }))
+      XCTAssertEqual(events, ["handles", "memory-refused", "memory", "process"])
+      XCTAssertEqual(tree.usage(tree.root)?.processes, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, 0)
+      XCTAssertEqual(process.phase, .terminated)
+      XCTAssertFalse(process.finishCleanupAfterMemory(tree: tree, notify: { _ in XCTFail() }))
+    }
+  }
+
   func testObjectInfoProductionUsesLiveExecutionState() {
     fixture { process, tree, a, _ in
       let id = a.pointee.header.pointee.koid

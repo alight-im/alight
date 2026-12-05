@@ -45,10 +45,11 @@ name: Release
 #   promised (stale assets from a superseded attempt are deleted) and every
 #   published asset is downloaded back and compared byte-for-byte with the
 #   build, so a partial or corrupted upload can never pass for a release;
-# - every release binary is built twice from scratch in the same checkout
-#   and the hashes must match, so a release artifact is always reproducible
-#   from its tag rather than depending on object ordering, embedded
-#   timestamps or other nondeterminism nobody checked.
+# - every release binary is built from scratch in two independent exports of
+#   the tagged commit and the hashes must match, so a release artifact is
+#   always reproducible from its tag rather than depending on checkout paths,
+#   object ordering, embedded timestamps or other nondeterminism nobody
+#   checked.
 
 on:
   workflow_dispatch:
@@ -77,6 +78,7 @@ jobs:
       linux: ${{ steps.info.outputs.linux }}
       artifacts: ${{ steps.info.outputs.artifacts }}
       validations: ${{ steps.info.outputs.validations }}
+      release_paths: ${{ steps.info.outputs.release_paths }}
     steps:
       - uses: actions/checkout@v4
       - name: Refuse a conflicting existing tag
@@ -160,18 +162,14 @@ jobs:
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Build ${{ matrix.bin.product }} reproducibly
+        env:
+          RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
         run: |
           bash .github/scripts/verify_reproducible_build.sh \
-            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}"
-      - name: Stage the binary
+            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}" \
+            "out/${{ matrix.bin.product }}-macos-arm64"
+      - name: Validate the staged binary
         run: |
-          set -euo pipefail
-          mkdir -p out
-          binpath=$(cd "${{ matrix.bin.path }}" \
-            && swift build -c release --show-bin-path)
-          bin="$binpath/${{ matrix.bin.product }}"
-          [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
-          cp "$bin" "out/${{ matrix.bin.product }}-macos-arm64"
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
       - uses: actions/upload-artifact@v4
@@ -194,18 +192,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build ${{ matrix.bin.product }} reproducibly
+        env:
+          RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
         run: |
           bash .github/scripts/verify_reproducible_build.sh \
-            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}"
-      - name: Stage the binary
+            "${{ matrix.bin.path }}" "${{ matrix.bin.product }}" \
+            "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}"
+      - name: Validate the staged binary
         run: |
-          set -euo pipefail
-          mkdir -p out
-          binpath=$(cd "${{ matrix.bin.path }}" \
-            && swift build -c release --show-bin-path)
-          bin="$binpath/${{ matrix.bin.product }}"
-          [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
-          cp "$bin" "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}"
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
             "linux-${{ matrix.bin.arch }}"

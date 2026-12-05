@@ -1,8 +1,8 @@
 #!/bin/sh
-# The kernel-profile gate of this package (decision HV-027): TarwinHV and
-# TarwinHVCalls compile as whole allocation-free Embedded Swift modules for
-# aarch64, x64 and rv64, with the flags and module order of the kernel
-# image build. Compiles this package only; the image build links it.
+# The kernel-profile gate of this package (decision HV-027): TarwinHVNested,
+# TarwinHV and TarwinHVCalls compile as whole allocation-free Embedded Swift
+# modules for aarch64, x64 and rv64, with the flags and module order of the
+# kernel image build. Compiles this package only; the image build links it.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 compiler=${SWIFTC:-swiftc}
@@ -12,6 +12,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   mkdir -p "$out/$target"
   for source in tarwin-syscall/Sources/TarwinABI tarwin-syscall/Sources/TarwinSyscall \
     kcore/Sources/KCore tarwin-object/Sources/TarwinObject \
+    tarwin-hv/nested/Sources/TarwinHVNested \
     tarwin-hv/Sources/TarwinHV tarwin-hv/Sources/TarwinHVCalls; do
     module=${source##*/}
     nice -n 10 "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \

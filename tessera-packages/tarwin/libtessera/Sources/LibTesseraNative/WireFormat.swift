@@ -6,6 +6,15 @@
 // 8-byte boundary. Optional<T> is a u64 presence word then T. A handle is a
 // u32 index into the message's handle array, 0xFFFF_FFFF for none.
 
+/// Canonical wire padding is zero. Checking it at the shared cursor keeps
+/// malformed or ambiguously encoded bytes from becoming a second spelling of
+/// one logical message.
+@inline(__always)
+func wirePaddingIsZero(_ bytes: UnsafeRawBufferPointer, from lower: Int, to upper: Int) -> Bool {
+  for index in lower..<upper where bytes[index] != 0 { return false }
+  return true
+}
+
 public struct MessageFlags: OptionSet, Sendable {
   public var rawValue: UInt32
   public init(rawValue: UInt32) { self.rawValue = rawValue }
@@ -196,8 +205,10 @@ public struct MessageDecoder {
 
   @inline(__always)
   private mutating func take(_ size: Int, alignment: Int) throws(TesseraError) -> Int {
-    let start = (offset + alignment - 1) & ~(alignment - 1)
-    guard size >= 0, start <= bytes.count, size <= bytes.count - start else {
+    let start = (offset &+ (alignment - 1)) & ~(alignment - 1)
+    guard size >= 0, start >= offset, start <= bytes.count, size <= bytes.count - start,
+      wirePaddingIsZero(bytes, from: offset, to: start)
+    else {
       throw TesseraError(.invalidArgument)
     }
     offset = start + size
@@ -221,7 +232,12 @@ public struct MessageDecoder {
     let count: UInt64 = try get()
     guard count <= UInt64(remaining) else { throw TesseraError(.invalidArgument) }
     let length = Int(count)
-    let at = try take((length + 7) & ~7, alignment: 8)
+    guard length <= Int.max - 7 else { throw TesseraError(.invalidArgument) }
+    let padded = (length + 7) & ~7
+    let at = try take(padded, alignment: 8)
+    guard wirePaddingIsZero(bytes, from: at + length, to: at + padded) else {
+      throw TesseraError(.invalidArgument)
+    }
     return UnsafeRawBufferPointer(rebasing: bytes[at..<at + length])
   }
 
@@ -290,8 +306,10 @@ struct WireValueCursor {
 
   @inline(__always)
   mutating func take(_ size: Int, alignment: Int) throws(TesseraError) -> Int {
-    let start = (offset + alignment - 1) & ~(alignment - 1)
-    guard size >= 0, start <= bytes.count, size <= bytes.count - start else {
+    let start = (offset &+ (alignment - 1)) & ~(alignment - 1)
+    guard size >= 0, start >= offset, start <= bytes.count, size <= bytes.count - start,
+      wirePaddingIsZero(bytes, from: offset, to: start)
+    else {
       throw TesseraError(.invalidArgument)
     }
     offset = start + size
@@ -310,7 +328,12 @@ struct WireValueCursor {
     let count: UInt64 = try integer()
     guard count <= UInt64(remaining) else { throw TesseraError(.invalidArgument) }
     let length = Int(count)
-    let at = try take((length + 7) & ~7, alignment: 8)
+    guard length <= Int.max - 7 else { throw TesseraError(.invalidArgument) }
+    let padded = (length + 7) & ~7
+    let at = try take(padded, alignment: 8)
+    guard wirePaddingIsZero(bytes, from: at + length, to: at + padded) else {
+      throw TesseraError(.invalidArgument)
+    }
     let field = UnsafeRawBufferPointer(rebasing: bytes[at..<at + length])
     if utf8, !wireValidUTF8(field) { throw TesseraError(.invalidArgument) }
     return field

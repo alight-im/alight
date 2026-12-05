@@ -197,10 +197,14 @@ private func sampleGrant(expires: UInt64?) -> GrantRecordFields {
   badUTF8.scope = [0xFF]
   var trailing = valid
   trailing.append(0)
+  // After the scope field and node kind, bytes 52...55 align the rights word
+  // to eight. They are canonical fixed-field padding, not slack.
+  var nonzeroAlignmentPadding = valid
+  nonzeroAlignmentPadding[52] = 1
 
   for wire in [
     grantRecordWire(badKind), grantRecordWire(badLifetime), grantRecordWire(badState),
-    grantRecordWire(badPresence), grantRecordWire(badUTF8), trailing,
+    grantRecordWire(badPresence), grantRecordWire(badUTF8), trailing, nonzeroAlignmentPadding,
   ] {
     _ = wire.withUnsafeBytes { bytes in
       #expect(throws: TesseraError.self) { _ = try GrantRecord(wire: bytes) }

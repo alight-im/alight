@@ -100,6 +100,71 @@ import Testing
   }
 }
 
+@Test func wireFormatV1RefusesNonzeroCanonicalPadding() throws {
+  // A Bool followed by a UInt32 leaves bytes 25...27 as fixed-field padding.
+  var fixed = [UInt8](repeating: 0, count: 64)
+  let fixedLength = try fixed.withUnsafeMutableBytes { raw in
+    var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 1, version: 1))
+    encoder.put(true)
+    encoder.put(UInt32(7))
+    return try encoder.finish()
+  }
+  fixed[25] = 1
+  fixed.withUnsafeBytes { raw in
+    let message = UnsafeRawBufferPointer(rebasing: raw[..<fixedLength])
+    refused {
+      var decoder = try MessageDecoder(bytes: message)
+      _ = try decoder.getBool()
+      _ = try decoder.get(UInt32.self)
+    }
+  }
+
+  // A one-byte Bytes field is followed by seven zero bytes before the next
+  // eight-byte boundary.
+  var payload = [UInt8](repeating: 0, count: 64)
+  let payloadLength = try payload.withUnsafeMutableBytes { raw in
+    var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 1, version: 1))
+    withUnsafeBytes(of: UInt8(9)) { encoder.put(bytes: $0) }
+    return try encoder.finish()
+  }
+  payload[33] = 1
+  payload.withUnsafeBytes { raw in
+    let message = UnsafeRawBufferPointer(rebasing: raw[..<payloadLength])
+    refused {
+      var decoder = try MessageDecoder(bytes: message)
+      _ = try decoder.getBytes()
+    }
+  }
+
+  // Vector element padding is part of the vector's canonical form. A valid
+  // one-byte vector reads first; the same bytes with one padding bit set do not.
+  var vector = [UInt8](repeating: 0, count: 64)
+  let vectorLength = try vector.withUnsafeMutableBytes { raw in
+    var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 1, version: 1))
+    encoder.beginVector(count: 1)
+    encoder.put(UInt8(7))
+    encoder.endVector()
+    return try encoder.finish()
+  }
+  try vector.withUnsafeBytes { raw in
+    var decoder = try MessageDecoder(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<vectorLength]))
+    #expect(try decoder.beginVector(minimumElementSize: 1) == 1)
+    #expect(try decoder.get(UInt8.self) == 7)
+    try decoder.endVector()
+  }
+  vector[33] = 1
+  vector.withUnsafeBytes { raw in
+    let message = UnsafeRawBufferPointer(rebasing: raw[..<vectorLength])
+    refused {
+      var decoder = try MessageDecoder(bytes: message)
+      _ = try decoder.beginVector(minimumElementSize: 1)
+      _ = try decoder.get(UInt8.self)
+      try decoder.endVector()
+    }
+  }
+}
+
 @Test func anErrorReplyThrowsTheErrorItCarries() throws {
   var storage = [UInt8](repeating: 0, count: 64)
   let length = try storage.withUnsafeMutableBytes { raw in

@@ -156,8 +156,18 @@ private func containsBytes(_ outer: UnsafeRawBufferPointer, _ inner: UnsafeRawBu
   trailing.append(0)
   var lyingCount = valid
   for index in 0..<8 { lyingCount[index] = 0xff }
+  // The four-byte name occupies bytes 32...35 after the vector count, device
+  // id, class, subtype and name-count words; byte 36 is its first payload padding byte.
+  var nonzeroFieldPadding = valid
+  nonzeroFieldPadding[36] = 1
+  // Byte 76 follows the final flags word and is the first vector-end padding byte.
+  var nonzeroVectorPadding = valid
+  nonzeroVectorPadding[76] = 1
 
-  var badWires = [deviceInfoVector([invalidClass]), trailing, lyingCount]
+  var badWires = [
+    deviceInfoVector([invalidClass]), trailing, lyingCount,
+    nonzeroFieldPadding, nonzeroVectorPadding,
+  ]
   let badNames: [[UInt8]] = [
     [0xFF], [0xC0, 0x80], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xE2, 0x82],
   ]

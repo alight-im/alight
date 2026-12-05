@@ -372,24 +372,32 @@ func decodeAplic(
 }
 
 private struct InterruptEvidence {
-  let controller: FirmwareInterruptControllerDescription
+  let parent: FirmwareInterruptParentReference
   let words: [UInt32]
 }
 
 /// Decode one inventory node's wired interrupts. Plain `interrupts` use the
-/// node's effective inherited interrupt parent; `interrupts-extended` carries
-/// each parent phandle explicitly. When both forms are present, the extended
-/// form takes precedence exactly as the device-tree interrupt binding specifies
-/// and the compatibility plain form is not authority for this decode. Every
-/// entry of the authoritative form is decoded or the whole answer fails closed:
-/// partial interrupt authority would leave the kernel unable to know what the
-/// device can assert.
+/// interrupt parent selected by the device-tree rules; `interrupts-extended`
+/// carries each parent phandle explicitly. When both forms are present, the
+/// extended form takes precedence exactly as the device-tree interrupt
+/// binding specifies and the compatibility plain form is not authority for
+/// this decode. With an interrupt-map set, specifiers first translate through
+/// every nexus row firmware supplies; an unmatched row produces no resource
+/// for that specifier, while malformed evidence fails closed rather than
+/// letting an untranslated child-domain specifier name a controller input.
 public func decodeFirmwareInterrupts<S: ByteSource>(
   _ source: S, node: FirmwarePlatformNode,
-  controllers: FirmwareInterruptControllerSet
+  controllers: FirmwareInterruptControllerSet,
+  interruptMaps: FirmwareInterruptMapSet? = nil
 ) -> FirmwareInterruptDecode {
-  func controller(for phandle: UInt32) -> FirmwareInterruptControllerDescription? {
-    controllers.controller(for: phandle)
+  func specifierWidth(for parent: FirmwareInterruptParentReference) -> UInt32? {
+    switch parent {
+    case .phandle(let phandle):
+      if let controller = controllers.controller(for: phandle) { return controller.cells }
+      return interruptMaps?.interruptCells(forPhandle: phandle)
+    case .node(let node):
+      return interruptMaps?.interruptCells(forNode: node)
+    }
   }
 
   var evidence: [InterruptEvidence] = []
@@ -400,34 +408,40 @@ public func decodeFirmwareInterrupts<S: ByteSource>(
       guard span.length - offset >= 4, evidence.count < maximumFirmwareInterruptsPerDevice
       else { return .malformed }
       let phandle = word32(source, at: span.at + offset)
-      guard let controller = controller(for: phandle) else { return .malformed }
+      guard let width = specifierWidth(for: .phandle(phandle)) else { return .malformed }
       offset += 4
-      let byteCount = UInt64(controller.cells) * 4
+      let byteCount = UInt64(width) * 4
       guard span.length - offset >= byteCount else { return .malformed }
       var words: [UInt32] = []
-      words.reserveCapacity(Int(controller.cells))
-      for cell in 0..<UInt64(controller.cells) {
+      words.reserveCapacity(Int(width))
+      for cell in 0..<UInt64(width) {
         words.append(word32(source, at: span.at + offset + cell * 4))
       }
-      evidence.append(InterruptEvidence(controller: controller, words: words))
+      evidence.append(InterruptEvidence(parent: .phandle(phandle), words: words))
       offset += byteCount
     }
   } else if let span = node.interrupts {
-    guard validSpanFdt(source, span), let phandle = node.interruptParent,
-      let controller = controller(for: phandle)
+    let parent: FirmwareInterruptParentReference?
+    if let interruptMaps {
+      parent = interruptMaps.interruptParentReference(for: node)
+    } else {
+      parent = node.interruptParent.map { .phandle($0) }
+    }
+    guard validSpanFdt(source, span), let interruptParent = parent,
+      let width = specifierWidth(for: interruptParent)
     else { return .malformed }
-    let stride = UInt64(controller.cells) * 4
+    let stride = UInt64(width) * 4
     guard stride != 0, span.length % stride == 0 else { return .malformed }
     let count = span.length / stride
     guard count <= UInt64(maximumFirmwareInterruptsPerDevice) else { return .malformed }
     var offset: UInt64 = 0
     while offset < span.length {
       var words: [UInt32] = []
-      words.reserveCapacity(Int(controller.cells))
-      for cell in 0..<UInt64(controller.cells) {
+      words.reserveCapacity(Int(width))
+      for cell in 0..<UInt64(width) {
         words.append(word32(source, at: span.at + offset + cell * 4))
       }
-      evidence.append(InterruptEvidence(controller: controller, words: words))
+      evidence.append(InterruptEvidence(parent: interruptParent, words: words))
       offset += stride
     }
   } else {
@@ -437,18 +451,38 @@ public func decodeFirmwareInterrupts<S: ByteSource>(
   var decoded: [FirmwareDecodedInterrupt] = []
   decoded.reserveCapacity(evidence.count)
   for item in evidence {
+    var parentPhandle: UInt32?
+    if case .phandle(let phandle) = item.parent { parentPhandle = phandle }
+    var words = item.words
+    if let interruptMaps {
+      switch interruptMaps.translate(node: node, parent: item.parent, specifier: item.words)
+      {
+      case .controller(let phandle, let specifier):
+        parentPhandle = phandle
+        words = specifier
+      case .unrouted, .malformed:
+        // PD-123 makes translation failure per-interrupt failure ownership:
+        // a missing row, wrong shape or malformed cascade yields no resource
+        // for that specifier, never authority for its untranslated number.
+        continue
+      }
+    }
+    guard let endPhandle = parentPhandle,
+      let controller = controllers.controller(for: endPhandle),
+      words.count == Int(controller.cells)
+    else { return .malformed }
     let interrupt: FirmwareDecodedInterrupt?
-    switch item.controller.binding {
+    switch controller.binding {
     case .armGicV2:
-      interrupt = decodeGicV2(item.words)
+      interrupt = decodeGicV2(words)
     case .armGicV3:
-      interrupt = decodeGicV3(item.words)
+      interrupt = decodeGicV3(words)
     case .riscvPlic, .riscvPlicWithTrigger:
-      interrupt = decodePlic(item.words, sourceLimit: item.controller.sourceLimit)
+      interrupt = decodePlic(words, sourceLimit: controller.sourceLimit)
     case .riscvAplic:
-      interrupt = decodeAplic(item.words, sourceLimit: item.controller.sourceLimit)
+      interrupt = decodeAplic(words, sourceLimit: controller.sourceLimit)
     case .bindingSpecific:
-      return .unsupportedBinding(controller: item.controller.phandle)
+      return .unsupportedBinding(controller: controller.phandle)
     }
     guard let interrupt else { return .malformed }
     decoded.append(interrupt)

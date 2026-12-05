@@ -88,12 +88,28 @@ public final class MacPowerHost: @unchecked Sendable {
       ? UInt32(max(0,min(100,(current / maximum * 100).rounded()))) : .max
     let timeToEmptyMinutes = (description[kIOPSTimeToEmptyKey] as? NSNumber)?.intValue ?? 0
     let timeToFullMinutes = (description[kIOPSTimeToFullChargeKey] as? NSNumber)?.intValue ?? 0
+    let milliamps = (description["Current"] as? NSNumber)?.int64Value
+      ?? (description["Amperage"] as? NSNumber)?.int64Value
+    let millivolts = (description["Voltage"] as? NSNumber)?.int64Value
     return PowerSourceSample(
       id: id, kind: kind, percent: percent, isPresent: present,
       online: online, charging: charging,
       full: description[kIOPSIsChargedKey] as? Bool ?? false,
       timeToEmpty: discharging && !charging ? nanoseconds(minutes: timeToEmptyMinutes) : 0,
-      timeToFull: charging ? nanoseconds(minutes: timeToFullMinutes) : 0)
+      timeToFull: charging ? nanoseconds(minutes: timeToFullMinutes) : 0,
+      drawMilliwatts: milliwatts(currentMilliamps: milliamps, voltageMillivolts: millivolts))
+  }
+  /// Magnitude of instantaneous power in milliwatts from signed milliamps and
+  /// millivolts; zero when either measurement is absent or invalid. mA × mV is
+  /// microwatts; overflow or power beyond UInt32.max milliwatts clamps.
+  public static func milliwatts(currentMilliamps: Int64?, voltageMillivolts: Int64?) -> UInt32 {
+    guard let currentMilliamps, let voltageMillivolts, voltageMillivolts > 0,
+      currentMilliamps != 0, currentMilliamps != Int64.min
+    else { return 0 }
+    let magnitude = currentMilliamps < 0 ? -currentMilliamps : currentMilliamps
+    let product = magnitude.multipliedReportingOverflow(by: voltageMillivolts)
+    let milliwatts = (product.overflow ? Int64.max : product.partialValue) / 1000
+    return milliwatts >= Int64(UInt32.max) ? .max : UInt32(milliwatts)
   }
   public static func readSources() -> [PowerSourceSample] {
     guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -109,11 +125,14 @@ public final class MacPowerHost: @unchecked Sendable {
   }
   @MainActor public func refresh() {
     let samples = Self.normalizedSources(sampleSources())
-    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 1028) { storage in
-      let p = UnsafeMutableRawBufferPointer(rebasing: UnsafeMutableRawBufferPointer(storage)[..<(4 + 32*samples.count)])
+    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: PowerWire.maximumPayload) { storage in
+      let record = PowerSourceSample.recordSize
+      let p = UnsafeMutableRawBufferPointer(
+        rebasing: UnsafeMutableRawBufferPointer(storage)[..<(4 + record*samples.count)])
       Wire.write(UInt64(samples.count), to: p, at: 0, width: 4)
       for (index,sample) in samples.enumerated() {
-        sample.encode(into: UnsafeMutableRawBufferPointer(rebasing: p[(4+32*index)..<(36+32*index)]))
+        sample.encode(into: UnsafeMutableRawBufferPointer(
+          rebasing: p[(4+record*index)..<(4+record*(index+1))]))
       }
       sequence &+= 1
       PowerWire.send(channel, kind: PowerKind.sources, sequence: sequence, payload: UnsafeRawBufferPointer(p))
