@@ -67,7 +67,11 @@ public API.
   the server value is destroyed, so a medium-change or removal hook can
   guarantee that this incarnation never touches the medium again. The worker
   is one server incarnation only; replacement media receive a fresh worker,
-  fresh rings and a fresh epoch rather than reusing its state.
+  fresh rings and a fresh epoch rather than reusing its state. Its separate
+  eject withdrawal drains requests already committed to the FIFO ring before
+  synchronizing the volume on that same worker thread; the caller owns the
+  admission-closing and reply-consumption boundary, while `stop()` remains
+  the unsynchronized surprise-removal path.
   `HostedRemovableInProcess` composes those primitives for hosted tools and
   composition tests: every accepted volume receives fresh stable ring memory
   and client endpoints, its server moves onto one worker, ring access is
@@ -76,9 +80,15 @@ public API.
   terminal mount, not a silent ring: client pushes and pops refuse it, and
   withdrawal (explicitly or on the first later client access) releases its
   ring allocation exactly once and removes the exact launch from hotplug
-  ownership before any later medium change or removal. This remains an
-  in-process primitive, not multi-process kernel composition; the product
-  still owns endpoint handoff, Memory shares and ring notification policy.
+  ownership before any later medium change or removal. Administrative eject
+  is exact rather than a timed close: composition tracks successful pushes
+  and consumed replies, refuses to begin while one is unanswered, closes
+  admission under the same serialization, drains anything already committed
+  to the worker's FIFO ring, synchronizes the volume on the worker thread
+  and only then withdraws the launch. A failed sync remains terminal and is
+  reported distinctly. This remains an in-process primitive, not
+  multi-process kernel composition; the product still owns endpoint handoff,
+  Memory shares and ring notification policy.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the

@@ -124,14 +124,14 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   Needs `EDK2_CODE`, an `EDK2_VARS` that enforces
   Secure Boot, `SECURE_BOOT_KEY` and `SECURE_BOOT_CERT` for a key in its
   `db`, and an OpenSSL with ML-DSA (`OPENSSL`).
-- `qemu/secure-boot-vars.sh <AAVMF_VARS with Secure Boot> <output directory>`:
+- `qemu/secure-boot-vars.sh <EDK II variable store template> <output directory>`:
   makes the Secure Boot pieces the two runners ask for — a fresh disposable
-  signing key pair and a copy of the given variable store with that key's
-  certificate added to its `db`, checked to enforce Secure Boot. The
-  template is the `AAVMF_VARS.ms.fd` of a `qemu-efi-aarch64` package
-  (Debian, Ubuntu) or any other aarch64 EDK II store with the Secure Boot
-  variables formatted; the plain `AAVMF_VARS.fd` is blank flash and does
-  not serve. Needs virt-fw-vars (the virt-firmware Python package).
+  signing key pair and a copy of the given variable store enforcing Secure
+  Boot with that key's certificate as its platform key, key-exchange key
+  and `db` entry, so any formatted store of the machine's architecture
+  serves, blank flash included: the aarch64 `AAVMF_VARS` (padded to 64 MiB
+  as distributions ship it), the x64 `OVMF_VARS` or the rv64 store QEMU
+  ships. Needs virt-fw-vars (the virt-firmware Python package).
 - `qemu/slots.sh <work directory>`: section 6.5 on the same path, with the
   scenarios of `../soc/qemu/slots.sh`: slot tries and fallback across the
   cold restarts tarboot asks firmware for, the anti-rollback counter, the

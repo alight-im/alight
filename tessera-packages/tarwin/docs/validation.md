@@ -318,8 +318,9 @@ Release packaging is an independent trust boundary. The detailed contract is
    extracts and authenticates the train under installation trust and checks
    the self-describing header against the signed manifests.
 4. Stage carried media, bootable recovery media, recovery volume/disk images,
-   complete release layouts, mirror trees and macOS transport archives only
-   from authenticated input, then run the matching `*check` command.
+   complete release layouts, mirror trees, macOS transport archives and macOS
+   attachable release disk images only from authenticated input, then run the
+   matching `*check` command.
 
 Representative commands are:
 
@@ -340,6 +341,15 @@ tarwin-package-pack bootimage --package <archive> --output <volume-image> \
 tarwin-package-pack releasecheck --release <release-directory> \
   --release-root <root-certificate.der> \
   --boot-driver <archive-member>
+
+tarwin-package-pack macosimage --release <release-directory> \
+  --output <release.dmg> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
+tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
 ```
 
 Repeat `--boot-driver` in installation-policy load order and supply platform
@@ -348,11 +358,24 @@ policy requires. The packaging README defines those options and the remaining
 `media`, `bootmedia`, `bootdisk`, `release`, `macosarchive`, mirror,
 metadata and catalog forms.
 
-The macOS ZIP64 transport archive is only the macOS-native transport form of
-an already authenticated release layout. It is not a substitute for archive
-authentication, boot-set authentication or mirror discovery validation.
-Likewise, `.DS_Store` and `._*` names are tolerated only as macOS metadata in
-carried-media layouts; recovery never interprets them.
+The macOS ZIP64 transport archive and the read-only uncompressed UDIF release
+disk image are macOS-native transport forms of an already authenticated release
+layout. Neither is a substitute for archive authentication, boot-set
+authentication or mirror discovery validation. The disk image's media bytes
+are a deterministic MBR-partitioned FAT volume carrying exactly the six release
+artifacts followed by `release.trl` at the volume root; the package formats
+that volume itself, so host disk-image, partitioning and formatting tools are
+not part of production. UDIF checksums are transport corruption evidence for
+macOS, never installation trust. `macosimagecheck` rejects noncanonical UDIF,
+partition, FAT and root-namespace bytes, extracts the exact namespace privately
+and then applies the same installation validation as `releasecheck`. As a
+disk-image-specific check it also requires the authenticated inventory to imply
+the same deterministic FAT geometry, partition table and disk length. The image
+is a transport for the install contract, not a seventh inventoried release
+artifact. `macosimage` writes a temporary sibling and moves it into place only
+when complete, never replacing an existing output. Likewise, `.DS_Store` and
+`._*` names are tolerated only as macOS metadata in carried-media layouts;
+recovery never interprets them.
 
 The package validation suite is part of the root integration gate. For a
 targeted packaging change, run only the changed suite through the queue, for

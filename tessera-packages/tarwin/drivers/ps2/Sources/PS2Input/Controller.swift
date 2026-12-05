@@ -697,6 +697,70 @@ public final class I8042Controller {
     return answer
   }
 
+  /// One one-time programmable configuration row of a version 8 device.
+  /// Row 1 is answered after two poll-mode commands and row 0 after two
+  /// stream-mode commands; the repetition is the firmware's addressing
+  /// knock, not a mode the driver means to leave behind.
+  private func alpsV8OTP(_ port: PS2Port, row: Int) throws(DriverError) -> [UInt8] {
+    let command: UInt8 = row == 1 ? 0xf0 : 0xea
+    try send(port, [command, command])
+    let answer = try send(port, [0xe9], expecting: 3)
+    guard answer.count == 3 else { throw .deviceNotResponding }
+    return answer
+  }
+
+  /// Reads the geometry, button shape and optional stick facts a version 8
+  /// device carries in its two OTP rows. Distances stay in sensor units;
+  /// the pitch is needed only for the firmware's geometry conversation, not
+  /// for the HID surface. Standard devices have no stick bit; SS4+ devices
+  /// without one in OTP are distinguished by their 0x00d7 register.
+  private func alpsV8Facts(
+    _ port: PS2Port, deviceID: UInt32
+  ) throws(DriverError) -> (
+    xMaximum: Int, yMaximum: Int, usesButtonPad: Bool, hasDualPoint: Bool
+  ) {
+    let otp1 = try alpsV8OTP(port, row: 1)
+    let otp0 = try alpsV8OTP(port, row: 0)
+    let plus = deviceID == 0x730328
+
+    let xMaximum: Int
+    let yMaximum: Int
+    let buttonPad: Bool
+    var dualPoint = false
+    if plus {
+      let xElectrodes = 16 + Int(otp0[2] & 0x0f)
+      let yElectrodes = 5 + Int(otp0[2] >> 4 & 0x0f)
+      xMaximum = (xElectrodes - 1) * 128
+      yMaximum = (yElectrodes - 1) * 128
+      buttonPad = otp1[0] & 0x02 != 0
+      dualPoint = otp0[0] & 0x10 != 0
+    } else {
+      let xElectrodes = 7 + Int(otp1[0] & 0x0f)
+      let yElectrodes = 7 + Int(otp1[0] >> 4 & 0x0f)
+      xMaximum = (xElectrodes - 1) * 256
+      yMaximum = (yElectrodes - 1) * 256
+      buttonPad = otp1[1] & 0x08 != 0
+    }
+
+    if plus, !dualPoint {
+      var register: UInt8?
+      if (try? alpsV3ExitCommandMode(port)) != nil {
+        do throws(DriverError) {
+          try alpsV3EnterCommandMode(port)
+          register = try alpsV3ReadRegister(port, 0x00d7)
+          try alpsV3ExitCommandMode(port)
+        } catch {
+          _ = try? alpsV3ExitCommandMode(port)
+        }
+      }
+      // The firmware expects reporting enabled after this probe even though
+      // the real bring-up enables it again later.
+      _ = try? send(port, [0xf4])
+      dualPoint = register == 0x0c || register == 0x1d
+    }
+    return (xMaximum, yMaximum, buttonPad, dualPoint)
+  }
+
   /// Reads the E6, E7 and EC reports and matches the model table. Nil is
   /// another pointing device or an ALPS generation or packet form this
   /// driver does not serve; it is not a controller failure.
@@ -816,6 +880,24 @@ public final class I8042Controller {
         usesButtonPad: ec[1] != 0xba)
     }
 
+
+    // Version 8 is the SS4 generation: the E7 signature alone selects it,
+    // while its OTP rows carry the sensor geometry, whether it is a clickpad
+    // and whether an SS4+ device has a stick.
+    if e7[0] == 0x73, e7[1] == 0x03, e7[2] == 0x14 || e7[2] == 0x28 {
+      let deviceID = UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2])
+      let facts = try alpsV8Facts(port, deviceID: deviceID)
+      return PS2ALPSTouchpadInfo(
+        protocolVersion: 8,
+        deviceID: deviceID,
+        firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
+        byte0: 0x18,
+        mask0: 0x18,
+        hasDualPoint: facts.hasDualPoint,
+        xMaximum: facts.xMaximum,
+        yMaximum: facts.yMaximum,
+        usesButtonPad: facts.usesButtonPad)
+    }
 
     // Version 3 devices share no fixed E7 signature. The command-mode
     // response names Pinnacle (88-07-90 through 88-07-9d) and Rushmore
@@ -1099,6 +1181,23 @@ public final class I8042Controller {
     try send(port, [0xf3, 0x64, 0xf4])
   }
 
+  /// Selects version 8 absolute mode. The two stream commands and the
+  /// rate pair are the generation's mode knock; register 0x001d then lowers
+  /// the noise-packet rate before ordinary reporting is enabled.
+  private func alpsV8Start(_ port: PS2Port) throws(DriverError) {
+    try send(port, [0xea, 0xea, 0xf3, 0x64, 0xf3, 0x28])
+    try alpsV3ExitCommandMode(port)
+    do throws(DriverError) {
+      try alpsV3EnterCommandMode(port)
+      try alpsV3WriteRegister(port, 0x001d, 0x20)
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+    try send(port, [0xf4])
+  }
+
   /// Selects version 7 absolute mode. The two resolution registers are
   /// read even though the HID surface stays in sensor units: the firmware
   /// expects the whole geometry conversation before its mode register is
@@ -1226,6 +1325,10 @@ public final class I8042Controller {
     }
     if info.protocolVersion == 7 {
       try alpsV7Start(port)
+      return
+    }
+    if info.protocolVersion == 8 {
+      try alpsV8Start(port)
       return
     }
     if info.hasPassThrough { try alpsPassthrough(port, enable: true) }

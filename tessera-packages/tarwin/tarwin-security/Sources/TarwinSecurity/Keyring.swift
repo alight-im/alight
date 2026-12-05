@@ -86,6 +86,20 @@ public struct KernelKeyring: ~Copyable {
 
   public var capacity: Int { slots.count }
 
+  /// Whether `bytes` is disjoint from the pinned backing storage whose
+  /// slots, key material and wrapped forms this keyring borrows. The keyring
+  /// and the security service use the proof before serializing into caller
+  /// memory; false means no valid disjointness evidence, never proof that an
+  /// overlap exists.
+  public func storageIsDisjoint(from bytes: UnsafeRawBufferPointer) -> Bool {
+    let (byteCount, overflow) = slots.count.multipliedReportingOverflow(
+      by: MemoryLayout<KeyringSlot>.stride)
+    guard !overflow else { return false }
+    return memoryRegionsDisjoint(
+      UnsafeRawPointer(slots.baseAddress), byteCount,
+      bytes.baseAddress, bytes.count)
+  }
+
   // MARK: Slots
 
   private func index(of reference: UInt64) -> Int? {
@@ -250,22 +264,38 @@ public struct KernelKeyring: ~Copyable {
   }
 
   /// Write the wrapped form of `key` under `wrappingKey`. The output can be
-  /// stored anywhere; it yields the key again only through `unwrap` or
-  /// `installLocked` with the same wrapping key. False when either key is
-  /// unusable or `output` is not exactly the wrapped length.
+  /// stored anywhere outside the keyring's pinned backing storage; it yields
+  /// the key again only through `unwrap` or `installLocked` with the same
+  /// wrapping key. False — with no output byte written — when either key is
+  /// unusable, `output` is not exactly the wrapped length, or it overlaps the
+  /// keyring. The bounded wrapped form is staged first so no refusal can
+  /// leave a partial wrapped key.
   public func wrap(
     _ key: UInt64, under wrappingKey: UInt64, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
     guard let index = index(of: key), slots[index].state == slotReady,
       let keyClass = KeyringKeyClass(rawValue: slots[index].keyClass),
       let wrappingIndex = readyIndex(of: wrappingKey, .wrapping),
-      output.count == Self.wrappedByteCount(keyClass)
+      output.count == Self.wrappedByteCount(keyClass),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(output))
     else { return false }
-    return withClassWrappingKey(wrappingIndex, keyClass) { effective in
-      aesKeyWrap(
-        wrappingKey: effective,
-        key: UnsafeRawBufferPointer(material(index, keyClass.byteCount)), into: output)
+    let wrappedCount = Self.wrappedByteCount(keyClass)
+    guard wrappedCount <= 72 else { return false }
+    var staged = InlineArray<72, UInt8>(repeating: 0)
+    defer { withUnsafeMutableBytes(of: &staged) { eraseSecretBytes($0) } }
+    let wrapped = withUnsafeMutableBytes(of: &staged) { scratch in
+      withClassWrappingKey(wrappingIndex, keyClass) { effective in
+        aesKeyWrap(
+          wrappingKey: effective,
+          key: UnsafeRawBufferPointer(material(index, keyClass.byteCount)),
+          into: UnsafeMutableRawBufferPointer(rebasing: scratch[0..<wrappedCount]))
+      }
     }
+    guard wrapped else { return false }
+    withUnsafeBytes(of: &staged) { stagedBytes in
+      for index in 0..<wrappedCount { output[index] = stagedBytes[index] }
+    }
+    return true
   }
 
   /// Unwrap `wrapped` into a new key of class `keyClass`. Nil when the bytes

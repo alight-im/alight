@@ -9,6 +9,13 @@ import TarwinReadOnlyFS
 public enum HostedRemovableServerWorkerEnd: Equatable {
   case compositionStop
   case serverStopped
+  /// A drained administrative eject synchronized the volume cleanly before
+  /// the server was destroyed.
+  case ejected
+  /// A drained administrative eject reached the volume's flush or media
+  /// error path. The worker is still terminal because that error path fences
+  /// the volume against later writes.
+  case ejectFailed
 }
 
 /// One synchronous worker for a fully constructed removable FAT or exFAT
@@ -50,16 +57,26 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
   }
 
   private final class State: @unchecked Sendable {
+    private enum Withdrawal {
+      case none, stop, eject
+    }
+
     private let condition = NSCondition()
     private var generation: UInt64 = 0
-    private var stopRequested = false
+    private var withdrawal: Withdrawal = .none
     private var finished = false
     private var terminalEnd: HostedRemovableServerWorkerEnd?
 
     var shouldStop: Bool {
       condition.lock()
       defer { condition.unlock() }
-      return stopRequested
+      return withdrawal == .stop
+    }
+
+    var shouldEject: Bool {
+      condition.lock()
+      defer { condition.unlock() }
+      return withdrawal == .eject
     }
 
     var isFinished: Bool {
@@ -91,7 +108,15 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
 
     func requestStop() {
       condition.lock()
-      stopRequested = true
+      if withdrawal == .none { withdrawal = .stop }
+      generation &+= 1
+      condition.broadcast()
+      condition.unlock()
+    }
+
+    func requestEject() {
+      condition.lock()
+      if withdrawal == .none { withdrawal = .eject }
       generation &+= 1
       condition.broadcast()
       condition.unlock()
@@ -99,7 +124,7 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
 
     func waitForWork(since token: UInt64) {
       condition.lock()
-      while generation == token && !stopRequested && !finished {
+      while generation == token && withdrawal != .stop && !finished {
         condition.wait()
       }
       condition.unlock()
@@ -179,12 +204,25 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
   /// changed.
   public func wake() { state.wake() }
 
-  /// Withdraw this mount synchronously. The running file-system operation,
-  /// if one is inside the worker at the moment of the request, first reaches
-  /// its own terminal point; no later server step begins. Repeated calls do
-  /// not stop or destroy anything twice.
+  /// Withdraw this mount synchronously without an administrative sync. The
+  /// running file-system operation, if one is inside the worker at the moment
+  /// of the request, first reaches its own terminal point; no later server
+  /// step begins. Repeated calls do not stop or destroy anything twice. This
+  /// is the surprise-removal path; a planned eject uses `eject()` instead.
   public func stop() {
     state.requestStop()
+    state.waitUntilFinished()
+  }
+
+  /// Drain every request already committed to the server ring, synchronize
+  /// the volume and then withdraw this mount synchronously. The composition
+  /// must close request admission before calling this: the worker can drain
+  /// ring entries that already exist, but cannot by itself prove that another
+  /// endpoint owner is not about to commit one more. Reply-ring backpressure
+  /// is part of that drain, so callers must keep consuming replies. The first
+  /// withdrawal request wins against a concurrent `stop()`.
+  public func eject() {
+    state.requestEject()
     state.waitUntilFinished()
   }
 
@@ -212,8 +250,8 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
     state.finish(end)
   }
 
-  private static func drive<H>(
-    server: consuming FsRequestServer<H>,
+  private static func drive<V: WritableVolume>(
+    server: consuming FsRequestServer<WritableRequestHandler<V>>,
     state: State,
     loadShare: @escaping LoadShare,
     storeShare: @escaping StoreShare,
@@ -232,7 +270,22 @@ public final class HostedRemovableServerWorker: @unchecked Sendable {
         continue
       case .stopped:
         return .serverStopped
-      case .waitRequest, .waitReply:
+      case .waitRequest:
+        if state.shouldEject {
+          // The server is single-threaded and request rings are FIFO. Reaching
+          // an empty request ring here means every committed change has been
+          // served and every produced reply has been published, so one direct
+          // volume sync is the administrative eject record's exact equivalent.
+          guard !server.handler.volume.broken else { return .ejectFailed }
+          do {
+            try server.handler.volume.sync()
+            return .ejected
+          } catch {
+            return .ejectFailed
+          }
+        }
+        state.waitForWork(since: generation)
+      case .waitReply:
         state.waitForWork(since: generation)
       }
     }

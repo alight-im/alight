@@ -658,6 +658,33 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return total.overflow ? .max : total.partialValue
   }
 
+  /// Apply one exact footprint publication to the process's job accounting.
+  /// The lifecycle gate's earlier proof ends when it is released, so the raw
+  /// process address cannot be used outside the object space's read epoch:
+  /// termination may otherwise finish cleanup and recycle the fixed process
+  /// slot before the accounting lock is taken. Revalidating generation and
+  /// address inside the epoch makes the accounting edge either hit the exact
+  /// live process or miss it; it can never charge the slot's next occupant.
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot.
+  @_semantics("tarwin.context.any")
+  mutating func setJobFootprintInEpoch<M: CallMachine>(
+    token: LifecycleProcessToken, processAddress: UInt, total: UInt64,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M,
+    observingAccounting: (() -> Void)?
+  ) -> Bool {
+    guard processAddress != 0,
+      let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: processAddress)
+    else { return false }
+    return unsafe withLiveProcessInEpoch(
+      token: token, process: process, tasks: tasks, machine: machine
+    ) { process in
+      let accepted = unsafe tasks.pointee.setFootprint(of: process, to: total)
+      observingAccounting?()
+      return accepted
+    } ?? false
+  }
+
   /// The lifecycle token of a process the task space has just created. This
   /// is the composition edge after `KernelTaskSpace.createProcess` succeeds
   /// and before the process handle or first thread can escape: admission is
@@ -1104,12 +1131,27 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// scan. tarwin-mm calls this with its memory lock held, so this method only
   /// stores the number and answers the publication its caller performs next;
   /// job accounting itself is updated here through the task space's own lock,
-  /// never under the registry lock.
+  /// never under the registry lock. The accounting half runs inside the object
+  /// space's read epoch so termination cannot recycle the process slot beneath
+  /// it.
   // Invariant: `tasks` is the kernel's pinned task space.
   @_semantics("tarwin.context.any")
-  public mutating func memoryFootprintChanged(
+  public mutating func memoryFootprintChanged<M: CallMachine>(
     slot memorySlot: Int, addressSpace: UInt64, bytes: UInt64,
-    tasks: UnsafeMutablePointer<KernelTaskSpace>
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
+  ) -> LifecycleFootprintApplication? {
+    unsafe memoryFootprintChanged(
+      slot: memorySlot, addressSpace: addressSpace, bytes: bytes, tasks: tasks,
+      machine: machine, observingAccounting: nil)
+  }
+
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot.
+  @_semantics("tarwin.context.any")
+  mutating func memoryFootprintChanged<M: CallMachine>(
+    slot memorySlot: Int, addressSpace: UInt64, bytes: UInt64,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M,
+    observingAccounting: (() -> Void)?
   ) -> LifecycleFootprintApplication? {
     gate.lock()
     guard let slot = addressIndex.find(addressSpace),
@@ -1142,11 +1184,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       if let pressureToken {
         pressureApplied = unsafe pressure.pointee.setFootprint(pressureToken, to: total)
       }
-      if processAddress != 0,
-        let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: processAddress)
-      {
-        jobAccountingApplied = unsafe tasks.pointee.setFootprint(of: process, to: total)
-      }
+      jobAccountingApplied = unsafe setJobFootprintInEpoch(
+        token: LifecycleProcessToken(slot: slot, generation: generation),
+        processAddress: processAddress, total: total, tasks: tasks, machine: machine,
+        observingAccounting: observingAccounting)
       if !jobAccountingApplied { queueFootprintViolation(slot: slot, generation: generation) }
     }
     return LifecycleFootprintApplication(
@@ -1159,12 +1200,25 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// GPU memory and kernel memory charged to the process (Tarwin §13.13).
   /// The external owners keep their own per-kind totals and hand their sum
   /// here; lifecycle composition owns the addition and both downstream
-  /// publications.
+  /// publications. Job accounting runs inside the same object-space read-epoch
+  /// identity barrier as a memory report.
   // Invariant: `tasks` is the kernel's pinned task space.
   @_semantics("tarwin.context.any")
-  public mutating func setExternalFootprint(
+  public mutating func setExternalFootprint<M: CallMachine>(
     of token: LifecycleProcessToken, to bytes: UInt64,
-    tasks: UnsafeMutablePointer<KernelTaskSpace>
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
+  ) -> LifecycleFootprintApplication? {
+    unsafe setExternalFootprint(
+      of: token, to: bytes, tasks: tasks, machine: machine, observingAccounting: nil)
+  }
+
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot.
+  @_semantics("tarwin.context.any")
+  mutating func setExternalFootprint<M: CallMachine>(
+    of token: LifecycleProcessToken, to bytes: UInt64,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M,
+    observingAccounting: (() -> Void)?
   ) -> LifecycleFootprintApplication? {
     gate.lock()
     guard isLive(token) else { gate.unlock(); return nil }
@@ -1185,12 +1239,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     if let pressureToken {
       pressureApplied = unsafe pressure.pointee.setFootprint(pressureToken, to: total)
     }
-    var jobAccountingApplied = false
-    if processAddress != 0,
-      let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: processAddress)
-    {
-      jobAccountingApplied = unsafe tasks.pointee.setFootprint(of: process, to: total)
-    }
+    let jobAccountingApplied = unsafe setJobFootprintInEpoch(
+      token: token, processAddress: processAddress, total: total, tasks: tasks,
+      machine: machine, observingAccounting: observingAccounting)
     if !jobAccountingApplied {
       queueFootprintViolation(slot: slot, generation: token.generation)
     }
@@ -1202,12 +1253,12 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
 
   // Invariant: `process` and `tasks` are the pinned objects of the task space.
   @_semantics("tarwin.context.any")
-  public mutating func externalFootprintChanged(
+  public mutating func externalFootprintChanged<M: CallMachine>(
     of process: UnsafeMutablePointer<ProcessCallState>, to bytes: UInt64,
-    tasks: UnsafeMutablePointer<KernelTaskSpace>
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
   ) -> LifecycleFootprintApplication? {
     guard let token = unsafe token(ofProcess: process) else { return nil }
-    return unsafe setExternalFootprint(of: token, to: bytes, tasks: tasks)
+    return unsafe setExternalFootprint(of: token, to: bytes, tasks: tasks, machine: machine)
   }
 
   @_semantics("tarwin.context.any")

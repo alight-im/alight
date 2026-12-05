@@ -1,6 +1,6 @@
-// ALPS PS/2 touchpads in protocol versions 1, 2, 3, 4, 5, 6 and 7, in
-// their native absolute modes: the model facts needed to bring one up, and
-// the absolute packets turned into precision-touchpad HID reports.
+// ALPS PS/2 touchpads in protocol versions 1 through 8, in their native
+// absolute modes: the model facts needed to bring one up, and the absolute
+// packets turned into precision-touchpad HID reports.
 
 /// Which form a model's extra front and back buttons use.
 public enum PS2ALPSFrontBackButtons: Equatable, Sendable {
@@ -82,19 +82,22 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   /// 3, 4 and 5 are semi-multi-touch: one exact position plus one corner of
   /// the contact bitmap. Version 7 carries only two positions in a packet,
   /// but four tracking slots let a replacement contact start under an
-  /// unused identity instead of stealing a continuing one. Earlier and
-  /// version-6 forms carry one position.
+  /// unused identity instead of stealing a continuing one. Version 8 carries
+  /// four positions across a two-packet sequence. Earlier and version-6 forms
+  /// carry one position.
   var contactCount: Int {
-    if protocolVersion == 7 { return 4 }
+    if protocolVersion == 7 || protocolVersion == 8 { return 4 }
     return protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 2 : 1
   }
 
   /// The number of contacts the firmware counts. Semi-multi-touch bitmaps
   /// can name four contacts even though only two positions are derivable
   /// from them. Version 7's three-to-six-contact count can include two
-  /// more resting in a clickpad's button areas.
+  /// more resting in a clickpad's button areas. Version 8 can name five
+  /// contacts even though only four positions are tracked.
   var firmwareContactCount: Int {
     if protocolVersion == 7 { return 8 }
+    if protocolVersion == 8 { return 5 }
     return protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 4 : 1
   }
 
@@ -102,7 +105,7 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   /// forward and back. A four-direction model has left and right followed
   /// by its four direction buttons and no middle.
   var buttonCount: Int {
-    if protocolVersion == 7 { return usesButtonPad ? 1 : 3 }
+    if protocolVersion == 7 || protocolVersion == 8 { return usesButtonPad ? 1 : 3 }
     if protocolVersion == 4 || protocolVersion == 6 { return 2 }
     if hasFourButtons { return 6 }
     if frontBackButtons != .none { return 5 }
@@ -237,6 +240,8 @@ struct PS2ALPSDecoder {
   private var version3StickButtonsInStickPackets = false
   private var version7PadButtons: UInt8 = 0
   private var version7StickButtons: UInt8 = 0
+  private var version8PadButtons: UInt8 = 0
+  private var version8StickButtons: UInt8 = 0
   private var reportedContactCount = 0
   private var wheelDelta = 0
   private var previousFinger = false
@@ -275,6 +280,8 @@ struct PS2ALPSDecoder {
     version3StickButtons = 0
     version7PadButtons = 0
     version7StickButtons = 0
+    version8PadButtons = 0
+    version8StickButtons = 0
     previousFinger = false
     multiPacket = nil
     secondTouch = -1
@@ -717,12 +724,12 @@ struct PS2ALPSDecoder {
     return .report(report())
   }
 
-  /// Assigns version 7's positions with the balanced reduced-matrix
-  /// matching a multitouch input consumer uses. Four tracking slots exist
-  /// even though one packet carries at most two positions: when neither
+  /// Assigns positions without hardware identities with the balanced
+  /// reduced-matrix matching a multitouch input consumer uses. Four tracking
+  /// slots exist even though one packet carries fewer positions: when neither
   /// continuing contact is a good owner of a position, it starts in an
   /// unused slot instead of stealing a continuing contact's identity.
-  private mutating func assignV7Contacts(_ positions: [(x: Int, y: Int)]) {
+  private mutating func assignTrackedContacts(_ positions: [(x: Int, y: Int)], pressure: Int) {
     func distance(_ position: (x: Int, y: Int), slot: Int) -> Int {
       let dx = contacts[slot].x - position.x
       let dy = contacts[slot].y - position.y
@@ -810,7 +817,7 @@ struct PS2ALPSDecoder {
       let position = positions[positionIndex]
       contacts[slot] = PS2ALPSContact(
         active: true, confident: true,
-        x: clampedX(position.x), y: clampedY(position.y), pressure: 0)
+        x: clampedX(position.x), y: clampedY(position.y), pressure: pressure)
     }
     for index in contacts.indices where !contacts[index].active {
       contacts[index].x = previous[index].x
@@ -894,8 +901,229 @@ struct PS2ALPSDecoder {
     version7PadButtons = pad
     buttonState = version7PadButtons | version7StickButtons
 
-    assignV7Contacts(positions)
+    assignTrackedContacts(positions, pressure: 0)
     reportedContactCount = fingers
+    wheelDelta = 0
+    return .report(report())
+  }
+
+  /// Which packet form version 8's byte 3 names.
+  private enum PS2ALPSV8PacketKind {
+    case idle, one, two, multi, stick
+  }
+
+  /// The fields one version 8 packet carries. Positions have no hardware
+  /// identities and the pressure of a multi-contact packet is one fact for
+  /// the whole packet rather than one per contact.
+  private struct PS2ALPSV8Fields {
+    var kind = PS2ALPSV8PacketKind.idle
+    var positions: [(x: Int, y: Int)] = Array(repeating: (x: 0, y: 0), count: 4)
+    var pressure = 0
+    var fingers = 0
+    var firstMultiPacket = false
+    var isMultiPacket = false
+    var left = false
+    var right = false
+    var middle = false
+    var stickLeft = false
+    var stickRight = false
+    var stickMiddle = false
+  }
+
+  private func v8Kind(_ bytes: [UInt8]) -> PS2ALPSV8PacketKind {
+    switch bytes[3] & 0x30 {
+    case 0x00:
+      let idle = bytes[0] == 0x18 && bytes[1] == 0x10 && bytes[2] == 0
+        && bytes[3] & 0x88 == 0x08 && bytes[4] == 0x10 && bytes[5] == 0
+      return idle ? .idle : .one
+    case 0x10: return .two
+    case 0x20: return .stick
+    default: return .multi
+    }
+  }
+
+  private var v8Plus: Bool { info.deviceID == 0x730328 }
+
+  private func v8StandardX(_ bytes: [UInt8], contact index: Int, plus: Bool) -> Int {
+    let base = index * 3
+    if plus {
+      return (Int(bytes[base]) << 4 & 0x0070) | (Int(bytes[base + 1]) << 4 & 0x0f80)
+    }
+    return (Int(bytes[base]) << 5 & 0x00e0) | (Int(bytes[base + 1]) << 5 & 0x1f00)
+  }
+
+  private func v8ButtonlessX(_ bytes: [UInt8], contact index: Int, plus: Bool) -> Int {
+    let base = index * 3
+    if plus {
+      return v8StandardX(bytes, contact: index, plus: true) | (Int(bytes[base]) >> 4 & 0x0008)
+    }
+    return v8StandardX(bytes, contact: index, plus: false) | (Int(bytes[base]) >> 3 & 0x0010)
+  }
+
+  private func v8StandardY(_ bytes: [UInt8], contact index: Int) -> Int {
+    let base = index * 3
+    return (Int(bytes[base + 1]) << 3 & 0x0010)
+      | (Int(bytes[base + 2]) << 5 & 0x01e0)
+      | (Int(bytes[base + 2]) << 4 & 0x0e00)
+  }
+
+  private func v8ButtonlessY(_ bytes: [UInt8], contact index: Int) -> Int {
+    v8StandardY(bytes, contact: index) | (Int(bytes[index * 3]) >> 3 & 0x0008)
+  }
+
+  /// Decodes one version 8 packet exactly by the bit fields of its form.
+  /// The third and fourth contacts of a MULTI packet are left in place when
+  /// the stored first packet is decoded over these fields, which is how one
+  /// two-packet sequence becomes positions zero through three.
+  private func decodeV8(_ bytes: [UInt8]) -> PS2ALPSV8Fields {
+    var fields = PS2ALPSV8Fields()
+    fields.kind = v8Kind(bytes)
+    let plus = v8Plus
+
+    switch fields.kind {
+    case .one:
+      let x = Int(bytes[0] & 0x07)
+        | (Int(bytes[1]) << 3 & 0x0078)
+        | (Int(bytes[1]) << 2 & 0x0380)
+        | (Int(bytes[2]) << 5 & 0x1c00)
+      let y = Int(bytes[2] & 0x0f)
+        | (Int(bytes[3]) >> 2 & 0x0030)
+        | (Int(bytes[4]) << 6 & 0x03c0)
+        | (Int(bytes[4]) << 5 & 0x0c00)
+      let rawPressure = Int(bytes[5] & 0x0f)
+        | (Int(bytes[5]) >> 1 & 0x70)
+        | Int(bytes[4] & 0x80)
+      fields.positions[0] = (x, y)
+      fields.pressure = (rawPressure * 2) & 0x7f
+      // A held click makes the firmware report zero in all three position
+      // fields; it is no contact rather than a jump to the origin.
+      fields.fingers = fields.pressure > 0 ? 1 : 0
+
+    case .two:
+      if info.usesButtonPad {
+        fields.positions[0] = (
+          v8ButtonlessX(bytes, contact: 0, plus: plus),
+          v8ButtonlessY(bytes, contact: 0))
+        fields.positions[1] = (
+          v8ButtonlessX(bytes, contact: 1, plus: plus),
+          v8ButtonlessY(bytes, contact: 1))
+      } else {
+        fields.positions[0] = (
+          v8StandardX(bytes, contact: 0, plus: plus),
+          v8StandardY(bytes, contact: 0))
+        fields.positions[1] = (
+          v8StandardX(bytes, contact: 1, plus: plus),
+          v8StandardY(bytes, contact: 1))
+      }
+      let pressureBits = Int(bytes[1] & 0x01) | (Int(bytes[1]) >> 1 & 0x02)
+      fields.pressure = pressureBits != 0 ? 0x30 : 0
+      if bytes[2] & 0x10 != 0 {
+        fields.firstMultiPacket = true
+      } else {
+        fields.fingers = 2
+      }
+
+    case .multi:
+      let noDataX: Int
+      let noDataY: Int
+      if info.usesButtonPad {
+        fields.positions[2] = (
+          v8ButtonlessX(bytes, contact: 0, plus: plus),
+          v8ButtonlessY(bytes, contact: 0))
+        fields.positions[3] = (
+          v8ButtonlessX(bytes, contact: 1, plus: plus),
+          v8ButtonlessY(bytes, contact: 1))
+        noDataX = plus ? 4088 : 8176
+        noDataY = 4088
+      } else {
+        fields.positions[2] = (
+          v8StandardX(bytes, contact: 0, plus: plus),
+          v8StandardY(bytes, contact: 0))
+        fields.positions[3] = (
+          v8StandardX(bytes, contact: 1, plus: plus),
+          v8StandardY(bytes, contact: 1))
+        noDataX = plus ? 4080 : 8160
+        noDataY = 4080
+      }
+      fields.isMultiPacket = true
+      if bytes[2] & 0x10 != 0 {
+        fields.fingers = 5
+      } else if fields.positions[3].x == noDataX, fields.positions[3].y == noDataY {
+        fields.positions[3] = (0, 0)
+        fields.fingers = 3
+      } else {
+        fields.fingers = 4
+      }
+
+    case .stick, .idle:
+      break
+    }
+
+    let buttons = Int(bytes[0] >> 5) & 0x07
+    if fields.kind == .stick {
+      fields.stickLeft = buttons & 1 != 0
+      fields.stickRight = buttons & 2 != 0
+      fields.stickMiddle = buttons & 4 != 0
+    } else {
+      fields.left = buttons & 1 != 0
+      if !info.usesButtonPad {
+        fields.right = buttons & 2 != 0
+        fields.middle = buttons & 4 != 0
+      }
+    }
+    return fields
+  }
+
+  /// Turns one whole version 8 packet into the next contact state. TWO and
+  /// MULTI are one sequence: the first packet's two positions are held until
+  /// the second arrives, and a MULTI without its first packet is noise. A
+  /// trackstick packet still moves no touch contact while the stick is not a
+  /// device of its own; its buttons merge as on the earlier DualPoints.
+  private mutating func processV8(_ bytes: [UInt8]) -> PS2DecoderEvent? {
+    var fields = decodeV8(bytes)
+    if let stored = multiPacket {
+      if fields.isMultiPacket {
+        let fingers = fields.fingers
+        let third = fields.positions[2]
+        let fourth = fields.positions[3]
+        fields = decodeV8(stored)
+        fields.positions[2] = third
+        fields.positions[3] = fourth
+        fields.fingers = fingers
+      } else {
+        multiPacket = nil
+      }
+    }
+    if fields.isMultiPacket { return nil }
+    if multiPacket == nil, fields.firstMultiPacket {
+      multiPacket = bytes
+      return nil
+    }
+    multiPacket = nil
+
+    if fields.kind == .stick {
+      guard info.hasDualPoint else { return nil }
+      var stick: UInt8 = 0
+      if fields.stickLeft { stick |= 1 }
+      if fields.stickRight { stick |= 2 }
+      if fields.stickMiddle { stick |= 4 }
+      guard stick != version8StickButtons else { return nil }
+      version8StickButtons = stick
+      buttonState = version8PadButtons | version8StickButtons
+      wheelDelta = 0
+      return .report(report())
+    }
+
+    var pad: UInt8 = fields.left ? 1 : 0
+    if fields.right { pad |= 2 }
+    if fields.middle { pad |= 4 }
+    version8PadButtons = pad
+    buttonState = version8PadButtons | version8StickButtons
+
+    let tracked = min(4, fields.fingers)
+    let positions: [(x: Int, y: Int)] = Array(fields.positions.prefix(tracked))
+    assignTrackedContacts(positions, pressure: fields.pressure)
+    reportedContactCount = fields.fingers
     wheelDelta = 0
     return .report(report())
   }
@@ -945,6 +1173,7 @@ struct PS2ALPSDecoder {
     if info.protocolVersion == 4 { return processV4(bytes) }
     if info.protocolVersion == 6 { return processV6(bytes) }
     if info.protocolVersion == 7 { return processV7(bytes) }
+    if info.protocolVersion == 8 { return processV8(bytes) }
     let versionOne = info.protocolVersion == 1
     var x: Int
     var y: Int
@@ -1097,7 +1326,7 @@ struct PS2ALPSDecoder {
     if packet.count == 1 {
       // A bare PS/2 packet is identifiable only at its first byte. It is
       // three bytes long and carries no absolute touch data here.
-      if byte & 0xc8 == 0x08 {
+      if info.protocolVersion != 8, byte & 0xc8 == 0x08 {
         packet.removeAll(keepingCapacity: true)
         bare = [byte]
         return nil
@@ -1120,7 +1349,7 @@ struct PS2ALPSDecoder {
       && packet[3] & 0x0f == 0x0f
     if info.protocolVersion < 5, byte & 0x80 != 0, !possiblyInterleaved {
       packet.removeAll(keepingCapacity: true)
-      if byte & 0xc8 == 0x08 {
+      if info.protocolVersion != 8, byte & 0xc8 == 0x08 {
         bare = [byte]
       } else if validFirst(byte) {
         packet.append(byte)
@@ -1135,6 +1364,18 @@ struct PS2ALPSDecoder {
       let invalid = (packet.count == 3 && packet[2] & 0x40 == 0)
         || (packet.count == 4 && packet[3] & 0x48 != 0x48)
         || (packet.count == 6 && packet[5] & 0x40 != 0)
+      if invalid {
+        packet.removeAll(keepingCapacity: true)
+        return nil
+      }
+    }
+
+    // Version 8 frames have a fixed one in byte 3 bit 3 and a fixed zero
+    // in byte 5 bit 4. Their first byte deliberately overlaps an ordinary
+    // PS/2 packet's, so the bare-packet rule is not applied to them.
+    if info.protocolVersion == 8 {
+      let invalid = (packet.count == 4 && packet[3] & 0x08 == 0)
+        || (packet.count == 6 && packet[5] & 0x10 != 0)
       if invalid {
         packet.removeAll(keepingCapacity: true)
         return nil

@@ -82,7 +82,11 @@ name: CI
 #   resources plus the system package inventory. `swift:` image tags are
 #   mutable even when their version text is not, so a debug build never
 #   restores release objects or vice versa and a container image update can
-#   never hand a stale object tree to a new toolchain.
+#   never hand a stale object tree to a new toolchain. Toolchain symlinks
+#   contribute target text plus live target content, so a dangling or looping
+#   link cannot break the probe by being dereferenced. If the probe still
+#   cannot prove the fingerprint, that leg compiles cold with caching
+#   disabled: the cache is an optimisation and never the revision's verdict.
 #   Cache generations carry a fingerprint of the package and its local
 #   dependency closure. Restore prefers the newest generation with exactly
 #   that fingerprint, then any generation for the same package and toolchain,
@@ -2050,14 +2054,24 @@ jobs:
           swift_real=$(readlink -f "$swift_bin")
           toolchain_bin=$(dirname "$swift_real")
           toolchain_root=$(dirname "$toolchain_bin")
-          files="$RUNNER_TEMP/toolchain-files"
-          : > "$files"
+          temp_base=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+          regular_files="$temp_base/toolchain-regular-files"
+          link_files="$temp_base/toolchain-link-files"
+          : > "$regular_files"
+          : > "$link_files"
+          add_toolchain_file() {
+            if [ -L "$1" ]; then
+              printf '%s\0' "$1" >> "$link_files"
+            else
+              printf '%s\0' "$1" >> "$regular_files"
+            fi
+          }
           for tool in \
             swift swiftc swift-frontend swift-driver swift-build swift-package \
             clang clang++ ld.lld; do
             if [ -f "$toolchain_bin/$tool" ] ||
                [ -L "$toolchain_bin/$tool" ]; then
-              printf '%s\0' "$toolchain_bin/$tool" >> "$files"
+              add_toolchain_file "$toolchain_bin/$tool"
             fi
           done
           # SwiftPM can also use the image's linker and archiver rather than
@@ -2066,7 +2080,7 @@ jobs:
           for tool in ld ar ranlib; do
             if tool_path=$(type -P "$tool"); then
               tool_real=$(readlink -f "$tool_path")
-              printf '%s\0' "$tool_real" >> "$files"
+              add_toolchain_file "$tool_real"
             fi
           done
           for dir in \
@@ -2074,10 +2088,18 @@ jobs:
             "$toolchain_root/lib/clang" \
             "$toolchain_root/libexec"; do
             if [ -d "$dir" ]; then
-              find "$dir" \( -type f -o -type l \) -print0 >> "$files"
+              find "$dir" -type f -print0 >> "$regular_files"
+              find "$dir" -type l -print0 >> "$link_files"
             fi
           done
-          fingerprint=$(
+          # Hash regular files in batches. A symlink's target text and a live
+          # target's content both shape the fingerprint, while a dangling or
+          # looping toolchain symlink contributes only its text because it has
+          # no target content to offer the compile.
+          # If the probe cannot prove this environment's fingerprint, caching
+          # is disabled for the leg rather than turning an optimisation into
+          # the revision's verdict.
+          if fingerprint=$(
             {
               swift --version 2>&1 || exit 1
               uname -m || exit 1
@@ -2089,13 +2111,38 @@ jobs:
               # package. The inventory must exist in the noble container:
               # omitting it silently would weaken exactly this fingerprint.
               dpkg-query -W -f='${binary:Package} ${Version}\n' | sort || exit 1
-              sort -uz "$files" | xargs -r -0 sha256sum
+              sort -uz "$regular_files" | xargs -r -0 sha256sum -- || exit 1
+              sort -uz "$link_files" |
+                while IFS= read -r -d '' file; do
+                  if target=$(readlink "$file" 2>/dev/null); then
+                    printf 'symlink %s -> %s\n' "$file" "$target"
+                  else
+                    printf 'symlink %s -> <unreadable>\n' "$file"
+                  fi
+                  # A live link's target content is still compile input even
+                  # when it points outside the scanned toolchain directories.
+                  # Only a dangling or looping link is represented by text
+                  # alone; dereferencing that shape is what made the probe
+                  # brittle, so it must not fail the fingerprint.
+                  if resolved=$(readlink -f "$file" 2>/dev/null) &&
+                     [ -f "$resolved" ] && [ -r "$resolved" ]; then
+                    sha256sum -- "$resolved" || exit 1
+                  fi
+                done || exit 1
             } | sha256sum | cut -d' ' -f1
-          )
-          [ -n "$fingerprint" ]
+          ); then
+            cacheable=1
+          else
+            cacheable=0
+            fingerprint=unavailable
+            echo "toolchain cache fingerprint failed; compiling without cache" \
+              "rather than treating the optimisation as the verdict" >&2
+          fi
+          [ "$cacheable" = 0 ] || [ -n "$fingerprint" ]
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
-        if: needs.detect.outputs.cold-cache != '1'
+        if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1'
         uses: actions/cache/restore@v6
         # Cache is only an optimisation: an outage in the cache service must
         # slow the leg, never decide whether the revision is sound.
@@ -2192,7 +2239,7 @@ jobs:
           fi
           echo "save=$save" >> "$GITHUB_OUTPUT"
       - name: Save the build cache
-        if: success() && steps.cache-generation.outputs.save == '1'
+        if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1'
         uses: actions/cache/save@v6
         # A cache write after a green build is useful to later runs but is no
         # part of this run's verdict.
@@ -2237,14 +2284,24 @@ jobs:
           swift_real=$(readlink -f "$swift_bin")
           toolchain_bin=$(dirname "$swift_real")
           toolchain_root=$(dirname "$toolchain_bin")
-          files="$RUNNER_TEMP/toolchain-files"
-          : > "$files"
+          temp_base=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+          regular_files="$temp_base/toolchain-regular-files"
+          link_files="$temp_base/toolchain-link-files"
+          : > "$regular_files"
+          : > "$link_files"
+          add_toolchain_file() {
+            if [ -L "$1" ]; then
+              printf '%s\0' "$1" >> "$link_files"
+            else
+              printf '%s\0' "$1" >> "$regular_files"
+            fi
+          }
           for tool in \
             swift swiftc swift-frontend swift-driver swift-build swift-package \
             clang clang++ ld.lld; do
             if [ -f "$toolchain_bin/$tool" ] ||
                [ -L "$toolchain_bin/$tool" ]; then
-              printf '%s\0' "$toolchain_bin/$tool" >> "$files"
+              add_toolchain_file "$toolchain_bin/$tool"
             fi
           done
           # SwiftPM can also use the image's linker and archiver rather than
@@ -2253,7 +2310,7 @@ jobs:
           for tool in ld ar ranlib; do
             if tool_path=$(type -P "$tool"); then
               tool_real=$(readlink -f "$tool_path")
-              printf '%s\0' "$tool_real" >> "$files"
+              add_toolchain_file "$tool_real"
             fi
           done
           for dir in \
@@ -2261,10 +2318,18 @@ jobs:
             "$toolchain_root/lib/clang" \
             "$toolchain_root/libexec"; do
             if [ -d "$dir" ]; then
-              find "$dir" \( -type f -o -type l \) -print0 >> "$files"
+              find "$dir" -type f -print0 >> "$regular_files"
+              find "$dir" -type l -print0 >> "$link_files"
             fi
           done
-          fingerprint=$(
+          # Hash regular files in batches. A symlink's target text and a live
+          # target's content both shape the fingerprint, while a dangling or
+          # looping toolchain symlink contributes only its text because it has
+          # no target content to offer the compile.
+          # If the probe cannot prove this environment's fingerprint, caching
+          # is disabled for the leg rather than turning an optimisation into
+          # the revision's verdict.
+          if fingerprint=$(
             {
               swift --version 2>&1 || exit 1
               uname -m || exit 1
@@ -2276,13 +2341,38 @@ jobs:
               # package. The inventory must exist in the noble container:
               # omitting it silently would weaken exactly this fingerprint.
               dpkg-query -W -f='${binary:Package} ${Version}\n' | sort || exit 1
-              sort -uz "$files" | xargs -r -0 sha256sum
+              sort -uz "$regular_files" | xargs -r -0 sha256sum -- || exit 1
+              sort -uz "$link_files" |
+                while IFS= read -r -d '' file; do
+                  if target=$(readlink "$file" 2>/dev/null); then
+                    printf 'symlink %s -> %s\n' "$file" "$target"
+                  else
+                    printf 'symlink %s -> <unreadable>\n' "$file"
+                  fi
+                  # A live link's target content is still compile input even
+                  # when it points outside the scanned toolchain directories.
+                  # Only a dangling or looping link is represented by text
+                  # alone; dereferencing that shape is what made the probe
+                  # brittle, so it must not fail the fingerprint.
+                  if resolved=$(readlink -f "$file" 2>/dev/null) &&
+                     [ -f "$resolved" ] && [ -r "$resolved" ]; then
+                    sha256sum -- "$resolved" || exit 1
+                  fi
+                done || exit 1
             } | sha256sum | cut -d' ' -f1
-          )
-          [ -n "$fingerprint" ]
+          ); then
+            cacheable=1
+          else
+            cacheable=0
+            fingerprint=unavailable
+            echo "toolchain cache fingerprint failed; compiling without cache" \
+              "rather than treating the optimisation as the verdict" >&2
+          fi
+          [ "$cacheable" = 0 ] || [ -n "$fingerprint" ]
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
-        if: needs.detect.outputs.cold-cache != '1'
+        if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1'
         uses: actions/cache/restore@v6
         continue-on-error: true
         with:
@@ -2399,7 +2489,7 @@ jobs:
           fi
           echo "save=$save" >> "$GITHUB_OUTPUT"
       - name: Save the release cache
-        if: success() && steps.cache-generation.outputs.save == '1'
+        if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:

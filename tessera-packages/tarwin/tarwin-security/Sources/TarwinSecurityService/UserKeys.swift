@@ -61,10 +61,14 @@ public func userKeyEnrollmentByteCount(_ keyClass: KeyringKeyClass) -> Int {
 /// The stretch installs the credential key in the keyring only for the
 /// wrap, and it is destroyed before return whether or not the wrap
 /// succeeds: no path leaves a credential-derived key in the keyring.
-/// `output` is exactly `userKeyEnrollmentByteCount` of the key's class.
-/// False — with the credential key destroyed and no complete record
-/// written — when the key is not usable, the salt or output is the wrong
-/// length, or the iteration count is outside the platform's bounds.
+/// `output` is exactly `userKeyEnrollmentByteCount` of the key's class and
+/// disjoint from the credential, the salt and the keyring's pinned storage.
+/// False — with the credential key destroyed and no output byte written —
+/// when the key is not usable, the salt or output is the wrong length, an
+/// input overlaps the output, or the iteration count is outside the
+/// platform's bounds. The wrapped key is the first output written and the
+/// keyring's wrap boundary is itself write-nothing, so no refusal can leave
+/// a partial record.
 public func enrollUserKey(
   _ key: UInt64, credential: UnsafeRawBufferPointer, salt: UnsafeRawBufferPointer,
   iterations: UInt32, keyring: inout KernelKeyring, into output: UnsafeMutableRawBufferPointer
@@ -72,7 +76,10 @@ public func enrollUserKey(
   guard salt.count == userCredentialSaltBytes,
     userCredentialIterationsAdmissible(iterations),
     let keyClass = keyring.keyClass(of: key), keyring.usable(key),
-    output.count == userKeyEnrollmentByteCount(keyClass)
+    output.count == userKeyEnrollmentByteCount(keyClass),
+    outputDisjoint(from: credential, into: output),
+    outputDisjoint(from: salt, into: output),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(output))
   else { return false }
   var stretched = InlineArray<32, UInt8>(repeating: 0)
   let reference: UInt64? = withUnsafeMutableBytes(of: &stretched) { stretchedBytes in
@@ -85,6 +92,13 @@ public func enrollUserKey(
   guard let wrapping = reference else { return false }
   defer { _ = keyring.destroy(wrapping) }
 
+  guard
+    keyring.wrap(
+      key, under: wrapping,
+      into: UnsafeMutableRawBufferPointer(
+        rebasing: output[userKeyEnrollmentHeaderBytes..<output.count]))
+  else { return false }
+
   output[0] = userKeyEnrollmentMagic0
   output[1] = userKeyEnrollmentMagic1
   output[2] = userKeyEnrollmentMagic2
@@ -93,10 +107,7 @@ public func enrollUserKey(
   output[8] = keyClass.rawValue
   for byte in 9..<12 { output[byte] = 0 }
   for byte in 0..<userCredentialSaltBytes { output[12 + byte] = salt[byte] }
-  return keyring.wrap(
-    key, under: wrapping,
-    into: UnsafeMutableRawBufferPointer(
-      rebasing: output[userKeyEnrollmentHeaderBytes..<output.count]))
+  return true
 }
 
 /// The facts a syntactically valid enrollment record carries. Parsing never

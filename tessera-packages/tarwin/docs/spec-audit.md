@@ -34571,6 +34571,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §36 Implementation plan — Partial
 
+- Documentation fold of the change of 18334 (read, not run): macOS train
+  releases now have an attachable read-only uncompressed UDIF transport beside
+  the ZIP64 archive. `tarwin-package-pack macosimage` first validates the
+  complete authenticated release layout, then writes a deterministic
+  MBR-partitioned FAT16 or FAT32 volume whose root carries exactly the six
+  release artifacts followed by `release.trl`; the package formats the volume
+  itself, rechecks object digests while copying and never replaces an existing
+  output. `macosimagecheck` rejects noncanonical UDIF, MBR, FAT or
+  root-namespace bytes, extracts the exact namespace privately, applies the
+  same installation validation as `releasecheck` and requires the inventory to
+  imply the same deterministic FAT geometry, partition table and disk length.
+  The image is a transport for the install contract, not a seventh inventoried
+  release artifact. The UDIF checksums are transport integrity only, not
+  installation trust. The landed package tests cover end-to-end
+  staging/validation, byte reproducibility, output-conflict refusal, tampered
+  transport bytes, trailing-byte rejection and a staging/validation throughput
+  measurement. This is portable host packaging evidence only; it does not
+  change any W0-W12 milestone exit or the release-blocked status.
 - §36.1: every named package exists. "LibTessera's native backend" is
   `libtessera/` here over `tessera-packages/libtessera/app/Backend/Tarwin`.
 - §36.1 "no package depends on a higher layer": closed at 2635 (MM-194).
