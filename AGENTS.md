@@ -74,7 +74,11 @@ Everything supports Wasm as a hard constraint unless the browser API is truly
 missing. ML-only impossible APIs may be skipped, but GPU and every other
 capable API must be kept. Support Windows, Android, Linux, and every Apple
 OS 26 target as well. KCode is the natural build path because vanilla Swift
-is useless for this portability work.
+is useless for this portability work. Use unified `.anyAppleOS` deployment
+declarations instead of per-Apple-platform declarations wherever the toolchain
+supports them. `.anyAppleOS` is documented in SwiftPM main/999.0 but is not in
+the installed Xcode 27 RC Swift 6.4 PackageDescription interface, so current
+Xcode 27 RC packages cannot yet use it.
 
 ## K-framework boundary
 

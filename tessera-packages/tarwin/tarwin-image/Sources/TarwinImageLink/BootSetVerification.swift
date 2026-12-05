@@ -7,7 +7,9 @@ import TarwinImage
 // intentionally narrower than tarboot's boot admission: it uses tarboot's
 // complete inventory scan, exact member digests and canonical configuration
 // parser, then verifies every native image member with the independent image
-// proof of ImageVerification.swift. Archive-signature enrollment and signer
+// proof of ImageVerification.swift. With independent trust-store input the
+// same member extents also authenticate every non-kernel embedded proof through
+// the loader's production boundary. Archive-signature enrollment and signer
 // policy remain the release pipeline's separate decision, exactly as chain
 // enrollment does for one image.
 
@@ -76,10 +78,23 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// A native image member does not verify as the role section 6.3 assigns
   /// to it.
   case image(member: String, rejection: ImageVerificationRejection)
+  /// A non-kernel native image member's embedded proof does not authenticate
+  /// against the independent enrollment evidence supplied for a signed boot set.
+  case imageAuthentication(member: String, rejection: NativeImageSignatureVerificationRejection)
   /// The configuration asks for a kernel effect that exists only on a debug
   /// image while withholding the debug-image flag, so the handoff it asks
   /// for cannot be admitted by the kernel.
   case debugKernelOptionsWithoutDebugImage
+}
+
+/// The enrolled signer class established for a non-kernel native image. This
+/// owned value mirrors the boot and loader trust-store class namespaces without
+/// requiring either foreign enum to gain a retroactive concurrency conformance.
+public enum BootSetNativeImageSignerClass: Equatable, Sendable {
+  case tesseraRelease
+  case device
+  case developer
+  case userPlatform
 }
 
 /// What boot-set verification established, all of it carried in or proven
@@ -105,6 +120,27 @@ public struct BootSetVerification: Equatable, Sendable {
   public var deviceKitManager: ImageVerification
   public var libTessera: ImageVerification
   public var drivers: [ImageVerification]
+  /// Enrolled signer classes established for non-kernel native-image members,
+  /// keyed by their exact archive paths. Empty for internal artifact verification
+  /// without independent trust-store input; the kernel is absent because BO-052's
+  /// tarboot boundary authenticates it separately.
+  public var authenticatedImageSigners: [String: BootSetNativeImageSignerClass]
+}
+
+/// Independent trust evidence used when a signed boot-set proof authenticates
+/// every non-kernel native image during the same inventory pass that verifies
+/// the archive. The kernel remains separate because tarboot, not the loader,
+/// is its production admission consumer.
+public struct BootSetNonKernelImageAuthenticationInput: Equatable {
+  public var revocations: [UInt8]
+  public var at: Int64
+  public var enrolledRoots: [BootSetEnrolledRoot]
+
+  public init(revocations: [UInt8], at: Int64, enrolledRoots: [BootSetEnrolledRoot]) {
+    self.revocations = revocations
+    self.at = at
+    self.enrolledRoots = enrolledRoots
+  }
 }
 
 private let debugImageOnlyKernelOptionsMask =
@@ -186,10 +222,15 @@ private func bootSetAuthentication<S: ByteSource>(
 /// class's flag and option allowance. Leave it nil only for an internal
 /// artifact proof: the archive-signature hook is structural then because
 /// TIRA carries no signature bytes, so the result is artifact evidence
-/// rather than boot authority.
+/// rather than boot authority. When independent trust evidence is supplied in
+/// `nonKernelImageAuthentication`, the same inventory-bounded member copies also
+/// run the loader's production embedded-proof authentication for init, DeviceKit,
+/// LibTessera and drivers; no member is looked up a second time and the kernel
+/// remains for `verifyBootKernelImageSignature` because tarboot is its consumer.
 public func verifyBootSetArtifact<S: ByteSource>(
   _ archive: S, architecture: KernelImageArchitecture, driverNames: [String],
-  authenticatedSigner: BootSignerClass? = nil
+  authenticatedSigner: BootSignerClass? = nil,
+  nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   let authentication = bootSetAuthentication(
     archive: archive, driverNames: driverNames, authenticatedSigner: authenticatedSigner)
@@ -203,6 +244,12 @@ public func verifyBootSetArtifact<S: ByteSource>(
     || bootSet.configuration.kernelOptions & debugImageOnlyKernelOptionsMask == 0
   else { throw .debugKernelOptionsWithoutDebugImage }
 
+  var authenticatedImageSigners: [String: BootSetNativeImageSignerClass] = [:]
+  let nonKernelLoaderRoots = nonKernelImageAuthentication?.enrolledRoots.map {
+    NativeImageEnrolledRoot(
+      certificate: $0.certificate, signerClass: loaderSignerClass(forBoot: $0.signerClass))
+  }
+
   func memberBytes(_ member: BootMember, _ name: String) throws(BootSetVerificationRejection)
     -> [UInt8]
   {
@@ -215,6 +262,22 @@ public func verifyBootSetArtifact<S: ByteSource>(
     throws(BootSetVerificationRejection) -> ImageVerification
   {
     let bytes = try memberBytes(member, name)
+    if role != .kernel,
+      let authenticationInput = nonKernelImageAuthentication,
+      let loaderRoots = nonKernelLoaderRoots
+    {
+      do {
+        let imageAuthentication = try verifyNativeImageSignature(
+          image: bytes, architecture: architecture, role: role,
+          revocations: authenticationInput.revocations, at: authenticationInput.at,
+          enrolledRoots: loaderRoots)
+        authenticatedImageSigners[name] = bootSetNativeImageSignerClass(
+          forLoader: imageAuthentication.signerClass)
+        return imageAuthentication.artifact
+      } catch let rejection {
+        throw .imageAuthentication(member: name, rejection: rejection)
+      }
+    }
     do {
       return try verifyImageArtifact(bytes, architecture: architecture, role: role)
     } catch let rejection {
@@ -251,7 +314,8 @@ public func verifyBootSetArtifact<S: ByteSource>(
     deviceKitManager: try image(
       inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable),
     libTessera: try image(inventory.libTessera, "LibTessera", role: .systemFramework),
-    drivers: drivers)
+    drivers: drivers,
+    authenticatedImageSigners: authenticatedImageSigners)
 }
 
 /// The in-memory convenience form of boot-set artifact verification. The
@@ -259,9 +323,11 @@ public func verifyBootSetArtifact<S: ByteSource>(
 /// resident copy at the hosted command boundary.
 public func verifyBootSetArtifact(
   _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String],
-  authenticatedSigner: BootSignerClass? = nil
+  authenticatedSigner: BootSignerClass? = nil,
+  nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   try verifyBootSetArtifact(
     BootSetArrayBytes(bytes: archive), architecture: architecture, driverNames: driverNames,
-    authenticatedSigner: authenticatedSigner)
+    authenticatedSigner: authenticatedSigner,
+    nonKernelImageAuthentication: nonKernelImageAuthentication)
 }

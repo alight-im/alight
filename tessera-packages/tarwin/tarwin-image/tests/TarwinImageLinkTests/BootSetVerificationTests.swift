@@ -57,16 +57,20 @@ func kernelOffset(in archive: [UInt8]) -> Int? {
 
 func verificationBootSet(
   driver: [UInt8]? = nil, configuration: String = verificationBootConfiguration,
-  kernel kernelOverride: [UInt8]? = nil
+  kernel kernelOverride: [UInt8]? = nil,
+  initProcess initOverride: [UInt8]? = nil,
+  deviceKitManager deviceKitOverride: [UInt8]? = nil,
+  libTessera libTesseraOverride: [UInt8]? = nil
 ) throws -> (archive: [UInt8], kernel: [UInt8]) {
   let kernel = try kernelOverride ?? bootSetImage(.kernel)
   let archive = try packCompleteBootSetArchive(
     [
       BootSetMember(path: "kernel", bytes: kernel),
       BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
-      BootSetMember(path: "tessera.init", bytes: bootSetImage(.systemExecutable)),
-      BootSetMember(path: "devicekit.manager", bytes: bootSetImage(.systemExecutable)),
-      BootSetMember(path: "LibTessera", bytes: bootSetImage(.systemFramework)),
+      BootSetMember(path: "tessera.init", bytes: initOverride ?? bootSetImage(.systemExecutable)),
+      BootSetMember(
+        path: "devicekit.manager", bytes: deviceKitOverride ?? bootSetImage(.systemExecutable)),
+      BootSetMember(path: "LibTessera", bytes: libTesseraOverride ?? bootSetImage(.systemFramework)),
       BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
       BootSetMember(path: bootDriverPath, bytes: driver ?? bootSetImage(.driver)),
     ], driverNames: [bootDriverPath])

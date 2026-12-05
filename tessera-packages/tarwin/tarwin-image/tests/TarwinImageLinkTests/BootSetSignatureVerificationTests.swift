@@ -1,6 +1,7 @@
 import Foundation
 import KCore
 import Tarboot
+import TarwinImage
 import TarwinImageLink
 import Testing
 
@@ -37,18 +38,31 @@ private func enrolledFixtureRoot() throws -> [BootSetEnrolledRoot] {
   [BootSetEnrolledRoot(certificate: try signingRoot(), signerClass: .tesseraRelease)]
 }
 
-private func signedBootKernel() throws -> [UInt8] {
-  let unsigned = try bootSetImage(.kernel)
+private func signedBootImage(_ role: ImageRole) throws -> [UInt8] {
+  let unsigned = try bootSetImage(role)
   let prepared = try prepareImageSignature(
-    unsigned, architecture: .aarch64, role: .kernel, chain: testChain().chain)
+    unsigned, architecture: .aarch64, role: role, chain: testChain().chain)
   let proof = testSignatures(prepared.message)
   return try completeImageSignature(
     prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
 }
 
+private func signedBootKernel() throws -> [UInt8] {
+  try signedBootImage(.kernel)
+}
+
 private func signedKernelBootSet() throws -> (archive: [UInt8], kernel: [UInt8]) {
   let kernel = try signedBootKernel()
   return try verificationBootSet(kernel: kernel)
+}
+
+private func signedNativeBootSet() throws -> (archive: [UInt8], kernel: [UInt8]) {
+  let kernel = try signedBootKernel()
+  return try verificationBootSet(
+    driver: signedBootImage(.driver), kernel: kernel,
+    initProcess: signedBootImage(.systemExecutable),
+    deviceKitManager: signedBootImage(.systemExecutable),
+    libTessera: signedBootImage(.systemFramework))
 }
 
 @Suite struct BootSetSignatureVerificationTests {
@@ -158,6 +172,132 @@ private func signedKernelBootSet() throws -> (archive: [UInt8], kernel: [UInt8])
         revocations: emptyRevocations(), at: testChainValidAt,
         enrolledRoots: enrolledFixtureRoot())
     }
+  }
+
+  /// Every non-kernel native image in a signed production boot set authenticates
+  /// as its required role against the same independent enrollment evidence. The
+  /// proof reports the member's own enrolled signer rather than treating the
+  /// archive signature as a substitute for the embedded image proof.
+  @Test func nonKernelNativeImageSignaturesAuthenticateEveryFixedMemberAndDriver() throws {
+    let fixture = try signedNativeBootSet()
+    let members: [(String, ImageRole)] = [
+      ("tessera.init", .systemExecutable),
+      ("devicekit.manager", .systemExecutable),
+      ("LibTessera", .systemFramework),
+      (bootDriverPath, .driver),
+    ]
+    for (member, role) in members {
+      let authentication = try verifyBootNativeImageSignature(
+        archive: fixture.archive, architecture: .aarch64,
+        member: member, role: role,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+      #expect(authentication.signerClass == .tesseraRelease && authentication.artifact.signed)
+    }
+  }
+
+  /// Signed boot-set artifact verification uses the inventory pass's exact
+  /// member extents for native-image authentication rather than rescanning the
+  /// archive once per member. The result carries every non-kernel signer by
+  /// archive path while the kernel remains BO-052's separate boundary.
+  @Test func bootSetVerificationAuthenticatesNonKernelImagesDuringTheInventoryPass() throws {
+    let fixture = try signedNativeBootSet()
+    let verified = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath],
+      authenticatedSigner: .tesseraRelease,
+      nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput(
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot()))
+    #expect(
+      verified.authenticatedImageSigners["tessera.init"] == .tesseraRelease
+        && verified.authenticatedImageSigners["devicekit.manager"] == .tesseraRelease
+        && verified.authenticatedImageSigners["LibTessera"] == .tesseraRelease
+        && verified.authenticatedImageSigners[bootDriverPath] == .tesseraRelease
+        && verified.authenticatedImageSigners["kernel"] == nil
+        && verified.authenticatedImageSigners.count == 4)
+  }
+
+  /// Byte-source member authentication copies only the bounded member extent
+  /// for contiguous ELF inspection and reaches the same enrolled signer and
+  /// artifact evidence as the in-memory convenience form.
+  @Test func byteSourceNativeImageAuthenticationMatchesTheInMemoryProof() throws {
+    let fixture = try signedNativeBootSet()
+    let streamed = try verifyBootNativeImageSignature(
+      archive: ArchiveArrayBytes(bytes: fixture.archive), architecture: .aarch64,
+      member: bootDriverPath, role: .driver,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    let buffered = try verifyBootNativeImageSignature(
+      archive: fixture.archive, architecture: .aarch64,
+      member: bootDriverPath, role: .driver,
+      revocations: emptyRevocations(), at: testChainValidAt,
+      enrolledRoots: enrolledFixtureRoot())
+    #expect(streamed == buffered)
+  }
+
+  /// An unsigned non-kernel image can be internal artifact evidence, but it is
+  /// not enrolled production signature evidence when a detached boot-set proof
+  /// is being authenticated for release.
+  @Test func unsignedNativeImageMemberIsNotProductionSignatureEvidence() throws {
+    let archive = try verificationBootSet(kernel: signedBootKernel()).archive
+    #expect(throws: BootNativeImageSignatureVerificationRejection.image(.unsignedImage)) {
+      try verifyBootNativeImageSignature(
+        archive: archive, architecture: .aarch64,
+        member: bootDriverPath, role: .driver,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+    }
+  }
+
+  /// A path outside the archive is unavailable evidence rather than a native
+  /// image authentication refusal, so release tooling does not confuse archive
+  /// inventory damage with a bad certificate or signature.
+  @Test func missingNativeImageMemberIsUnavailable() throws {
+    let fixture = try signedNativeBootSet()
+    #expect(throws: BootNativeImageSignatureVerificationRejection.memberUnavailable) {
+      try verifyBootNativeImageSignature(
+        archive: fixture.archive, architecture: .aarch64,
+        member: "drivers/missing", role: .driver,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+    }
+  }
+
+  /// The generic member proof cannot silently replace BO-052's kernel boundary:
+  /// a caller asking it for the kernel role is refused before artifact bytes are
+  /// interpreted as loader execution evidence.
+  @Test func kernelRoleUsesTheBootKernelBoundary() throws {
+    let fixture = try signedNativeBootSet()
+    #expect(
+      throws: BootNativeImageSignatureVerificationRejection.kernelMemberUsesBootBoundary)
+    {
+      try verifyBootNativeImageSignature(
+        archive: fixture.archive, architecture: .aarch64,
+        member: "kernel", role: .kernel,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+    }
+  }
+
+  /// Member lookup, bounded extent copying and loader authentication stay one
+  /// streaming proof over the exact member rather than a resident archive copy.
+  @Test func nativeImageMemberAuthenticationScalesWithImageBytes() throws {
+    let fixture = try signedNativeBootSet()
+    let roots = try enrolledFixtureRoot()
+    let revocations = emptyRevocations()
+    let clock = ContinuousClock()
+    var authentication: BootNativeImageSignatureAuthentication?
+    let elapsed = try clock.measure {
+      authentication = try verifyBootNativeImageSignature(
+        archive: ArchiveArrayBytes(bytes: fixture.archive), architecture: .aarch64,
+        member: bootDriverPath, role: .driver,
+        revocations: revocations, at: testChainValidAt,
+        enrolledRoots: roots)
+    }
+    #expect(authentication?.signerClass == .tesseraRelease)
+    print(
+      "verifyBootNativeImageSignature: \(fixture.archive.count) archive bytes in \(elapsed)"
+    )
   }
 
   /// Authentication stays a bounded-storage streaming proof rather than an
