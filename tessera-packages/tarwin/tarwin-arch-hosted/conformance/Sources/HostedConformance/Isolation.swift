@@ -13,8 +13,9 @@ import Foundation
 // to find: a kernel panic path that crashes or wedges a case must produce a
 // failed capture and the remaining cases must still run. This file is the
 // child-report wire and the process boundary. The report is TSV with
-// base64 payloads, never JSON, and is internal to two copies of the same
-// executable.
+// base64 payloads, never JSON, travels on a dedicated file rather than the
+// child's diagnostic output streams, and is internal to two copies of the
+// same executable.
 
 private struct HostedIsolationError: Error {}
 
@@ -28,8 +29,8 @@ private func decodeChildField(_ value: String) -> String? {
 }
 
 /// Renders one executed case for the parent process. The shape is strict so
-/// truncation, an inherited stdout write or a partial crash report can never
-/// be mistaken for a case outcome.
+/// truncation or a partial crash report can never be mistaken for a case
+/// outcome.
 public func renderHostedChildReport(_ result: HostedCaseResult) -> String {
   var text = "hosted-conformance-child\tv1\n"
   text += "key\t\(result.kase.key)\n"
@@ -117,6 +118,7 @@ public struct HostedIsolatedRunner: Sendable {
       + "/tarwin-hosted-conformance-\(UUID().uuidString)"
     let outputURL = URL(fileURLWithPath: captureDirectory + "/stdout")
     let errorURL = URL(fileURLWithPath: captureDirectory + "/stderr")
+    let reportURL = URL(fileURLWithPath: captureDirectory + "/report")
     let outputHandle: FileHandle
     let errorHandle: FileHandle
     do {
@@ -142,9 +144,14 @@ public struct HostedIsolatedRunner: Sendable {
 
     let process = Process()
     process.executableURL = executableURL
-    process.arguments = ["--child-report", kase.key]
+    process.arguments = ["--child-report", kase.key, reportURL.path]
     process.standardOutput = outputHandle
     process.standardError = errorHandle
+
+    // The exit observer is armed before launch, so a child that finishes
+    // immediately cannot race installation of its own completion notice.
+    let completed = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in completed.signal() }
 
     do {
       try process.run()
@@ -156,9 +163,6 @@ public struct HostedIsolatedRunner: Sendable {
         microseconds: elapsedMicroseconds())
     }
 
-    let completed = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in completed.signal() }
-    if !process.isRunning { completed.signal() }
     let boundedTimeout = timeoutSeconds.isFinite ? min(max(timeoutSeconds, 0.001), 3_600) : 3_600
     let milliseconds = max(1, Int(boundedTimeout * 1_000))
     let wait = completed.wait(timeout: .now() + .milliseconds(milliseconds))
@@ -189,7 +193,10 @@ public struct HostedIsolatedRunner: Sendable {
         microseconds: elapsedMicroseconds())
     }
 
-    let outputText = (try? Data(contentsOf: outputURL)).flatMap {
+    // Diagnostics on stdout and stderr are deliberately not the report
+    // transport. Kernel or harness output there can never truncate or inject
+    // a machine-readable outcome.
+    let outputText = (try? Data(contentsOf: reportURL)).flatMap {
       String(data: $0, encoding: .utf8)
     } ?? ""
     guard process.terminationStatus == 0 else {
