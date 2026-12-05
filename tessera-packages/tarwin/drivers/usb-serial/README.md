@@ -32,6 +32,12 @@ record what the specifications leave open.
   bytes at the head of every packet are taken out of the bytes and turned
   into modem signals and line errors; a CH34x tells its input lines on its
   interrupt endpoint.
+  FTDI's channelled generations (the FT2232C, FT2232H and FT4232H, and the
+  single-port FT232H with them) address every request to one port: the
+  channel, one more than the port's interface number, is the index's low
+  byte, and the divisor's bits 16 and up move to its high byte, where the
+  older single-port chips have the divisor's bit 16 in the low bits and no
+  channels at all.
 - `UsbSerialDriver` is the driver of one function. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of the port's ring
@@ -56,7 +62,16 @@ record what the specifications leave open.
   CP210x port, the device of an FTDI or CH34x chip, whose requests go to
   the device):
   probe, start within a bring-up budget, the registered `Serial` endpoint,
-  stop, suspend, resume and removal.
+  stop, suspend, resume and removal. A multi-port FTDI chip is one driver
+  of the device node with one port per vendor interface: each port has a
+  session of its own on the device, since the chip's requests go to the
+  device and an interface's session may not send them, and is registered
+  on a child node the driver publishes for it. The chip's ports come up
+  together inside the one bring-up budget, suspend and resume as one
+  device, and a port is never answered from another port's line.
+  `SimulatedFTDIMulti` is the two-port FT2232C and FT2232H and the
+  four-port FT4232H for the tests, checking every request's channel
+  against the port it names.
 - `UsbSerialSimulation` is a Swift model of such an adapter for
   `UsbSimulation`'s controller: it checks every class request against the
   class's rules, journals line requests with how many bytes had arrived
@@ -81,8 +96,8 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- The multi-port PL256x family, FTDI's multi-port chips
-  (FT2232, FT4232) and the FT8U232AM, bridges sold under another vendor
+- The multi-port PL256x family, the FT8U232AM and the FT232HP/FT2232HP
+  generation, bridges sold under another vendor
   and product than the chip maker's, and the other PSTN models.
 - Break on a bridge chip (it is a level the driver would have to time, and
   the port has no timer), and a CP210x's input lines (it has to be asked;

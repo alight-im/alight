@@ -43,7 +43,10 @@ identity is known, so the entire uncertain interval reads as no generation.
 contract and to implement user-side access. Publication and invalidation are
 fixed-size sequences of atomic word operations, and one read is bounded by
 the fixed retry count independent of generation value, publication history or
-process count. Neither installs the shared page in an address space; the
+process count. `RandomGenerationPageReader.address` is the canonical
+placement calculation: the page follows the time page in the shared region
+at the top of a 47-bit or 56-bit user range, by the active 4 KiB or 16 KiB
+page size. Neither installs the shared page in an address space; the
 platform owns allocation, pinning, mappings and the trusted restore
 transition.
 

@@ -89,7 +89,12 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   description in it after a strict structural read; the generated tree
   is also accepted by `armFirmwareInterrupts(deviceTree:)` in
   tarwin-arch-aarch64, the kernel composition's own reader, finding the
-  distributor and every timer interrupt.
+  distributor and every timer interrupt. With qemu-system-aarch64 on PATH
+  the same check dumps the tree QEMU writes for the machine `run.sh` starts
+  and `check-qemu-exact.py` requires every node and property of the fixed
+  machine design to be byte-identical, but the generated `chosen` seeds the
+  stand-in must not fabricate and the memory size the SMBIOS evidence
+  decides.
 - Device-tree overlays: UEFI's required description is ACPI, but firmware
   may also publish a flattened device tree. When it does and the measured
   boot set carries overlays, the application merges them into a loader-owned

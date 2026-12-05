@@ -77,7 +77,13 @@ final class HALUnit {
     time: UnsafePointer<AudioTimeStamp>, frames: UInt32, data: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
     guard frames <= maximumFrames else { return kAudio_ParamError }
     let channels = Int(processor.ring.configuration.channels), count = Int(frames) * channels
-    let timestamp = AudioWire.nowNs()
+    // The stamp the HAL hands each callback names the batch's first frame at
+    // the converter rather than the callback's own scheduling instant, which
+    // is one buffer period or more ahead of playback and behind capture. The
+    // positions published from it are a sample-accurate synchronized pair.
+    let timestamp = AudioWire.batchEndNanos(
+      hostTime: time.pointee.mHostTime, valid: time.pointee.mFlags.contains(.hostTimeValid),
+      frames: frames, sampleRate: processor.ring.configuration.sampleRate)
     if endpoint == .playback {
       guard let data, data.pointee.mNumberBuffers == 1, let memory = data.pointee.mBuffers.mData,
         Int(data.pointee.mBuffers.mDataByteSize) >= count * 4 else { return kAudio_ParamError }

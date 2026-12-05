@@ -45,7 +45,9 @@ public protocol UsbSerialEnvironment: Sendable {
   func signalClient()
   /// The port went away: its client asks the endpoint anew.
   func portChanged()
-  /// The session is closed and neither ring is touched again.
+  /// Every session is closed and neither ring nor region is touched
+  /// again. Called once for the whole driver, however many sessions a
+  /// multi-port chip took.
   func released()
 }
 
@@ -157,9 +159,9 @@ final class UsbSerialCore: Sendable {
     }
     guard was != .stopped else { return false }
     // Closing cancels what the session has on the bus; a device that is
-    // gone has nothing there.
+    // gone has nothing there. The environment's memory is the node
+    // driver's to release, once every session of the device is closed.
     usb.close(session: session)
-    environment.released()
     return true
   }
 
@@ -219,12 +221,25 @@ public final class UsbSerialPortEndpoint: SerialPortEndpoint {
   }
 }
 
-/// The driver of one CDC ACM function's node. The process's port loop
-/// calls `sessionSignalled()` when the USB host signals the session.
+/// The driver of one serial device or function's node. An ACM function's
+/// communication interface node and a single-port bridge chip's node serve
+/// one port; a multi-port bridge chip's device node serves one port per
+/// vendor interface, each on a session of its own and published as a child
+/// node of the device's, because the chip's requests go to the device and
+/// an interface's session may not send them. The process's port loop calls
+/// `sessionSignalled()` when the USB host signals any session.
 public final class UsbSerialNodeDriver: Driver {
   private let environment: any UsbSerialEnvironment
   private let configuration: UsbSerialConfiguration
-  private let running = Mutex<UsbSerialCore?>(nil)
+
+  /// The started driver: one core per port, the children published for
+  /// them, and the context they were published through.
+  private struct Running {
+    var cores: [UInt8: UsbSerialCore]
+    var children: [NodeHandle]
+    let context: DriverContext
+  }
+  private let running = Mutex<Running?>(nil)
 
   /// How long a function may take to come up, in the slices the
   /// environment is asked to wait for.
@@ -248,10 +263,13 @@ public final class UsbSerialNodeDriver: Driver {
   private enum Subject {
     /// An ACM function's communication interface.
     case acm(interface: UInt8)
-    /// A bridge chip: its interface's node, or the device's when the
-    /// chip's requests go to the device, where its port is the first
-    /// interface.
+    /// A single-port bridge chip: its interface's node, or the device's
+    /// when the chip's requests go to the device, where its port is the
+    /// first interface.
     case bridge(UsbSerialBridge, interface: UInt8)
+    /// A multi-port bridge chip's device node: every vendor interface of
+    /// the chip is a port of the one driver.
+    case bridgeMulti(UsbSerialBridge)
   }
 
   private static func subject(of node: NodeInfo) -> Subject? {
@@ -261,7 +279,10 @@ public final class UsbSerialNodeDriver: Driver {
       let product = node.properties["usb.product"]?.numeric, product <= 0xffff,
       let bridge = UsbSerialBridge.known(vendor: UInt16(vendor), product: UInt16(product))
     {
-      if bridge.ownsDevice { return number == nil ? .bridge(bridge, interface: 0) : nil }
+      if bridge.ownsDevice {
+        guard number == nil else { return nil }
+        return bridge.multiport ? .bridgeMulti(bridge) : .bridge(bridge, interface: 0)
+      }
       guard let number, node.properties["usb.interfaceClass"]?.numeric == 0xff else { return nil }
       return .bridge(bridge, interface: UInt8(number))
     }
@@ -275,6 +296,40 @@ public final class UsbSerialNodeDriver: Driver {
     Self.subject(of: node) == nil
       ? .decline("node is neither a CDC ACM communication interface nor a known serial bridge")
       : .accept(0)
+  }
+
+  /// One port's core: its session memory, stream, session on the device
+  /// and driver, cleaned up in reverse when any of them fails. The
+  /// environment's memory is the caller's to release.
+  private func openPort(
+    _ function: UsbSerialFunction, memory: UsbSerialSessionMemory, usb: any UsbDeviceEndpoint,
+    log: any DriverLog
+  ) -> Result<UsbSerialCore, DriverError> {
+    guard memory.region.count >= configuration.regionBytes,
+      let client = UsbDeviceRingClient(ring: memory.ring.words)
+    else {
+      return .failure(.invalidRequest("the session memory is not a ring pair and a region"))
+    }
+    let stream: UsbSerialStream
+    switch environment.stream(backlog: configuration.streamBacklog) {
+    case .failure(let error): return .failure(error)
+    case .success(let granted): stream = granted
+    }
+    let session: UInt16
+    switch usb.open(ring: memory.ring, region: memory.region) {
+    case .failure(let error): return .failure(error)
+    case .success(let opened): session = opened
+    }
+    guard
+      let driver = UsbSerialDriver(
+        function: function, configuration: configuration, client: client, region: memory.region,
+        stream: stream.words)
+    else {
+      usb.close(session: session)
+      return .failure(.invalidRequest("the stream is not a fresh ring pair"))
+    }
+    return .success(
+      UsbSerialCore(usb: usb, session: session, environment: environment, log: log, driver: driver))
   }
 
   public func start(
@@ -296,7 +351,11 @@ public final class UsbSerialNodeDriver: Driver {
     case .failure(let error): return .failure(error)
     case .success(let endpoint): usb = endpoint
     }
-    let function: UsbSerialFunction
+
+    // The ports this node serves: one for a function or a single-port
+    // chip, every vendor interface with a bulk pair for a multi-port chip.
+    let functions: [UsbSerialFunction]
+    let multiport: Bool
     switch subject {
     case .acm(let number):
       // The function this interface leads, and only if the node reaches
@@ -309,7 +368,8 @@ public final class UsbSerialNodeDriver: Driver {
       else {
         return .failure(.unsupported("the interface describes no ACM function"))
       }
-      function = found
+      functions = [found]
+      multiport = false
     case .bridge(let bridge, let number):
       guard
         let found = UsbSerialFunction(
@@ -322,167 +382,270 @@ public final class UsbSerialNodeDriver: Driver {
       if bridge.ownsDevice, case .interfaces = usb.scope {
         return .failure(.unsupported("the node does not reach the chip's device requests"))
       }
-      function = found
+      functions = [found]
+      multiport = false
+    case .bridgeMulti(let bridge):
+      if case .interfaces = usb.scope {
+        return .failure(.unsupported("the node does not reach the chip's device requests"))
+      }
+      // Every vendor interface with a bulk pair is a port, in interface
+      // order. One the chip's generation rules do not parse is not a port
+      // rather than a failure of the others.
+      let found = usb.device.configuration.interfaces.filter {
+        $0.alternateSetting == 0 && $0.interfaceClass == 0xff
+      }.sorted { $0.number < $1.number }.compactMap {
+        UsbSerialFunction(
+          bridge: bridge, device: usb.device.descriptor,
+          configuration: usb.device.configuration, interface: $0.number)
+      }
+      guard !found.isEmpty else {
+        return .failure(.unsupported("the chip has no port this driver speaks to"))
+      }
+      functions = found
+      multiport = true
     }
-    if case .interfaces(let reach) = usb.scope, !function.interfaces.isSubset(of: reach) {
-      return .failure(.unsupported("the node does not reach the function's data interface"))
+    for function in functions {
+      if case .interfaces(let reach) = usb.scope, !function.interfaces.isSubset(of: reach) {
+        return .failure(.unsupported("the node does not reach the function's data interface"))
+      }
     }
 
-    let memory: UsbSerialSessionMemory
-    switch environment.sessionMemory(regionBytes: configuration.regionBytes) {
-    case .failure(let error): return .failure(error)
-    case .success(let granted): memory = granted
-    }
-    guard memory.region.count >= configuration.regionBytes,
-      let client = UsbDeviceRingClient(ring: memory.ring.words)
-    else {
-      environment.released()
-      return .failure(.invalidRequest("the session memory is not a ring pair and a region"))
-    }
-    let stream: UsbSerialStream
-    switch environment.stream(backlog: configuration.streamBacklog) {
-    case .failure(let error):
-      environment.released()
-      return .failure(error)
-    case .success(let granted): stream = granted
-    }
-    let session: UInt16
-    switch usb.open(ring: memory.ring, region: memory.region) {
-    case .failure(let error):
-      environment.released()
-      return .failure(error)
-    case .success(let opened): session = opened
-    }
-    guard
-      let driver = UsbSerialDriver(
-        function: function, configuration: configuration, client: client, region: memory.region,
-        stream: stream.words)
-    else {
-      usb.close(session: session)
-      environment.released()
-      return .failure(.invalidRequest("the stream is not a fresh ring pair"))
-    }
     let log = context.log()
-    let core = UsbSerialCore(
-      usb: usb, session: session, environment: environment, log: log, driver: driver)
+    var cores: [UInt8: UsbSerialCore] = [:]
+    var granted = false
+    // Every error from here on closes what was opened and releases the
+    // environment's memory once.
+    func closeDown() {
+      for core in cores.values { _ = core.close(to: .stopped) }
+      if granted { environment.released() }
+    }
+    for function in functions {
+      let memory: UsbSerialSessionMemory
+      switch environment.sessionMemory(regionBytes: configuration.regionBytes) {
+      case .failure(let error):
+        closeDown()
+        return .failure(error)
+      case .success(let grantedMemory): memory = grantedMemory
+      }
+      granted = true
+      let core: UsbSerialCore
+      switch openPort(function, memory: memory, usb: usb, log: log) {
+      case .failure(let error):
+        closeDown()
+        return .failure(error)
+      case .success(let opened): core = opened
+      }
+      cores[function.controlInterface] = core
+    }
 
     // Bring-up: every step continues from a completion of the one before.
-    var phase = core.turn { $0.start() }
+    // The ports come up together; a chip whose every port does not answer
+    // inside the budget is given up as one device.
+    for core in cores.values { core.turn { $0.start() } }
     var slices = 0
     var turns = 0
-    while phase == .starting, slices < Self.bringUpSlices, turns < Self.bringUpTurns {
+    while cores.values.contains(where: { $0.phase() == .starting }),
+      slices < Self.bringUpSlices, turns < Self.bringUpTurns
+    {
       if environment.awaitSession(milliseconds: Self.bringUpSliceMilliseconds) {
         turns += 1
       } else {
         slices += 1
       }
-      phase = core.turn { $0.service() }
-    }
-    let registration = core.state.withLock { $0.driver.registration }
-    guard phase == .running, let registration else {
-      let error: DriverError
-      switch phase {
-      case .removed: error = .deviceRemoved
-      case .failed: error = core.state.withLock { $0.failure } ?? .deviceNotResponding
-      default: error = .deviceNotResponding
+      for core in cores.values where core.phase() == .starting {
+        core.turn { $0.service() }
       }
-      _ = core.close(to: .stopped)
+    }
+    func bringUpError() -> DriverError? {
+      for core in cores.values {
+        switch core.phase() {
+        case .running: continue
+        case .removed: return .deviceRemoved
+        case .failed: return core.state.withLock { $0.failure } ?? .deviceNotResponding
+        default: return .deviceNotResponding
+        }
+      }
+      return nil
+    }
+    if let error = bringUpError() {
+      closeDown()
       return .failure(error)
     }
-    let endpoint = UsbSerialPortEndpoint(
-      core: core,
-      description: SerialPortDescription(
-        sendsBreak: registration.sendsBreak, reportsSignals: registration.reportsSignals))
+
+    // The ports' endpoints: on the node itself when it is one port, on a
+    // published child of the device's per port of a multi-port chip.
+    var children: [NodeHandle] = []
+    if multiport {
+      for number in cores.keys.sorted() {
+        guard let core = cores[number],
+          let registration = core.state.withLock({ $0.driver.registration })
+        else {
+          closeDown()
+          for child in children { context.unpublish(child: child) }
+          return .failure(.deviceNotResponding)
+        }
+        let published = context.publish(
+          child: NodeDescriptionInput(
+            name: "serial",
+            busLocalAddress: [number],
+            properties: [
+              "usb.vendor": .u64(UInt64(usb.device.descriptor.vendor)),
+              "usb.product": .u64(UInt64(usb.device.descriptor.product)),
+              "usb.interfaceNumber": .u64(UInt64(number)),
+            ]))
+        let child: NodeHandle
+        switch published {
+        case .failure(let error):
+          closeDown()
+          for orphan in children { context.unpublish(child: orphan) }
+          return .failure(error)
+        case .success(let handle): child = handle
+        }
+        children.append(child)
+        let endpoint = UsbSerialPortEndpoint(
+          core: core,
+          description: SerialPortDescription(
+            sendsBreak: registration.sendsBreak, reportsSignals: registration.reportsSignals))
+        if case .failure(let error) = context.register(
+          node: child, implementation: endpoint, as: SerialFamily.self)
+        {
+          closeDown()
+          for orphan in children { context.unpublish(child: orphan) }
+          return .failure(error)
+        }
+      }
+      // The device may have gone while its ports' nodes were published.
+      if let error = bringUpError() {
+        closeDown()
+        for orphan in children { context.unpublish(child: orphan) }
+        return .failure(error)
+      }
+    } else {
+      guard let core = cores.values.first,
+        let registration = core.state.withLock({ $0.driver.registration })
+      else {
+        closeDown()
+        return .failure(.deviceNotResponding)
+      }
+      let endpoint = UsbSerialPortEndpoint(
+        core: core,
+        description: SerialPortDescription(
+          sendsBreak: registration.sendsBreak, reportsSignals: registration.reportsSignals))
+      if case .failure(let error) = context.register(
+        node: own, implementation: endpoint, as: SerialFamily.self)
+      {
+        closeDown()
+        return .failure(error)
+      }
+    }
     if usb.device.configuration.remoteWakeup {
       context.setProperty(key: "power.wakeCapable", value: .bool(true))
     }
-    if case .failure(let error) = context.register(
-      node: own, implementation: endpoint, as: SerialFamily.self)
-    {
-      _ = core.close(to: .stopped)
-      return .failure(error)
-    }
-    running.withLock { $0 = core }
+    running.withLock { $0 = Running(cores: cores, children: children, context: context) }
     log.write(
       level: .info, category: "lifecycle",
-      message: "started: " + core.summary() + (restart.map { ", restart \($0.count)" } ?? ""))
+      message: "started: " + cores.values.sorted { $0.session < $1.session }.map { $0.summary() }
+        .joined(separator: "; ") + (restart.map { ", restart \($0.count)" } ?? ""))
     return .success(())
   }
 
-  /// The USB host put completions on the session's ring.
+  /// The USB host put completions on a session's ring.
   public func sessionSignalled() {
-    guard let core = running.withLock({ $0 }) else { return }
-    core.turn { $0.service() }
+    guard let state = running.withLock({ $0 }) else { return }
+    for core in state.cores.values { core.turn { $0.service() } }
   }
 
   public func stop(reason: StopReason) async -> Result<Void, DriverError> {
     let taken = running.withLock { running in
-      let core = running
+      let state = running
       running = nil
-      return core
+      return state
     }
-    guard let core = taken else { return .success(()) }
-    if core.close(to: reason == .removed ? .removed : .stopped) {
-      environment.portChanged()
+    guard let state = taken else { return .success(()) }
+    var served = false
+    for core in state.cores.values {
+      if core.close(to: reason == .removed ? .removed : .stopped) { served = true }
     }
+    for child in state.children { state.context.unpublish(child: child) }
+    environment.released()
+    if served { environment.portChanged() }
     return .success(())
   }
 
-  /// Every suspended state is the same to the function: its transfers come
-  /// off the bus, so the USB core can suspend the device, and bytes the
-  /// client sends meanwhile wait.
+  /// Every suspended state is the same to the functions: their transfers
+  /// come off the bus, so the USB core can suspend the device, and bytes
+  /// the clients send meanwhile wait. A multi-port chip suspends as one
+  /// device: every port has to be running, because a partial suspend would
+  /// leave the device awake for a port the power manager believes asleep.
   public func suspend(target: NodePowerState) async -> Result<Void, DriverError> {
-    guard let core = running.withLock({ $0 }) else {
+    guard let state = running.withLock({ $0 }) else {
       return .failure(.invalidRequest("driver is not started"))
     }
     guard target != .on else { return .failure(.invalidRequest("on is not a suspended state")) }
-    switch core.phase() {
-    case .removed: return .failure(.deviceRemoved)
-    case .failed: return .failure(.deviceNotResponding)
-    default: break
+    for core in state.cores.values {
+      switch core.phase() {
+      case .removed: return .failure(.deviceRemoved)
+      case .failed: return .failure(.deviceNotResponding)
+      default: break
+      }
     }
-    guard core.move(from: .running, to: .suspended, { $0.suspend() }) != nil else {
+    guard state.cores.values.allSatisfy({ $0.phase() == .running }) else {
       return .failure(.invalidRequest("driver is not running"))
+    }
+    for core in state.cores.values {
+      _ = core.move(from: .running, to: .suspended, { $0.suspend() })
     }
     return .success(())
   }
 
   public func resume() async -> Result<Void, DriverError> {
-    guard let core = running.withLock({ $0 }) else {
+    guard let state = running.withLock({ $0 }) else {
       return .failure(.invalidRequest("driver is not started"))
     }
-    switch core.phase() {
-    case .removed: return .failure(.deviceRemoved)
-    case .failed: return .failure(.deviceNotResponding)
-    default: break
+    for core in state.cores.values {
+      switch core.phase() {
+      case .removed: return .failure(.deviceRemoved)
+      case .failed: return .failure(.deviceNotResponding)
+      default: break
+      }
     }
-    guard let phase = core.move(from: .suspended, to: .running, { $0.resume() }) else {
+    guard state.cores.values.allSatisfy({ $0.phase() == .suspended }) else {
       return .failure(.invalidRequest("driver is not suspended"))
     }
-    switch phase {
-    case .removed: return .failure(.deviceRemoved)
-    case .failed: return .failure(.deviceNotResponding)
-    default: return .success(())
+    for core in state.cores.values {
+      guard let phase = core.move(from: .suspended, to: .running, { $0.resume() }) else {
+        return .failure(.invalidRequest("driver is not suspended"))
+      }
+      switch phase {
+      case .removed: return .failure(.deviceRemoved)
+      case .failed: return .failure(.deviceNotResponding)
+      default: break
+      }
     }
+    return .success(())
   }
 
-  /// Takes the function's transfers off the bus; the port answers
+  /// Takes the functions' transfers off the bus; the ports answer
   /// `deviceRemoved` from here on.
   public func prepareForRemoval() async -> Result<Void, DriverError> {
-    guard let core = running.withLock({ $0 }) else { return .success(()) }
-    switch core.phase() {
-    case .running:
-      _ = core.move(from: .running, to: .leaving, { $0.suspend() })
-    case .suspended:
-      _ = core.move(from: .suspended, to: .leaving, { _ in UsbSerialService() })
-    default: break
+    guard let state = running.withLock({ $0 }) else { return .success(()) }
+    for core in state.cores.values {
+      switch core.phase() {
+      case .running:
+        _ = core.move(from: .running, to: .leaving, { $0.suspend() })
+      case .suspended:
+        _ = core.move(from: .suspended, to: .leaving, { _ in UsbSerialService() })
+      default: break
+      }
     }
     environment.portChanged()
     return .success(())
   }
 
   public func diagnostics(topic: String) -> String {
-    guard let core = running.withLock({ $0 }) else { return "not started" }
-    return core.summary()
+    guard let state = running.withLock({ $0 }) else { return "not started" }
+    return state.cores.keys.sorted().map { number in
+      "port \(number): " + (state.cores[number]?.summary() ?? "unknown")
+    }.joined(separator: "\n")
   }
 }

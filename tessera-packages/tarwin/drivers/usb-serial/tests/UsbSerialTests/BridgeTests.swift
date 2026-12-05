@@ -431,9 +431,10 @@ final class BridgeTests: XCTestCase {
   }
 
   func testOnlyChipsTheDriverSpeaksToAreFunctions() throws {
-    // An FT8U232AM and a two-port FT2232H carry the FT232's identity
-    // family but not its requests.
-    for release: UInt16 in [0x0200, 0x0700] {
+    // An FT8U232AM and a release of the family that does not exist (and is
+    // still validly BCD, unlike 0x0b00 which no device may announce) carry
+    // the FT232's identity family but not its requests.
+    for release: UInt16 in [0x0200, 0x1100] {
       let chip = SimulatedFTDI()
       chip.release = release
       XCTAssertThrowsError(try BridgeRig(chip), "release \(release)") {
@@ -579,4 +580,107 @@ final class BridgeTests: XCTestCase {
     XCTAssertNil(manager.registered)
     XCTAssertEqual(bus.opened, bus.closed)
   }
+
+  /// A multi-port FTDI chip driven through one of its ports: the requests
+  /// name the port's channel, and no other port is touched.
+  private func exerciseMultiPort(
+    ports: Int, highSpeed: Bool, interface: UInt8, rates: [UInt32],
+    file: StaticString = #filePath, line: UInt = #line
+  ) throws {
+    let rig = try BridgeRig(
+      SimulatedFTDIMulti(ports: ports, highSpeed: highSpeed), interface: interface)
+    let registration = try XCTUnwrap(try rig.start(), file: file, line: line)
+    XCTAssertEqual(rig.driver.state, .running, file: file, line: line)
+    XCTAssertEqual(rig.events, [.ready(registration)], file: file, line: line)
+    let chip = rig.chip
+    let driven = chip.ports[Int(interface)]
+    XCTAssertEqual(rig.function.controlInterface, interface, file: file, line: line)
+
+    // Bytes both ways on the driven port only.
+    let outgoing = pattern(4000, seed: 11)
+    let incoming = pattern(3000, seed: 12)
+    chip.receive(incoming, port: Int(interface))
+    var sent = 0
+    XCTAssertTrue(
+      try rig.run(turns: 20_000) {
+        sent += rig.client.send(Array(outgoing[sent...]))
+        return driven.sent.count == outgoing.count && rig.client.received.count == incoming.count
+      }, file: file, line: line)
+    XCTAssertEqual(driven.sent, outgoing, file: file, line: line)
+    XCTAssertEqual(rig.client.received, incoming, file: file, line: line)
+
+    // Line codings land on the driven port, at its channel.
+    var tag: UInt32 = 100
+    for wanted in rates.map({ coding($0) }) {
+      tag += 1
+      XCTAssertEqual(try rig.set(wanted, tag: tag), .done, "\(wanted)", file: file, line: line)
+      let actual = Double(driven.line.bitsPerSecond)
+      XCTAssertLessThan(
+        abs(actual - Double(wanted.bitsPerSecond)) / Double(wanted.bitsPerSecond), 0.031,
+        "\(wanted.bitsPerSecond) asked, \(driven.line.bitsPerSecond) set", file: file, line: line)
+      XCTAssertEqual(rig.driver.lineCoding, wanted, file: file, line: line)
+    }
+
+    // Control lines as well.
+    tag += 1
+    rig.client.request(.setControlLines([.dataTerminalReady, .requestToSend], tag: tag))
+    XCTAssertTrue(try rig.run { rig.client.replies[tag] != nil }, file: file, line: line)
+    XCTAssertEqual(rig.client.replies[tag], .done, file: file, line: line)
+    XCTAssertTrue(driven.line.dataTerminalReady, file: file, line: line)
+    XCTAssertTrue(driven.line.requestToSend, file: file, line: line)
+
+    // Every other port is as it was at power-on, and nothing the driver
+    // did was a breach of the chip's rules.
+    for (index, port) in chip.ports.enumerated() where index != Int(interface) {
+      XCTAssertEqual(
+        port.line, SimulatedSerialBridge.Line(), "port \(index)", file: file, line: line)
+      XCTAssertEqual(port.sent, [], "port \(index)", file: file, line: line)
+    }
+    rig.assertClean(file: file, line: line)
+  }
+
+  func testFT2232HFirstPort() throws {
+    try exerciseMultiPort(
+      ports: 2, highSpeed: true, interface: 0,
+      rates: [300, 9600, 115_200, 921_600, 3_000_000])
+  }
+
+  func testFT2232HSecondPort() throws {
+    try exerciseMultiPort(
+      ports: 2, highSpeed: true, interface: 1,
+      rates: [300, 9600, 115_200, 921_600, 3_000_000])
+  }
+
+  func testFT4232HFourthPort() throws {
+    try exerciseMultiPort(
+      ports: 4, highSpeed: true, interface: 3,
+      rates: [300, 9600, 115_200, 921_600, 3_000_000])
+  }
+
+  func testFT2232CIsFullSpeedWithChannels() throws {
+    try exerciseMultiPort(
+      ports: 2, highSpeed: false, interface: 1,
+      rates: [300, 9600, 115_200, 921_600])
+    // Framing the chip does not have is answered unsupported, as it is
+    // on the full-speed single-port chips.
+    let rig = try BridgeRig(SimulatedFTDIMulti(ports: 2, highSpeed: false), interface: 0)
+    try rig.start()
+    XCTAssertEqual(try rig.set(coding(3_000_000), tag: 7), .done)
+    XCTAssertEqual(try rig.set(coding(9600, 5), tag: 8), .unsupported)
+    rig.assertClean()
+  }
+
+  func testAMultiPortChipsModemLinesAreItsOwnPorts() throws {
+    let rig = try BridgeRig(SimulatedFTDIMulti(ports: 2, highSpeed: true), interface: 1)
+    try rig.start()
+    // The far end of the second port raises the carrier; the first
+    // port's lines stay out of it.
+    rig.chip.setInputs(.init(dataSetReady: true, ring: false, carrier: true), port: 1)
+    rig.chip.receive(pattern(100, seed: 13), port: 1)
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady, .carrierDetect])
+    rig.assertClean()
+  }
+
 }
+

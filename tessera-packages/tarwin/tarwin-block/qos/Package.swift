@@ -26,6 +26,7 @@ let package = Package(
         .product(name: "TarwinBlock", package: "TarwinBlock"),
         .product(name: "TarwinBlockWire", package: "TarwinBlock"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinBlockQosTests",

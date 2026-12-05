@@ -45,7 +45,7 @@ public enum BootSetSignatureVerificationRejection: Error, Equatable, Sendable {
   case authenticationRefused
 }
 
-private func enrolledRootMatches(
+func enrolledRootMatches(
   _ root: UnsafeRawBufferPointer, _ certificate: [UInt8]
 ) -> Bool {
   guard root.count == certificate.count else { return false }

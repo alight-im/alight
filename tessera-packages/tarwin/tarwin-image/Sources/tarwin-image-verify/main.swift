@@ -2,8 +2,10 @@ import Foundation
 import Tarboot
 import TarwinImage
 import TarwinImageLink
+import TarwinLoader
 
-// tarwin-image-verify <aarch64|x64|rv64> [--role <kernel|system-executable|system-framework|driver>] <image>
+// tarwin-image-verify <aarch64|x64|rv64> [--role <kernel|system-executable|system-framework|driver>]
+//     [--authenticate --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>] <image>
 // tarwin-image-verify <aarch64|x64|rv64> --boot-set --driver <path> [--driver <path>...]
 //     [--signature <tsg1> --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>] <archive>
 //
@@ -12,7 +14,10 @@ import TarwinImageLink
 // key=value lines. An unsigned image must pass the unsigned-artifact
 // inspection; a signed image must additionally have its recomputed build
 // identifier, transcript and hybrid proof verify against the leaf keys of
-// the chain it carries.
+// the chain it carries. --authenticate adds the loader's production
+// native-image authentication: certificate chains, validity at the trusted
+// instant, canonical revocations and independent root enrollment decide the
+// reported signer class; artifact bytes never enroll themselves.
 //
 // Boot-set verification composes tarboot's complete TIRA inventory scan,
 // exact member digests and canonical boot configuration with those image
@@ -52,6 +57,42 @@ func signerName(_ signer: BootSignerClass) -> String {
   }
 }
 
+func signerName(_ signer: LoaderSignerClass) -> String {
+  switch signer {
+  case .tesseraRelease: return "release"
+  case .device: return "device"
+  case .developer: return "developer"
+  case .userPlatform: return "user-platform"
+  }
+}
+
+func bootSignerClass(named name: String) -> BootSignerClass? {
+  switch name {
+  case "release": return .tesseraRelease
+  case "device": return .device
+  case "developer": return .developer
+  case "user-platform": return .userPlatform
+  default: return nil
+  }
+}
+
+func loaderSignerClass(named name: String) -> LoaderSignerClass? {
+  switch name {
+  case "release": return .tesseraRelease
+  case "device": return .device
+  case "developer": return .developer
+  case "user-platform": return .userPlatform
+  default: return nil
+  }
+}
+
+func enrolledRootParts(_ argument: String) -> (className: String, path: String)? {
+  guard let equals = argument.firstIndex(of: "=") else { return nil }
+  let className = String(argument[..<equals])
+  let path = String(argument[argument.index(after: equals)...])
+  return className.isEmpty || path.isEmpty ? nil : (className, path)
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 let architecture: KernelImageArchitecture?
 switch arguments.first {
@@ -63,7 +104,9 @@ default: architecture = nil
 guard arguments.count >= 2, let architecture else {
   fail(
     "usage: tarwin-image-verify <aarch64|x64|rv64>"
-      + " [--role <kernel|system-executable|system-framework|driver>] <image>"
+      + " [--role <kernel|system-executable|system-framework|driver>]"
+      + " [--authenticate --enrolled-root <class>=<der>..."
+      + " --revocations <trv1> --at <unix-time>] <image>"
       + " or tarwin-image-verify <aarch64|x64|rv64> --boot-set"
       + " --driver <path> [--driver <path>...]"
       + " [--signature <tsg1> --enrolled-root <class>=<der>..."
@@ -72,6 +115,7 @@ guard arguments.count >= 2, let architecture else {
 var role = ImageRole.kernel
 var roleGiven = false
 var bootSetMode = false
+var authenticateImage = false
 var driverNames: [String] = []
 var signaturePath: String?
 var revocationsPath: String?
@@ -90,6 +134,8 @@ while index < arguments.count {
     roleGiven = true
   case "--boot-set":
     bootSetMode = true
+  case "--authenticate":
+    authenticateImage = true
   case "--driver":
     index += 1
     guard index < arguments.count, !arguments[index].isEmpty else {
@@ -130,6 +176,7 @@ let artifact = readFile(positional[0])
 
 if bootSetMode {
   guard !roleGiven else { fail("--role is for one image, not --boot-set") }
+  guard !authenticateImage else { fail("--authenticate is for one image, not --boot-set") }
   guard !driverNames.isEmpty else { fail("--boot-set needs at least one --driver") }
 
   var authenticatedSigner: BootSignerClass?
@@ -142,21 +189,14 @@ if bootSetMode {
     }
     var enrolledRoots: [BootSetEnrolledRoot] = []
     for argument in enrolledRootArguments {
-      guard let equals = argument.firstIndex(of: "=") else {
+      guard let parts = enrolledRootParts(argument) else {
         fail("--enrolled-root needs <class>=<der-file>")
       }
-      let className = String(argument[..<equals])
-      let path = String(argument[argument.index(after: equals)...])
-      let signerClass: BootSignerClass
-      switch className {
-      case "release": signerClass = .tesseraRelease
-      case "device": signerClass = .device
-      case "developer": signerClass = .developer
-      case "user-platform": signerClass = .userPlatform
-      default: fail("unknown enrolled-root class \(className)")
+      guard let signerClass = bootSignerClass(named: parts.className) else {
+        fail("unknown enrolled-root class \(parts.className)")
       }
       enrolledRoots.append(
-        BootSetEnrolledRoot(certificate: readFile(path), signerClass: signerClass))
+        BootSetEnrolledRoot(certificate: readFile(parts.path), signerClass: signerClass))
     }
     let archiveSigner: BootSignerClass
     let revocationBytes = readFile(revocationsPath)
@@ -241,18 +281,56 @@ if bootSetMode {
 }
 
 guard driverNames.isEmpty else { fail("--driver is for --boot-set") }
-guard signaturePath == nil, revocationsPath == nil, authenticationTimeText == nil,
-  enrolledRootArguments.isEmpty
-else { fail("detached boot-set signature options are for --boot-set") }
+guard signaturePath == nil else { fail("--signature is for --boot-set") }
+var imageEnrolledRoots: [NativeImageEnrolledRoot] = []
+var imageAuthenticationTime: Int64?
+var imageRevocationBytes: [UInt8]?
+if authenticateImage {
+  guard let revocationsPath else { fail("--authenticate needs --revocations") }
+  guard let authenticationTimeText, let authenticationTime = Int64(authenticationTimeText)
+  else { fail("--authenticate needs --at as a decimal trusted Unix time") }
+  guard !enrolledRootArguments.isEmpty else {
+    fail("--authenticate needs at least one --enrolled-root")
+  }
+  imageRevocationBytes = readFile(revocationsPath)
+  imageAuthenticationTime = authenticationTime
+  for argument in enrolledRootArguments {
+    guard let parts = enrolledRootParts(argument),
+      let signerClass = loaderSignerClass(named: parts.className)
+    else { fail("--enrolled-root needs <class>=<der-file> with a known class") }
+    imageEnrolledRoots.append(
+      NativeImageEnrolledRoot(certificate: readFile(parts.path), signerClass: signerClass))
+  }
+} else {
+  guard revocationsPath == nil, authenticationTimeText == nil, enrolledRootArguments.isEmpty
+  else { fail("--enrolled-root, --revocations and --at need --authenticate or --boot-set --signature") }
+}
 let verification: ImageVerification
-do {
-  verification = try verifyImageArtifact(artifact, architecture: architecture, role: role)
-} catch ImageVerificationRejection.notAnImage {
-  fail("not an image of architecture \(arguments[0]) and this role")
-} catch ImageVerificationRejection.signatureProofInvalid {
-  fail("signed structure, but the build identifier or hybrid proof does not verify")
-} catch ImageVerificationRejection.roleMismatch(let profile, let kind) {
-  fail("note 7 is profile \(profile) kind \(kind), not the required role")
+var authenticatedImageSigner: LoaderSignerClass?
+if authenticateImage {
+  guard let imageRevocationBytes, let imageAuthenticationTime else {
+    fail("internal authentication input missing")
+  }
+  do {
+    let authentication = try verifyNativeImageSignature(
+      image: artifact, architecture: architecture, role: role,
+      revocations: imageRevocationBytes, at: imageAuthenticationTime,
+      enrolledRoots: imageEnrolledRoots)
+    verification = authentication.artifact
+    authenticatedImageSigner = authentication.signerClass
+  } catch let rejection {
+    fail("native image signature does not authenticate: \(rejection)")
+  }
+} else {
+  do {
+    verification = try verifyImageArtifact(artifact, architecture: architecture, role: role)
+  } catch ImageVerificationRejection.notAnImage {
+    fail("not an image of architecture \(arguments[0]) and this role")
+  } catch ImageVerificationRejection.signatureProofInvalid {
+    fail("signed structure, but the build identifier or hybrid proof does not verify")
+  } catch ImageVerificationRejection.roleMismatch(let profile, let kind) {
+    fail("note 7 is profile \(profile) kind \(kind), not the required role")
+  }
 }
 
 func version(_ v: KernelImageVersion) -> String { "\(v.year).\(v.month).\(v.week)" }
@@ -260,6 +338,10 @@ var lines: [String] = []
 lines.append("architecture=\(arguments[0])")
 lines.append("signed=\(verification.signed ? "yes" : "no")")
 lines.append("verification=\(verification.signed ? "signature-proof-verified" : "unsigned-artifact-valid")")
+if let authenticatedImageSigner {
+  lines.append("image-signature=native-image-authenticated")
+  lines.append("image-signer=\(signerName(authenticatedImageSigner))")
+}
 lines.append("build-id=\(hex(verification.buildID))")
 lines.append("entry=0x\(String(verification.entry, radix: 16))")
 lines.append("segments=\(verification.loadSegments)")

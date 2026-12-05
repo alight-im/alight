@@ -58,8 +58,10 @@ the one place the class is chosen:
   one operation, so an integration cannot stamp one command and submit
   another. The port-boundary overload of `.stamped` submits through
   `PortBlockQueue`, so exactly the stamped command receives both the
-  scheduler slot and its completion-port reservation. The threadless cases
-  are explicit at the same boundary: kernel work keeps the volume link's
+  scheduler slot and its completion-port reservation, with the submitter's
+  operation-handle owner carried into that reservation when the boundary
+  has one. The threadless cases are explicit at the same boundary: kernel
+  work keeps the volume link's
   class, while an unauthenticated threadless client boundary enqueues no
   command and reserves no port credit.
 - `blockClassIsForeground`, `blockClassIsLow` and
@@ -90,8 +92,9 @@ stateful projection is fixed caller-pinned process-ceiling storage.
 ## Boundary
 
 The package depends on `tarwin-block` for the queue types, class mapping
-and wire enums, and on `TarwinIoCompletion` for the completion-port
-protocol the port boundary already defines. It does not depend on the
+and wire enums, on `TarwinIPC` for the operation-handle owner identity,
+and on `TarwinIoCompletion` for the completion-port protocol the port
+boundary already defines. It does not depend on the
 kernel's thread scheduler, job objects or a concrete port implementation:
 the composition implements `BlockQosThreading` over its scheduler and job
 tree and supplies the `IoPorts` implementation it already serializes. Both

@@ -273,9 +273,13 @@ merely because it compiled.
 A release build never uses the workflow checkout's working tree or a
 pre-existing build directory. Every release product is built release-mode
 from scratch in two independent partial `git archive` exports of the tagged
-commit, limited to the package and its local dependency closure, and the two
-hashes must match before the second export's binary is staged. Differing
-export paths alone cannot catch output that embeds a machine detail constant
+commit, limited to the package and its local dependency closure. Before
+either export is extracted, the automation inspects every committed object
+in that closure and refuses symbolic links, submodules and other non-regular
+objects: a link can reach runner state outside the export, and a submodule
+does not carry its source bytes in the tagged commit. The two hashes must
+match before the second export's binary is staged. Differing export paths
+alone cannot catch output that embeds a machine detail constant
 across both passes, so the two builds run in scrubbed environments under
 deliberately different user-facing state: each pass builds through `env -i`
 with only an explicit variable set, inheriting nothing from the runner, and

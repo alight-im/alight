@@ -122,24 +122,31 @@ private func parseTargetNote(
   return (target, features, vectors)
 }
 
-/// Verify one image artifact against the consumer inspections of the loader
-/// for `architecture`, requiring note 7 to be `role`'s profile and kind.
-/// The kernel role is held to the kernel image's byte limit exactly as
-/// tarboot holds it; the other roles are verified against the same proofs at
-/// the unrestricted address limit the producer proves them with.
-public func verifyImageArtifact(
-  _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole = .kernel
-) throws(ImageVerificationRejection) -> ImageVerification {
-  // `withUnsafeBytes` rethrows untyped, so the closure answers a Result and
-  // the exact refusal is thrown here where the type is the function's own.
-  let outcome: Result<ImageVerification, ImageVerificationRejection> = image.withUnsafeBytes {
-    raw in
+/// Artifact verification with the signed candidate it inspected. Keeping the
+/// candidate lets native-image authentication continue from the one structural
+/// proof instead of reparsing and rehashing the same immutable bytes.
+struct InspectedImageArtifact {
+  var verification: ImageVerification
+  var signedImage: InspectedImage?
+}
+
+/// Inspect one artifact and produce its report. When `verifySignatureProof`
+/// is false the caller must authenticate the candidate's hybrid signature
+/// itself before using the image as signed evidence; native-image trust
+/// authentication does exactly that while adding chain, revocation and time
+/// evidence.
+func inspectImageArtifact(
+  _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole,
+  verifySignatureProof: Bool
+) -> Result<InspectedImageArtifact, ImageVerificationRejection> {
+  image.withUnsafeBytes { raw in
     let machine = architecture.machine
     let requiresEntry = role.hasEntry
     let limit: UInt64 = role == .kernel ? kernelImageByteLimit : .max
 
     var signed = false
     var notes: ImageNotes?
+    var signedImage: InspectedImage?
     var hasLoaderRecords = false
     if let count = unsignedInspectionScratchCount(
       raw, machine: machine, addressLimit: limit, finalized: false,
@@ -179,10 +186,14 @@ public func verifyImageArtifact(
           raw, machine: machine, addressLimit: limit, finalized: false,
           requiresEntry: requiresEntry, scratch: buffer)
       }
-      guard let candidate, imageSignatureProofIsValid(image, architecture: architecture, role: role)
-      else { return .failure(.signatureProofInvalid) }
+      guard let candidate else { return .failure(.signatureProofInvalid) }
+      if verifySignatureProof {
+        guard imageSignatureProofIsValid(raw, inspected: candidate)
+        else { return .failure(.signatureProofInvalid) }
+      }
       signed = true
       notes = candidate.notes
+      signedImage = candidate
       hasLoaderRecords = candidate.loaderRecords != nil
     }
     guard let notes, let buildID = notes.buildID, let entitlements = notes.entitlements,
@@ -225,17 +236,31 @@ public func verifyImageArtifact(
         week: raw[train.lowerBound + at + 2])
     }
     return .success(
-      ImageVerification(
-        signed: signed, entry: entry, loadSegments: segments,
-        hasLoaderRecords: hasLoaderRecords, buildID: Array(raw[buildID]),
-        entitlementBytes: entitlementArray,
-        entitlementCount: entitlementNameCount(entitlementArray),
-        buildTrain: version(0), tirVersion: version(3), expiryTrain: version(6),
-        target: targetNote.target, featureCount: targetNote.features,
-        scalableVectors: targetNote.vectors, profile: foundProfile, kind: foundKind))
+      InspectedImageArtifact(
+        verification: ImageVerification(
+          signed: signed, entry: entry, loadSegments: segments,
+          hasLoaderRecords: hasLoaderRecords, buildID: Array(raw[buildID]),
+          entitlementBytes: entitlementArray,
+          entitlementCount: entitlementNameCount(entitlementArray),
+          buildTrain: version(0), tirVersion: version(3), expiryTrain: version(6),
+          target: targetNote.target, featureCount: targetNote.features,
+          scalableVectors: targetNote.vectors, profile: foundProfile, kind: foundKind),
+        signedImage: signedImage))
   }
-  switch outcome {
-  case .success(let verification): return verification
+}
+
+/// Verify one image artifact against the consumer inspections of the loader
+/// for `architecture`, requiring note 7 to be `role`'s profile and kind.
+/// The kernel role is held to the kernel image's byte limit exactly as
+/// tarboot holds it; the other roles are verified against the same proofs at
+/// the unrestricted address limit the producer proves them with.
+public func verifyImageArtifact(
+  _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole = .kernel
+) throws(ImageVerificationRejection) -> ImageVerification {
+  switch inspectImageArtifact(
+    image, architecture: architecture, role: role, verifySignatureProof: true)
+  {
+  case .success(let artifact): return artifact.verification
   case .failure(let rejection): throw rejection
   }
 }
