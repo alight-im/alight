@@ -1,4 +1,394 @@
 # Tarwin specification audit
+Round 166, first increment, at 18174: fold the Tarwin-affecting landed
+changes of 18067 to 18174. They are 18067 (ALPS protocol version 4 touchpads
+join versions 1, 2, 3 and 6 in the PS/2 input driver: version 4 is detected
+by the same E6, E7 and EC reports, model signature table and command-mode
+firmware response, is put in absolute mode through its register file and
+rate sequence, which selects the denser eight-byte packet form, and becomes
+a two-contact precision touchpad whose exact position is followed by the
+bounding-box corner its semi-multi-touch bitmaps give the second contact.
+One bitmap is spread over three packets with the last whole bitmap kept in
+force while the next one assembles, nonzero pressure is the contact itself
+as in version 3, and a release uses the position in the release packet
+rather than keeping the last position; section 19),
+18070 (the hosted section 32 channel-depth and port-packet limit cases now
+exercise their boundary admission concurrently: simultaneous actors on
+separate hosted processors fill and drain one shared boundary queue or port
+without overcommit, so the exact boundary admission, waiting writers and
+complete drain cleanup landed in 18053 are machine evidence under genuine
+contention rather than a serialized walk; sections 32 and 34),
+18071 (an applied thermal evaluation gains its exact kernel-composition
+observation point, recorded centrally as PW-152:
+`KernelThermalSpace.evaluateAndApply` and `pollFirmwareAndApply` call
+`PowerCallMachine.powerThermalEvaluationApplied` once with the evaluation
+and Boot instant after the evaluation is the state in force, machine-wide
+frequency and scheduler enforcement have completed and the PowerInfo
+revision and pressure publication are installed, while the thermal lock is
+still held, and in a firmware poll before the next-deadline announcement and
+lock release, so `TarwinPowerKernelLog`'s deduplicating section 28.1
+consumer cannot reorder against or precede the transition it describes;
+sections 26 and 28),
+18072 (a bare-metal aarch64 probe proves user guarded-control-stack state
+round trips on the real exception entry and return machinery: first user
+entry installs the frame's initial GCSPR_EL0 exactly, the live architected
+register the dispatcher reads immediately after capture agrees with the
+frame copy, and a dispatcher-written frame value is restored by exception
+return and recaptured on the next entry, so a missing restore, a missing
+capture or a capture of any other register state are all exact failure
+evidence. GCSPR_EL0 has no user-mode read, so the evidence chain is
+kernel-side but end to end: the initial value originates only in the frame,
+user execution never touches the register, and every transition of the value
+is solely the work of the eret and vector-entry machinery under test;
+sections 25 and 34),
+18073 (packaging gains `mirrorsitecheck`, the complete post-upload gate for
+one served mirror channel: every package authenticates end to end under
+installation trust before one served byte is accepted, canonical TRM1
+metadata is derived from each authenticated extraction and the canonical
+TRC1 catalog from those exact bytes, and the served catalog and every
+`<prefix>train.trm` must reproduce the canonical bytes exactly, so a foreign
+entry, a missing entry, a substitution, a canonical-order violation or a
+stale train fact is a site validation failure rather than an uninspected
+unrelated release. Only after the complete discovery surface passes are the
+object payloads fetched through the device's own HTTP/1.1 range transport
+and compared byte for byte with the authenticated extractions; the command
+fails closed on duplicate or overlapping prefixes, a tampered metadata
+document, a missing object, one changed object byte and transport coding
+violations, and a broken catalog never costs an image transfer; sections 33
+and 36),
+18075 (the compressed-pool evacuation target test is tightened into exact
+bucket-index evidence across movement: the second evacuation target is
+chosen after the first move has already consumed packed free bytes, and
+requiring that target's exact post-move best-fit free-byte key proves the
+occupied-shard bucket index is maintained across movement rather than only
+initialized by stores; section 13),
+18078 (boot-set verification is bounded streaming at the hosted command
+boundary: the archive file is a buffered byte source for the
+detached-signature digest, inventory scan, member digests and whole-archive
+identity, only the authenticated kernel or other native-image member extents
+under inspection are copied into the contiguous storage ELF verification
+requires, and a failing or truncated read refuses the artifact instead of
+producing evidence over substitute bytes; section 6),
+18079 (the aarch64 user guarded-control-stack probe is wired into
+`platform-tests.sh` beside the user-copy boundary whose assembly-only shape
+it shares: it boots the real vector entry and exception return, installs a
+nonzero initial continuation pointer at EL0 and proves capture, dispatcher
+rewrite, restore and recapture through exact architected witnesses rather
+than a mocked frame; sections 25 and 34),
+18080 (rv64 counter grants and the supervisor timer gain their architectural
+model: cycle, time and instret sit behind mcounteren and scounteren as two
+gates in series, the user-visible counter set is the bitwise intersection
+rather than either register alone, and a readback with any upper-half bit
+set is malformed evidence rather than a silently masked enable state,
+because scounteren is a 32-bit register whose upper half reads as zero on
+rv64; sections 5 and 17),
+18081 (the rv64 speculation-entry probe's cost decomposition is corrected:
+every overwrite form costs something over the no-op form, inside the
+combined form each loop costs exactly its own iterations because the fixed
+overwrite prologue of control load, field extraction and the zero-form
+branches is paid once for both loops, and the two overwrite kinds are
+symmetric at equal iteration counts; sections 5 and 34),
+18083 (the block QoS kernel tests cover the standing kick consumer: they use
+a real job tree for the standing publication and create real processes in a
+real kernel task space for the kick-consumer reread on a single host
+processor model; sections 11 and 20),
+18086 (processor-inventory output scratch is bound to the early-boot
+composition's evidence memory before discovery's first write, recorded
+centrally as BO-137: the ACPI and device-tree parsers already prove scratch
+shape locally, but they cannot know the immutable handoff block, the
+immutable memory-map bytes, the admitted usable-memory inventory or the
+other admitted processor-inventory artifact, so `EarlyBootComposition`
+validates the scratch's whole capacity against each because parsing may
+write any element before producing the smaller admitted count.
+Memory-inventory establishment is bound in the opposite direction as well,
+so its output cannot overwrite an inventory artifact admitted before the
+memory transition; invalid scratch shape still reaches the parser unchanged
+for its exact local evidence, while every overlap refusal is pre-write,
+inert and named rather than a partially destroyed handoff or inventory
+authority; sections 5 and 6),
+18087 (hosted machine timer delivery is validated as exact section 17.2
+coalescing and tickless behavior, recorded centrally as TS-190: timers whose
+interactive-slack windows intersect are programmed as one comparator compare
+at the earliest closing window rather than at any deadline, no interrupt
+fires while the counter crosses the deadlines inside their slack, exactly
+one interrupt delivers every covered timer in a single drain batch at one
+wake-up instant, and after the batch the comparator stays disarmed however
+far the counter runs, because slack exists to minimize machine wake-ups and
+the absence of a periodic tick is only meaningful against a counter that
+keeps running; section 17),
+18089 (tarboot's boot-set archive packing streams its members: producers
+validate member paths with the same rule the archive scan enforces — UTF-8
+scalars only, nonempty components, no NUL or backslash, no drive-letter
+prefix and no `.` or `..` component — before writing a member rather than
+discovering a malformed archive only after its bytes exist, and member
+hashing runs as streaming BLAKE3 chunk chaining over a byte source rather
+than over buffered whole members; section 6),
+18093 (the libtessera target probe implements ring signal waits through the
+asynchronous signal observers of section 9.6 over the same object and port
+spaces, inside the fixed observer slots of the kernel pool shape; sections 9
+and 31),
+18096 (linkage validation matches the `.tirgpu` container's GPU metadata
+version against the image's own train note: a version different from the
+train note never validates, so image validation rather than a later runtime
+surprise is what keeps a binary built against one train's GPU metadata off
+another train; sections 7 and 22),
+18099 (a further compressed-pool bucket-index-across-movement test change
+landed content-identical after rebase: 18075 had already landed the exact
+post-move best-fit proof in the same test, so the rebased landing added no
+new tree content and the tree's evidence remains the 18075 form; section
+13),
+18101 (the hardware nested composition is proven over AArch64's real 16 KiB
+stage-two radix tables beside the x64 and sv48x4 forms: the split RX/RW
+mappings the format itself requires also prove that inner instruction fetch
+uses the executable granule while control writeback uses the writable one,
+with the inner control record written and the outer hypercall exit consumed
+through table-backed memory exactly as in the flat hardware form; section
+23),
+18102 (compressed-pool evacuation victim selection is scheduled evidence: an
+indexed pool answers its victim from the occupied-shard heap root with zero
+shards examined, while a compatibility pool built without that metadata uses
+a scan bounded by fixed shard geometry whose count proves it never touched
+compressed blocks or object history, and the scale benchmark keeps victim
+selection constant as the pool grows; section 13),
+18103 (SMP machine-composition heart scans are indexed at scale: a heart
+supplied for two CPUs would dispatch one machine context on both, so the
+duplicate check runs over one open-addressed index of the hearts seen so far
+and stays proportional to the machine's CPUs instead of comparing every
+pair, which at the section 32 ceiling would cost millions of comparisons in
+one boot pass (TS-109); sections 5 and 12),
+18114 (`platform-tests.sh` gains the converse harness-coverage audit: the
+preflight already proves every reference the harness names still exists in
+the tree, and the audit now scans the tree for the two kinds of entry point
+the harness exists to wire — every probe or gate script and every Swift
+package carrying a test target — and reports each one the harness never
+names, because a probe, gate or host suite added without this root gate
+following never produces evidence anywhere. The diagnostic is a warning
+rather than a failure so wired scripts still execute their own verdicts, and
+the scan matches case-insensitively so a case-folding filesystem never
+reports one file as two entry points; section 34),
+18118 (end-to-end boot validation compilation is submitted through the
+machine-wide shared queue: the conformance scripts resolve the harness
+runner and invoke the kernel-object, composition, CPU-work and scenario
+compilations through it, so a tree-wide validation run cannot bypass the
+shared compile queue however many packages it drives; section 34),
+18120 (ALPS protocol version 5 touchpads join the driver: version 5 reads
+its Dolphin electrode counts through the command-mode geometry query,
+derives its coordinate range and bitmap widths from them, selects absolute
+packets with its stream and rate sequence and becomes a two-contact
+precision touchpad whose bitmap packet is one compressed palm image whose X
+profile runs opposite its sensor coordinates, with nonzero pressure as the
+contact itself and the last position kept through a release; section 19),
+18124 (the power space's service deadline and the thermal space's poll
+deadline become Boot-clock sources of the kernel's deep per-CPU timer lanes,
+recorded centrally as PW-153: `registerKernelPowerDeadlineSource` registers
+each owner's distinct source, `programKernelPowerDeadline` publishes the
+exact announced instant and replans the lane comparator in one serialized
+operation, and `publishKernelPowerDeadline` is the publication-only form
+used while a split comparator interrupt is drained, with the lane's finish
+pass performing the single post-drain comparator write. The lane's center
+root, not the power owner alone, decides the one comparator program, so
+scheduler, timer-object, accounting, power and thermal deadlines share it in
+deadline order; `UInt64.max` withdraws the source, and a wrong-domain or
+reused key fails closed without touching hardware; sections 17 and 26),
+18125 (lifecycle jetsam lookup and the task-space termination attempt now
+run inside one object-space read epoch, recorded centrally as TA-019: the
+lifecycle gate first proves the exact koid generation live, and the epoch
+keeps the fixed process slot from being recycled beneath the attribution
+edge if the process exits and finishes cleanup concurrently, so an
+out-of-memory claimant can never hit a new process that reused the slot — if
+the process exits first, `terminate` loses the first-claimant race on the
+still-unrecycled slot rather than killing a later occupant; sections 9 and
+11),
+18126 (hosted conformance case isolation is hardened: the child's strict
+report travels through a dedicated file created in its one-shot capture
+directory, never through stdout or stderr, so kernel or harness diagnostics
+cannot truncate or inject machine-readable evidence, a truncation or partial
+crash report can never be mistaken for a case outcome, and the exit observer
+is armed before launch so a child that finishes immediately cannot race
+installation of its own completion notice; section 34),
+18129 (the hosted Mach surface implements send-possible notification sends:
+a send-possible request armed with `armWhenPossible: false` is completed by
+a send whose `armSendPossibleNotification` passes Mach's send-notify option
+when the destination queue is full, the notification itself is a `.sendOnce`
+right with an empty payload, and ordinary traffic whose identifier happens
+to equal a notification identifier is still delivered as a message unless
+its payload has the exact kernel-notification shape, because message
+identifiers remain user-owned elsewhere in Mach; sections 16 and 34),
+18132 (removable file servers run on synchronous hosted workers:
+`HostedRemovableServerWorker` moves the noncopyable server onto one
+dedicated worker thread at construction, ring-arrival notifications wake it
+without a lost-wake race, share and peer-signal callbacks run only on that
+thread, and `stop()` is an idempotent synchronous withdrawal after which the
+worker thread has exited and the server value is destroyed, so a
+medium-change or removal hook can guarantee that incarnation never touches
+the medium again. Replacement media receive a fresh worker, fresh rings and
+a fresh epoch rather than reusing its state; section 20),
+18136 (the startup controller's mutable state scratch is bound to the
+early-boot composition's evidence memory before the first transition the
+composition drives or publishes, recorded centrally as BO-138: the
+controller proves its state disjoint from its own inventory at admission but
+cannot know the immutable handoff block, the immutable memory-map bytes, the
+admitted usable-memory inventory or the composition's admitted
+processor-inventory artifacts, so `CPUStartupController` exposes its exact
+inventory and state memory extents and the composition's one controller
+validation — performed by both the secondary-startup drive before the first
+doorbell and publication before its all-or-nothing write — refuses
+overlapping state scratch as exact pre-write evidence. The proof changes no
+machine or ordering state and consumes no drive attempt: a refusal never
+reaches the machine, so the machine can never boot over handoff or inventory
+authority destroyed by the drive itself; sections 5 and 6),
+18138 (tvmm gains the section 24.4 migration control plane: the
+source-fencing control protocol is a small authenticated record stream of
+canonical revision-1 TVMC payloads inside TVMA envelopes on its own control
+stream, separate from the memory and stopped-state data streams, so a
+control record can never be transplanted into a data stream or a data frame
+into this one. Exactly-once is exact the same way the data streams make it
+exact: the destination's positions record carries its incoming control
+frontier, so a reconnected source re-emits an uncertain record at precisely
+the sequence the destination still expects and never re-sends one already
+accepted, and a lost acknowledgement after commit is not an abort because
+once the commit record is accepted the machine has one owner and no later
+byte of the epoch can move ownership back; section 24),
+18141 (protection-key activation is admitted machine-wide, recorded
+centrally as SE-093: `ProtectionKeyActivationHardware` extends the runtime
+key port with one per-CPU `installWritesClosed` proof — x64 the ordered
+CR4.PKS enablement and IA32_PKRS key close, aarch64 the ordered POR/TCR2
+overlay enablement and index close, the hosted machine its initial per-CPU
+key-register close — and the admission state lives in caller-pinned atomic
+storage where one bitmap bit claims a CPU before activation and one control
+word counts successful CPUs and carries a terminal failure bit. Interrupts
+are masked across the preactivation and postactivation CPU-identity proofs,
+a second starter for one CPU never reruns hardware activation, any failed
+proof latches machine failure because the key may be partly enabled or still
+open, and `machineAdmitted` is one atomic load so user-mode admission
+evidence never scans CPU state; sections 5 and 25),
+18142 (the rv64 counter and timer behavior gains exact readback proof
+machinery: the live Sstc comparator value is readable through an exact
+`stimecmp` CSR readback added beside the write primitive, so one read after
+`rv64WriteSupervisorTimeCompare` proves the exact deadline word the hart
+holds rather than trusting extension or device-tree evidence alone for state
+the hart never reported; sections 5 and 17),
+18143 (hosted scanout backing ownership is bound to output generations:
+`MosaicMetalOutput` is the serialized compositor owner of one hosted
+output's private Metal backbuffer pool, binding the portable
+output-generation ownership contract to real Metal textures, composition
+copies and trusted external copies such as host-imported boot frames.
+Registration validates the exact mode extent and rejects backing-identity or
+texture-object aliasing across slots, acquisition is direct-indexed with a
+never-reset per-slot nonce that makes every copied proof stale, external
+copies publish exactly one terminal completion after atomic admission, a
+copy failure leaves the slot acquired because uncertain backing still
+requires positive drain evidence rather than silent overwrite, and latch is
+atomic generation-owned replacement in which the replaced scanout use ends
+at the same instant and its hit map dies with it; section 22),
+18144 (hosted output ownership drain is finished for the external-copy edge:
+atomic admission invokes the acquisition before the copy can become
+externally observable, a subsequent admission failure drains the still empty
+acquisition through `releaseUnlatched`, a stale registration unregisters its
+backing with references drained, and the backing cannot be reused until
+exact completion and scanout drain evidence arrive at the owner; section
+22),
+18145 (startup-state overlap evidence now outranks identity evidence in the
+early-boot composition's controller validation: a state scratch overlapping
+immutable evidence is the root cause of any corruption the drive already
+wrote, while a family, population or identity mismatch after such corruption
+is only its downstream symptom, so the overlap refusal is computed before
+every comparison; sections 5 and 6),
+18148 (the hardware nested composition matches the interpreted composition's
+fault publication: a nested-entry control-page read is part of the outer
+guest's memory footprint, so a translation or backing failure on it
+publishes the read's ordinary memory fault through the register-page base
+rather than malformed-control evidence, while control-shape failures remain
+control failures; section 23),
+18149 (compressed-pool evacuation never targets an already empty shard:
+empty shards are the reclaimed storage evacuation exists to produce, moving
+victim bytes back into one would leave the same number of empty shards
+afterwards, so only already-occupied shards below capacity are targets;
+section 13),
+18155 (the platform gate's suite scan also covers the adjacent integration
+roots it deliberately enters outside the Tarwin tree — NativeDriverKit,
+LibTessera's Tarwin backend and the Tessera boot compositions — and a suite
+counts as wired only by a direct package test invocation, never by a mere
+mention or a build whose dependency products never execute the tests, with
+the path boundary match escaped for the expression metacharacters the tree's
+paths carry; section 34),
+18157 (the hosted hardware-outer entry validation is corrected against the
+real machine contract: a valid outer entry is driven through the machine's
+own run result rather than an optional refusal shape the machine cannot
+produce, so the validation proves entry exactly as the machine performs it;
+section 23),
+18158 (hosted translation shootdowns gain their machine binding, recorded
+centrally as SY-047: `HostedTranslationShootdown` pins one CPU mailbox table
+and captured-target scratch for the machine, supplies broadcast invalidation
+where the unit has it, local invalidation on the initiating CPU and
+remote-call inter-processor delivery otherwise, and has each target serve
+only its own exact mailbox ticket before acknowledging. Range and
+whole-identifier invalidations validate their architectural input before
+reserving a generation, completion and abandonment remain the coordinator's
+captured-target evidence operations rather than machine-width scans, and
+offline or refusing remote delivery fails closed instead of being mistaken
+for evidence; sections 13 and 15),
+18159 (hotplug evacuation is benchmarked at the section 32 machine ceiling:
+every resident and timer of one processor moves to the one survivor
+initially left in placement, then rebalanced and woken work runs on the
+re-opened machine, and because the machine has thousands of processors the
+pass may touch only the evacuating queue, the migrated threads and the CPUs
+the placement board chooses, with the compact pending-interrupt list keeping
+the host harness from hiding a regression behind a machine-wide scan;
+sections 12 and 32),
+18162 (SCMI pin control is implemented: states are resolved through the
+firmware-handle index landed in 18066, ownership is requested pin by pin
+even for a state made of groups, so replacing a state can carry a pin across
+the boundary between one state that names a group and another that names the
+pin directly without dropping it; section 20),
+18163 (the hosted Mach surface implements port queue limits: a receive right
+can be constructed with its Mach message-queue limit already installed,
+including guarded construction, so no sender can observe the default limit
+first, `queueLimit` reads the kernel state and `setQueueLimit` changes it
+for subsequent sends while messages already queued remain queued; sections
+16 and 34),
+and 18165 (PCI hot-plug slot facts are carried in the machine inventory:
+`probePciFunction` decodes the slot evidence during its enumeration
+capability scan and `MachineInventory.pciHotPlugSlotFacts` publishes it by
+the port's own hardware location, so endpoint, upstream-port, slotless and
+non-hot-plug functions have no entry while a positive entry carries the
+exact PCI Express capability offset, button, power and indicator
+capabilities, command-completion and link-reporting shape and physical slot
+number the controller needs, and the slot owner constructs controllers from
+the inventory transaction rather than rescanning a capability list a device
+or hot-plug event may later change; section 19).
+
+Sequence 18068 is mirror continuous-integration and audit metadata
+documentation with no Tarwin implementation change. Sequences 18106, 18151
+and 18156 are mirror leak-audit documentation with no Tarwin implementation
+change. Sequences 18077, 18110, 18133, 18161 and 18173 are release
+continuous-integration automation with no Tarwin implementation change.
+Sequence 18121 is swift-packages replication work with no Tarwin
+implementation change in its landed paths. Sequences 18069, 18074, 18076,
+18082, 18084, 18085, 18088, 18090, 18091, 18092, 18094, 18095, 18098,
+18100, 18104, 18107, 18108, 18109, 18111, 18112, 18113, 18115, 18116,
+18117, 18119, 18122, 18123, 18127, 18128, 18130, 18131, 18134, 18135,
+18137, 18139, 18140, 18147, 18150, 18152, 18153, 18154, 18160, 18164,
+18166, 18167, 18168, 18169, 18171, 18172 and 18174 are KiOS implementation
+work with no Tarwin implementation change in their landed paths. Sequence
+18097 is the Tarwin validation and hosted-operation documentation of this
+lane itself, 18105 the coverage supplement's own landed-evidence fold,
+18146 the Tarwin documentation audit fold of 18032 to 18048 itself, and
+18170 the Tarwin documentation audit fold of 18049 to 18065 itself.
+Sequences after 18174 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification text
+changed; the coverage supplement already records this evidence and the
+implementation-decision copy is recorded in its own file.
+
+Decision-log integrity in this increment: BO-137 and BO-138 are copied
+from `tarwin-boot/decisions.md`, PW-152 and PW-153 from
+`tarwin-power/decisions.md`, SE-093 from `tarwin-security/decisions.md`,
+SY-047 from `tarwin-sync/decisions.md`, TA-019 from
+`tarwin-task/decisions.md` and TS-190 from `tarwin-time/decisions.md`. No
+other landed Tarwin path of 18067 to 18174 changed a package decision
+ledger, so no other central decision identifier is copied here. The
+central ledger's remaining duplicate identifiers AR-045, RC-014 and SY-001
+still require implementer renumbering.
+
 Round 165, first increment, at 18065: fold the Tarwin-affecting landed
 changes of 18049 to 18065. They are 18049 (tarwin-hv proves the hardware
 nested composition end to end over real radix tables: the

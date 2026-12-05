@@ -619,4 +619,43 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(
       selectFrequency(domain.points, demandPpb: 500_000_000, thermalCeilingHz: .max), 1)
   }
+
+  /// Boot composition is one validated operation: the composition pins the
+  /// scheduler storage itself, derives exactly the hosted machine's processor
+  /// descriptions, and refuses shape mismatches before boot can build a half
+  /// machine. The composed scheduler is operational on a real hosted CPU
+  /// rather than merely non-nil.
+  func testHostedBootCompositionOwnsStorageAndValidatesMachineShape() throws {
+    typealias Composition = HostedKernelSchedulerComposition<HostedKernelPlatformOwner>
+    let fixture = HostedKernelPlatformOwner.fixture
+    let clocks = UnsafePointer(fixture.clockStorage)
+
+    XCTAssertNil(Composition(
+      threadsPerCPU: 0, timerSlotsPerCPU: 8, features: [.max, .max],
+      efficiency: [false, false], clocks: clocks))
+    XCTAssertNil(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 0, features: [.max, .max],
+      efficiency: [false, false], clocks: clocks))
+    XCTAssertNil(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max],
+      efficiency: [false, false], clocks: clocks))
+    XCTAssertNil(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max, .max],
+      efficiency: [false], clocks: clocks))
+
+    let composition = try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max, .max],
+      efficiency: [false, false], clocks: clocks))
+    XCTAssertEqual(composition.scheduler.cpuCount, 2)
+    XCTAssertNotNil(composition.scheduler.processorCounts(0))
+    XCTAssertNotNil(composition.scheduler.processorCounts(1))
+    XCTAssertNil(composition.scheduler.processorCounts(2))
+    XCTAssertNil(composition.startCPU(2))
+
+    let resident = try XCTUnwrap(fixture.machine.run(cpu: 0) {
+      XCTAssertTrue(composition.scheduler.create(thread: 7, qos: SchedClass.interactive))
+      return try XCTUnwrap(composition.scheduler.resident(of: 7))
+    })
+    XCTAssertEqual(resident, 0)
+  }
 }

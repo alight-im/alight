@@ -124,7 +124,9 @@ final class EarlyBootTests: XCTestCase {
     XCTAssertEqual(outcome, .installFailed)
     XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
     XCTAssertTrue(machine.published.isEmpty)
-    XCTAssertEqual(machine.closed.count, 1, "the peer end was leaked")
+    guard let pair = machine.pairs.first else { return XCTFail("no pair made") }
+    XCTAssertEqual(machine.closed.count, 2, "an end was leaked")
+    XCTAssertEqual(Set(machine.closed), Set([pair.child, pair.peer]))
   }
 
   func testUnresolvableWiringWritesNothingAndConsumesNothing() {

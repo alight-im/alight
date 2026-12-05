@@ -66,6 +66,18 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
   public let lass: Bool
   /// CPUID.7.1:EAX[17], Flexible Return and Event Delivery.
   public let fred: Bool
+  /// CPUID.7.0:ECX[3], Protection Keys for User instruction evidence.
+  public let userProtectionKeys: Bool
+  /// CPUID.D.0:EAX[9], the PKRU XSAVE component evidence. It is tracked
+  /// independently because heterogeneous machines can share the state bit
+  /// while disagreeing about the user instructions, or vice versa.
+  public let userProtectionKeyXSAVEComponent: Bool
+  /// Whether PKU instructions and their PKRU state are usable together on
+  /// this CPU. Machine-wide exposure additionally requires intersection.
+  @_semantics("tarwin.context.any")
+  public var userProtectionKeyState: Bool {
+    userProtectionKeys && userProtectionKeyXSAVEComponent
+  }
 
   /// Whether ZMM/opmask state must become part of every machine context on
   /// this CPU before AVX-512 or AVX10 instructions are exposed.
@@ -91,6 +103,9 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
     if avx512.byteWord, other.avx512.byteWord { leaf7EBX |= UInt64(1) << 30 }
     if avx512.vectorLength, other.avx512.vectorLength { leaf7EBX |= UInt64(1) << 31 }
 
+    var leaf7ECX: UInt64 = 0
+    if userProtectionKeys, other.userProtectionKeys { leaf7ECX |= UInt64(1) << 3 }
+
     var leaf7EDX: UInt64 = 0
     if amx.tile, other.amx.tile { leaf7EDX |= UInt64(1) << 24 }
     if amx.bf16, other.amx.bf16 { leaf7EDX |= UInt64(1) << 22 }
@@ -109,6 +124,9 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
     }
     if amx.xcr0Components, other.amx.xcr0Components { xsave0 |= x64XSaveAMXComponentMask }
     if apx.xsaveComponent, other.apx.xsaveComponent { xsave0 |= x64XSaveAPXComponentMask }
+    if userProtectionKeyXSAVEComponent, other.userProtectionKeyXSAVEComponent {
+      xsave0 |= X64UserProtectionKeys.xsaveComponentMask
+    }
 
     var avx10Row: UInt64 = 0
     if avx10.foundation, other.avx10.foundation {
@@ -126,7 +144,8 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
       cpuid7Subleaf1EDX: subleaf1EDX,
       xsaveSubleaf0EAX: xsave0,
       xsaveSubleaf1EAX: (amx.xfd && other.amx.xfd) ? UInt64(1) << 4 : 0,
-      avx10Subleaf0EBX: avx10Row)
+      avx10Subleaf0EBX: avx10Row,
+      cpuid7ECX: leaf7ECX)
   }
 
   @_semantics("tarwin.context.any")
@@ -137,7 +156,8 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
     cpuid7Subleaf1EDX: UInt64,
     xsaveSubleaf0EAX: UInt64,
     xsaveSubleaf1EAX: UInt64,
-    avx10Subleaf0EBX: UInt64
+    avx10Subleaf0EBX: UInt64,
+    cpuid7ECX: UInt64 = 0
   ) {
     avx10 = X64AVX10MachineEvidence(
       cpuid7Subleaf1EDX: cpuid7Subleaf1EDX, cpuid24Subleaf0EBX: avx10Subleaf0EBX)
@@ -151,6 +171,9 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
       cpuid7Subleaf1EDX: cpuid7Subleaf1EDX, xcr0ValidLow32: xsaveSubleaf0EAX)
     lass = cpuid7Subleaf1EAX & (UInt64(1) << 6) != 0
     fred = cpuid7Subleaf1EAX & (UInt64(1) << 17) != 0
+    userProtectionKeys = cpuid7ECX & (UInt64(1) << 3) != 0
+    userProtectionKeyXSAVEComponent = xsaveSubleaf0EAX
+      & X64UserProtectionKeys.xsaveComponentMask != 0
   }
 }
 
@@ -175,6 +198,7 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
       guard unsafe x64ReadCPUID(leaf: 7, subleaf: 0, into: words) else { return nil }
       let subleafMaximum = unsafe words[0]
       let leaf7EBX = UInt64(unsafe words[1])
+      let leaf7ECX = UInt64(unsafe words[2])
       let leaf7EDX = UInt64(unsafe words[3])
 
       var leaf7Subleaf1EAX: UInt64 = 0
@@ -203,7 +227,8 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
         cpuid7Subleaf1EDX: leaf7Subleaf1EDX,
         xsaveSubleaf0EAX: xsave0EAX,
         xsaveSubleaf1EAX: xsave1EAX,
-        avx10Subleaf0EBX: avx10EBX)
+        avx10Subleaf0EBX: avx10EBX,
+        cpuid7ECX: leaf7ECX)
     }
   }
 #endif

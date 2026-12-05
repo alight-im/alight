@@ -1041,6 +1041,11 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRouti
 # exactly and nonzero guard blocks prove the loop neither rounds outside nor
 # partially owns its span.
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/CacheZeroProbe/run.sh"
+# The rv64 instruction-cache probe completes the cache-maintenance matrix:
+# local FENCE.I replacement of instructions already fetched plus targeted
+# and broadcast SBI RFENCE publication boot on QEMU/OpenSBI through the
+# production primitives.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/InstructionCacheProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"

@@ -14,6 +14,10 @@ public enum X64MachineContextLayout {
   public static let stackPointer = 48
   public static let instructionPointer = 56
   public static let shadowToken = 64
+  /// Zero-extended PKRU of the thread while CR4.PKE is active, or zero when
+  /// the machine does not expose user protection keys. This is user machine
+  /// state and is outside the fixed 1 KiB ordinary XSAVE image.
+  public static let pkru = 72
   public static let xsave = 128
   public static let xsaveBytes = 1024
   public static let size = 1152

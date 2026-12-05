@@ -256,6 +256,16 @@ void tarwin_aarch64_pmu_write_pmovsclr(uint64_t bits);
  * coherency and completes with a system barrier. */
 void tarwin_aarch64_cache_clean_poc(uint64_t address);
 
+/* CTR_EL0 cache geometry discovery and exact-range data-cache maintenance
+ * to the point of coherency.  Ranges are nonempty and representable; an
+ * invalidate range is additionally whole-line owned at the discovered
+ * DminLine stride.  Each primitive maintains every touched line in ascending
+ * order between system barriers. */
+uint64_t tarwin_aarch64_read_ctr(void);
+void tarwin_aarch64_cache_clean_poc_range(uint64_t base, uint64_t byteCount);
+void tarwin_aarch64_cache_flush_poc_range(uint64_t base, uint64_t byteCount);
+void tarwin_aarch64_cache_invalidate_poc_range(uint64_t base, uint64_t byteCount);
+
 /* Local instruction-cache synchronization for [base, base + byteCount), a
  * nonempty representable range validated by the caller.  The primitive cleans
  * the touched data lines to the point of unification, invalidates the matching

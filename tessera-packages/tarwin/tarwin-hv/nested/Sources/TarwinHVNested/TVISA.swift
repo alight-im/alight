@@ -82,9 +82,10 @@ public enum TVISAInstruction: Equatable, Sendable {
     let a = Int((first >> 8) & 0xff)
     let b = Int((first >> 16) & 0xff)
     let c = Int((first >> 24) & 0xff)
-    guard first >> 32 == 0, a < Self.registerCount, b < Self.registerCount else { return nil }
+    guard first >> 32 == 0, a < Self.registerCount, b < Self.registerCount,
+      c < Self.registerCount
+    else { return nil }
     let opcode = first & 0xff
-    if opcode != 3, opcode != 4, c != 0 { return nil }
     switch opcode {
     case 1: self = .move(register: a, value: second)
     case 2: self = .add(register: a, value: second)

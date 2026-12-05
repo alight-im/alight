@@ -41,6 +41,9 @@ final class TVISATests: XCTestCase {
     XCTAssertNil(TVISAInstruction(enterLow | UInt64(31) << 8, enterHigh))
     XCTAssertNotNil(TVISAInstruction(enterLow | UInt64(30) << 8, 0xffff_ffff_ffff_ffff),
       "unused operand bytes below the register count are part of the exact encoding, not reserved bits")
+    XCTAssertNotNil(TVISAInstruction(enterLow | UInt64(30) << 24, enterHigh),
+      "operand C follows the same unused-register-byte rule when the instruction has no width there")
+    XCTAssertNil(TVISAInstruction(enterLow | UInt64(31) << 24, enterHigh))
 
     let (loadLow, _) = TVISAInstruction.load(register: 0, base: 1, offset: 0, width: 1).encoded
     for width in [UInt64(0), 3, 5, 16, 255] {
