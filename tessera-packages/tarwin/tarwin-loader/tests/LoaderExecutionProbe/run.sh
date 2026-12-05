@@ -73,7 +73,7 @@ for isa in "$@"; do
   esac
   work="$out/$isa"
   mkdir "$work"
-  compile="nice -n 10 ${SWIFTC:-swiftc} -wmo -parse-as-library -target $triple \
+  compile="nice -n 10 ${EMBEDDED_SWIFTC:-${SWIFTC:-swiftc}} -wmo -parse-as-library -target $triple \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -O -no-allocations $flags -Xfrontend -disable-stack-protector \
     -Xfrontend -function-sections -I $work"

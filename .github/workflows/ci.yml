@@ -105,7 +105,16 @@ name: CI
 #   newest green batched runs newest-first and uses the newest reachable one:
 #   an uncancelled queue can finish a newer batch before an older queued run
 #   starts, and mirror history can be rewritten, so the newest green run alone
-#   is not always a usable base for this head. A green run left behind on
+#   is not always a usable base for this head. When the comparison instead
+#   proves the tested head is an ancestor of a newer green run's head, that
+#   head is interior to a range the newer batch already validated: under the
+#   checkpoint-chain invariant — a green batched run covers every change up
+#   to its head, and a package untouched across a range carries byte-identical
+#   content — revalidating it would redo validation the chain already
+#   provides, so detection deliberately diffs the head against itself and
+#   the batch passes as an empty-matrix green no-op. Nothing in flight is
+#   aborted or skipped: the late batch still runs, still reaches a verdict
+#   and still serves as a sound checkpoint itself. A green run left behind on
 #   rewritten or force-pushed mirror history is skipped rather than diffed
 #   backwards; when no reachable green checkpoint appears in the bounded scan,
 #   detection uses the everything-dirty fallback instead. Each fetch attempt is
@@ -410,6 +419,7 @@ jobs:
           // proved.
           enum CheckpointReachability {
               case ancestor
+              case covers
               case notAncestor
               case unknown
           }
@@ -431,6 +441,18 @@ jobs:
               }
               if status == "ahead" || status == "identical" {
                   return .ancestor
+              }
+              // The comparison's base is the green run's head and its head
+              // is the tested commit, so `behind` means the tested commit is
+              // a strict ancestor of the green run's head: the green batch
+              // already validated a range this head is interior to. Under
+              // the invariant the checkpoint chain itself relies on — a green
+              // batched run covers every change up to its head, and a package
+              // untouched across a range carries byte-identical content —
+              // revalidating this head adds nothing the design owes an
+              // interior commit.
+              if status == "behind" {
+                  return .covers
               }
               FileHandle.standardError.write(Data(
                   ("validation base " + base + " is not an ancestor of " +
@@ -499,6 +521,17 @@ jobs:
                       token: token) {
                   case .ancestor:
                       print("sha:" + run.sha)
+                      exit(0)
+                  case .covers:
+                      // A newer green batch already validated a range this
+                      // head is interior to. The scan walks newest-first, so
+                      // no older checkpoint can offer cheaper coverage than
+                      // the validation that already exists: emit the covered
+                      // verdict rather than revalidating a range whose net
+                      // content a newer green run already proved, or paying
+                      // the everything-dirty fallback for want of an ancestor
+                      // checkpoint.
+                      print("covered")
                       exit(0)
                   case .notAncestor:
                       continue
@@ -606,6 +639,19 @@ jobs:
             checkpoint=$(swift .ci-validation-base.swift)
             rm -f .ci-validation-base.swift
             case "$checkpoint" in
+              covered)
+                # A newer green batch already validated a range the tested
+                # head is interior to, so the checkpoint-chain invariant
+                # covers every change up to this head. Diffing the head
+                # against itself yields the deliberately empty validation
+                # range: no package is dirty, every matrix is empty and the
+                # run passes having revalidated nothing — without aborting or
+                # skipping anything in flight. The green no-op is itself a
+                # sound checkpoint for the same reason.
+                base=$AFTER
+                echo "tested head is interior to a range a newer green" \
+                  "batch already validated; the validation range is" \
+                  "deliberately empty" ;;
               sha:*)
                 base=${checkpoint#sha:}
                 echo "validation base is the newest green batched run: $base" ;;
@@ -638,8 +684,21 @@ jobs:
                 echo "validation-base query failed after retries;" \
                   "detection treats every package as dirty" >&2 ;;
               *)
-                echo "validation-base query produced no checkpoint;" \
-                  "detection treats every package as dirty" >&2 ;;
+                # Every deliberate script path prints exactly one token
+                # above. Empty or malformed output means the detector script
+                # itself never ran to an outcome — a compile failure, a
+                # crash or broken wiring — which is a deterministic detector
+                # defect, not a transient outage. Falling back to
+                # everything-dirty here would stay green while silently
+                # paying the complete matrix on every batch forever, so
+                # detection fails closed instead, the same way matrix
+                # filtering refuses malformed detector output.
+                echo "validation-base detection produced no deliberate" \
+                  "answer; the detector script did not run to an outcome," \
+                  "which is a detector defect rather than a transient" \
+                  "outage — failing detection instead of silently falling" \
+                  "back to the everything-dirty matrix on every batch" >&2
+                exit 1 ;;
             esac
           fi
           echo "before=$base" >> "$GITHUB_OUTPUT"

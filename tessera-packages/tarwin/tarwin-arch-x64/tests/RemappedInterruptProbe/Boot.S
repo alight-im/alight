@@ -173,6 +173,7 @@ address_of probe_vector_stubs_address, tarwin_x64_vector_stub_base
 address_of probe_words_address, probe_words
 address_of probe_idt_address, probe_idt
 address_of probe_interrupt_table_address, probe_interrupt_table
+address_of probe_invalidation_queue_address, probe_invalidation_queue
 
 /* The CPU control block (128 bytes), then its GDT at 128, TSS at 192 and
  * descriptor pointer at 320. */
@@ -272,6 +273,8 @@ probe_exception_stack: .zero STACK_BYTES
 probe_idt: .zero 4096
 .balign 4096
 probe_interrupt_table: .zero 4096
+.balign 4096
+probe_invalidation_queue: .zero 4096
 .balign 64
 probe_cpu_block: .zero CPU_BLOCK
 probe_words: .zero 16 * 8

@@ -89,20 +89,23 @@ func validOIDContent(_ bytes: UnsafeRawBufferPointer, _ content: Range<Int>) -> 
     return false
   }
   var pos = content.lowerBound
-  func subidentifier() -> Bool {
+  // `pos` passes inout rather than being captured: a nested function's
+  // capture of an outer `var` boxes it on the heap, and the freestanding
+  // loader allocates nothing.
+  func subidentifier(_ at: inout Int) -> Bool {
     var first = true
-    while pos < content.upperBound {
-      let byte = bytes[pos]
+    while at < content.upperBound {
+      let byte = bytes[at]
       if first, byte == 0x80 { return false }
       first = false
-      pos += 1
+      at += 1
       if byte & 0x80 == 0 { return true }
     }
     return false
   }
-  guard subidentifier() else { return false }
+  guard subidentifier(&pos) else { return false }
   while pos < content.upperBound {
-    guard subidentifier() else { return false }
+    guard subidentifier(&pos) else { return false }
   }
   return true
 }
@@ -189,21 +192,24 @@ public struct X509Certificate {
     else { return nil }
 
     var pos = tbsElement.content.lowerBound
-    func read(_ tag: UInt8) -> DERElement? {
-      guard let (item, next) = element(at: pos), item.tag == tag else { return nil }
-      pos = next
+    // `pos` passes inout rather than being captured: a nested function's
+    // capture of an outer `var` boxes it on the heap, and the freestanding
+    // loader allocates nothing.
+    func read(_ tag: UInt8, _ at: inout Int) -> DERElement? {
+      guard let (item, next) = element(at: at), item.tag == tag else { return nil }
+      at = next
       return item
     }
-    guard let version = read(0xa0), let versionValue = exactlyOneChild(version, 0x02),
+    guard let version = read(0xa0, &pos), let versionValue = exactlyOneChild(version, 0x02),
       versionValue.content.count == 1, bytes[versionValue.content.lowerBound] == 2,
-      let serial = read(0x02), validCertificateSerialNumber(bytes, serial.content),
-      let innerAlgorithm = read(0x30),
+      let serial = read(0x02, &pos), validCertificateSerialNumber(bytes, serial.content),
+      let innerAlgorithm = read(0x30, &pos),
       derBytesEqual(bytes, innerAlgorithm.encoded, outerAlgorithm.encoded),
-      let issuer = read(0x30),
-      let validity = read(0x30),
-      let subject = read(0x30),
+      let issuer = read(0x30, &pos),
+      let validity = read(0x30, &pos),
+      let subject = read(0x30, &pos),
       validCertificateName(bytes, issuer.encoded), validCertificateName(bytes, subject.encoded),
-      let spki = read(0x30)
+      let spki = read(0x30, &pos)
     else { return nil }
 
     guard let (notBefore, afterNotBefore) = element(at: validity.content.lowerBound),
