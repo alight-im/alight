@@ -1013,6 +1013,29 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(repeatedJetsam == nil)
 }
 
+@Test func terminationClaimsCoverEveryCauseAndOnlyTheFirstWins() {
+  let resources = ProcessResourceSummary(
+    handlesToClose: 1, memoryBytesToRelease: 4096, observersToNotify: 1, job: 4)!
+  var crashed = ProcessTerminationContract(process: 10, initialThreads: 1)!
+  let crash = crashed.crash(resources: resources)
+  let crashThenExit = crashed.exit(resources: resources)
+  var jobKilled = ProcessTerminationContract(process: 11, initialThreads: 1)!
+  let jobKill = jobKilled.jobKilled(resources: resources)
+  let jobThenJetsam = jobKilled.jetsam(resources: resources)
+  var jetsammed = ProcessTerminationContract(process: 12, initialThreads: 1)!
+  let jetsam = jetsammed.jetsam(resources: resources)
+  let jetsamThenJobKill = jetsammed.jobKilled(resources: resources)
+  #expect([
+    crash?.reason, crashThenExit?.reason,
+    jobKill?.reason, jobThenJetsam?.reason,
+    jetsam?.reason, jetsamThenJobKill?.reason,
+  ] == [
+    .crashed, nil,
+    .jobKilled, nil,
+    .jetsam, nil,
+  ])
+}
+
 @Test func terminationCommitRunsInOrderAndResumesOnlyTheFailedStep() {
   let resources = ProcessResourceSummary(
     handlesToClose: 3, memoryBytesToRelease: 4096, observersToNotify: 2, job: 9)!

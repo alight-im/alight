@@ -50,6 +50,18 @@ public struct VirtConsumer: Equatable, Sendable {
   }
 }
 
+/// Stable mixing input of the consumer chains shared by the reverse
+/// translation index and the in-flight fault index. Keeping the tuple mixing
+/// in one place prevents the two indexes from disagreeing about which
+/// identities must remain distinct: CPU context, device, PASID and bound
+/// address space all participate in every consumer bucket.
+func virtConsumerChainHash(_ consumer: VirtConsumer) -> UInt64 {
+  let kind = UInt64(consumer.kind.rawValue)
+  let pasid = UInt64(consumer.pasid)
+  return consumer.addressSpace ^ (consumer.device &* 0x2545_f491_4f6c_dd1d)
+    ^ (pasid << 32) ^ kind
+}
+
 /// Exact backing-storage identity supplied by the memory composition.
 /// `backing` is the coordination key: clone aliases in different object pages
 /// that share one copy-on-write frame must carry the same nonzero backing key,

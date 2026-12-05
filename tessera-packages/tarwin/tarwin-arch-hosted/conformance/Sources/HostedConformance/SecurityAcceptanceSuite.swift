@@ -6,9 +6,9 @@ import TarwinSecurityKernel
 // Acceptance Security-suite cases over the hosted machine. Unlike the
 // supplemental `hosted.security.*` mechanism cases, these use exact catalog
 // keys because they execute tarwin-security's production admission, key
-// lifecycle and protected-data gate themselves. The evidence still names the
-// `tarwin-hosted` system in its index, so it remains development evidence
-// rather than native acceptance.
+// lifecycle, copy gate and protected-data gate themselves. The evidence
+// still names the `tarwin-hosted` system in its index, so it remains
+// development evidence rather than native acceptance.
 
 private struct HostedSecurityChecks {
   var failureCount = 0
@@ -450,6 +450,112 @@ private func x64GatedEntry(
   return true
 }
 
+// MARK: security.user-memory
+
+/// The acceptance user-memory sequence with tarwin-security's production
+/// copy gate bracketing the hosted machine's copy primitive. Direct kernel
+/// execution, loads and stores are privileged faults outside the gate; the
+/// gated fault-recoverable copy reaches exactly the user bytes, and a copy
+/// fault is contained with the window closed afterwards.
+@Sendable private func userMemoryAcceptance(
+  _ machine: HostedMachine, _ checks: inout HostedSecurityChecks
+) -> Bool {
+  let space = HostedAddressSpace(machine: machine)
+  let page = space.pageBytes
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: page * 2, alignment: page)
+  memory.initializeMemory(as: UInt8.self, repeating: 0, count: page * 2)
+  defer { memory.deallocate() }
+  let codeAt = UInt(0x2000_0000)
+  let dataAt = UInt(0x3000_0000)
+  guard space.map(codeAt, host: memory, pageCount: 1, access: [.read, .execute]),
+    space.map(dataAt, host: memory + page, pageCount: 1, access: [.read, .write]),
+    machine.activate(space)
+  else {
+    checks.expect(false, "the hosted user memory space is mapped and active")
+    return false
+  }
+
+  let marker: UInt64 = 0x5432_1098_7654_3210
+  (memory + page).storeBytes(of: marker.littleEndian, as: UInt64.self)
+  let controls: HostedExecutionControls = [.neverExecuteUser, .neverAccessUser]
+  guard machine.setExecutionControls(controls) else {
+    checks.expect(false, "the hosted CPU enables user execution and access prevention")
+    return false
+  }
+
+  let data = UInt64(dataAt)
+  checks.expect(
+    machine.kernelFetch(at: UInt64(codeAt))
+      == .privileged(address: UInt64(codeAt), access: .execute),
+    "kernel execution of user memory is a privileged fault")
+  checks.expect(
+    machine.kernelDirectLoad(from: data)
+      == .failure(.privileged(address: data, access: .read)),
+    "a direct kernel load of user memory is a privileged fault")
+  checks.expect(
+    machine.kernelDirectStore(0xff, to: data)
+      == .privileged(address: data, access: .write),
+    "a direct kernel store to user memory is a privileged fault")
+  let backing = UInt64(littleEndian: (memory + page).load(as: UInt64.self))
+  checks.expect(backing == marker, "the refused direct store changed no user byte")
+
+  let scratch = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+  scratch.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+  defer { scratch.deallocate() }
+  let scratchBuffer = UnsafeMutableRawBufferPointer(start: scratch, count: 8)
+  // The gate validates the kernel object's logical extent, while the copy
+  // primitive itself knows the scratch buffer's host address. That extent
+  // begins at the first kernel-half address, never inside the user range.
+  let kernelBase = UInt64(HostedAddressSpace.userLimit)
+  let kernelRange = kernelBase..<(kernelBase + 8)
+  let userRange = UInt64(0)..<UInt64(HostedAddressSpace.userLimit)
+  let copy = HostedUserCopy(machine: machine)
+  let gate = HostedUserCopyGate(machine: machine)
+
+  scratch.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+  let readOutcome = gate.copy(
+    userRange: userRange, userAddress: data,
+    kernelRange: kernelRange, kernelAddress: kernelBase,
+    byteCount: 8,
+    copyBytes: { copy.copyIn(from: data, to: scratchBuffer) })
+  let readBack = UInt64(littleEndian: scratch.load(as: UInt64.self))
+  checks.expect(
+    readOutcome == .copied && readBack == marker
+      && machine.executionControls == controls,
+    "the production copy gate reads user memory and closes its window")
+
+  let written = marker &+ 1
+  scratch.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+  scratch.storeBytes(of: written.littleEndian, as: UInt64.self)
+  let writeOutcome = gate.copy(
+    userRange: userRange, userAddress: data,
+    kernelRange: kernelRange, kernelAddress: kernelBase,
+    byteCount: 8,
+    copyBytes: { copy.copyOut(UnsafeRawBufferPointer(scratchBuffer), to: data) })
+  let writtenBack = UInt64(littleEndian: (memory + page).load(as: UInt64.self))
+  checks.expect(
+    writeOutcome == .copied && writtenBack == written
+      && machine.executionControls == controls,
+    "the production copy gate writes user memory and closes its window")
+
+  let spare = UInt64(0x4000_0000)
+  scratch.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+  let faultOutcome = gate.copy(
+    userRange: userRange, userAddress: spare,
+    kernelRange: kernelRange, kernelAddress: kernelBase,
+    byteCount: 8,
+    copyBytes: { copy.copyIn(from: spare, to: scratchBuffer) })
+  checks.expect(
+    faultOutcome == .copyFailed && machine.executionControls == controls
+      && machine.kernelDirectLoad(from: data)
+        == .failure(.privileged(address: data, access: .read)),
+    "a fault inside the copy is contained and leaves user access closed")
+  checks.expect(
+    machine.kernelUserAccessCount == 0 && machine.kernelUserExecutionCount == 0,
+    "no gated copy becomes an unchecked direct kernel access")
+  return true
+}
+
 // MARK: security.key-isolation
 
 private func keyIsolation(_ checks: inout HostedSecurityChecks) -> Bool {
@@ -584,6 +690,10 @@ func securityAcceptanceCases() -> [HostedCase] {
       key: "security.cpu-admission", behavior: "cpu-admission",
       title: "mandatory architecture feature and SMP-set admission",
       body: cpuAdmission),
+    hostedAcceptanceSecurityMachineCase(
+      key: "security.user-memory", behavior: "user-memory-access-from-kernel",
+      title: "kernel user-memory prevention and the production copy gate",
+      body: userMemoryAcceptance),
     hostedAcceptanceSecurityMachineCase(
       key: "security.gated-writer", behavior: "page-table-tampering-through-gated-writer",
       title: "protected page-table writes through the keyed gated writer",

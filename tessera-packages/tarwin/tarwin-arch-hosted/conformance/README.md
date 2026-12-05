@@ -71,6 +71,7 @@ Implemented suites so far:
 | `security.speculation-cpu-model` | Train-versioned CPU mitigation-table admission, mandatory per-model mitigation completeness, sibling-job confinement and cross-job predictor-barrier policy |
 | `security.capability-only` | Capability-only sandbox authority: every ambient-authority form refused, malformed/missing/escaped capabilities rejected and exact family/right admission |
 | `security.cpu-admission` | Mandatory aarch64, x64 and rv64 feature admission, exact virtualization-backend alternatives, cross-architecture refusal and whole-SMP-set rejection |
+| `security.user-memory` | Kernel execution and direct access of user memory refused outside the copy window, tarwin-security's production copy gate performing bounded read/write copies, copy-fault containment and exact window closure |
 | `security.gated-writer` | Production protected page-table writes through the keyed gated writer: exact hardware-word validation, W^X and physical-role refusal, whole-page clearing, nested-write `busy` exclusion and direct-store protection faults |
 | `security.key-isolation` | Sealed-boot, user and file-system key state isolation, exact measurement/reference proof binding, relock, retirement and backend zeroization ownership |
 | `power.10000-cycles` | The production suspend-cycle suite at its full 10,000-cycle count over real hosted-CPU parking, memory self-refresh, device-plane ordering and wake-alarm interruption |

@@ -2,7 +2,10 @@
 # Compile TarwinLoaderMemory and the modules it joins as freestanding
 # Embedded Swift with heap allocation disabled, for every Tarwin target. A
 # change that type-checks on the host but cannot enter the kernel image fails
-# here. It does not link or boot a kernel.
+# here. The probes in embedded-probes hold one concrete use of each generic
+# composition, because a generic body is checked for allocation only where it
+# is specialized; they are part of no product. This does not link or boot a
+# kernel.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -34,6 +37,19 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinLoaderLinking tarwin-loader/linking/Sources/TarwinLoaderLinking
     compile_module TarwinLoaderKernel tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel
     compile_module TarwinMM tarwin-mm/Sources/TarwinMM
-    compile_module TarwinLoaderMemory tarwin-loader/loader-memory/Sources/TarwinLoaderMemory
+    # The memory module is terminal here: its probes are compiled into it,
+    # as the linking gate does, so every generic composition is checked at
+    # one specialization.
+    nice -n 10 "$compiler" \
+        -target "$target" -wmo -O -no-allocations -parse-as-library \
+        -enable-experimental-feature Embedded \
+        -enable-experimental-feature Extern \
+        -enable-experimental-feature RawLayout \
+        -enable-builtin-module \
+        -I "$dir" -module-name TarwinLoaderMemory \
+        -c \
+        "$root/tarwin-loader/loader-memory/Sources/TarwinLoaderMemory"/*.swift \
+        "$root/tarwin-loader/loader-memory/embedded-probes"/*.swift \
+        -o "$dir/TarwinLoaderMemory.o"
     echo "Compiled TarwinLoaderMemory: $target"
 done

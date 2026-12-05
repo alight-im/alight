@@ -1,0 +1,404 @@
+// Concrete uses of the loader-memory generic compositions, compiled only by
+// `loader-memory/check-embedded.sh`. Embedded Swift checks a generic body
+// for allocation only where it is specialized; without these probes the
+// gate would not prove the instance data, mapping, load, launch, TLS,
+// catalog-provider and installer compositions allocation-free. The probes
+// are part of no product and are never run: their inputs are wild typed
+// pointers, so only the specialized bodies matter, not any runtime state.
+
+import TarwinLoader
+import TarwinLoaderKernel
+import TarwinLoaderLinking
+import TarwinMM
+import TarwinSecurity
+import TarwinSecurityKernel
+
+struct LoaderMemoryProbeMachine: ImageDataMachine {
+  mutating func readImagePage(
+    fileOffset: UInt64, into frame: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool { false }
+  mutating func revokeTranslations(
+    space: UnsafePointer<UserAddressSpace>, base: UInt64, size: UInt64
+  ) {}
+  mutating func destroyCodeObject(_ object: MemoryObjectHandle) {}
+  mutating func destroyDataObject(_ object: MemoryObjectHandle) {}
+}
+
+struct LoaderMemoryProbeTLSWriter: LateTLSUserWriter {
+  mutating func writeUser(address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool { false }
+}
+
+struct LoaderMemoryProbeFeatureProvider: CPUFeatureByteProvider {
+  mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? { nil }
+}
+
+struct LoaderMemoryProbeSigner: StoragePointerSigner {
+  mutating func sign(target: UInt64, modifier: UInt64) -> UInt64? { nil }
+}
+
+struct LoaderMemoryProbePort: ProtectedMemoryPort {
+  typealias InterruptState = UInt64
+  var cpuCount: Int { 1 }
+  var pageWordCount: Int { 2048 }
+  var wordCount: Int { 2048 }
+  func currentCPU() -> Int? { 0 }
+  func maskInterrupts() -> UInt64 { 0 }
+  func restoreInterrupts(_ state: UInt64) {}
+  func spinPause() {}
+  func load(_ word: Int) -> UInt64 { 0 }
+  func openAlias(forWord word: Int) -> Bool { false }
+  func store(_ word: Int, _ value: UInt64) -> Bool { false }
+  func closeAlias() -> Bool { false }
+}
+
+struct LoaderMemoryProbeKernel: ImageLoadKernel {
+  typealias Machine = LoaderMemoryProbeMachine
+  typealias Binder = PlainImageBinder<LoaderMemoryProbeFeatureProvider>
+
+  var machine: UInt16 { ElfMachine.aarch64 }
+
+  mutating func lockCatalog() -> UnsafeMutablePointer<ImageCatalog> {
+    UnsafeMutablePointer<ImageCatalog>(bitPattern: 0x1000)!
+  }
+  mutating func unlockCatalog() {}
+  mutating func judge(_ file: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer)
+    -> LoaderExecutionAdmission?
+  { nil }
+  mutating func judgeExecutable(_ file: UnsafeRawBufferPointer, processVScale: UInt8?)
+    -> LoaderExecutionAdmission?
+  { nil }
+  mutating func awaitJudgement() -> Bool { false }
+  mutating func allocate(byteCount: Int) -> UnsafeMutableRawBufferPointer? { nil }
+  mutating func free(_ memory: UnsafeMutableRawBufferPointer) {}
+  mutating func randomWord() -> UInt64 { 0 }
+  mutating func acquire(_ code: NativeExecutableSegment) -> ImageInstanceAcquire { .noInstance }
+  mutating func release(_ hold: ImageInstanceHold) -> ImageInstanceRelease { .refused }
+  mutating func imageMachine(file: UnsafeRawBufferPointer, code: NativeExecutableSegment)
+    -> LoaderMemoryProbeMachine
+  { LoaderMemoryProbeMachine() }
+  func binderScratchByteCount(
+    _ image: InspectedImage, file: UnsafeRawBufferPointer, directory: LoaderDirectory
+  ) -> Int? { nil }
+  mutating func binder(
+    _ image: InspectedImage, file: UnsafeRawBufferPointer, framework: Bool,
+    directory: LoaderDirectory, section: UnsafeRawBufferPointer,
+    imports: UnsafeBufferPointer<UInt64>, tls: ImageTLSReservation,
+    context: ImageInitializerContext, scratch: UnsafeMutableRawBufferPointer
+  ) -> PlainImageBinder<LoaderMemoryProbeFeatureProvider>? { nil }
+  mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool { false }
+}
+
+private func probeMutable<T: ~Copyable>(_ type: T.Type, _ address: Int) -> UnsafeMutablePointer<T> {
+  UnsafeMutablePointer<T>(bitPattern: address)!
+}
+
+private func probeValue<T>(_ type: T.Type, _ address: Int) -> T {
+  UnsafePointer<T>(bitPattern: address)!.pointee
+}
+
+private func probeBuffer<T>(_ type: T.Type, _ address: Int, count: Int)
+  -> UnsafeMutableBufferPointer<T>
+{
+  UnsafeMutableBufferPointer(
+    start: UnsafeMutablePointer<T>(bitPattern: address), count: count)
+}
+
+private func probeRawBuffer(_ address: Int, count: Int) -> UnsafeMutableRawBufferPointer {
+  UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(bitPattern: address), count: count)
+}
+
+private func probeConstRawBuffer(_ address: Int, count: Int) -> UnsafeRawBufferPointer {
+  UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: address), count: count)
+}
+
+/// The instance-data composition: template, clone attachment, the loader's
+/// staged writes, detach and template discard.
+@_cdecl("tarwin_loadermemory_probe_instance_data")
+func instanceDataProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  var machine = LoaderMemoryProbeMachine()
+  let image = probeValue(InspectedImage.self, 0x2000)
+  let code = probeValue(NativeExecutableSegment.self, 0x3000)
+  let file = probeConstRawBuffer(0x4000, count: 1)
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let space = UnsafePointer(probeMutable(UserAddressSpace.self, 0x6000))
+  let state = probeMutable(ImageDataState.self, 0x7000)
+  let process = probeMutable(ImageProcessData.self, 0x8000)
+  let protections = UnsafeBufferPointer(
+    start: UnsafePointer<UInt8>(bitPattern: 0x9000), count: 1)
+  let staging = probeRawBuffer(0xa000, count: 1)
+  var completed = 0
+  if ImageInstanceData.makeTemplate(
+    image, file: file, code: code, reservationBytes: 1, objects: objects, state: state)
+  {
+    completed += 1
+  }
+  if ImageInstanceData.attach(
+    protections: protections, space: space, base: 0, objects: objects, state: state,
+    process: process, machine: &machine) == .attached
+  {
+    completed += 1
+  }
+  if ImageInstanceData.write(
+    image, file: file, objects: objects, state: UnsafePointer(state), process: process,
+    staging: staging,
+    body: { _, _ in true }) == .written
+  {
+    completed += 1
+  }
+  if ImageInstanceData.detach(
+    protections: protections, space: space, objects: objects, state: state, process: process,
+    machine: &machine)
+  {
+    completed += 1
+  }
+  if ImageInstanceData.discardTemplate(state: state, machine: &machine) { completed += 1 }
+  return completed
+}
+
+/// The whole instance load and unload composition of `KernelProtectedData`.
+@_cdecl("tarwin_loadermemory_probe_instance_load")
+func instanceLoadProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  var machine = LoaderMemoryProbeMachine()
+  let protected = probeValue(
+    KernelProtectedData<LoaderMemoryProbePort>.self, 0x10000)
+  let image = probeValue(InspectedImage.self, 0x2000)
+  let code = probeValue(NativeExecutableSegment.self, 0x3000)
+  let file = probeConstRawBuffer(0x4000, count: 1)
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let storage = probeValue(ImageInstanceStorage.self, 0x11000)
+  let target = probeValue(ImageProcessTarget.self, 0x12000)
+  let instance = probeValue(ImageProcessInstance.self, 0x13000)
+  let protections = UnsafeBufferPointer(
+    start: UnsafePointer<UInt8>(bitPattern: 0x9000), count: 1)
+  let staging = probeRawBuffer(0xa000, count: 1)
+  let frame = probeBuffer(UInt8.self, 0xb000, count: 1)
+  var completed = 0
+  if case .loaded = protected.loadProcess(
+    image, file: file, code: code, train: 0, protections: protections, objects: objects,
+    storage: storage, target: target, staging: staging, frame: frame, machine: &machine,
+    writes: { _, _ in true })
+  {
+    completed += 1
+  }
+  if protected.unloadProcess(
+    instance, code: code, protections: protections, objects: objects, storage: storage,
+    target: target, frame: frame, machine: &machine)
+  {
+    completed += 1
+  }
+  return completed
+}
+
+/// The code-population composition: budgeted verified page-in, sealing and
+/// the mapping's own operations.
+@_cdecl("tarwin_loadermemory_probe_populate")
+func populateProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  var machine = LoaderMemoryProbeMachine()
+  let protected = probeValue(
+    KernelProtectedData<LoaderMemoryProbePort>.self, 0x10000)
+  let code = probeValue(NativeExecutableSegment.self, 0x3000)
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let state = probeMutable(ImageCodeState.self, 0x14000)
+  let attachments = probeBuffer(ImageAttachment.self, 0x15000, count: 1)
+  let frame = probeBuffer(UInt8.self, 0xb000, count: 1)
+  let reference = probeValue(CodeSigningReference.self, 0x16000)
+  let nodes = UnsafeBufferPointer(
+    start: UnsafePointer<BlakeCv>(bitPattern: 0x17000), count: 1)
+  let witnessScratch = probeRawBuffer(0x18000, count: 1)
+  let protections = UnsafeBufferPointer(
+    start: UnsafePointer<UInt8>(bitPattern: 0x9000), count: 1)
+  guard
+    var mapping = ImageInstanceMapping(
+      code: code, objects: objects, state: state, attachments: attachments, attachment: 0,
+      frame: frame, machine: machine)
+  else { return 0 }
+  var completed = 0
+  if mapping.sealData(protections: protections) { completed += 1 }
+  if mapping.readCodePage(fileOffset: 0) != nil { completed += 1 }
+  let page = probeBuffer(UInt8.self, 0x19000, count: 1)
+  if mapping.publishCodePage(pageRVA: 0, frame: page) { completed += 1 }
+  mapping.discardCodePage(page)
+  if mapping.mapCode() { completed += 1 }
+  if case .mapped = protected.populateImageCode(
+    code, image: reference, nodes: nodes, witnessScratch: witnessScratch, pageBudget: 1,
+    memory: &mapping)
+  {
+    completed += 1
+  }
+  if mapping.detach() { completed += 1 }
+  mapping.withdraw()
+  machine = mapping.machine
+  return completed
+}
+
+/// The launch composition with both the plain and the AArch64 binder.
+@_cdecl("tarwin_loadermemory_probe_launch")
+func launchProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  var machine = LoaderMemoryProbeMachine()
+  let protected = probeValue(
+    KernelProtectedData<LoaderMemoryProbePort>.self, 0x10000)
+  let image = probeValue(InspectedImage.self, 0x2000)
+  let code = probeValue(NativeExecutableSegment.self, 0x3000)
+  let directory = probeValue(LoaderDirectory.self, 0x1a000)
+  let tls = probeValue(ImageTLSReservation.self, 0x1b000)
+  let storage = probeValue(ImageInstanceStorage.self, 0x11000)
+  let target = probeValue(ImageProcessTarget.self, 0x12000)
+  let placement = probeValue(ImagePlacementReservation.self, 0x1c000)
+  let admission = probeValue(LoaderExecutionAdmission.self, 0x1d000)
+  let launched = probeValue(ImageProcessLaunched.self, 0x1e000)
+  let file = probeConstRawBuffer(0x4000, count: 1)
+  let section = probeConstRawBuffer(0x1f000, count: 1)
+  let features = probeConstRawBuffer(0x20000, count: 1)
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let plan = probeBuffer(UInt8.self, 0x21000, count: 1)
+  let protection = ImageProtectionPlanBuffers(
+    sharingPlan: probeBuffer(UInt8.self, 0x22000, count: 1),
+    relroPlan: probeBuffer(UInt8.self, 0x23000, count: 1),
+    coverage: probeBuffer(UInt16.self, 0x24000, count: 1),
+    output: probeBuffer(UInt8.self, 0x25000, count: 1))
+  let staging = probeRawBuffer(0xa000, count: 1)
+  let frame = probeBuffer(UInt8.self, 0xb000, count: 1)
+  let imports = UnsafeBufferPointer(
+    start: UnsafePointer<UInt64>(bitPattern: 0x26000), count: 0)
+  let plainRuntime = UnsafeBufferPointer(
+    start: UnsafePointer<ResolvedRuntimeBinding>(bitPattern: 0x27000), count: 0)
+  let armRuntime = UnsafeBufferPointer(
+    start: UnsafePointer<ResolvedArmRuntimeBinding>(bitPattern: 0x28000), count: 0)
+  let emptyPlan = UnsafeBufferPointer(
+    start: UnsafePointer<UInt8>(bitPattern: 0x9000), count: 1)
+  var plainBinder = PlainImageBinder(
+    machine: ElfMachine.aarch64, directory: directory, section: section,
+    imageRole: .ordinary, importAddresses: imports, runtimeBindings: plainRuntime,
+    trustedFeatures: features, tls: tls, initializerContext: .processMainThread,
+    dispatchScratch: probeRawBuffer(0x29000, count: 1),
+    featureScratch: probeRawBuffer(0x2a000, count: 1),
+    exceptionScratch: probeRawBuffer(0x2b000, count: 1),
+    rollback: probeRawBuffer(0x2c000, count: 1),
+    provider: LoaderMemoryProbeFeatureProvider())
+  var armBinder = ArmImageBinder(
+    directory: directory, section: section, imageRole: .ordinary,
+    importAddresses: imports, runtimeBindings: armRuntime,
+    trustedFeatures: features, tls: tls, initializerContext: .processMainThread,
+    scratch: probeRawBuffer(0x29000, count: 1),
+    exceptionScratch: probeRawBuffer(0x2b000, count: 1),
+    rollback: probeRawBuffer(0x2c000, count: 1),
+    signer: LoaderMemoryProbeSigner(), provider: LoaderMemoryProbeFeatureProvider())
+  var completed = 0
+  if case .loaded = protected.loadBoundProcess(
+    image, file: file, code: code, train: 0, plan: plan, protection: protection,
+    objects: objects, storage: storage, target: target, placement: placement,
+    staging: staging, frame: frame, machine: &machine, binder: &plainBinder)
+  {
+    completed += 1
+  }
+  if case .loaded = protected.loadBoundProcess(
+    image, file: file, code: code, train: 0, plan: plan, protection: protection,
+    objects: objects, storage: storage, target: target, placement: placement,
+    staging: staging, frame: frame, machine: &machine, binder: &armBinder)
+  {
+    completed += 1
+  }
+  if case .launched = protected.launchExecutable(
+    owner: 0, admission: admission, jobCeiling: 0, file: file, code: code, train: 0,
+    plan: plan, protection: protection, objects: objects, storage: storage, target: target,
+    placement: placement, staging: staging, frame: frame, machine: &machine,
+    binder: &plainBinder)
+  {
+    completed += 1
+  }
+  if case .launched = protected.launchExecutable(
+    owner: 0, admission: admission, jobCeiling: 0, file: file, code: code, train: 0,
+    plan: plan, protection: protection, objects: objects, storage: storage, target: target,
+    placement: placement, staging: staging, frame: frame, machine: &machine,
+    binder: &armBinder)
+  {
+    completed += 1
+  }
+  if protected.endLaunchedProcess(
+    launched, code: code, plan: emptyPlan, objects: objects, storage: storage,
+    target: target, frame: frame, machine: &machine)
+  {
+    completed += 1
+  }
+  return completed
+}
+
+/// The thread-local-storage compositions: late initialization into existing
+/// threads and the main thread's area.
+@_cdecl("tarwin_loadermemory_probe_tls")
+func tlsProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  var machine = LoaderMemoryProbeMachine()
+  var writer = LoaderMemoryProbeTLSWriter()
+  let layout = probeValue(StaticTLSLayout.self, 0x2d000)
+  let image = probeValue(ProcessTLSImage.self, 0x2e000)
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let space = UnsafePointer(probeMutable(UserAddressSpace.self, 0x6000))
+  let area = probeMutable(ProcessThreadArea.self, 0x2f000)
+  let threads = UnsafeBufferPointer(
+    start: UnsafePointer<UInt64>(bitPattern: 0x30000), count: 1)
+  let images = UnsafeBufferPointer(
+    start: UnsafePointer<ProcessTLSImage>(bitPattern: 0x31000), count: 1)
+  let scratch = probeRawBuffer(0x32000, count: 1)
+  let orderScratch = probeBuffer(Int.self, 0x33000, count: 1)
+  var completed = 0
+  if ProcessLateTLS.initialize(
+    layout: layout, image: image, threadPointers: threads, objects: objects,
+    scratch: scratch, orderScratch: orderScratch, writer: &writer) == .initialized
+  {
+    completed += 1
+  }
+  if case .made = ProcessMainThreadArea.make(
+    layout: layout, images: images, space: space, base: 0, objects: objects, area: area,
+    scratch: scratch)
+  {
+    completed += 1
+  }
+  if ProcessMainThreadArea.discard(space: space, area: area, machine: &machine) {
+    completed += 1
+  }
+  return completed
+}
+
+/// The catalog provider and the process installer over it.
+@_cdecl("tarwin_loadermemory_probe_installer")
+func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
+  let protected = probeValue(
+    KernelProtectedData<LoaderMemoryProbePort>.self, 0x10000)
+  let space = UnsafePointer(probeMutable(UserAddressSpace.self, 0x6000))
+  let objects = UnsafePointer(probeMutable(MemoryObjectSpace.self, 0x5000))
+  let layout = probeMutable(StaticTLSLayout.self, 0x34000)
+  let frame = probeBuffer(UInt8.self, 0xb000, count: 1)
+  let reservations = probeBuffer(Range<UInt64>.self, 0x35000, count: 1)
+  var provider = CatalogImageProvider(
+    kernel: LoaderMemoryProbeKernel(), space: space, reservations: reservations,
+    processVScale: nil)
+  var completed = 0
+  let file = probeConstRawBuffer(0x4000, count: 1)
+  if case .found = provider.findExecutable(file) { completed += 1 }
+  let module = probeConstRawBuffer(0x36000, count: 1)
+  if case .found = provider.find(module: module) { completed += 1 }
+  if provider.reclaimIdleImage() { completed += 1 }
+
+  typealias ProbeProvider = CatalogImageProvider<LoaderMemoryProbeKernel>
+  let slots = probeBuffer(ProcessImageSlot<LoaderMemoryProbeMachine>.self, 0x37000, count: 1)
+  var installer = ProcessImageMemoryInstaller<LoaderMemoryProbePort, ProbeProvider>(
+    protected: protected, provider: provider, slots: slots, objects: objects, space: space,
+    layout: layout, frame: frame)
+  let owner = probeValue(ProcessImageOwner.self, 0x38000)
+  let admission = probeValue(LoaderExecutionAdmission.self, 0x1d000)
+  let resources = probeValue(
+    ProcessImageResources<LoaderMemoryProbeMachine>.self, 0x39000)
+  switch installer.openExecutable(admission, resources: resources, owner: owner) {
+  case .opened(let image, _):
+    let imports = UnsafeBufferPointer(
+      start: UnsafePointer<UInt64>(bitPattern: 0x26000), count: 0)
+    if installer.install(image, imports: imports) != nil { completed += 1 }
+    installer.remove(image)
+    installer.close(image)
+    completed += 1
+  default: break
+  }
+  if installer.finishLoad(context: .processMainThread) { completed += 1 }
+  return completed
+}

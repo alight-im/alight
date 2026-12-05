@@ -1,4 +1,161 @@
 # Tarwin specification audit
+Round 122, first increment, at 16463: fold the Tarwin-affecting landed
+changes of 16424 to 16463. They are 16424 (virtio-vsock device conformance
+evidence: exact stream packet validation taking the header's length rather
+than buffer capacity as payload, unknown packet types answered with RST
+mirrored towards the offender and never forwarded, writable transmit
+chains, truncated headers and length overflows refused, receive never
+fragmented across small buffers with a too-small buffer completed empty
+and the packet kept pending, credit-budget back pressure, transport reset
+publishing its event and new configuration CID, and wrapping peer credit
+arithmetic; sections 24 and 34), 16425 (release reproducible-build
+verification erasing any pre-existing build directory before the first
+pass so both compared builds are scratch builds, refusing rather than
+falling back to an incremental comparison; section 29), 16426 (nested
+virtualization composed machine-wide only when every processor carries one
+classified control architecture, the same one on all of them and consistent
+with each processor's nested bit, and nested guest admission accepting only
+the guest architecture matching that control architecture; section 24),
+16427 (aarch64 exception return no longer reloading q0 to q31, because an
+AArch64 q-register write zeroes the upper lanes of the corresponding
+scalable z register while the kernel's general-register profile and
+floating-point bracket already keep the interrupted lane exact, with a QEMU
+regression probe entering EL0, making z0 nonzero through bit 255, crossing
+svc #0 on the real vector entry and proving the upper lanes survive;
+sections 8, 11 and 30), 16429 (compressed-pool compaction choosing each
+victim occupant's target by best fit, the fullest shard whose packed free
+tail fits the block and whose fixed occupancy list has a free slot, with
+target-exhausted evidence distinguishing capacity-blocked emptying from a
+merely unfinished pass; section 13), 16431 (kernel service replies
+preparing the sleeping channel capture of a large response before the CPU,
+handle-table, service and channel commit work in both the plain and
+reply-and-receive forms, the commit consuming exactly one preparation and
+refused validation releasing it unused; section 17), 16433 (memory frames
+erased exactly when they become object backing, so neither boot-time pool
+construction nor the release path pays an erase the next allocation would
+repeat; sections 13 and 25), 16434 (hosted Metal read-source retirement
+kept flat by evaluating the zero-use condition once per scan rather than
+inside the per-command deadline comparison, with scale-benchmark evidence;
+sections 22 and 34), 16435 (process cleanup publishing the process object's
+TERMINATED signal inside the same validated job-tree detach operation that
+then moves population and footprint accounting, so no job waiter can win
+the race against the process's own observers, recorded centrally as PT-003;
+section 11), 16438 (platform tests wiring the malformed-input coverage
+fuzzing harnesses and the massive-scale host conformance suite over the
+production kernel packages, covering image loading and paging, syscall
+entry and dispatch, network reassembly and filters, storage, boot handoff,
+update trains, firmware, HID and input rings, virtio, USB, NVMe, TVMM, GPU,
+power and the object, IPC and sync primitives, with the section 32
+populations sustained live at once, as host component evidence rather than
+on-target acceptance; section 34), 16439 (the loader execution probe
+selecting dispatch candidates: the signed image carries dispatch slots and
+candidate records, a bind without the candidate's optional feature selects
+the featureless default as a successful bind while a bind with it selects
+the preferred candidate, and missing import or runtime resolutions still
+roll every earlier write back; sections 7 and 34), 16440 (deep UTC timer
+queues migrating by exact bounded ownership transfer with wall-clock
+deadlines never projected or rewritten, only the already-coalesced Boot
+window republished into the source and destination deadline centers and
+only the destination comparator reprogrammed, recorded centrally as TS-176;
+section 12), 16442 (the conformance collection sealing the virtual-machine
+and Android-integration behavior catalogs, thirty tvmm and nine Android
+behaviors under the strict tarwin-tvmm-health and tarwin-android-health
+prefixes with exactly one sealed behavior row per independently observable
+behavior, wired into the definitions and health validation; section 34),
+16443 (linked boot-set images carrying their exact canonical entitlement
+array as metadata note 3 inside note 2's signature coverage, empty for the
+kernel and unentitled images, the linker refusing any spelling the
+consumer's canonical cursor cannot read to its end so a grant no verifier
+can parse exactly never leaves the producer; sections 7 and 25), 16444
+(release validation suites required on both Linux and macOS before the
+build matrix and before publication, with zero-match, skipped and
+known-issue runs rejected on each host platform; section 29), 16446 (the
+x64 stack-depth proof recognizing compiler jump tables in both the
+absolute-entry and position-independent offset forms, the bound taken from
+the compare guarding the sequence, entries read from image memory that is
+never writable, every target proven an instruction of the same function and
+no branch permitted to land between the compare and the jump, anything else
+left unproven and requiring an annotation; section 8), 16447 (machine-wide
+processor capability reduction intersecting one-shot-per-entry reports only
+after every firmware-inventory entry has reported, with exact missing,
+duplicate, unknown and corrupted refusal evidence and bitset widths
+narrowing to the narrowest report, recorded centrally as BO-109; sections 5
+and 6), 16450 (kernel CPU-offline evacuation moving migratable threads to
+the processor section 12.6 chooses among the survivors with their exact
+state and the processor's armed sleep timers after their threads with exact
+deadline, window and wake mark, one bounded interrupt-masked pass at a
+time, unmigratable threads and timers carried as exact report evidence that
+must reach zero before the processor powers down; section 12), 16451
+(authenticated recovery media staged as the ten whole-image objects of both
+slots under their 8.3 names in EFI/TARWIN/TRAIN on FAT media, the archive
+authenticated end to end before one output byte is staged, the tree moving
+into place only when all ten objects are complete, foreign names rejecting
+the medium except the metadata names macOS itself adds, delta editions
+excluded and a whole image beyond FAT's file-size limit refused for carried
+media rather than producing a layout FAT cannot represent; sections 6 and
+29), 16452 (hosted block QoS enforcement evidence wiring the production
+process ceiling projection and authenticated port submission over the
+loopback wire: a ceiling-capped interactive request published as utility
+work behind the low-class lane, a ceiling update admitting later
+interactive work in wire order, completions retiring through the completion
+port and removal of the process projection authenticating no further
+request; sections 20 and 34), 16453 (train publication directly onto FAT
+media through synchronized temporary-then-renamed objects, alias copies in
+place of hard links, confined object paths and exact edition-directory
+withdrawal before the first replacement, recorded centrally as UP-067;
+section 29), 16456 (batch closure resolution proving the dependency order
+is a permutation of the closure's images before any module is reserved or
+any address written, linearly over pinned scratch, so a duplicated reusable
+or empty-named step cannot let resolution omit another closure image;
+section 7), 16457 (hosted Metal admission taking the trusted execution
+timestamp from the driver's injected clock immediately before Metal
+encoding and commit, a command at or after its deadline being definite
+non-submission with no encoder or command buffer created and the same bytes
+permitted again before the deadline; section 22), 16459 (platform tests
+wiring the aarch64 SVE call-boundary and x64 AP-trampoline probes; section
+34), 16460 (production Thread.create validating the control-block geometry
+the register words decide, exact 64-byte alignment, overflow-free
+user-range containment of the stack, minimum guard and control block and
+their disjointness, before invoking the composition's memory proof of the
+access permissions, recorded centrally as EX-211; section 11), 16461 (the
+virtio-net device offering mergeable receive buffers: without the feature
+the packet must fit exactly one buffer, with it the device may hold
+consumed buffers privately until enough exist for the whole packet but
+publishes every buffer of one packet together with the exact num_buffers
+count and the per-buffer header minimum enforced; section 24), 16462
+(victim-ordered multi-segment swap write-out attempting victims in the
+directory's exact coldest-first order, every victim batch receiving only
+the pass budget still owed, victim accounting republished from post-batch
+evidence before the next victim is chosen and the whole pass bounded by the
+fixed 32-block quantum however many segments the pool holds; section 13)
+and 16463 (tarboot's raw-SoC handoff proving exact ownership of every
+physical object the handoff names before the first handoff byte is written,
+byte overlap between any two produced objects invalid even when one broad
+reserved descriptor backs both, deliberately stricter than the kernel's
+cross-train admission reader; section 6). Sequences 16428 (CI base-fetch
+avoidance), 16430 (kwift-db LZ4), 16436 and 16437 (ACS infrastructure),
+16445, 16449, 16454 and 16458 (KiOS framework work) and 16448 (mirror
+release metadata at the repository root) have no Tarwin implementation
+change in their landed paths. Sequence 16432 is a merged tvmm-device
+revision whose rebased form lists no remaining file change. Sequence 16441
+is a merged repetition of the process-ordering work folded at 16435; its
+rebased revision lists no remaining file change. Sequence 16455 is this
+audit round-121 landing and has no implementation change. Sequences from
+16464 remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: PT-003, UP-067 and
+EX-211 are copied from their package rows. The unnumbered tarwin-boot
+bullet for machine-wide processor capability reduction is recorded
+centrally as BO-109. The tarwin-time UTC-migration row is recorded
+centrally as TS-176: its package spelling TS-175 collides with a distinct
+central row because the package's TS-173 and TS-174 rows carry the
+substance already central as TS-174 and TS-175 under divergent numbering,
+and the package numbering requires implementer renumbering. Distinct
+colliding identifiers AR-045, RC-014, SY-001 and SY-028 still require
+implementer renumbering.
+
 Round 121, first increment, at 16423: fold the Tarwin-affecting landed
 changes of 16384 to 16423. They are 16384 (job Dead publication consumed
 only by an observer-carrying kill or detach, with process construction's
