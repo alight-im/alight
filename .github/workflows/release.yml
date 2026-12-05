@@ -84,10 +84,12 @@ name: Release
 #   Packaging validates its complete test target, including the large-object
 #   throughput benchmark, so a newly added contract suite cannot be forgotten
 #   by a hand-maintained list. The plan first resolves every registered
-#   filter to a declared test target or suite type in the tagged checkout,
-#   then zero-match, skipped or cancelled, warning and known-issue runs are
-#   rejected from a portable console transcript whose symbols cannot be
-#   hidden by a runner's terminal, colour or font capabilities, so image,
+#   filter to a declared test target or suite type in the tagged checkout —
+#   lexically, so labels or suite declarations inside comments and strings
+#   cannot satisfy the registry — and then rejects zero-match, skipped or
+#   cancelled, warning and known-issue runs from a portable console transcript
+#   whose symbols cannot be hidden by a runner's terminal, colour or font
+#   capabilities, so image,
 #   boot-set and train package tooling is never published merely because it
 #   compiled on one host platform — or because a renamed validation target or
 #   suite silently vanished from the release gate;

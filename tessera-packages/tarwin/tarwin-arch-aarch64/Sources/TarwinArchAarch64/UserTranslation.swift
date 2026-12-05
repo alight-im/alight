@@ -288,10 +288,18 @@ private struct ArmPrivateRoot: ~Copyable {
     guard let cell = leafCell(va), cell >= 0 else { return nil }
     let leaf = unsafe words[cell]
     let physical = format.outputAddress(leaf)
-    guard physical != 0,
-      leaf == armUserPage(physical, write: true, execute: false, lpa2: format == .bits52)
-    else { return nil }
-    return cell
+    guard physical != 0 else { return nil }
+    let untracked = armUserPage(physical, write: true, execute: false, lpa2: format == .bits52)
+    if leaf == untracked { return cell }
+    // A dirty-tracked writable page is logically mutable in both its clean
+    // and dirty forms even while the clean form's AP bits first make a write
+    // observable. Only the direct layout has that encoding.
+    guard layout == .direct else { return nil }
+    let clean = armDirectDirtyTrackingInitialEntry(
+      untracked, level: 3, layout: .direct, format: format)
+    guard clean != 0 else { return nil }
+    let dirty = armDirectDirtyAfterWriteEntry(clean, level: 3, layout: .direct, format: format)
+    return leaf == clean || leaf == dirty ? cell : nil
   }
 
   // Invariant: `words` is the root's whole backing, bound and zeroed by the
@@ -308,7 +316,14 @@ private struct ArmPrivateRoot: ~Copyable {
     guard pa != 0 else { return false }
     let code = role == .code
     let intended = armUserPage(pa, write: !code, execute: code, lpa2: format == .bits52)
-    return leaf == intended | (code ? 1 << 50 : 0)
+    if leaf == intended | (code ? 1 << 50 : 0) { return true }
+    // Initial data may be published in its clean dirty-tracked form. It is
+    // still exactly writable data; the read-only AP bit is the clean-write
+    // observation mechanism, not a reduced right.
+    guard !code, layout == .direct else { return false }
+    let clean = armDirectDirtyTrackingInitialEntry(
+      intended, level: 3, layout: .direct, format: format)
+    return clean != 0 && leaf == clean
   }
 
   // Invariant: `words` is the root's whole backing, bound and zeroed by the
@@ -395,14 +410,38 @@ private struct ArmPrivateRoot: ~Copyable {
   // be below `usedPages`, which never exceeds `words.count / 2048`; a negative
   // (absent) cell is tested before use.
   @_semantics("tarwin.context.any")
-  mutating func sealValidated(_ range: Range<UInt64>) {
+  mutating func sealValidated(_ range: Range<UInt64>) -> Bool {
+    // Prove every final encoding before changing the first leaf. In the
+    // direct layout DBM must clear with a dirty-tracked writable page: if it
+    // stayed set, AP[2] set would be the writable-clean encoding rather than
+    // read-only memory. Under PIE bit 51 is instead part of the permission
+    // index and selects the read-only index.
     var va = range.lowerBound
     while va < range.upperBound {
-      // PIE ignores AP[2] for base permission; select EL0 index 15 (RO)
-      // rather than leaving a nominally sealed page at index 13 (RW).
-      unsafe words[mutableUserDataCell(va)!] |= (1 << 7) | (layout == .guarded ? 1 << 51 : 0)
+      guard let cell = mutableUserDataCell(va) else { return false }
+      let leaf = unsafe words[cell]
+      if layout == .direct {
+        guard armDirectDirtySealedReadOnlyEntry(leaf, level: 3, layout: .direct, format: format) != 0
+        else { return false }
+      }
       va += 16384
     }
+    va = range.lowerBound
+    while va < range.upperBound {
+      guard let cell = mutableUserDataCell(va) else { return false }
+      let leaf = unsafe words[cell]
+      if layout == .direct {
+        let sealed = armDirectDirtySealedReadOnlyEntry(leaf, level: 3, layout: .direct, format: format)
+        guard sealed != 0 else { return false }
+        unsafe words[cell] = sealed
+      } else {
+        // PIE ignores AP[2] for base permission; select EL0 index 15 (RO)
+        // rather than leaving a nominally sealed page at index 13 (RW).
+        unsafe words[cell] = leaf | (1 << 7) | (1 << 51)
+      }
+      va += 16384
+    }
+    return true
   }
 }
 
@@ -441,10 +480,12 @@ public struct ArmUserTranslation: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public mutating func insert(virtual: UInt64, physical: UInt64, write: Bool, execute: Bool) -> Bool
-  {
+  public mutating func insert(
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, dirtyTracked: Bool = false
+  ) -> Bool {
     insertCached(
-      virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack)
+      virtual: virtual, physical: physical, write: write, execute: execute,
+      cachePolicy: .writeBack, dirtyTracked: dirtyTracked)
   }
 
   /// Insert with the object cache policy encoded in the leaf's MAIR index.
@@ -452,10 +493,21 @@ public struct ArmUserTranslation: ~Copyable {
   /// snapshot: MM-038/MM-049 require the live object attribute at publication.
   @_semantics("tarwin.context.any")
   public mutating func insertCached(
-    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
+    dirtyTracked: Bool = false
   ) -> Bool {
     guard virtual < 1 << 47, virtual >= 1 << 32 else { return false }
-    let leaf = layout.userLeafCached(physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+    let leaf: UInt64
+    if dirtyTracked {
+      // Dirty tracking is an exact writable ordinary-memory mode. Never
+      // silently degrade it to untracked memory, device memory, read-only
+      // memory or the permission-indirection encoding.
+      guard write, !execute else { return false }
+      leaf = armUserDirtyTrackedPageCached(
+        physical, lpa2: root.format == .bits52, cachePolicy: cachePolicy, layout: layout)
+    } else {
+      leaf = layout.userLeafCached(physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+    }
     guard leaf != 0 else { return false }
     return root.insert(
       virtual: virtual, physical: physical,
@@ -478,7 +530,7 @@ public struct ArmUserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertContiguous2MiB(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy = .writeBack
+    cachePolicy: MemoryCachePolicy = .writeBack, dirtyTracked: Bool = false
   ) -> Bool {
     let size = armContiguous2MiBSize
     guard virtual >= 1 << 32, virtual < 1 << 47,
@@ -504,8 +556,15 @@ public struct ArmUserTranslation: ~Copyable {
 
     for index in 0..<armContiguous2MiBPageCount {
       let offset = UInt64(index) * 16384
-      let leaf = root.layout.userLeafCached(
-        physical + offset, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+      let leaf: UInt64
+      if dirtyTracked {
+        guard write, !execute else { return false }
+        leaf = armUserDirtyTrackedPageCached(
+          physical + offset, lpa2: root.format == .bits52, cachePolicy: cachePolicy, layout: root.layout)
+      } else {
+        leaf = root.layout.userLeafCached(
+          physical + offset, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+      }
       guard leaf != 0 else { return false }
       let publish = leaf | (UInt64(1) << 52) | (execute ? UInt64(1) << 50 : 0)
       guard root.insert(
@@ -523,7 +582,7 @@ public struct ArmUserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertBlock32MiB(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy = .writeBack
+    cachePolicy: MemoryCachePolicy = .writeBack, dirtyTracked: Bool = false
   ) -> Bool {
     guard virtual >= 1 << 32, virtual < 1 << 47,
       virtual & (armBlock32MiBSize - 1) == 0, physical != 0,
@@ -532,10 +591,17 @@ public struct ArmUserTranslation: ~Copyable {
     let tables = root.tableReservation
     guard physical + armBlock32MiBSize <= tables.lowerBound || physical >= tables.upperBound
     else { return false }
-    let leaf = root.layout.userLeafCached(
-      physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+    let leaf: UInt64
+    if dirtyTracked {
+      guard write, !execute else { return false }
+      leaf = armUserDirtyTrackedBlock32MiBCached(
+        physical, lpa2: root.format == .bits52, cachePolicy: cachePolicy, layout: root.layout)
+    } else {
+      leaf = root.layout.userLeafCached(
+        physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+    }
     guard leaf != 0 else { return false }
-    let block = (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
+    let block = dirtyTracked ? leaf : (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
     return root.insertLevel2Block(virtual: virtual, leaf: block)
   }
 
@@ -549,7 +615,7 @@ public struct ArmUserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public func mapsContiguous2MiB(
     _ va: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy = .writeBack
+    cachePolicy: MemoryCachePolicy = .writeBack, dirtyTracked: Bool = false
   ) -> Bool {
     guard va & (armContiguous2MiBSize - 1) == 0,
       physical & (armContiguous2MiBSize - 1) == 0
@@ -557,8 +623,15 @@ public struct ArmUserTranslation: ~Copyable {
     for index in 0..<armContiguous2MiBPageCount {
       let offset = UInt64(index) * 16384
       guard let cell = root.leafCell(va + offset), cell >= 0 else { return false }
-      let leaf = root.layout.userLeafCached(
-        physical + offset, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+      let leaf: UInt64
+      if dirtyTracked {
+        guard write, !execute else { return false }
+        leaf = armUserDirtyTrackedPageCached(
+          physical + offset, lpa2: root.format == .bits52, cachePolicy: cachePolicy, layout: root.layout)
+      } else {
+        leaf = root.layout.userLeafCached(
+          physical + offset, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+      }
       let expected = leaf | (UInt64(1) << 52) | (execute ? UInt64(1) << 50 : 0)
       guard leaf != 0, unsafe root.words[cell] == expected else { return false }
     }
@@ -573,16 +646,23 @@ public struct ArmUserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public func mapsBlock32MiB(
     _ va: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy = .writeBack
+    cachePolicy: MemoryCachePolicy = .writeBack, dirtyTracked: Bool = false
   ) -> Bool {
     guard va & (armBlock32MiBSize - 1) == 0,
       physical & (armBlock32MiBSize - 1) == 0,
       let cell = root.level2Cell(va), cell >= 0
     else { return false }
-    let leaf = root.layout.userLeafCached(
-      physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+    let leaf: UInt64
+    if dirtyTracked {
+      guard write, !execute else { return false }
+      leaf = armUserDirtyTrackedBlock32MiBCached(
+        physical, lpa2: root.format == .bits52, cachePolicy: cachePolicy, layout: root.layout)
+    } else {
+      leaf = root.layout.userLeafCached(
+        physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
+    }
     guard leaf != 0 else { return false }
-    let expected = (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
+    let expected = dirtyTracked ? leaf : (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
     return unsafe root.words[cell] == expected
   }
 
@@ -605,8 +685,7 @@ public struct ArmUserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func sealReadOnly(_ range: Range<UInt64>) -> Bool {
     guard root.canSeal(range) else { return false }
-    root.sealValidated(range)
-    return true
+    return root.sealValidated(range)
   }
 
   @_semantics("tarwin.context.any")
@@ -645,8 +724,7 @@ public struct ArmUserTranslation: ~Copyable {
     else { return false }
     let at = Int(slot & (page-1))
     unsafe p.storeBytes(of: signed.littleEndian, toByteOffset: at, as: UInt64.self)
-    root.sealValidated(relro)
-    return true
+    return root.sealValidated(relro)
   }
 }
 
