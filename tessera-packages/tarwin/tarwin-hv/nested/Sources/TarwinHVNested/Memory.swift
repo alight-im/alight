@@ -45,6 +45,12 @@ public enum NestedStageTwoOutcome: Equatable, Sendable {
 /// intermediate physical access is made. Implementations must not cache a
 /// translation across a shootdown they did not perform; this protocol is one
 /// lookup at one instant, not a license to keep it.
+///
+/// As in every supported stage-two format, translation is page granular with
+/// a minimum 4-KiB page: bytes in one naturally aligned 4-KiB intermediate
+/// region share one host displacement and one permission set. An
+/// implementation may use a larger architectural granule or large leaf, but
+/// may not split that minimum region.
 public protocol NestedStageTwoSpace {
   func translate(
     intermediateAddress: UInt64,

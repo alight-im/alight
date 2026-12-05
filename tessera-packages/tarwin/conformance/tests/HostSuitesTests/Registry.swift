@@ -12,6 +12,23 @@ private func tarwinRoot() -> URL {
     .deletingLastPathComponent()  // tarwin
 }
 
+private func hostWiringProjection(_ id: String, root: URL) -> [String] {
+  guard let entry = hostSuiteEntry(id: id) else { return [id, "missing"] }
+  let kind: String
+  switch entry.execution {
+  case .swiftTest: kind = "swift-test"
+  case .script: kind = "script"
+  }
+  let package = root.appendingPathComponent(entry.packagePath).standardizedFileURL
+  let manifest = package.appendingPathComponent("Package.swift").path
+  return [
+    id, kind, entry.suite, entry.packagePath, entry.filter,
+    entry.relatedCases.joined(separator: ","), entry.additionalSuites.joined(separator: ","),
+    entry.requirements.map(\.rawValue).joined(separator: ","),
+    FileManager.default.fileExists(atPath: manifest) ? "present" : "missing-package",
+  ]
+}
+
 @Test func registryNamesAreUniqueAndUseKnownSuites() {
   let ids = hostSuiteEntries.map(\.id)
   #expect(Set(ids).count == ids.count)
@@ -271,6 +288,56 @@ private func tarwinRoot() -> URL {
   for suite in entry.additionalSuites {
     #expect(hostSuiteEntries(suite: suite).contains(entry), Comment(rawValue: suite))
   }
+}
+
+@Test func nativeHostedUserModeBackendSuitesAreWired() {
+  let root = tarwinRoot()
+  let ids = [
+    "syscall.libtessera-native-backend",
+    "ipc.libtessera-port-rings",
+    "syscall.libtessera-random-backend",
+    "loader.libtessera-hosted-image",
+  ]
+  #expect(ids.map { hostWiringProjection($0, root: root) } == [
+    [
+      "syscall.libtessera-native-backend", "swift-test", "system-calls",
+      "../libtessera/app/Backend/Tarwin", "NativeEntryTests",
+      "syscall.valid-index,syscall.invalid-index,objects.types-rights-signals,objects.handle-lifetime,train.native-abi",
+      "objects-ipc", "", "present",
+    ],
+    [
+      "ipc.libtessera-port-rings", "swift-test", "objects-ipc",
+      "../libtessera/app/Backend/Tarwin/ring-backend", "NativeRingTests",
+      "ipc.port,ipc.ring,train.native-abi", "system-calls", "", "present",
+    ],
+    [
+      "syscall.libtessera-random-backend", "swift-test", "system-calls",
+      "../libtessera/app/Backend/Tarwin/random-backend", "NativeRandomTests",
+      "syscall.valid-index,syscall.invalid-index,train.native-abi", "", "", "present",
+    ],
+    [
+      "loader.libtessera-hosted-image", "swift-test", "loader-signing",
+      "../libtessera/app/Backend/Tarwin/hosted/TarwinHostedImage", "TarwinHostedImageTests",
+      "loader.image-integrity,loader.page-integrity,train.native-abi",
+      "system-calls,platform", "", "present",
+    ],
+  ])
+}
+
+@Test func blockKernelIntegrationSuitesAreWired() {
+  let root = tarwinRoot()
+  let ids = ["block.kernel-ports", "block.qos-kernel"]
+  #expect(ids.map { hostWiringProjection($0, root: root) } == [
+    [
+      "block.kernel-ports", "swift-test", "storage", "tarwin-block/kernel-ports",
+      "TarwinBlockKernelTests", "ipc.port,objects.handle-lifetime,platform.completion-rings",
+      "objects-ipc,platform", "", "present",
+    ],
+    [
+      "block.qos-kernel", "swift-test", "storage", "tarwin-block/qos/kernel",
+      "TarwinBlockQosKernelTests", "storage.qos", "scheduling", "", "present",
+    ],
+  ])
 }
 
 @Test func gpuSuiteWiringCoversEverySpecGpuCase() {

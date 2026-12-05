@@ -48,8 +48,11 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   else { return efiUnsupported }
   let console = Console(system: system)
   console.line("tarboot")
-  // All working memory is loader pages: the memory map, its decoded regions
-  // and the processor inventory outlive ExitBootServices.
+  // BO-081's panic-record claim is the first loader allocation of the boot;
+  // its memory-map scan uses fixed image storage, not pages firmware hands out.
+  let panicRecord = reserveFirstPanicRecord(firmware: firmware)
+  // All ordinary working memory is loader pages: the memory map, its decoded
+  // regions and the processor inventory outlive ExitBootServices.
   guard let work = firmware.reserveLoaderPages(4096) else { return efiUnsupported }
   arena = Arena(next: work.base, end: work.base + work.length)
   guard let map = arena.bytes(1 << 17, alignment: 4096),
@@ -198,6 +201,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
       platform: platform,
       protectedStore: &store,
       initialBootInfo: info,
+      preclaimedPanicRecord: panicRecord,
       positions: kernelPositions,
       eventLogPages: 64,
       map: map,

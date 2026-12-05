@@ -1,4 +1,204 @@
 # Tarwin specification audit
+Round 153, first increment, at 17696: fold the Tarwin-affecting landed
+changes of 17645 to 17696. They are 17645 (lifecycle admission's fixed
+memory charge includes one `LifecyclePolicyProjectionRecord` of capacity
+for the process's scheduler/I/O publication, alongside the lifecycle
+record, address-index nodes, pressure record, victim slot and task-space
+registration; the reservation exists at admission because the projection
+contract requires one record per lifecycle process, termination removes the
+publication and process detach reverses the fixed charge, recorded as
+TA-016; sections 11 and 13), 17647 (tarboot's loader parity admission
+copy is allocation-free again: target-modifier feature lookup captures
+immutable bindings, and X.509 OID/TBS cursor helpers take mutable positions
+as inout state rather than capturing heap-boxed storage in boot-set target
+and certificate admission before kernel handoff; sections 6 and 8), 17652
+(KMetal barriers record exact execution and memory-ordering evidence
+without naming a memory object: encoding requires a live render or compute
+context, refuses an empty stage mask on either side or visibility outside
+the contract, freezes the after-stage, before-stage and visibility masks in
+the private command copy, carries future stage bits inside the exact `all`
+wildcard while refusing bits outside it, and counts no object use at commit
+or finish because the ordered work already carries that authority; section
+22), 17654 (the platform gate wires hardware-validated Linux guest
+integration: on x86-64 Linux with writable `/dev/kvm`, a readable guest
+kernel, an initrd or the tools needed to construct one, the reference VMM
+boots a real Linux kernel through the host KVM call gate and, where nested
+VMX is available, boots the same guest through Tarwin's Intel run path;
+literal nested `swift test` invocations are routed through the machine-wide
+compile queue and missing host harness evidence is reported rather than
+treated as a VMM failure; sections 23, 24 and 34), 17655 (the hosted
+removable server can mount and serve exactly one previously probed
+partition range and format after re-authenticating it, so each selected
+partition has its own server rather than first-valid-only selection or
+substitution after a table change; the evidence covers second-partition
+service through an Appendix A.5 statistics exchange and changed-identity
+refusal; section 20), 17657 (VMX TSC scaling is exact: the control is
+discovered architecturally, the VMCS multiplier is programmed only for a
+non-identity guest time base, RDTSC and TSC MSR reads and writes plus
+migration restoration scale by it, TSC-deadline values are inverted into
+host time for the preemption timer, and scaled configurations are refused
+on processors without the control; section 23), 17658 (split-virtqueue
+completion ownership is exact: a used-ring batch is unpublished and
+retryable when interrupt evidence or a publication write fails before the
+used index moves, while failure of the post-publication interrupt-evidence
+read answers a conservative interrupt rather than an error; virtio-input
+events therefore remain device-owned until their used record exists and an
+interrupted scatter retries into the next buffer instead of leaking input;
+section 24), 17662 (hosted recovery conformance exercises production
+`reinstallSlot` and `repairSlot` over real TRFS volumes with power-cuttable
+media and the hosted TPM's protected-slot NV object, covering both-slot
+reinstallation, refusal before writes for non-recovery, forged, rollback,
+wrong-slot and update-delta inputs, power-cut and torn-write atomicity,
+interrupted reinstall completion and repair rewriting only damaged system
+or boot-set objects; sections 6, 30 and 34), 17663 (incomplete compression
+backing transfers are cancelled before a bounded revocation quantum
+returns, so admission is not stranded behind an out-of-fault mutation that
+may never finish, with refault publication between quanta covered in the
+real reverse-index compression test; section 13), 17664 (the production
+`TarwindKernelTests` target is registered as the macOS
+`integration.tarwind-kernel` host-suite entry in the sibling
+`tessera/build/tarwin-hosted` package and traced across the object, IPC,
+syscall, scheduling, memory, storage, network, loader and security cases it
+validates, distinct from the hosted conformance-composition checks;
+sections 8, 16 and 34), 17666 (tarwin-net fixes the worker queueing shape
+recorded centrally as NET-117: the accept queue is sized once at
+connection-table capacity because every unaccepted promotion occupies one
+of those slots, peer pressure cannot grow that memory lazily, and loopback
+reinjection drains through a head cursor in arrival order so a burst costs
+the frames drained rather than the square of the burst; section 21), 17667
+(Cypress precision-touchpad translation is corrected before reliance:
+absolute-mode bit 2 is the multi-finger-tap marker rather than a middle
+button, contact pressure remains the protocol's byte-wide value, and
+extension-command retries no longer add a half-second boot penalty; section
+19), 17668 (loader image-instance mappings are bound to attachment
+generations for the value's whole lifetime: construction captures the
+attachment serial, later publication, scratch discard, mapping, detach,
+population exposure and withdrawal re-prove it, a stale mapping cannot act
+through a reused attachment element, and withdrawal after the last detach
+is possible only before that element is reserved again or its serial is
+erased; section 7), 17669 (the remote debug stub answers binary memory
+read `x` with the same bounded whole-range snapshot and failure ordering as
+hexadecimal `m`, escaping `$`, `#`, `}` and `*` with the protocol's output
+escape while advertising no `qSupported` capability because debuggers
+negotiate the form by probe and fallback; recorded as OB-122; section 28),
+17670 (train release discovery gains canonical TRC1 catalogs for
+multi-train and multi-architecture mirrors: entries name URL-path release
+prefixes and carry the train, security version, kernel architecture,
+target system root, package size and digest plus the exact size and
+SHA-256 of the canonical TRM1 at `<prefix>train.trm`; emission is canonical,
+atomic and input-order independent, one architecture/train pair appears
+once, security versions never increase as trains get older within one
+architecture and one train carries the same security version across
+architectures, while `catalogcheck` requires complete
+reproduction from the same metadata while installation trust remains the
+package-validation gate; sections 33 and 36), 17671 (the root platform gate
+now runs the sibling tarwin-hosted package's production
+`TarwindKernelTests` beside the hosted conformance composition checks,
+driving launch, pager, memory, object, IPC, scheduling, storage, network,
+signing and diagnostics behavior through the hosted machine with queued
+compilation and an isolated scratch package; sections 8, 16 and 34), 17672
+(native image conversion carries `.tirgpu`, `.ridlmeta`, `.tirdeps`,
+`.tirbridge` and `.tirrt` byte-exactly as non-loaded signed metadata in
+TVISA inventory order rather than dropping or mapping them, refuses a
+dynamic string table without its symbol table as a malformed export pair
+while leaving the formats themselves to their consumers' validation; sections
+7 and 33), 17673 (MosaicMetal and the software device lane follow the same
+surface-rebind contract: guest channel and device lane admit a fresh
+same-client, same-context, same-compositor and same-epoch registration only
+after frame, copy and retained-completion state drains, while rings,
+endpoint and lane-wide monotonic serial ordering survive; section 22),
+17676 (aarch64 preserves user POR_EL0 as architectural thread state
+whenever machine-wide FEAT_S1POE evidence makes it live: the trap frame
+gains a zero-when-inactive field before the sixteen-byte-aligned vector
+lane, initial state uses the deterministic register whose overlay index zero
+is unrestricted and whose unused indices are closed, entry and return save
+and restore the user-writable register under the
+per-CPU feature publication, PSCI suspend carries it, TCR2 E0POE helpers
+are explicit, and the syscall-entry probe exercises it where the emulator
+implements the feature; sections 5 and 25), 17677 (verified W1 user images
+install exactly: `validateImageSegmentInstallation` separates total
+pre-write structural proof from population, `installUserImages` validates
+the plan, exact private reservation sizes, file and memory disjointness,
+RELRO slot containment and tagged target before either reservation is
+written, copies both authenticated ELF members, then writes the one eager
+LibTessera import exactly once, raw on x64/rv64 or signed once with the
+process IA key and storage modifier on aarch64, leaving page-table
+installation, executable authentication, CFI, RELRO sealing and entry as
+separate later authority; section 7), 17678 (rv64 floating-point/vector
+and machine-context copies respect the architectural fact that
+whole-register vector moves honor `vstart`: the interrupted index is
+stored first, moves run from zero, restoration is exact, and the
+real-control-flow probe carries every vector register plus `vtype`, `vl`,
+`vstart`, `vcsr` and `vlenb` at VLEN=128 across real hardware switches;
+sections 5 and 25), 17679 (virtio-rtc request and alarm ownership is
+exact: a consumed request chain remains device-owned until its used record
+exists, command reads retry the same bytes, host operations execute once
+and their complete response is cached across failed scatter or completion,
+alarm buffers remain held until notification publication, expiration
+evidence clears only after publication and reset is cancellation; section
+24), 17680 (`Timer.create` distinguishes fixed kernel object-pool
+exhaustion from the per-process live-timer quota: an empty pool is
+`OutOfMemory` (30), 65,536 creator-owned timers are `QuotaExceeded` (32),
+and `TooManyHandles` (33) remains handle-namespace evidence only, recorded
+as EX-215; sections 17 and 32), 17682 (the root platform gate wires the
+block layer's kernel completion-port provider compile gate over the real
+kernel port objects into the embedded-object sweep and the host package
+list beside the QoS gate; sections 16, 20 and 34), 17686 (the train
+release catalog implementation is corrected before use: every entry is
+derived by decoding its exact canonical TRM1 bytes rather than trusting
+separate metadata facts, reused release prefixes are rejected, Swift 6
+compilation isolation is fixed, and behavior coverage includes prefix
+reuse, cross-architecture security inconsistency and a 1024-entry scale
+benchmark; sections 33 and 36), 17687 (x64 gains the architecture-owned
+VT-d remappable MSI message serializer: interrupt-remapping index bits
+14...0 and bit 15 occupy their architectural split fields with
+subhandle-valid and remappable format set, data remains zero so
+multi-message MSI supplies the subhandle, and validation fails closed
+unless the consecutive power-of-two message run fits inside an
+architectural power-of-two table; section 19), 17690 (the bare-metal SMP
+probe exercises section 12.7 rule 2 idle-state selection with synthetic
+idle states and QoS latency tolerances, recording each processor's
+governed idle plan and proving empty, Normal-resident and
+UserInteractive-resident processors choose deep, medium and shallow states
+with the expected wake predictions; sections 12, 26 and 34), 17694
+(published translation-shootdown generations are explicitly abandonable:
+abandonment preserves completion when every target has acknowledged,
+otherwise retires the active ticket, withdraws exactly it from every
+captured mailbox under the scratch gate and generation reservation,
+reports the pre-withdrawal count and only then admits repair; cancelled
+requests are never servable tickets, acknowledgment rechecks after
+publication, completion's terminal transition joins the same bounded
+critical section and the interrupt-safe form masks the complete
+withdrawal edge, recorded as SY-046; section 15), and 17695 (exact-once
+boot entropy becomes composable through
+`KernelRandom.withConsumedBootSeedBytes(consuming:_:)`: the owner's words
+are transcribed in loader byte order, erased before validation or entropy
+collection, passed once as a temporary byte representation and erased on
+every exit, while `HostedKernelRandom.establish` consumes the seed even
+when geometry, machine instruction, first collection, policy, provenance
+or generation validation refuses construction, recorded as SE-088;
+sections 5, 6 and 7).
+
+Sequences 17646, 17648, 17649, 17650, 17651, 17653, 17656, 17659, 17660,
+17661, 17665, 17674, 17675, 17681, 17683, 17684, 17685, 17688, 17689,
+17691, 17692, 17693 and 17696 are KiOS, swift-package, mirror or
+release/continuous-integration automation work with no Tarwin implementation
+change in their landed paths. Sequences after 17696 remain unaudited. Run
+here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the coverage evidence update and the
+implementation-decision copies are recorded in their own files.
+
+Decision-log integrity repaired in this increment: TA-016 is rendered from
+`tarwin-task/decisions.md`, EX-215 from `tarwin-syscall/decisions.md`,
+OB-122 from `tarwin-trace/decisions.md`, SY-046 from
+`tarwin-sync/decisions.md` and SE-088 from `tarwin-security/decisions.md`.
+NET-117 is reconstructed centrally from the implementation contract in
+`tarwin-net/AUDIT.md` and `tarwin-net/WORKER.md` because tarwin-net has no
+package decision ledger. TA-017, TS-186 and PW-148 name implementation
+changes landed after 17696 and remain for the increments that fold those
+sequences. The central ledger's remaining duplicate identifiers AR-045,
+RC-014 and SY-001 still require implementer renumbering.
+
 Round 152, first increment, at 17644: fold the Tarwin-affecting landed
 changes of 17593 to 17644. They are 17593 (the fd-backed virtio-net QTest
 fixture drops the unreachable tap multiqueue scaffolding of the one-pair

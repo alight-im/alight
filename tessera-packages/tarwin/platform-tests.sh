@@ -752,6 +752,11 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Instruct
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh" riscv64-none-none-eabi
+# The rv64 cache-block zero probe executes the production Zicboz span loop
+# on a hart with the extension enabled: three complete blocks are zeroed
+# exactly and nonzero guard blocks prove the loop neither rounds outside nor
+# partially owns its span.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/CacheZeroProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
@@ -840,6 +845,11 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv6
 # firmware refusals, and the surviving target request all execute through the
 # production power-port code at the firmware boundary.
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64PerformanceProbe/run.sh" riscv64-none-none-eabi
+# The rv64 system-reset probe is the terminal power counterpart of the
+# aarch64 PSCI probe above: SRST discovery and the production terminal ECALL
+# sequence end QEMU/OpenSBI after the pass marker, so the machine boundary
+# itself is the evidence.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SystemResetProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ProcessorAdmissionProbe/run.sh" riscv64-none-none-eabi
