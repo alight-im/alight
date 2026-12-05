@@ -34,13 +34,18 @@ Implemented pieces:
   completions after a device operation may have reached media.
 
 The package uses caller-owned storage and performs no heap allocation in its
-library target. It does not choose keys, encryption or a digest primitive for
-media; its fixed SHA-256 is the TRFS v1 anchor checksum and sector-reference
-digest. Data and metadata chain validation remains the record layer's
-responsibility through the head verification callback. A mount incarnation
-token is supplied by the caller, which must never reuse it for a later mount
-of the same volume; the journal compares tokens exactly and does not invent a
-random or machine-global namespace for them.
+library target. The library is compiled with strict memory safety: raw sector
+buffers enter only through explicitly unsafe media, codec and committer
+boundaries whose contracts state the needed lifetime, width, ownership and
+non-retention invariants. The committer encapsulates its scratch storage,
+while the power-cut wrapper exposes scratch replacement only as an explicitly
+unsafe fault-injection property. It does not choose keys, encryption or a
+digest primitive for media; its fixed SHA-256 is the TRFS v1 anchor checksum
+and sector-reference digest. Data and metadata chain validation remains the
+record layer's responsibility through the head verification callback. A mount
+incarnation token is supplied by the caller, which must never reuse it for a
+later mount of the same volume; the journal compares tokens exactly and does
+not invent a random or machine-global namespace for them.
 
 Host tests cover power loss on both sides of every write/flush/anchor
 boundary, torn anchors without relying on 4 KiB atomicity, uncertain durable

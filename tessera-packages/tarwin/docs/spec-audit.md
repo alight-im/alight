@@ -1,4 +1,98 @@
 # Tarwin specification audit
+Round 140, first increment, at 17187: fold the Tarwin-affecting landed
+changes of 17155 to 17187. They are 17157 (the swap-victim rung scale
+benchmark's evidence was corrected so its victim directory depletes
+honestly: the rung is registered with the whole iteration count's pages
+and live bytes rather than one page replayed forever, each batch swaps
+only what remains, reports exhaustion when the candidates run out and
+retires the victim's coldest age at the empty end, so the measured
+multi-pass draining behavior is real victim depletion rather than an
+infinitely deep single-page rung; section 13), 17163 (the rv64 native
+hit probe now runs its probe kernel in S-mode with the hart's shadow
+stack active where the machine implements Zicfiss: the harness opens one
+PMP range over the memory map, keeps exceptions with the M-mode vector
+and enters the kernel through one mret, detection writes and reads back
+menvcfg.SSE behind a trap guard so a machine without the extension
+prints a bounded absence marker instead of claiming the evidence, and
+with the extension live nine hundred trapped hits enter and leave
+through the trampoline's real sspush/sspopchk path with the shadow
+pointer proven balanced across all of them; aarch64 and x64 shadow-stack
+evidence still needs a GCS or CET machine; sections 27 and 34), 17164
+(train artifact emission hardened, with the mutation contract exercised
+directly through the separated `copyPublicationObject`: the copy pass
+independently hashes the bytes reaching the artifact and abandons it
+when a publication object changes between the hashing and copy passes,
+so the index never names bytes other than the ones the package carries;
+archive, metadata and extraction outputs must not already exist and are
+written under a temporary sibling, synchronized and moved into place
+only when complete, so failure never replaces or exposes a partial
+artifact; section 36), 17166 (the `--block-mq` QTest variant connects
+the multi-queue virtio-blk composition to Tarwin's per-hardware-queue
+A.4 ring pairs under QEMU: a two-queue device carries writes on both
+lanes before either doorbell, each lane's completion returns only
+through its own reply ring, the reads verify both guarded data buffers,
+a queue-zero flush completes there and every backing byte outside the
+two written sectors is checked unchanged; sections 19 and 20), 17172
+(packing binds packed objects to their indexed bytes: the copy pass
+streams exactly the index-recorded byte count of each object and probes
+one byte beyond, so a publication object that shrank or grew since
+indexing is refused rather than carried truncated or extended; section
+36), 17173 (the composition's thermal poll timer is programmed exactly,
+recorded centrally as PW-141: `KernelThermalSpace` retains the last
+announced earliest firmware-poll deadline and announces it under the
+same thermal lock hold as the mutation exactly when a registration,
+removal, owner teardown or serviced batch moves it, `UInt64.max` disarms
+the timer when no poll entry remains, and `pollFirmwareAndApply`
+re-announces the head its batch left behind before releasing the lock,
+so the composition never scans `nextFirmwarePollDue` to keep its timer
+correct and no fire leaves the timer programmed for a stale instant;
+section 26), 17174 (the hosted conformance registry gained
+`boot.ab-fallback`: the production protected A/B slot selection of
+section 6.5 executed on a hosted virtual CPU over deliberately hostile
+storage that is replaced whole or not at all and can lose power at any
+write with that write either committed or lost — countdown before entry,
+confirmation, exhaustion to recovery, refused-image charge, power-cut
+write atomicity and single-bit damage rejection over the 16-byte
+protected encoding; no boot set is loaded or entered and the evidence
+remains development evidence under HS-017; sections 6 and 34), 17176
+(the kernel-profile string-literal class was eliminated, recorded
+centrally as NET-112: assertion messages are ordinary Strings whose
+construction machinery can be instantiated before dead-code elimination
+even when their owner-invariant conditions always hold, so every
+compiled or shaped kernel-profile file now spells no string literal at
+all, a failed owner invariant still traps with file and line, and the
+profile checker rejects string machinery beside its collection and class
+shape check; the remaining `TcpConnection` compile failure is pre-DCE
+instantiation liveness of array storages no user code names, with zero
+allocation call sites in the post-optimization IR, being bisected across
+the surfaces TcpConnection uniquely reaches; sections 8 and 21), 17180
+(the rv64 syscall-entry probe now covers all seven section 10.2 register
+input words: a0 through a6 are captured bit-exact and the FOLD selector
+sums all seven input words with the fixed bias rather than stopping at
+a5; sections 10 and 34), and 17181 (the loader execution probe exercises
+DISPATCH64 data fields: the signed image's dispatch field records stage
+and bind so the slot and the referring data field receive the same
+selected virtual address, and a missing import resolution, missing
+runtime resolution or unavailable feature observation rolls every
+earlier write back including the field; sections 7 and 34).
+
+Sequences 17155, 17156, 17158, 17161, 17162, 17165, 17167, 17168, 17169,
+17170, 17171, 17177, 17178, 17182, 17183, 17184, 17186 and 17187 are
+KiOS work with no Tarwin implementation change in their landed paths.
+Sequences 17159 and 17179 are continuous-integration and fleet
+automation; sequences 17160 and 17185 are release and inventory
+documentation; none changes Tarwin implementation. Sequence 17175 is
+this audit's own previous landing. Sequences from 17188 remain
+unaudited. Run here: nothing; every fold is read-only source evidence.
+No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: PW-141 is copied from
+its package row and NET-112 is recorded from the network package's
+worker ledger, both in central decisions. The tarwin-time TS numbering
+collision recorded in round 122 and distinct colliding identifiers
+AR-045, RC-014, SY-001 and SY-028 still require implementer renumbering.
+
 Round 139, first increment, at 17154: fold the Tarwin-affecting landed
 changes of 17122 to 17154. They are 17122 (ThreadCpu and ProcessCpu timers
 gained fixed-identity deep owner queues, recorded centrally as TS-181

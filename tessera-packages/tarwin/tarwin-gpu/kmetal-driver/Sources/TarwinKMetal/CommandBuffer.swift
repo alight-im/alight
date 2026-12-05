@@ -25,6 +25,8 @@ public enum KMetalCommandKind: UInt8 {
   /// Copy a validated texel region between linear buffer memory and a
   /// texture.
   case bufferTextureCopy = 10
+  /// Generate every lower mip level of a texture from the level above it.
+  case mipmapGeneration = 11
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -53,6 +55,9 @@ public enum KMetalCommandRefusal: Equatable {
   /// The buffer/texture copy geometry, layout, usage or object pair is not
   /// one the contract admits.
   case invalidBufferTextureCopy
+  /// The texture is not one mipmap generation can read and write in this
+  /// context.
+  case invalidMipmapGeneration
   /// The command storage is full.
   case full
   /// The command buffer was committed; it records nothing more.
@@ -359,6 +364,15 @@ public struct KMetalRecordedBufferTextureCopy: Equatable {
   public let bytesPerImage: UInt64
 }
 
+/// One mipmap generation over every slice of one texture. The operation
+/// reads each level and writes the next lower level in ascending level order;
+/// filtering precision, format support and whether the work runs on the
+/// device or the host remain the family backend's execution choice. A texture
+/// with one level is an exact no-op record, as the command is in KMetal.
+public struct KMetalRecordedMipmapGeneration: Equatable {
+  public let texture: KMetalRecordedTexture
+}
+
 /// One recorded command, validated and copied into private storage when it
 /// was encoded (Tarwin.md section 22.5 rule 3: validation happens on private
 /// copies). What it carries is the driver's evidence — the local object
@@ -390,6 +404,8 @@ public struct KMetalRecordedCommand: Equatable {
   public let textureCopy: KMetalRecordedTextureCopy?
   /// The frozen buffer/texture copy; nil for every other command.
   public let bufferTextureCopy: KMetalRecordedBufferTextureCopy?
+  /// The frozen mipmap generation; nil for every other command.
+  public let mipmapGeneration: KMetalRecordedMipmapGeneration?
 }
 
 /// Caller-owned storage of one command.
@@ -408,6 +424,7 @@ public struct KMetalCommandSlot {
   internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
   internal var textureCopy: KMetalRecordedTextureCopy?
   internal var bufferTextureCopy: KMetalRecordedBufferTextureCopy?
+  internal var mipmapGeneration: KMetalRecordedMipmapGeneration?
 
   public init() {}
 }
@@ -478,7 +495,8 @@ public struct KMetalCommandBuffer: ~Copyable {
       dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch,
       draw: slot.draw, indexedDraw: slot.indexedDraw,
       indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw,
-      textureCopy: slot.textureCopy, bufferTextureCopy: slot.bufferTextureCopy)
+      textureCopy: slot.textureCopy, bufferTextureCopy: slot.bufferTextureCopy,
+      mipmapGeneration: slot.mipmapGeneration)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -497,7 +515,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     indirectDraw: KMetalRecordedIndirectDraw? = nil,
     indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw? = nil,
     textureCopy: KMetalRecordedTextureCopy? = nil,
-    bufferTextureCopy: KMetalRecordedBufferTextureCopy? = nil
+    bufferTextureCopy: KMetalRecordedBufferTextureCopy? = nil,
+    mipmapGeneration: KMetalRecordedMipmapGeneration? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -513,6 +532,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].indirectIndexedDraw = indirectIndexedDraw
     slots[count].textureCopy = textureCopy
     slots[count].bufferTextureCopy = bufferTextureCopy
+    slots[count].mipmapGeneration = mipmapGeneration
     count += 1
     return nil
   }
@@ -1020,6 +1040,34 @@ public struct KMetalCommandBuffer: ~Copyable {
       context: context, buffers: buffers, textures: textures)
   }
 
+  /// Record generation of every lower mip level of `texture`, in every
+  /// slice, from the level immediately above it. Encoding validates the live
+  /// context, render operation class and texture admission, and requires
+  /// both blit-source and blit-destination usage because the operation reads
+  /// each level and writes the next one. A one-level texture is recorded as
+  /// the no-op KMetal defines. Multisample textures admit no mip chain here:
+  /// sample resolution is family state, not a generic scaled copy. Texture
+  /// format, compression, filtering precision and the device/host execution
+  /// choice remain the family backend's validation and execution concern;
+  /// this record freezes the exact texture evidence and texture-aware commit
+  /// holds the object until the device no longer names it.
+  public mutating func generateMipmaps(
+    for texture: KMetalTexture,
+    context: borrowing KMetalContext, textures: borrowing KMetalTextureTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = textures.resolve(texture, context: context),
+      description.permitsUsage(KMetalTextureUsage.blitSource),
+      description.permitsUsage(KMetalTextureUsage.blitDestination),
+      description.sampleCount == 1 || description.mipLevels == 1
+    else { return .invalidMipmapGeneration }
+    let generation = KMetalRecordedMipmapGeneration(
+      texture: KMetalRecordedTexture(ticket: texture, description: description))
+    return record(
+      kind: .mipmapGeneration, destination: Self.emptyRange(), source: nil, value: 0,
+      mipmapGeneration: generation)
+  }
+
   private func recordsPipelineWork() -> Bool {
     for index in 0..<count where slots[index].live && Self.isPipelineWork(slots[index].kind) {
       return true
@@ -1030,7 +1078,8 @@ public struct KMetalCommandBuffer: ~Copyable {
   private func recordsTextureWork() -> Bool {
     for index in 0..<count
     where slots[index].live
-      && (slots[index].kind == .textureCopy || slots[index].kind == .bufferTextureCopy)
+      && (slots[index].kind == .textureCopy || slots[index].kind == .bufferTextureCopy
+        || slots[index].kind == .mipmapGeneration)
     {
       return true
     }
@@ -1041,7 +1090,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     switch kind {
     case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
       return true
-    case .fill, .copy, .textureCopy, .bufferTextureCopy: return false
+    case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration: return false
     }
   }
 
@@ -1270,7 +1319,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
-    if slot.kind == .textureCopy { return true }
+    if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy else { return false }
       return buffers.resolve(copy.buffer.buffer, context: context) != nil
@@ -1328,7 +1377,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .indirectIndexedDraw:
       pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
-    case .fill, .copy, .textureCopy, .bufferTextureCopy:
+    case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration:
       return true
     }
     guard let pipeline,
@@ -1349,7 +1398,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: inout KMetalBufferTable
   ) -> Bool {
-    if slot.kind == .textureCopy { return true }
+    if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy else { return false }
       return buffers.beginUse(copy.buffer.buffer, context: context)
@@ -1388,7 +1437,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endBufferUses(
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
-    if slot.kind == .textureCopy { return }
+    if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return }
     if slot.kind == .bufferTextureCopy {
       if let copy = slot.bufferTextureCopy { buffers.endUse(copy.buffer.buffer) }
       return
@@ -1437,7 +1486,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       ticket = slot.indirectDraw?.pipeline.ticket
     case .indirectIndexedDraw:
       ticket = slot.indirectIndexedDraw?.pipeline.ticket
-    case .fill, .copy, .textureCopy, .bufferTextureCopy:
+    case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration:
       return true
     }
     guard let ticket else { return false }
@@ -1466,6 +1515,14 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     textures: borrowing KMetalTextureTable
   ) -> Bool {
+    if slot.kind == .mipmapGeneration {
+      guard let generation = slot.mipmapGeneration,
+        let description = textures.resolve(generation.texture.ticket, context: context),
+        generation.texture.matches(description)
+      else { return false }
+      return description.permitsUsage(KMetalTextureUsage.blitSource)
+        && description.permitsUsage(KMetalTextureUsage.blitDestination)
+    }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy,
         let description = textures.resolve(copy.texture.ticket, context: context),
@@ -1495,6 +1552,10 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func beginTextureUse(
     of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
   ) -> Bool {
+    if slot.kind == .mipmapGeneration {
+      guard let generation = slot.mipmapGeneration else { return false }
+      return textures.retain(generation.texture.ticket)
+    }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy else { return false }
       return textures.retain(copy.texture.ticket)
@@ -1512,6 +1573,11 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endTextureUse(
     of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
   ) {
+    if slot.kind == .mipmapGeneration {
+      guard let generation = slot.mipmapGeneration else { return }
+      textures.release(generation.texture.ticket)
+      return
+    }
     if slot.kind == .bufferTextureCopy {
       guard let copy = slot.bufferTextureCopy else { return }
       textures.release(copy.texture.ticket)
@@ -1523,13 +1589,13 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// Submit explicitly (Tarwin.md section 22.8 rule 1) a batch with no
-  /// dispatch, draw or texture copy. Every buffer a recorded command names is
+  /// dispatch, draw or texture work. Every buffer a recorded command names is
   /// validated again against the live context and epoch — nothing submitted
   /// earlier is trusted — and then counts one use for each command that names
   /// it, so its memory cannot leave while the device may still hold the
   /// command. False, with nothing counted, when the context no longer admits
   /// work, any buffer stopped resolving, or the batch contains a dispatch,
-  /// draw or texture copy; such a batch is never partially submitted.
+  /// draw or texture work; such a batch is never partially submitted.
   public mutating func commit(
     context: borrowing KMetalContext, buffers: inout KMetalBufferTable
   ) -> Bool {
@@ -1559,7 +1625,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// Submit explicitly a batch that may contain compute dispatches and
-  /// draws but no texture copy. Every buffer and pipeline is revalidated
+  /// draws but no texture work. Every buffer and pipeline is revalidated
   /// against the live context and epoch, then counted once per command that
   /// names it. The frozen dispatch and draw facts must still be exactly what
   /// the live pipeline admission resolves to. False with nothing counted when
@@ -1605,7 +1671,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// Submit explicitly a batch with no dispatch or draw that may contain
-  /// texture copies. Buffers and textures are revalidated, then each object
+  /// texture work. Buffers and textures are revalidated, then each object
   /// is counted once per command that names it; failure rolls every counted
   /// use back, so the batch is never partially submitted.
   public mutating func commit(
@@ -1649,7 +1715,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// Submit explicitly a batch that may contain compute dispatches, draws
-  /// and texture copies. Every object is revalidated and counted once per
+  /// and texture work. Every object is revalidated and counted once per
   /// command that names it; the frozen texture and pipeline facts must still
   /// be exactly what live admission resolves to.
   public mutating func commit(
@@ -1713,7 +1779,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   /// The executor's report that exactly this batch completed or was
   /// discarded: every buffer use `commit` counted ends (Tarwin.md section
   /// 22.6 rule 1). False when the buffer was never committed, was finished
-  /// before, or contains a dispatch, draw or texture copy; such a batch must
+  /// before, or contains a dispatch, draw or texture work; such a batch must
   /// finish through the form accounting for every object it names.
   public mutating func finish(buffers: inout KMetalBufferTable) -> Bool {
     guard committed, !finished, !recordsPipelineWork(), !recordsTextureWork() else { return false }
@@ -1726,8 +1792,8 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// The executor's report for a batch committed with pipeline accounting:
-  /// every buffer and pipeline use ends exactly once. A batch containing a
-  /// texture copy must finish through a texture-aware form.
+  /// every buffer and pipeline use ends exactly once. A batch containing
+  /// texture work must finish through a texture-aware form.
   public mutating func finish(
     buffers: inout KMetalBufferTable, pipelines: inout KMetalPipelineTable
   ) -> Bool {

@@ -14,6 +14,7 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     mkdir "$dir"
     nice -n 10 "$compiler" \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
+        -strict-memory-safety -warnings-as-errors \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature RawLayout \
         -enable-builtin-module \

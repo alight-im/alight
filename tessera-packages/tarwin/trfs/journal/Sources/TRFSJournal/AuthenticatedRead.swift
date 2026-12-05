@@ -16,27 +16,29 @@ public enum TRFSJournalAuthenticatedRead {
   /// reference rule part of the read rather than a separate step a caller can
   /// forget.
   @discardableResult
-  public static func read<M: TRFSJournalMedia>(
+  // Invariant: `bytes` addresses writable memory for its whole count and is
+  // private to this call while media uses it.
+  @unsafe public static func read<M: TRFSJournalMedia>(
     _ reference: TRFSJournalReference,
     media: M,
     before end: UInt64,
     into bytes: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard bytes.count == TRFSJournalAnchors.sectorBytes, bytes.baseAddress != nil else {
+    guard bytes.count == TRFSJournalAnchors.sectorBytes, unsafe bytes.baseAddress != nil else {
       return false
     }
-    scrub(bytes)
+    unsafe scrub(bytes)
     // `valid(before:)` admits the empty reference because absence is a valid
     // field value in anchors and records. A demand read, by contrast, is only
     // defined for a nonempty sector reference.
     guard !reference.isEmpty, reference.valid(before: end), reference.sector < media.sectors
     else { return false }
-    guard media.readSector(reference.sector, into: bytes) else {
-      scrub(bytes)
+    guard unsafe media.readSector(reference.sector, into: bytes) else {
+      unsafe scrub(bytes)
       return false
     }
-    guard TRFSJournalSHA256.hash(UnsafeRawBufferPointer(bytes)) == reference.digest else {
-      scrub(bytes)
+    guard unsafe TRFSJournalSHA256.hash(UnsafeRawBufferPointer(bytes)) == reference.digest else {
+      unsafe scrub(bytes)
       return false
     }
     return true
@@ -48,15 +50,18 @@ public enum TRFSJournalAuthenticatedRead {
   /// enforces the same nonzero, in-volume, digest-authenticated admission and
   /// the same scrub-on-failure rule.
   @discardableResult
-  public static func readHead<M: TRFSJournalMedia>(
+  // Invariant: as `read`.
+  @unsafe public static func readHead<M: TRFSJournalMedia>(
     _ reference: TRFSJournalReference,
     media: M,
     into bytes: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    read(reference, media: media, before: media.sectors, into: bytes)
+    unsafe read(reference, media: media, before: media.sectors, into: bytes)
   }
 
-  private static func scrub(_ bytes: UnsafeMutableRawBufferPointer) {
-    for i in 0..<bytes.count { bytes[i] = 0 }
+  // Invariant: `bytes` addresses writable memory for its whole count.
+  @unsafe private static func scrub(_ bytes: UnsafeMutableRawBufferPointer) {
+    // Invariant: the loop indexes exactly the writable buffer's count.
+    for i in 0..<bytes.count { unsafe bytes[i] = 0 }
   }
 }

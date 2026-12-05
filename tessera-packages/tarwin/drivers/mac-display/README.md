@@ -24,13 +24,13 @@ XPC authorization and IOSurface transfer) is provided by Tessera.app.
 The view returned by `makeView()` accepts first responder and first mouse. When
 it enters a window it enables mouse-moved events there and claims first
 responder unless an embedded host control already owns it. The view forwards
-keyboard (including key equivalents), button, motion, wheel, gesture, Force
-Touch pressure and tablet
-events through `MacDisplayOutput.inputHandler`, with each location converted
-into the output view's own coordinate system and paired with that view's
-extent. Focus is true only while the output view is first responder of a key
-window; stopping the output always resigns input focus. These are trusted host
-hooks, not client authority.
+keyboard (including key equivalents), button, motion, wheel, gesture,
+Force Touch pressure, tablet and mouse-cancellation events through
+`MacDisplayOutput.inputHandler`, with each location converted into the output
+view's own coordinate system and paired with that view's extent. Focus is true
+only while the output view is first responder of a key window; stopping the
+output always resigns input focus. These are trusted host hooks, not client
+authority.
 
 `MacDisplayInputBridge(output:translator:)` is the owned binding to
 `MacHIDCapture.HIDEventTranslator`. It is exclusive for the output, must be

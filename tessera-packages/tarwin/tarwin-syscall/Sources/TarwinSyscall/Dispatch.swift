@@ -29,7 +29,7 @@ public extension CallProvider {
 
 public enum DispatchResult {
   case terminateBadOrigin  // TARWIN-S0001; the trap path must not resume this process.
-  case stopCaller  // Process.exit accepted. Switch off this stack before acknowledging the stop.
+  case stopCaller  // Successful process/thread exit. Switch off this stack before acknowledging it.
   case returned(CallResult)
 }
 
@@ -153,6 +153,8 @@ public func dispatchCall<P: CallProvider, O: CallObserver>(
   unsafe observer.callEntered(number: number, words: words)
   let result = unsafe provider.invoke(number: number, words: words)
   unsafe observer.callExited(number: number, words: words, result: result)
-  if number == TarwinCall.processExit && result.status == 0 { return .stopCaller }
+  if (number == TarwinCall.processExit || number == TarwinCall.threadExit) && result.status == 0 {
+    return .stopCaller
+  }
   return .returned(result)
 }

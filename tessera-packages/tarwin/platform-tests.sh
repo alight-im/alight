@@ -1533,6 +1533,33 @@ else
     echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images or per-ISA QEMU is missing)" >&2
 fi
 
+# Measured-boot cold-remount integration: the BlockQTest host harness
+# drives QEMU's qtest machine of a q35 PC with an isolated software TPM,
+# extends a TRFS verified root into PCR 11 before the encrypted read-only
+# mount and replays the PCR value independently, once with a fixture image
+# the script builds and once with the checked-in signed system-root corpus
+# whose host-test archive is authorized against the same measurement. Both
+# are boot-chain integration evidence of the measured mount the booted
+# kernel depends on, beside the firmware interop probes above. The harness
+# is a macOS host tool and its script hard-requires machine-local equipment
+# no portable default exists for: qemu-system-x86_64 for the q35 machine,
+# swtpm for the isolated TPM and the host swift for the fixture generator,
+# with the tool itself built through the compile queue. A host without them
+# is reported rather than failed, exactly as a missing emulator is.
+if [ "$(uname -s)" = Darwin ] && have_swiftq && have swift && have qemu-system-x86_64 && have swtpm; then
+    qtest_scratch=$out/block-qtest
+    run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
+        --scratch-path "$qtest_scratch" -c release
+    qtest_bin=$(run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
+        --scratch-path "$qtest_scratch" -c release --show-bin-path)/BlockQTest
+    qtest_qemu=$(command -v qemu-system-x86_64)
+    run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu"
+    ( export TARWIN_QTEST_SIGNED_SET=1
+      run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu" )
+else
+    echo "measured-boot cold-remount qtest: not run on this host (requires macOS with the swiftq compile queue, swift, qemu-system-x86_64 and swtpm)" >&2
+fi
+
 # The UEFI platform stand-in's device-tree check is host integration
 # evidence of the boot chain's machine description: it compiles the
 # stand-in's DeviceTree.swift with the host compiler, builds the tree of a

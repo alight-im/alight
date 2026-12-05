@@ -159,6 +159,12 @@ HID units (resetting remainders on unit changes). Each pointer frame produces a
 9-byte relative report and a 13-byte absolute tablet report with in-range set,
 zero pressure/tilt, and the normalized window coordinates.
 
+macOS 26 mouse cancellation means the missing mouse-up transitions will never
+arrive. The wire has no cancellation subtype: the translator clears every
+pressed host button and emits one zero-delta pointer frame at the cancellation
+position. A cancellation with no pressed buttons has no guest-visible transition
+and emits nothing.
+
 Tablet flags bit 0 is tip, bit 1 in-range; pressure is 0…65535, tilt in signed
 degrees, twist 0…360 degrees. Forward tabletProximity as well as tabletPoint.
 Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify, 5 force pressure.

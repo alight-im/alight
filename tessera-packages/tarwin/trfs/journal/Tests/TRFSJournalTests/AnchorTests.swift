@@ -45,7 +45,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
 
     withScratch { scratch in
       XCTAssertEqual(
-        TRFSJournalAnchors.recover(media: media, scratch: scratch), .malformed)
+        unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch), .malformed)
     }
   }
 
@@ -62,7 +62,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
 
     withScratch { scratch in
       XCTAssertEqual(
-        TRFSJournalAnchors.recover(media: media, scratch: scratch), .selected(newer))
+        unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch), .selected(newer))
     }
 
     var tornNewer = media.stable[1]
@@ -70,7 +70,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
     media.stable[1] = tornNewer
     withScratch { scratch in
       XCTAssertEqual(
-        TRFSJournalAnchors.recover(media: media, scratch: scratch), .selected(older))
+        unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch), .selected(older))
     }
   }
 
@@ -84,7 +84,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
 
     withScratch { scratch in
       XCTAssertEqual(
-        TRFSJournalAnchors.recover(media: media, scratch: scratch), .malformed)
+        unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch), .malformed)
     }
   }
 
@@ -97,7 +97,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
 
     withScratch { scratch in
       XCTAssertEqual(
-        TRFSJournalAnchors.recover(media: media, scratch: scratch) { _ in false },
+        unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch) { _ in false },
         .headInvalid(anchor))
     }
   }
@@ -107,13 +107,13 @@ final class TRFSJournalAnchorTests: XCTestCase {
     media.failReads = true
     withScratch { scratch in
       XCTAssertEqual(
-        TRFSJournalAnchors.recover(media: media, scratch: scratch), .mediaFailure)
+        unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch), .mediaFailure)
     }
   }
 
   func testSHA256KnownAnswer() {
     let empty = UnsafeRawBufferPointer(start: nil, count: 0)
-    let digest = TRFSJournalSHA256.hash(empty)
+    let digest = unsafe TRFSJournalSHA256.hash(empty)
     var encoded = Array(repeating: UInt8(0), count: 32)
     encoded.withUnsafeMutableBytes { output in
       XCTAssertTrue(digest.encode(into: output))

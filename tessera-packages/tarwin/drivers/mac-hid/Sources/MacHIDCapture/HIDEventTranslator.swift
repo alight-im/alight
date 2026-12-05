@@ -147,6 +147,15 @@ public enum HIDKeycodes {
         Wire.write(fixed(scroll ? event.scrollingDeltaX : 0), to: p, at: 9, width: 4)
         Wire.write(x, to: p, at: 13, width: 2); Wire.write(y, to: p, at: 15, width: 2)
       }
+    case .mouseCancelled:
+      // Cancellation replaces every missing mouse-up for the cancelled stream.
+      // The wire has no cancellation subtype, so release the host button state
+      // in place; without held buttons there is no guest-visible transition.
+      guard buttons != 0 else { return }
+      buttons = 0
+      emit(HIDKind.pointer, size: 17, time: time) { p in
+        Wire.write(x, to: p, at: 13, width: 2); Wire.write(y, to: p, at: 15, width: 2)
+      }
     case .magnify, .rotate, .swipe, .smartMagnify:
       emit(HIDKind.gesture, size: 17, time: time) { p in
         p[0] = event.type == .magnify ? 1 : event.type == .rotate ? 2 : event.type == .swipe ? 3 : 4

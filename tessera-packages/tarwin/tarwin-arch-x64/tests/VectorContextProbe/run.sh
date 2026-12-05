@@ -2,14 +2,15 @@
 # Execute the exact complete-eager-vector x64 context switch in QEMU. Positive
 # evidence needs a processor model with AVX-512F and every AVX-512 XSAVE
 # component; otherwise the guest prints a bounded absence marker and this
-# script does not claim the execution evidence.
+# script does not claim the execution evidence. On a positive machine the
+# process-boundary extended form is exercised as well where IBPB is enumerated.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${X64_QEMU:-qemu-system-x86_64}
 accel=${TARWIN_X64_PROBE_ACCEL:-tcg}
-cpu=${X64_VECTOR_CONTEXT_CPU:-Cascadelake-Server}
+cpu=${X64_VECTOR_CONTEXT_CPU:-Cascadelake-Server,+ibpb}
 if [ -z "${TARWIN_X64_PROBE_ACCEL:-}" ] && [ -w /dev/kvm ]; then
   accel=kvm
 fi
@@ -49,8 +50,16 @@ if [ "$status" -ne 33 ]; then
   exit 1
 fi
 if grep -Fx 'X64-VECTOR-CONTEXT-EXACT' "$out/uart" >/dev/null; then
-  echo "x64 vector context: complete eager AVX-512 two-context ping-pong passed ($accel)"
-  exit 0
+  if grep -Fx 'X64-PROCESS-VECTOR-CONTEXT-EXACT' "$out/uart" >/dev/null; then
+    echo "x64 vector context: complete eager and process-boundary AVX-512 ping-pongs passed ($accel)"
+    exit 0
+  fi
+  if grep -Fx 'X64-PROCESS-VECTOR-CONTEXT-ABSENT' "$out/uart" >/dev/null; then
+    echo "x64 vector context: complete eager AVX-512 ping-pong passed; IBPB absent, process-boundary execution not claimed ($accel)"
+    exit 0
+  fi
+  echo "x64 vector-context probe reported neither process-boundary pass nor bounded absence" >&2
+  exit 1
 fi
 if grep -Fx 'X64-VECTOR-CONTEXT-ABSENT' "$out/uart" >/dev/null; then
   echo "x64 vector context: AVX-512 XSAVE evidence absent on this processor model; positive execution not claimed"

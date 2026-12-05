@@ -11,6 +11,6 @@ let package = Package(
   platforms: [.macOS(.v26)],
   products: [.library(name: "TRFSJournal", targets: ["TRFSJournal"])],
   targets: [
-    .target(name: "TRFSJournal"),
+    .target(name: "TRFSJournal", swiftSettings: [.strictMemorySafety()]),
     .testTarget(name: "TRFSJournalTests", dependencies: ["TRFSJournal"]),
   ])

@@ -10,6 +10,7 @@
 /// operation means the operation did not complete; a cut after it means the
 /// operation's own result remains truthful and later acknowledgements can
 /// still be lost with the machine.
+@safe
 public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMedia {
   public private(set) var base: M
   public private(set) var writeCount: UInt64 = 0
@@ -40,7 +41,9 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   /// sector would destroy the very bytes being modelled. Without valid scratch
   /// a tear ordinal degrades to a power cut before any part of that write is
   /// delivered.
-  public var tearScratch: UnsafeMutableRawBufferPointer?
+  // Invariant: a non-nil value addresses one private writable 4 KiB page for
+  // this wrapper's whole life and never overlaps a write input.
+  @unsafe public var tearScratch: UnsafeMutableRawBufferPointer?
   /// Uncertain completions: the operation is delivered to the device, but its
   /// answer is reported as failure. These ordinals model a lost completion,
   /// which is exactly why publication failure must fence the writer.
@@ -49,9 +52,11 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   public var failAfterDurableWrite: UInt64?
   public var failReadsAfterCut = true
 
-  public init(base: M, tearScratch: UnsafeMutableRawBufferPointer? = nil) {
+  // Invariant: a non-nil `tearScratch` addresses one private writable 4 KiB
+  // page for this wrapper's whole life and never overlaps a write input.
+  @unsafe public init(base: M, tearScratch: UnsafeMutableRawBufferPointer? = nil) {
     self.base = base
-    self.tearScratch = tearScratch
+    unsafe self.tearScratch = tearScratch
   }
 
   public var sectors: UInt64 { base.sectors }
@@ -68,7 +73,9 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
 
   private func unavailable() -> Bool { powerIsCut }
 
-  private static func rangesOverlap(
+  // Invariant: both buffers address memory for their whole counts; their
+  // addresses are only compared here, never followed.
+  @unsafe private static func rangesOverlap(
     _ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer
   ) -> Bool {
     guard let ap = a.baseAddress, let bp = b.baseAddress else { return false }
@@ -83,42 +90,51 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   /// leave. This does not rely on the medium's logical sector write being
   /// atomic: the composite sector is the post-cut device state chosen by the
   /// experiment, and the wrapped medium only stores that state.
-  private func writeTorn(
+  // Invariant: `bytes` is readable for its whole count and `tearScratch`,
+  // when used, is private writable memory disjoint from it.
+  @unsafe private func writeTorn(
     _ sector: UInt64, from bytes: UnsafeRawBufferPointer, durable: Bool
   ) {
     guard bytes.count == TRFSJournalAnchors.sectorBytes,
-      let scratch = tearScratch,
+      let scratch = unsafe tearScratch,
       scratch.count == TRFSJournalAnchors.sectorBytes,
-      scratch.baseAddress != nil,
-      !Self.rangesOverlap(UnsafeRawBufferPointer(scratch), bytes)
+      unsafe scratch.baseAddress != nil
     else { return }
-    guard base.readSector(sector, into: scratch) else { return }
+    let scratchOverlapsInput = unsafe Self.rangesOverlap(UnsafeRawBufferPointer(scratch), bytes)
+    guard !scratchOverlapsInput else { return }
+    guard unsafe base.readSector(sector, into: scratch) else { return }
     let prefix = min(max(tornBytes, 0), TRFSJournalAnchors.sectorBytes)
-    for i in 0..<prefix { scratch[i] = bytes[i] }
+    // Invariant: `prefix` is capped at one exact sector and both buffers
+    // are that size and disjoint as checked above.
+    for i in 0..<prefix { unsafe scratch[i] = bytes[i] }
     if durable {
-      _ = base.writeSectorDurable(sector, from: UnsafeRawBufferPointer(scratch))
+      _ = unsafe base.writeSectorDurable(sector, from: UnsafeRawBufferPointer(scratch))
     } else {
-      _ = base.writeSector(sector, from: UnsafeRawBufferPointer(scratch))
+      _ = unsafe base.writeSector(sector, from: UnsafeRawBufferPointer(scratch))
     }
   }
 
-  public func readSector(_ sector: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+  // Invariant: `bytes` addresses writable memory for its whole count and is
+  // private to this call while media uses it.
+  @unsafe public func readSector(_ sector: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
     readCount += 1
     guard !unavailable() || !failReadsAfterCut else { return false }
-    return base.readSector(sector, into: bytes)
+    return unsafe base.readSector(sector, into: bytes)
   }
 
-  public func writeSector(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+  // Invariant: `bytes` addresses readable memory for its whole count and is
+  // private to this call while media uses it.
+  @unsafe public func writeSector(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     let ordinal = writeCount + 1
     if ordinal == cutBeforeWrite { powerCut() }
     guard !unavailable() else { return false }
     writeCount = ordinal
     if ordinal == tearWrite {
-      writeTorn(sector, from: bytes, durable: false)
+      unsafe writeTorn(sector, from: bytes, durable: false)
       powerCut()
       return false
     }
-    var result = base.writeSector(sector, from: bytes)
+    var result = unsafe base.writeSector(sector, from: bytes)
     if ordinal == failAfterWrite { result = false }
     if ordinal == cutAfterWrite { powerCut() }
     return result
@@ -135,17 +151,18 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
     return result
   }
 
-  public func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+  // Invariant: as `writeSector`.
+  @unsafe public func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     let ordinal = durableWriteCount + 1
     if ordinal == cutBeforeDurableWrite { powerCut() }
     guard !unavailable() else { return false }
     durableWriteCount = ordinal
     if ordinal == tearDurableWrite {
-      writeTorn(sector, from: bytes, durable: true)
+      unsafe writeTorn(sector, from: bytes, durable: true)
       powerCut()
       return false
     }
-    var result = base.writeSectorDurable(sector, from: bytes)
+    var result = unsafe base.writeSectorDurable(sector, from: bytes)
     if ordinal == failAfterDurableWrite { result = false }
     if ordinal == cutAfterDurableWrite { powerCut() }
     return result
