@@ -48,7 +48,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
 | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
-| `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` writes the six `Trace` operations as records into the ring with no kernel entry, `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
+| `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, counting events it cannot record in the shared header's dropped count where the service reads it; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
 | `Diagnostics.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
 
 ## Tests
@@ -114,9 +114,12 @@ reads the record with the trace package's parser (`parseUserTraceRecord`),
 compares it byte for byte with its encoder, refuses the events its shape
 rule refuses and the rings its producer would not make, fills and drains a
 ring over many laps and from a second thread, and shows a disabled category
-read neither the clock nor the ring. The test is the trace service: it
-owns the bitmap and the count read, since nothing maps a ring into a
-process yet.
+read neither the clock nor the ring. The initialized region is read through
+the trace package's own service end (`UserTraceRingView`): the canonical
+header bytes, the capacity it validates, the head and tail it publishes and
+the shared dropped count it reads are the same words LibTessera writes. The
+test owns the bitmap and acts as the service's cursor, since nothing maps a
+ring into a process yet.
 `DeviceKernelTests` drives the fifteen device calls through the kernel's
 providers for them (`TarwinDevice`, `TarwinGPU.FenceCalls`). Register ranges
 are listed and mapped over the kernel's job tree, handle table and hardware

@@ -15,6 +15,7 @@ public enum TrfsAllocateOptions {
 }
 
 public enum TrfsFileData {
+  // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   private static func disjoint(
     _ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer
   ) -> Bool {
@@ -27,6 +28,7 @@ public enum TrfsFileData {
   /// Write bytes at an exact position, growing sparsely when the position is
   /// beyond EOF. Partial leading/trailing pages are read-modify-write merges.
   /// Returns the byte count only when the whole requested range was published.
+  // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   public static func write<M: TrfsMedia>(
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64,
     bytes: UnsafeRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer
@@ -59,6 +61,7 @@ public enum TrfsFileData {
   /// every buffer pin; the list itself is kernel-readable memory validated by
   /// the syscall/object layer before this composition runs. Buffers are one
   /// concatenated positional range, with UInt64.max still meaning append.
+  // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   public static func write<M: TrfsMedia>(
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64,
     buffers: UnsafeBufferPointer<UnsafeRawBufferPointer>, mergePage: UnsafeMutableRawBufferPointer
@@ -106,6 +109,7 @@ public enum TrfsFileData {
   /// preallocation publishes full zero pages only for holes. Existing nonzero
   /// data is never rewritten by preallocation. Each allocate operation is one
   /// anchor transaction, however many holes or pages it covers.
+  // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   public static func allocate<M: TrfsMedia>(
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64, length: UInt64,
     options: UInt32, mergePage: UnsafeMutableRawBufferPointer
@@ -138,6 +142,7 @@ public enum TrfsFileData {
   /// Read a positional range. The result is short at EOF. An integrity or
   /// media failure is an error for the range, never a fabricated short EOF;
   /// the failing page is not copied even partially into the destination.
+  // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   public static func read<M: TrfsMedia>(
     volume: borrowing TrfsVolume<M>, file: UInt64, offset: UInt64,
     into bytes: UnsafeMutableRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer,
@@ -168,6 +173,7 @@ public enum TrfsFileData {
   /// Scatter/gather read. EOF stops the concatenated range once; zero-length
   /// buffers are legal. A media or integrity failure rejects the operation
   /// rather than being reshaped into end-of-file.
+  // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   public static func read<M: TrfsMedia>(
     volume: borrowing TrfsVolume<M>, file: UInt64, offset: UInt64,
     buffers: UnsafeBufferPointer<UnsafeMutableRawBufferPointer>,

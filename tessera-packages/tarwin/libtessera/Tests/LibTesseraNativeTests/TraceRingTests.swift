@@ -20,23 +20,24 @@ private final class SteppedCounter: CounterSource, @unchecked Sendable {
   }
 }
 
-/// What the trace service shares with one thread: the ring's storage and
-/// two counts, the enable bitmap, and the time page.
+/// What the trace service shares with one thread: the ring's canonical
+/// region, the enable bitmap, and the time page. The service side is the
+/// trace package's own reading end over the same region, so what LibTessera
+/// initializes and publishes is what the service validates and consumes.
 private final class TraceWorld {
   let capacity: Int
-  let slots: UnsafeMutableRawBufferPointer
-  let head = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
-  let tail = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+  let region: UnsafeMutableRawBufferPointer
   let bitmap: UnsafeMutableRawBufferPointer
   let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
   let counter = SteppedCounter()
 
   init(capacity: Int = 64, bitmapBytes: Int = 512, publishTime: Bool = true) {
     self.capacity = capacity
-    slots = .allocate(byteCount: capacity * 256, alignment: 64)
-    slots.initializeMemory(as: UInt8.self, repeating: 0xff)
-    head.initialize(to: Atomic(0))
-    tail.initialize(to: Atomic(0))
+    let bytes = Int(LibTesseraNative.UserTraceRingLayout.regionBytes(capacity: UInt64(capacity)) ?? 0)
+    region = .allocate(byteCount: bytes, alignment: 4096)
+    // The memory a Memory object is recycled from is not zero: initialization
+    // must leave none of it behind.
+    region.initializeMemory(as: UInt8.self, repeating: 0xff)
     bitmap = .allocate(byteCount: bitmapBytes, alignment: 8)
     bitmap.initializeMemory(as: UInt8.self, repeating: 0)
     page.initializeMemory(as: UInt8.self, repeating: 0)
@@ -48,21 +49,29 @@ private final class TraceWorld {
   }
 
   deinit {
-    slots.deallocate()
-    head.deallocate()
-    tail.deallocate()
+    region.deallocate()
     bitmap.deallocate()
     page.deallocate()
   }
 
-  func ring(capacity: UInt64? = nil, bytes: Int? = nil) -> Writer? {
+  /// The trace service's reading end of the canonical region, as the trace
+  /// package validates it.
+  var service: UserTraceRingView? {
+    UserTraceRingView(mapping: region)
+  }
+
+  func ring(
+    capacity: UInt64? = nil, bytes: Int? = nil,
+    in storage: UnsafeMutableRawBufferPointer? = nil
+  ) -> Writer? {
     guard let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(bitmap)),
       let clock = TimePage(page: UnsafeRawBufferPointer(page), counter: counter)
     else { return nil }
-    let storage = UnsafeMutableRawBufferPointer(rebasing: slots[0..<(bytes ?? slots.count)])
+    let target = storage ?? region
+    let sized = UnsafeMutableRawBufferPointer(rebasing: target[0..<(bytes ?? target.count)])
     guard
       let ring = ThreadTraceRing(
-        capacity: capacity ?? UInt64(self.capacity), slots: storage, head: head, tail: tail,
+        region: sized, capacity: capacity ?? UInt64(self.capacity),
         enables: enables, clock: clock)
     else { return nil }
     return Writer(ring)
@@ -78,11 +87,15 @@ private final class TraceWorld {
     if on { bitmap[bit / 8] |= 1 << UInt8(bit % 8) } else { bitmap[bit / 8] &= ~(1 << UInt8(bit % 8)) }
   }
 
-  var written: UInt64 { head.pointee.load(ordering: .acquiring) }
-  func release(_ count: UInt64) { tail.pointee.store(count, ordering: .releasing) }
+  var written: UInt64 { service?.head() ?? UInt64.max }
+  var serviceDropped: UInt64 { service?.dropped ?? UInt64.max }
+  func release(_ count: UInt64) { service?.releaseTail(count) }
   func slot(_ index: UInt64) -> [UInt8] {
-    let start = Int(index % UInt64(capacity)) * 256
-    return Array(slots[start..<start + 256])
+    guard let view = service else { return [] }
+    let slot = index % UInt64(capacity)
+    var out = [UInt8]()
+    for byte in 0..<UInt64(256) { out.append(view.copyByte(slot, byte) ?? 0xaa) }
+    return out
   }
 }
 
@@ -142,6 +155,26 @@ private func reference(
 }
 
 @Suite struct TraceRingTests {
+  @Test func initializationWritesTheCanonicalHeaderTheServiceValidates() throws {
+    let world = TraceWorld(capacity: 128)
+    guard world.ring() != nil else {
+      Issue.record("no ring")
+      return
+    }
+    // The exact canonical bytes: magic, version, record size, capacity,
+    // zero; head, tail and dropped all zero; every other byte of the region
+    // zero, whatever the memory held before.
+    let header = Array(world.region[0..<16])
+    #expect(
+      header == [0x54, 0x55, 0x54, 0x52, 1, 0, 0, 1, 128, 0, 0, 0, 0, 0, 0, 0])
+    #expect(world.region[16..<4_096].allSatisfy { $0 == 0 })
+    #expect(world.region[4_096..<world.region.count].allSatisfy { $0 == 0 })
+    // The trace package's reading end accepts the region as a canonical
+    // ring of exactly this capacity.
+    let view = try #require(world.service)
+    #expect(view.capacity == 128 && view.head() == 0 && view.tail() == 0 && view.dropped == 0)
+  }
+
   @Test func everyTraceCallWritesTheRecordTheTraceServiceReads() throws {
     let world = TraceWorld()
     world.record("render")
@@ -213,7 +246,9 @@ private func reference(
         #expect(ring.end(category) == .disabled)
         #expect(world.counter.reads.load(ordering: .relaxed) == 0)
         #expect(world.written == 0 && ring.dropped == 0)
-        #expect(world.slot(0).allSatisfy { $0 == 0xff })
+        // Initialization zeroed the slots the memory held, and a disabled
+        // category writes nothing.
+        #expect(world.slot(0).allSatisfy { $0 == 0 })
 
         // The trace service starts recording: the next event is written.
         world.record("render")
@@ -244,7 +279,11 @@ private func reference(
         }
         let full = world.slot(0)
         #expect(ring.end(category) == .full && ring.end(category) == .full)
-        #expect(ring.dropped == 2 && world.written == 64 && world.slot(0) == full)
+        // The drop is counted where the trace service reads it: the shared
+        // header, not the thread's own bookkeeping.
+        #expect(
+          ring.dropped == 2 && world.serviceDropped == 2 && world.written == 64
+            && world.slot(0) == full)
 
         // Many laps, one slot released at a time. A short record in a slot
         // a full one used leaves none of the older bytes behind.
@@ -316,12 +355,19 @@ private func reference(
     let world = TraceWorld(capacity: 128)
     for capacity in [UInt64(0), 32, 63, 64, 96, 128, 256] {
       // Whatever geometry the trace package's producer refuses, the writer
-      // refuses; and the storage must be exactly that many records.
+      // refuses; and the region must hold the whole canonical ring.
       let theirs = UserTraceProducer(thread: 1, capacity: capacity) != nil
-      let mine = world.ring(capacity: capacity, bytes: min(Int(capacity) * 256, 128 * 256)) != nil
+      let mine = world.ring(capacity: capacity) != nil
       #expect(mine == (theirs && capacity <= 128))
     }
-    #expect(world.ring(capacity: 64, bytes: 64 * 256 - 1) == nil)
+    // A region one byte short of the canonical extent, or one whose base is
+    // not page-aligned, is not a ring.
+    let needed = Int(LibTesseraNative.UserTraceRingLayout.regionBytes(capacity: 64)!)
+    #expect(world.ring(capacity: 64, bytes: needed - 1) == nil)
+    #expect(world.ring(capacity: 64, bytes: needed) != nil)
+    #expect(world.ring(capacity: 64, bytes: needed + 1) != nil)
+    let unaligned = UnsafeMutableRawBufferPointer(rebasing: world.region[8..<world.region.count])
+    #expect(world.ring(capacity: 64, in: unaligned) == nil)
     for count in [0, 4, 8, 24, 512, 16_384, 32_768] {
       let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: max(count, 8), alignment: 8)
       defer { storage.deallocate() }

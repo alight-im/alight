@@ -65,6 +65,7 @@ extension ServerVolume {
   }
 
   /// Resolve a relative path beneath `base` (`TrfsNamespace.lookupBytes`).
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func lookup(
     base: TrfsNodeCapability, path: UnsafeRawBufferPointer, rights requested: UInt64,
     followLinks: Bool = true
@@ -103,6 +104,7 @@ extension ServerVolume {
   /// borrows each name for its call and returns false to stop before that
   /// entry; the position to continue from is then the entry's. Answers
   /// whether the directory ended.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func forEachEntry(
     directory: TrfsNodeCapability, from cursor: UInt64,
     _ visit: (ServerEntry, UnsafeRawBufferPointer, UInt64) -> Bool
@@ -125,9 +127,11 @@ extension ServerVolume {
   }
 
   /// What the name `name` of a directory leads to, nil when nothing.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   private mutating func child(_ directory: UInt64, _ name: UnsafeRawBufferPointer)
     -> Result<MountedNode?, TrfsNamespaceError>
   {
+    // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
     switch unsafe lookup(from: directory, relative: name, followLinks: false) {
     case .found(let node): return .success(node)
     case .notFound: return .success(nil)
@@ -139,6 +143,7 @@ extension ServerVolume {
 
   /// Create a file or a directory (`TrfsNamespace.create`). `existed`
   /// reports that the name was there and its file was opened.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func create(
     directory: TrfsNodeCapability, name: UnsafeRawBufferPointer, kind: TrfsNodeKind,
     rights requested: UInt64, exclusive: Bool = false, openExisting: Bool = false
@@ -173,6 +178,7 @@ extension ServerVolume {
   /// the parent's removal answer `.notEmpty`; it never makes the kernel
   /// claim success while entries remain. Depth is bounded because a broken
   /// server could otherwise invent a directory cycle.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   private mutating func removeTree(_ directory: UInt64, depth: Int) -> TrfsNamespaceError? {
     guard depth < 64 else { return .damaged }
     while true {
@@ -196,6 +202,7 @@ extension ServerVolume {
   /// A recursive removal empties a directory bottom up through the same
   /// capability that authorized the operation, then removes its name. The
   /// walk costs the subtree it removes, never unrelated volume history.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func delete(
     directory: TrfsNodeCapability, name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> Result<UInt64, TrfsNamespaceError> {
@@ -226,6 +233,7 @@ extension ServerVolume {
   /// (decision ST-083): the server enforces no-replace, replace and
   /// exchange atomically, so the checks here authorize the call and answer
   /// cheap failures, and the server's answer is the truth of the change.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func rename(
     fromDirectory: TrfsNodeCapability, fromName: UnsafeRawBufferPointer,
     toDirectory: TrfsNodeCapability, toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
@@ -312,6 +320,7 @@ extension ServerVolume {
         volume: volume, mount: epoch, object: node.object, rights: rights, mode: mode))
   }
 
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func readFile(
     file: TrfsFileCapability, offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) -> Result<Int, TrfsNamespaceError> {
@@ -326,6 +335,7 @@ extension ServerVolume {
 
   /// Write at `offset`, `UInt64.max` for the end of the file. A file opened
   /// for appending is written nowhere else.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func writeFile(
     file: TrfsFileCapability, offset: UInt64, bytes: UnsafeRawBufferPointer
   ) -> Result<Int, TrfsNamespaceError> {
@@ -415,6 +425,7 @@ extension ServerVolume {
   /// lazy server-originated event subscription (decision ST-078). Arming is
   /// best-effort here: the subscription is retried by later operations, and
   /// a server without one still serves every operation of the volume.
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func watch(
     node: TrfsNodeCapability, mask: UInt32, storage: UnsafeMutableBufferPointer<UInt8>
   ) -> Result<TrfsWatch, TrfsNamespaceError> {

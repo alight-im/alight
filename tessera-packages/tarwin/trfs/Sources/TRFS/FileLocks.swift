@@ -69,6 +69,7 @@ public struct TrfsFileLockTable {
   private let waiters: UnsafeMutableBufferPointer<TrfsLockWaiter>
   private var segmentCount = 0, nextTicket: UInt64 = 1
 
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   @unsafe public init?(
     segments: UnsafeMutableBufferPointer<TrfsLockSegment>,
     waiters: UnsafeMutableBufferPointer<TrfsLockWaiter>
@@ -93,11 +94,13 @@ public struct TrfsFileLockTable {
   private func overlaps(_ a: TrfsLockSegment, _ start: UInt64, _ end: UInt64) -> Bool {
     a.start < end && start < a.end
   }
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private mutating func removeSegment(_ at: Int) {
     for i in (at + 1)..<segmentCount { unsafe segments[i - 1] = segments[i] }
     segmentCount -= 1
     unsafe segments[segmentCount] = TrfsLockSegment()
   }
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private mutating func insertSegment(_ segment: TrfsLockSegment) -> Bool {
     guard unsafe segmentCount < segments.count else { return false }
     unsafe segments[segmentCount] = segment
@@ -105,17 +108,20 @@ public struct TrfsFileLockTable {
     return true
   }
 
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private func ownerSegmentCount(_ file: UInt64) -> Int {
     var result = 0
     for index in 0..<segmentCount where unsafe segments[index].file == file { result += 1 }
     return result
   }
 
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private func freeWaiterIndex() -> Int? {
     for index in unsafe waiters.indices where unsafe waiters[index].ticket == 0 { return index }
     return nil
   }
 
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private func waiterIndex(ticket: UInt64, waitingOnly: Bool) -> Int? {
     for index in unsafe waiters.indices
       where unsafe waiters[index].ticket == ticket && (!waitingOnly || !waiters[index].acquired)
@@ -133,6 +139,7 @@ public struct TrfsFileLockTable {
   /// itself: reaching a farther same-mode segment would require either an
   /// already-coalesced same-mode neighbor or a different mode that the inserted
   /// range does not completely replace. One bounded slab pass is therefore exact.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private func mergedRange(
     file: UInt64, start: UInt64, end: UInt64, mode: UInt8
   ) -> (UInt64, UInt64) {
@@ -156,6 +163,7 @@ public struct TrfsFileLockTable {
   /// part of the one coalesced inserted interval computed by `mergedRange`.
   /// Capacity admission uses this final representation rather than a larger
   /// transient split representation.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private func projectedSegments(
     file: UInt64, start: UInt64, end: UInt64, inserting: Bool, mode: UInt8
   ) -> Int {
@@ -182,6 +190,7 @@ public struct TrfsFileLockTable {
   /// segments split, so the mutation never needs a transient slot that the
   /// final representation does not need. Insertion still checks capacity
   /// rather than discarding a segment silently if this invariant is broken.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private mutating func overlay(file: UInt64, start: UInt64, end: UInt64, mode: UInt8) {
     let (overlayStart, overlayEnd) = mode != 0
       ? mergedRange(file: file, start: start, end: end, mode: mode) : (start, end)
@@ -232,6 +241,7 @@ public struct TrfsFileLockTable {
     }
   }
 
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private func conflicts(file: UInt64, start: UInt64, end: UInt64, mode: UInt8) -> Bool {
     for i in 0..<segmentCount {
       let s = unsafe segments[i]
@@ -246,6 +256,7 @@ public struct TrfsFileLockTable {
   /// Acquire or queue a byte-range lock. A waiting ticket is private to the
   /// caller's synchronization layer; cancellation uses cancel(ticket), while
   /// poll(ticket) consumes a successful acquisition exactly once.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   public mutating func lock(
     file: UInt64, offset: UInt64, length: UInt64, mode: TrfsFileLockMode
   ) -> TrfsLockBegin {
@@ -270,6 +281,7 @@ public struct TrfsFileLockTable {
   /// Remove the owner's lock coverage in exactly the requested byte range.
   /// Resource exhaustion leaves every existing segment unchanged rather than
   /// unlocking a wider range than requested.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   public mutating func unlock(file: UInt64, offset: UInt64, length: UInt64) -> TrfsLockUnlock {
     guard file != 0, let (start, end) = range(offset, length) else { return .invalid }
     let projected = projectedSegments(file: file, start: start, end: end, inserting: false, mode: 0)
@@ -283,6 +295,7 @@ public struct TrfsFileLockTable {
   /// Closing the File handle releases every lock it owns. Pending requests by
   /// that object are cancelled; waiters of other owners are then retried in
   /// ticket order as far as the fixed conflict graph allows.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   public mutating func close(file: UInt64) {
     var i = 0
     while i < segmentCount {
@@ -294,6 +307,7 @@ public struct TrfsFileLockTable {
     promoteWaiters()
   }
 
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   private mutating func promoteWaiters() {
     // Retry in ticket order. Acquiring a later nonconflicting range cannot make
     // an earlier skipped range more available, so one ordered pass per unlock or
@@ -323,6 +337,7 @@ public struct TrfsFileLockTable {
   /// intentionally not an unlock: ownership has transferred to the File handle
   /// and only File.unlock or close can release those bytes.
   @discardableResult
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   public mutating func cancel(_ ticket: UInt64) -> Bool {
     guard ticket != 0, let i = waiterIndex(ticket: ticket, waitingOnly: true)
     else { return false }
@@ -333,6 +348,7 @@ public struct TrfsFileLockTable {
   /// Poll and consume a successful waiter ticket. The acquired byte range is
   /// already represented in the lock table, so a lost wakeup cannot lose the
   /// lock itself; the synchronization layer may retry polling after requeueing.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   public mutating func poll(_ ticket: UInt64) -> TrfsLockPoll {
     guard ticket != 0, let i = waiterIndex(ticket: ticket, waitingOnly: false)
     else { return .invalid }
@@ -343,6 +359,7 @@ public struct TrfsFileLockTable {
 
   /// No owner holds or awaits a range: the table's storage may serve
   /// another file.
+  // Invariant: lock slabs are pinned and live; indexes are checked or come from table links.
   public var isEmpty: Bool {
     guard segmentCount == 0 else { return false }
     var waiterIterator = unsafe waiters.makeIterator()

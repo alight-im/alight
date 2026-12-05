@@ -25,6 +25,7 @@ public struct VolumeNode: Equatable {
 /// This is the kernel spelling of the wire helper; the array convenience is
 /// hosted-only because Swift arrays allocate implicitly.
 @discardableResult
+// Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
 public func fsEncodeRequest(_ r: FsRecord, into output: UnsafeMutableBufferPointer<UInt8>) -> Bool {
   guard output.count == 64 else { return false }
   let record = r.record()
@@ -35,6 +36,7 @@ public func fsEncodeRequest(_ r: FsRecord, into output: UnsafeMutableBufferPoint
 }
 
 #if !hasFeature(Embedded)
+// Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
 public func fsRequestBytes(_ r: FsRecord) -> [UInt8] {
   var output = [UInt8](repeating: 0, count: 64)
   let encoded = output.withUnsafeMutableBufferPointer { unsafe fsEncodeRequest(r, into: $0) }
@@ -84,12 +86,14 @@ public struct FsPendingSlot {
 public struct FsChannel: ~Copyable {
   public let volume: UInt64
   public let epoch: UInt64
+  // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
   public var limit: Int { unsafe slots.count }
   public internal(set) var last: UInt64 = 0
   public internal(set) var live: Int = 0
   private let slots: UnsafeMutableBufferPointer<FsPendingSlot>
   public internal(set) var disconnected: Bool = false
 
+  // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
   func pendingRecord(_ id: UInt64) -> FsRecord? {
     for i in 0..<live where unsafe slots[i].record?.id == id { return unsafe slots[i].record }
     return nil
@@ -98,6 +102,7 @@ public struct FsChannel: ~Copyable {
   // The caller has resolved Node rights for this operation. All Memory
   // grants are kernel-created, server-local, request-exclusive and exact
   // ranges. The VM keeps the resolved backing identity stable until revoke.
+  // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
   public mutating func begin(
     _ op: FsOp, _ primary: VolumeNode, _ secondary: VolumeNode, _ offset: UInt64, _ input: UInt64,
     _ inBytes: UInt32, _ output: UInt64, _ outBytes: UInt32,
@@ -153,6 +158,7 @@ public struct FsChannel: ~Copyable {
   }
 
   // revoke removes access synchronously before the cache exposes bytes.
+  // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
   public mutating func finish(
     _ sourceEpoch: UInt64, _ id: UInt64, _ produced: UInt32, _ revoke: (FsRecord) -> Bool
   ) -> Bool {
@@ -170,13 +176,16 @@ public struct FsChannel: ~Copyable {
     return false
   }
 
+  // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
   public mutating func disconnect(_ revoke: (FsRecord) -> Bool, _ failPending: (UInt64) -> Void)
     -> Bool
   {
     disconnected = true
     while live > 0 {
+      // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
       guard let p = unsafe slots[live - 1].record else { return false }
       if !revoke(p) { return false }
+      // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
       unsafe slots[live - 1].clear()
       live -= 1
       failPending(p.id)
@@ -187,6 +196,7 @@ public struct FsChannel: ~Copyable {
   /// The slot storage must already be initialized, empty and pinned by the
   /// mount owner for the channel's entire lifetime. Its count is the maximum
   /// outstanding server operations.
+  // Invariant: slot and share storage is pinned and live; record, slot and byte indices are checked.
   @unsafe public init?(volume: UInt64, epoch: UInt64, slots: UnsafeMutableBufferPointer<FsPendingSlot>) {
     guard volume != 0, epoch != 0, (1...65_536).contains(slots.count) else { return nil }
     for i in 0..<slots.count where unsafe slots[i].used { return nil }

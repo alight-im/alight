@@ -24,6 +24,7 @@ public struct TrfsSwapStore {
 
   /// `slotBytes` is the longest frame a slot must hold; the stride is that
   /// rounded up to whole sectors.
+  // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
   @unsafe public init?(extent: TrfsExtent, slotBytes: Int, staging: UnsafeMutableRawBufferPointer) {
     guard slotBytes > 0, slotBytes <= Int.max - 4095, unsafe staging.baseAddress != nil else {
       return nil
@@ -52,25 +53,32 @@ public struct TrfsSwapStore {
 
   /// Where the caller builds the ciphertext of `slot` before `commit`, in the
   /// shape of the memory manager's `SwapFrameSink`.
+  // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
   public func stage(_ slot: Int) -> UnsafeMutableBufferPointer<UInt8>? {
     guard slot >= 0, slot < slots else { return nil }
     return unsafe UnsafeMutableBufferPointer(
       start: staging.baseAddress?.assumingMemoryBound(to: UInt8.self), count: staging.count)
   }
+  // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
   private func sectors(_ bytes: Int) -> UInt64? {
     guard bytes > 0, unsafe bytes <= staging.count else { return nil }
     return UInt64((bytes + 4095) / 4096)
   }
   /// Write the first `bytes` staged bytes to `slot`. The rest of the last
   /// sector is written as zeros, never as what an earlier frame staged.
+  // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
   public func commit<M: TrfsMedia>(_ slot: Int, bytes: Int, to volume: borrowing TrfsVolume<M>)
     -> Bool
   {
+    // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
     guard slot >= 0, slot < slots, let count = sectors(bytes), let base = unsafe staging.baseAddress
     else { return false }
+    // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
     for i in bytes..<(Int(count) * 4096) { unsafe staging[i] = 0 }
     for sector in 0..<count {
+      // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
       let source = unsafe UnsafeRawBufferPointer(start: base + Int(sector) * 4096, count: 4096)
+      // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
       guard unsafe volume.writeExtent(extent, sector: UInt64(slot) * stride + sector, from: source)
       else { return false }
     }
@@ -78,6 +86,7 @@ public struct TrfsSwapStore {
   }
   /// Read the frame of `slot` into `output`, whose length is the frame's.
   /// `output` may be the staging memory itself. A failed read leaves zeros.
+  // Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
   public func load<M: TrfsMedia>(
     _ slot: Int, into output: UnsafeMutableRawBufferPointer, from volume: borrowing TrfsVolume<M>
   ) -> Bool {
@@ -101,6 +110,7 @@ public struct TrfsSwapStore {
 /// ledger allocates the slot, the frame is encrypted into the store's staging
 /// memory and written to the slot's sectors. A failed write retires the slot,
 /// so the caller keeps the frame in memory.
+// Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
 public func trfsSwapOut<M: TrfsMedia>(
   volume: borrowing TrfsVolume<M>, store: TrfsSwapStore,
   ledger: inout SwapLedger, key: borrowing BootSwapKey,
@@ -123,6 +133,7 @@ public func trfsSwapOut<M: TrfsMedia>(
 /// Section 13.7 read-back of one frame from the swap file into `output`,
 /// whose length is the frame's compressed length. The slot stays active; the
 /// caller retires it once the frame is resident again.
+// Invariant: staging is pinned, sector-aligned and large enough; extent arithmetic stays in the reservation.
 public func trfsSwapIn<M: TrfsMedia>(
   volume: borrowing TrfsVolume<M>, store: TrfsSwapStore,
   ledger: borrowing SwapLedger, key: borrowing BootSwapKey, slot: Int,

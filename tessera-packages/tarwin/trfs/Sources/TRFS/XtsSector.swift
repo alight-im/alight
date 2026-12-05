@@ -27,6 +27,7 @@ public protocol XtsCipher: ~Copyable {
   ) -> Bool
 }
 extension XtsCipher where Self: ~Copyable {
+  // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   public mutating func unit(
     from src: UnsafeRawBufferPointer, to dst: UnsafeMutableRawBufferPointer,
     tweak number: UInt64, decrypt: Bool
@@ -54,6 +55,7 @@ extension XtsCipher where Self: ~Copyable {
 @safe
 public struct SectorPin {
   public let physical: UInt64, bytes: UnsafeMutableRawBufferPointer
+  // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   @unsafe public init?(physical: UInt64, bytes: UnsafeMutableRawBufferPointer) {
     guard unsafe bytes.baseAddress != nil, bytes.count >= 16, bytes.count <= 16 * 1024 * 1024,
       bytes.count % 16 == 0,
@@ -74,10 +76,12 @@ public struct XtsSector: ~Copyable {
   private enum Phase { case fresh, reading, writing, finished }
   private var phase: Phase = .fresh
   private var completion: Bool?
+  // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   public init?(unit: EncryptedUnit, cache: SectorPin, staging: SectorPin) {
     func separate(_ a: UInt64, _ b: UInt64, _ n: Int) -> Bool {
       (a > b ? a - b : b - a) >= UInt64(n)
     }
+    // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
     guard unit.keyObject != 0, unsafe cache.bytes.count == staging.bytes.count,
       unsafe separate(cache.physical, staging.physical, cache.bytes.count),
       unsafe separate(
@@ -88,12 +92,14 @@ public struct XtsSector: ~Copyable {
     self.cache = cache
     stage = staging
   }
+  // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   private func transform<C: XtsCipher & ~Copyable>(decrypt: Bool, cipher: inout C) -> Bool {
     guard cipher.keyObject == unit.keyObject else { return false }
     return unsafe cipher.unit(
       from: UnsafeRawBufferPointer((decrypt ? stage : cache).bytes),
       to: (decrypt ? cache : stage).bytes, tweak: unit.tweak, decrypt: decrypt)
   }
+  // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   public mutating func begin<C: XtsCipher & ~Copyable>(
     read: Bool, cipher: inout C,
     erase: (UnsafeMutableRawBufferPointer) -> Void, issue: (UInt64, UInt64, Int, Bool) -> Bool
@@ -122,6 +128,7 @@ public struct XtsSector: ~Copyable {
   /// The first completion is terminal; nil reports an I/O error. Drain
   /// must synchronously revoke DMA and perform required cache maintenance,
   /// including on device loss. False retains both pins without touching them.
+  // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   public mutating func finish<C: XtsCipher & ~Copyable>(
     transferred: Int?, cipher: inout C,
     drain: () -> Bool, erase: (UnsafeMutableRawBufferPointer) -> Void

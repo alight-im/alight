@@ -101,19 +101,24 @@ final class GenerationPublisher: @unchecked Sendable {
   // The initial all-zero page is unpublished, and a publication outside the
   // replacement protocol is refused rather than inventing a first generation.
   #expect(page.current() == nil)
-  #expect(!writer.publish(low: 7, high: 9))
+  let writerOutcome1 = writer.publish(low: 7, high: 9)
+  #expect(!writerOutcome1)
 
   // The restore window is explicit: the old generation cannot be observed
   // while fresh entropy and the replacement generation are being prepared.
-  #expect(writer.invalidate())
+  let writerOutcome2 = writer.invalidate()
+  #expect(writerOutcome2)
   #expect(page.current() == nil)
-  #expect(!writer.invalidate())
-  #expect(writer.publish(low: 7, high: 9))
+  let writerOutcome3 = writer.invalidate()
+  #expect(!writerOutcome3)
+  let writerOutcome4 = writer.publish(low: 7, high: 9)
+  #expect(writerOutcome4)
   #expect(page.current() == .virtualMachine(low: 7, high: 9))
 
   // When the replacement is already known, one convenience operation still
   // passes through the unavailable state before readers can observe it.
-  #expect(writer.replace(low: 0, high: 0))
+  let writerOutcome5 = writer.replace(low: 0, high: 0)
+  #expect(writerOutcome5)
   #expect(page.current() == .physical)
 }
 
@@ -139,18 +144,22 @@ final class GenerationPublisher: @unchecked Sendable {
 
   let words = storage.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
   words[GenerationPageLayout.sequence].store(UInt64.max - 3, ordering: .sequentiallyConsistent)
-  #expect(writer.invalidate())
-  #expect(writer.publish(low: 1, high: 2))
+  let writerOutcome6 = writer.invalidate()
+  #expect(writerOutcome6)
+  let writerOutcome7 = writer.publish(low: 1, high: 2)
+  #expect(writerOutcome7)
   let page = try #require(GenerationPage(page: UnsafeRawBufferPointer(storage)))
   #expect(page.current() == .virtualMachine(low: 1, high: 2))
 
   // The next replacement could not complete without wrapping the publication
   // sequence. Refuse before opening it, preserving the last complete state.
-  #expect(!writer.invalidate())
+  let writerOutcome8 = writer.invalidate()
+  #expect(!writerOutcome8)
   #expect(page.current() == .virtualMachine(low: 1, high: 2))
 
   words[GenerationPageLayout.sequence].store(UInt64.max, ordering: .sequentiallyConsistent)
-  #expect(!writer.publish(low: 3, high: 4))
+  let writerOutcome9 = writer.publish(low: 3, high: 4)
+  #expect(!writerOutcome9)
   #expect(page.current() == nil)
 }
 

@@ -1043,18 +1043,14 @@ do {
       eventName.withUnsafeBytes { name in
         guard let category = TraceCategory(categoryBytes) else { return }
         for capacity in [64, 65_536] {
-          let slots = UnsafeMutableRawBufferPointer.allocate(
-            byteCount: capacity * 256, alignment: 64)
-          let head = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
-          head.initialize(to: Atomic(0))
-          let tail = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
-          tail.initialize(to: Atomic(0))
+          let regionBytes = Int(UserTraceRingLayout.regionBytes(capacity: UInt64(capacity))!)
+          let region = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: regionBytes, alignment: 4096)
           bitmap.initializeMemory(as: UInt8.self, repeating: 0)
           if let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(bitmap)),
             let time = TimePage(page: UnsafeRawBufferPointer(page)),
             var ring = ThreadTraceRing(
-              capacity: UInt64(capacity), slots: slots, head: head, tail: tail, enables: enables,
-              clock: time)
+              region: region, capacity: UInt64(capacity), enables: enables, clock: time)
           {
             measure("trace event, category disabled (\(capacity) slots)", iterations: iterations) {
               i in
@@ -1062,15 +1058,15 @@ do {
             }
             let bit = Int(category.bit(of: enables.bitCount))
             bitmap[bit / 8] |= 1 << UInt8(bit % 8)
+            let tail = region.baseAddress! + Int(UserTraceRingLayout.tailOffset)
             measure("trace event written (\(capacity) slots)", iterations: iterations) { i in
               // The trace service stays one record behind.
-              tail.pointee.store(UInt64(i), ordering: .releasing)
+              tail.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(
+                UInt64(i), ordering: .releasing)
               if ring.counter(category, name: name, value: Int64(i)) == .stored { decoded &+= 1 }
             }
           }
-          slots.deallocate()
-          head.deallocate()
-          tail.deallocate()
+          region.deallocate()
         }
       }
     }

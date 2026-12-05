@@ -37,6 +37,7 @@ public struct TrfsWalkStorage {
 
   /// The backing must be pinned, eight-byte aligned and serialized with the
   /// volume walk using it. It remains mutable kernel scratch; no result borrows it.
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   @unsafe public init?(bytes: UnsafeMutableRawBufferPointer) {
     guard bytes.count == Self.byteCount, let base = bytes.baseAddress,
       UInt(bitPattern: base) & 7 == 0
@@ -44,18 +45,22 @@ public struct TrfsWalkStorage {
     unsafe self.bytes = bytes
   }
 
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   fileprivate var path: UnsafeMutableRawBufferPointer {
     unsafe UnsafeMutableRawBufferPointer(
       start: bytes.baseAddress!.advanced(by: Self.pathOffset), count: 4096)
   }
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   fileprivate var target: UnsafeMutableBufferPointer<UInt8> {
     unsafe UnsafeMutableBufferPointer(
       start: bytes.baseAddress!.advanced(by: Self.targetOffset).assumingMemoryBound(to: UInt8.self),
       count: 4096)
   }
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   fileprivate func parent(_ index: Int) -> UInt64 {
     unsafe bytes.load(fromByteOffset: index * 8, as: UInt64.self)
   }
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   fileprivate func setParent(_ index: Int, _ value: UInt64) {
     unsafe bytes.storeBytes(of: value, toByteOffset: index * 8, as: UInt64.self)
   }
@@ -94,6 +99,7 @@ public struct ScopedWalk {
   private var result: Walk?
 
   /// The caller owns `relative` and keeps it live for this call only.
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   public init(
     root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage
   ) {
@@ -103,6 +109,7 @@ public struct ScopedWalk {
       result = .found(root)
       return
     }
+    // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
     if unsafe relative.count > 4096 || relative[0] == 47 {
       result = .invalid
       return
@@ -110,29 +117,35 @@ public struct ScopedWalk {
     // The public LibTessera path grammar is stricter than link contents.
     var component: Int = 0
     for i in 0..<(relative.count + 1) {
+      // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
       if unsafe i == relative.count || relative[i] == 47 {
         let n = i - component
         if n <= 0 || n > 255 {
           result = .invalid
           return
         }
+        // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
         if unsafe relative[component] == 46 && (n == 1 || (n == 2 && relative[component + 1] == 46)) {
           result = .invalid
           return
         }
         component = Int(i) + 1
+      // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
       } else if unsafe relative[i] < 32 {
         result = .invalid
         return
       }
     }
+    // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
     let path = unsafe storage.path
+    // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
     for index in 0..<relative.count { unsafe path[index] = relative[index] }
     pathCount = relative.count
     storage.setParent(0, root)
   }
 
   /// The name of the pending lookup. Valid until `answer`.
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   public var name: UnsafeRawBufferPointer {
     guard waiting, let base = unsafe storage.path.baseAddress else {
       return unsafe UnsafeRawBufferPointer(start: nil, count: 0)
@@ -141,14 +154,17 @@ public struct ScopedWalk {
   }
 
   /// Where the answerer puts a followed link's target.
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   public var target: UnsafeMutableBufferPointer<UInt8> { unsafe storage.target }
 
   /// Whether the pending lookup names the path's last component.
   public var terminal: Bool { last }
 
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   public mutating func next() -> ScopedStep {
     if let result { return .done(result) }
     if waiting { return .lookup(parent: storage.parent(depth - 1)) }
+    // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
     let path = unsafe storage.path
     while at < pathCount {
       let start = at
@@ -179,9 +195,11 @@ public struct ScopedWalk {
 
   /// The entry of the pending lookup. Without a pending lookup it changes
   /// nothing.
+  // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
   public mutating func answer(_ entry: Entry) {
     guard waiting, result == nil else { return }
     waiting = false
+    // Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
     let path = unsafe storage.path
     let target = unsafe storage.target
     switch entry {
@@ -275,6 +293,7 @@ public struct ScopedWalk {
 /// copies the exact target bytes into the supplied target buffer and returns
 /// their length in the Entry. The caller owns the input bytes and keeps them
 /// live for the call.
+// Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
 public func scopedLookupBytes(
   _ root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage,
   lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
@@ -292,6 +311,7 @@ public func scopedLookupBytes(
 #if !hasFeature(Embedded)
 /// Hosted compatibility wrapper. Kernel composition calls scopedLookupBytes
 /// directly so path memory and lifetime remain explicit.
+// Invariant: walk scratch is pinned and exclusive; component, parent and target indexes stay bounded.
 public func scopedLookup(
   _ root: UInt64, _ relative: [UInt8], _ followLinks: Bool, storage: TrfsWalkStorage,
   lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry

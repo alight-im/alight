@@ -137,12 +137,7 @@ public actor TableCatalog {
       throw KwiftDBError.table("a bounded page requires a primary-key prefix and ascending key order")
     }
     let range = try Self.sourceRange(table: query.table, chosen: plan)
-    let entries: [KeyValue]
-    if let recorded = session as? RecordedRun {
-      entries = try await recorded.scanPrefix(from: range.start, to: range.end, count: limit)
-    } else {
-      entries = Array(try await session.scanKeys(from: range.start, to: range.end).prefix(limit))
-    }
+    let entries = try await session.scanPrefix(from: range.start, to: range.end, count: limit)
     return try entries.map { entry in
       guard case .document(let row) = try ValueCodec.decode(Data(entry.value)) else {
         throw KwiftDBError.corruptStorage("table row is not a document")

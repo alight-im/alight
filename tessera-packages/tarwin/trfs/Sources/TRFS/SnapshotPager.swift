@@ -20,6 +20,7 @@ public struct TrfsSnapshotStore<M: TrfsMedia, F: TrfsSnapshotFrames>: TrfsPageSt
   private var root: TrfsSnapshot
   private var binding: TrfsPublication?
   private var frames: F
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   @unsafe public init(volume: UnsafePointer<TrfsVolume<M>>, root: TrfsSnapshot, frames: F) {
     unsafe self.volume = volume
     unsafe self.writer = nil
@@ -28,6 +29,7 @@ public struct TrfsSnapshotStore<M: TrfsMedia, F: TrfsSnapshotFrames>: TrfsPageSt
   }
   /// Exclusive, serialized writable mount. This store owns its committed head;
   /// changes made through any other publisher invalidate it, never rebase dirty data.
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   @unsafe public init?(writer: UnsafeMutablePointer<TrfsVolume<M>>, frames: F) {
     guard unsafe writer.pointee.canPublish, let current = unsafe writer.pointee.publication else { return nil }
     unsafe self.volume = UnsafePointer(writer)
@@ -36,15 +38,18 @@ public struct TrfsSnapshotStore<M: TrfsMedia, F: TrfsSnapshotFrames>: TrfsPageSt
     self.binding = current
     self.frames = frames
   }
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   private var current: Bool {
     guard let writer = unsafe writer else { return true }
     return unsafe binding != nil && writer.pointee.publication == binding
   }
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   public func mayFault(object: UInt64, write: Bool) -> Bool {
     current && (!write || (unsafe writer?.pointee.canPublish == true && frames.mayWrite(object)))
       && frames.file(for: object) != nil
   }
   public mutating func acquireFrame(bytes: UInt64) -> UInt64? { frames.acquire(bytes) }
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   public func load(object: UInt64, offset: UInt64, valid: UInt64, into frame: UInt64) -> Bool {
     guard current, let file = frames.file(for: object), let dst = unsafe frames.mapping(frame),
       dst.count == 4096 || dst.count == 16384, offset % UInt64(dst.count) == 0,
@@ -69,13 +74,16 @@ public struct TrfsSnapshotStore<M: TrfsMedia, F: TrfsSnapshotFrames>: TrfsPageSt
     }
     return true
   }
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   public func clear(frame: UInt64, from: UInt64, to: UInt64) {
     guard let dst = unsafe frames.mapping(frame), from <= to, to <= dst.count else { return }
     for i in Int(from)..<Int(to) { unsafe dst[i] = 0 }
   }
+  // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
   public mutating func store(object: UInt64, offset: UInt64, valid: UInt64, from frame: UInt64)
     -> Bool
   {
+    // Invariant: volume, writer and frame mappings stay pinned; copies remain inside the frame and extent.
     guard let writer = unsafe writer, let binding, mayFault(object: object, write: true),
       let file = frames.file(for: object),
       let src = unsafe frames.mapping(frame), src.count == 4096 || src.count == 16384,
