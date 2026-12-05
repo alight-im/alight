@@ -200,12 +200,19 @@ public struct NestedControlState: Equatable, Sendable {
     guard page.slotCount >= NestedRegisterLayout.usedSlots else {
       return .failure(.control(NestedControlError(slot: 0, value: page.slotCount, reason: .missingSlots)))
     }
+    let hostBase: UInt64
+    switch page.translatedPage(operation: .read, stage2: stage2, memory: memory) {
+    case .failure(let fault): return .failure(.memory(fault))
+    case .success(let host): hostBase = host
+    }
     var words = InlineArray<51, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
-      switch page.load(slot: UInt64(slot), stage2: stage2, memory: memory) {
-      case .failure(let fault): return .failure(.memory(fault))
-      case .success(let value): words[slot] = value
+      let (host, overflow) = hostBase.addingReportingOverflow(UInt64(slot) * 8)
+      guard !overflow else { return .failure(.memory(.memoryMissing(hostBase))) }
+      guard let value = memory.load64(host) else {
+        return .failure(.memory(.memoryMissing(host)))
       }
+      words[slot] = value
     }
     switch decode(words: words, expectedArchitecture: expectedArchitecture) {
     case .failure(let error): return .failure(.control(error))
@@ -302,19 +309,18 @@ public struct NestedControlState: Equatable, Sendable {
     page: NestedRegisterPage, stage2: S, memory: M
   ) -> NestedFault? {
     guard page.slotCount >= NestedRegisterLayout.usedSlots else { return .limit }
+    let hostBase: UInt64
+    switch page.translatedPage(operation: .write, stage2: stage2, memory: memory) {
+    case .failure(let fault): return fault
+    case .success(let host): hostBase = host
+    }
     var hosts = InlineArray<51, UInt64>(repeating: 0)
     var values = InlineArray<51, UInt64>(repeating: 0)
     var oldValues = InlineArray<51, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
       guard let value = encoded(slot: UInt64(slot)) else { return .invalidState }
-      let intermediate = page.baseIntermediateAddress + UInt64(slot) * 8
-      let host: UInt64
-      switch nestedHostWord(
-        intermediateAddress: intermediate, operation: .write, stage2: stage2, memory: memory)
-      {
-      case .failure(let fault): return fault
-      case .success(let translated): host = translated.host
-      }
+      let (host, overflow) = hostBase.addingReportingOverflow(UInt64(slot) * 8)
+      guard !overflow else { return .memoryMissing(hostBase) }
       guard let old = memory.load64(host) else { return .memoryMissing(host) }
       hosts[slot] = host
       values[slot] = value

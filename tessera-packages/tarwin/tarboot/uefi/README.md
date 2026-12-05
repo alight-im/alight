@@ -147,9 +147,12 @@ index and write-locked by tarboot on every boot, because firmware closes the
 platform hierarchy before it starts tarboot (decision BO-067).
 
 The application keeps 1 MiB of memory for the kernel's panic record and
-claims the same pages at every boot, before anything else it allocates; the
-variable `TarwinPanicRecord` (boot-services access only) holds their address
-(decision BO-081). The aarch64 machine has a display firmware drives
+claims the same pages at every boot. That claim is the first loader
+allocation of the boot: the fresh-placement memory-map scan uses fixed image
+storage, so even tarboot's ordinary working arena cannot be put over the
+previous record before the claim. The variable `TarwinPanicRecord`
+(boot-services access only) holds their address (decision BO-081). The
+aarch64 machine has a display firmware drives
 (`ramfb`), and the test kernel has to be told of its framebuffer and draw to
 it (decision BO-082).
 

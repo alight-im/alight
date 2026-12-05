@@ -121,6 +121,14 @@ kernel's whole `TarwindKernelTests` target in the sibling
 That is direct user-mode kernel evidence distinct from
 `integration.tarwind-hosted`, which runs the conformance composition checks.
 
+The hosted user-mode ABI lane is part of the same registry rather than only
+the platform gate: `syscall.libtessera-native-backend`,
+`ipc.libtessera-port-rings`, `syscall.libtessera-random-backend` and
+`loader.libtessera-hosted-image` run the sibling LibTessera backend's native
+call transport, port-ring waiting, seeded random fast path and hosted image
+trap rewrite tests. They exercise the production client and launch-boundary
+code on the host; they do not claim a verified guest application execution.
+
 The `scale` suite selects `scale.massive`, the sustained-population ScaleConformanceTests target; it is part of `--all` like every other registered entry. These passes are development evidence only. SwiftPM entries do not execute a kernel on aarch64, x64 or rv64; QEMU script entries execute only their freestanding diagnostics, not a signed production kernel. Neither satisfies `--qemu-suites` or becomes §34 acceptance or §34.2 performance evidence. Acceptance still requires the on-target adapters and archives above.
 
 ### Three-ISA QEMU functional suites

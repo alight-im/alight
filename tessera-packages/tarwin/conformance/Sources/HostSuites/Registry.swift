@@ -418,6 +418,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "block.hosted", suite: "storage", package: "tarwin-block/hosted/tarwin-block-hosted",
     filter: "TarwinBlockHostedTests", relatedCases: storageCases),
   HostSuiteEntry(
+    "block.kernel-ports", suite: "storage", package: "tarwin-block/kernel-ports",
+    filter: "TarwinBlockKernelTests",
+    relatedCases: ["ipc.port", "objects.handle-lifetime", "platform.completion-rings"],
+    additionalSuites: ["objects-ipc", "platform"]),
+  HostSuiteEntry(
     "trfs.core", suite: "storage", package: "trfs", filter: "TRFSTests",
     relatedCases: storageCases),
   HostSuiteEntry(
@@ -522,6 +527,27 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "syscall.libtessera-native", suite: "system-calls", package: "libtessera",
     filter: "LibTesseraNativeTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "syscall.libtessera-native-backend", suite: "system-calls",
+    package: "../libtessera/app/Backend/Tarwin",
+    filter: "NativeEntryTests",
+    relatedCases: syscallCases + objectCases + ["train.native-abi"],
+    additionalSuites: ["objects-ipc"]),
+  HostSuiteEntry(
+    "ipc.libtessera-port-rings", suite: "objects-ipc",
+    package: "../libtessera/app/Backend/Tarwin/ring-backend",
+    filter: "NativeRingTests", relatedCases: ["ipc.port", "ipc.ring", "train.native-abi"],
+    additionalSuites: ["system-calls"]),
+  HostSuiteEntry(
+    "syscall.libtessera-random-backend", suite: "system-calls",
+    package: "../libtessera/app/Backend/Tarwin/random-backend",
+    filter: "NativeRandomTests", relatedCases: syscallCases + ["train.native-abi"]),
+  HostSuiteEntry(
+    "loader.libtessera-hosted-image", suite: "loader-signing",
+    package: "../libtessera/app/Backend/Tarwin/hosted/TarwinHostedImage",
+    filter: "TarwinHostedImageTests",
+    relatedCases: ["loader.image-integrity", "loader.page-integrity", "train.native-abi"],
+    additionalSuites: ["system-calls", "platform"]),
   HostSuiteEntry(
     "fuzz.core", suite: "system-calls", package: "conformance/fuzz", filter: "FuzzCoreTests",
     relatedCases: ["syscall.continuous-fuzz", "ring.continuous-fuzz"],
@@ -1740,6 +1766,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "block.qos", suite: "storage", package: "tarwin-block/qos",
     filter: "TarwinBlockQosTests", relatedCases: ["storage.qos"]),
+  HostSuiteEntry(
+    "block.qos-kernel", suite: "storage", package: "tarwin-block/qos/kernel",
+    filter: "TarwinBlockQosKernelTests", relatedCases: ["storage.qos"],
+    additionalSuites: ["scheduling"]),
   HostSuiteEntry(
     "device.restart-manager", suite: "devices", package: "tarwin-device/restart",
     filter: "TarwinDeviceRestartTests", relatedCases: ["device.restart-under-load"]),

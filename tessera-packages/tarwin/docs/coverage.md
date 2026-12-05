@@ -22,6 +22,57 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 17645–17696
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation evidence landed after the previous audit fold without
+changing the release-blocked status.
+
+- Execution, memory and security: lifecycle admission now charges the fixed
+  scheduler/I/O policy-projection capacity it reserves for every process
+  (TA-016). Incomplete compression backing transfers are cancelled before a
+  bounded revocation quantum returns. Loader image-instance mappings remain
+  bound to their attachment generation after reuse, native-image conversion
+  carries the non-loaded GPU, RIDL, dependency, bridge and runtime metadata
+  byte-exactly as signed evidence, and verified W1 user images are staged
+  into disjoint private reservations only after total pre-write validation,
+  with the one eager import written exactly once in the architecture's raw
+  or signed form. rv64 vector state copies honor `vstart`, aarch64 preserves
+  user POR_EL0 when FEAT_S1POE state is live, timer creation distinguishes
+  fixed-pool exhaustion from the per-process quota (EX-215), published
+  translation shootdowns are abandonable and repairable without stale target
+  work satisfying the repair (SY-046), and hosted boot entropy is consumed
+  exactly once even when random-service construction is refused (SE-088).
+- Boot, release and validation: tarboot admission retains its allocation-
+  free shape. Hosted recovery conformance exercises production slot
+  reinstallation and repair over real TRFS media, power cuts and the hosted
+  TPM protected-slot object. The production user-mode `TarwindKernelTests`
+  target is both registered in the host-suite catalogue and run by the root
+  macOS platform gate beside the conformance-composition checks. Train
+  release discovery gains canonical TRC1 catalogs whose entries are derived
+  from exact TRM1 bytes, canonicalized across trains and architectures,
+  atomically emitted and reproducible through `catalogcheck`; those catalogs
+  are discovery evidence, not installation trust.
+- Devices, virtualization, graphics and networking: KMetal command buffers
+  record exact stage-barrier ordering evidence, Mosaic surface rebinding is
+  admitted only after the lane's frame, copy and retained-completion state
+  drains, and the platform gate wires the block kernel-ports compile gate.
+  The hardware-validated Linux guest integration boots a real Linux kernel
+  through host KVM and, where nested VMX exists, through Tarwin's Intel run
+  path. VMX TSC scaling covers multiplier programming, reads, writes,
+  deadlines, migration and capability refusal. Split-virtqueue completion,
+  virtio-input scatter and virtio-rtc request/alarm publication now retain
+  ownership exactly across interrupted memory operations. Removable servers
+  can serve one re-authenticated partition range, Cypress touchpad decoding
+  corrections landed before reliance, x64 VT-d can encode remappable MSI
+  messages, tarwin-net fixes accept-queue capacity and linear loopback
+  draining (NET-117), and the SMP probe exercises governed idle-state
+  selection.
+- Diagnostics: the remote debug stub implements the binary memory-read
+  packet with the same whole-snapshot failure ordering as hexadecimal reads
+  (OB-122). These remain development and host/emulator gates, not release
+  acceptance evidence.
+
 ### Landed evidence supplement: sequences 17593–17644
 
 The table above remains the milestone summary; this supplement records the
