@@ -66,7 +66,7 @@ public struct TcpListener: ~Copyable {
   }
   /// Server cookie authority for passive Fast Open. nil disables the
   /// mechanism: cookie options and SYN data fall back to ordinary handshake.
-  private let fastOpen: TcpFastOpenCookieAuthority?
+  private let fastOpen: TcpFastOpenAuthority?
   /// Per-connection responder keys. nil disables multipath entirely — SYNs
   /// offering MP_CAPABLE are answered as plain TCP. The closure must draw
   /// fresh unpredictable key material per call (same entropy class as ISS).
@@ -84,7 +84,7 @@ public struct TcpListener: ~Copyable {
   public init?(
     serverEntitled: Bool, local: NetAddress, port: UInt16, interface: UInt64, epoch: UInt64,
     backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
-    fastOpen: TcpFastOpenCookieAuthority? = nil,
+    fastOpen: TcpFastOpenAuthority? = nil,
     multipathKeys: (() -> UInt64)? = nil,
     multipathJoin: (
       lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
@@ -200,15 +200,24 @@ public struct TcpListener: ~Copyable {
   /// call. `multipathTokenInUse` answers for the tokens of the rest of the
   /// host; `multipathTokenChange` is told, as it happens, of each token a
   /// half-open MP_CAPABLE handshake reserves (+1) or stops reserving (-1).
-  /// Both are called while this listener is being changed, so neither may
-  /// reach it.
-  @_disfavoredOverload
-  public mutating func input(
+  /// All three are called while this listener is being changed, so none may
+  /// reach it. `makeConnection` is the composition's promotion factory: it
+  /// creates the connection over memory its owner already controls (the
+  /// connection table's slab in the kernel profile, one allocation in the
+  /// hosted form). A nil answer means no promotion memory is available; the
+  /// handshake is left to be retried rather than half-established.
+  mutating func inputPromoting(
     _ p: TcpArrival, path: TcpPath, interface: UInt64, epoch: UInt64,
     at now: UInt64, permit: (TcpArrival) -> Bool, initial: () -> (UInt32, UInt32?),
     canPromote: () -> Bool, emit: (TcpPath, PacketBytes) -> Bool,
     multipathTokenInUse: (UInt32) -> Bool = { _ in false },
-    multipathTokenChange: (UInt32, Int) -> Void = { _, _ in }
+    multipathTokenChange: (UInt32, Int) -> Void = { _, _ in },
+    makeConnection: (
+      _ path: TcpPath, _ localNext: UInt32, _ peer: TcpPeerSyn, _ payload: PacketBytes,
+      _ capacity: Int, _ timestampOffset: UInt32?, _ now: UInt64, _ control: TcpControlLaw,
+      _ multipathResponder: MpResponder?, _ multipathJoinResponder: MpJoinResponder?,
+      _ earlySynReceived: Bool
+    ) -> TcpConnection?
   ) -> TcpListenInput {
     // Offload consumption stamps once at entry: every encode downstream —
     // SYN/ACK replies, promoted connections, join rejections — inherits it.
@@ -259,10 +268,9 @@ public struct TcpListener: ~Copyable {
       }
       guard canPromote() else { return .full }
       guard
-        var c = TcpConnection(
-          accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
-          timestampOffset: e.offset, now: now, control: control,
-          multipathResponder: responder, multipathJoinResponder: joinResponder)
+        var c = makeConnection(
+          path, p.ack, e.peer, PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)),
+          capacity, e.offset, now, control, responder, joinResponder, false)
       else { return .ignored }
       c.delayedAcknowledgementDelay = delayedAcknowledgementDelay
       guard c.input(p, at: now, admit: { (_: TcpArrival) in true }) else { return .ignored }
@@ -337,6 +345,15 @@ public struct TcpListener: ~Copyable {
       let accurate = control == .prague
       let tsValue = p.options.timestamp == nil ? nil : ts
       let capacity = capacity
+      // Dropped fallback data belongs to the peer's post-handshake
+      // retransmission, never to listener memory. Promotion memory is
+      // committed before the SYN/ACK answer: answering first and then
+      // failing creation would half-establish the peer without an owner here.
+      guard let accepted = p.payload.slice(0, syn.fastOpenAcceptedBytes),
+        var c = makeConnection(
+          path, iss &+ 1, syn, accepted, capacity, tsValue, now, control,
+          responder, joinResponder, true)
+      else { return .ignored }
       var room = TcpHeaderSpace()
       _ = room.compose({
         syn.writeReply(
@@ -346,16 +363,6 @@ public struct TcpListener: ~Copyable {
           mpResponder: responder, mpJoinResponder: joinResponder,
           fastOpenCookie: issuedCookie, to: &$0)
       }, then: { emit(path, $0) })
-      // Dropped fallback data belongs to the peer's post-handshake
-      // retransmission, never to listener memory.
-      guard let accepted = p.payload.slice(0, syn.fastOpenAcceptedBytes),
-        var c = TcpConnection(
-          accepted: path, localNext: iss &+ 1, peer: syn, payload: accepted,
-          capacity: capacity,
-          timestampOffset: tsValue, now: now, control: control,
-          multipathResponder: responder, multipathJoinResponder: joinResponder,
-          earlySynReceived: true)
-      else { return .ignored }
       c.delayedAcknowledgementDelay = delayedAcknowledgementDelay
       return .established(c)
     }

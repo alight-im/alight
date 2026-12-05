@@ -648,6 +648,15 @@ public struct TcpFastOpenCookieAuthority {
       }
     }
   }
+
+
+  /// The listener kernel-profile authority surface over this hosted
+  /// authority's array-held rotating keys.
+  var listenerAuthority: TcpFastOpenAuthority {
+    TcpFastOpenAuthority(
+      issue: { client, now in self.issue(client: client, at: now) },
+      valid: { cookie, client, now in self.valid(cookie, client: client, at: now) })
+  }
 }
 
 extension ArraySlice where Element == UInt8 {
@@ -4558,8 +4567,8 @@ extension TcpListener {
     self.init(
       serverEntitled: serverEntitled, local: address, port: port, interface: interface,
       epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
-      fastOpen: fastOpen, multipathKeys: multipathKeys, multipathJoin: multipathJoin,
-      multipathJoinParameters: parameters)
+      fastOpen: fastOpen?.listenerAuthority, multipathKeys: multipathKeys,
+      multipathJoin: multipathJoin, multipathJoinParameters: parameters)
   }
 
   /// Tokens reserved by half-open MP_CAPABLE negotiations.

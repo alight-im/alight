@@ -89,7 +89,7 @@ private func zeroCv() -> BlakeCv { BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5
 /// Sign a laid-out probe image with the probe identity after recomputing its
 /// canonical build identifier, then prove that the loader's own structural
 /// inspection and initializer validation accept the exact bytes emitted.
-func finishSignedProbeImage(
+private func finishSignedProbeImage(
   _ file: inout [UInt8], machine: UInt16, identity: ProbeIdentity,
   requiresEntry: Bool, initializerCount: Int
 ) -> Bool {
@@ -143,6 +143,10 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let dataBytes = 0x310
   let firstTag: UInt64 = 0xd441_5060
   let secondTag: UInt64 = 0xd8d1_d4c7
+
+  func text(_ string: String) -> [UInt8] {
+    little(UInt64(string.utf8.count), 2) + Array(string.utf8)
+  }
 
   // The loader-record directory: two explicit RELR slots, two authenticated
   // slots, one function import, one runtime entry, one dispatch set, one TLS

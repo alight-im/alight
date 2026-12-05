@@ -549,21 +549,23 @@ capturing mutable state in `RssKey.hash` (the sliding-window step) and
 `TcpConnection.nextDeadline` (the deadline fold). Both are capture-free
 now, `TcpConnection` is in the compiled list and the shaped-list
 machinery is retired: the whole converted set compiles allocation-free
-for all three targets.
+for all three targets. NET-114 begins the owner-graph step with
+`TcpListener`: the listener no longer makes a promoted connection.
+`inputPromoting` takes a nonescaping composition factory that creates it
+over memory the owner controls. Fast Open authority is owner policy as
+well: `TcpFastOpenAuthority` carries only the issue/valid operations over
+composition-owned key memory, with the array-keyed authority adapted in
+the hosted forms. `TcpListenerHosted.swift` preserves the hosted surface
+by allocating one slab per connection outside the profile. Refused
+promotion memory commits nothing: an ordinary handshake
+stays retryable, and Fast Open memory is committed before the SYN/ACK so
+a peer is never answered into a half-established connection. The compiled
+set, listener included, compiles allocation-free for all three targets.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets), the
-listener (it keeps each SYN inline and its half-open handshakes in the
-converted table through a growing wrapper, and a half-open handshake
-holds no payload, NET-072; the join resets it could not send are kept as
-what they answer in a converted table through a growing wrapper and
-written when sent, NET-073; it takes each segment as a view of its
-packet, writes every answer into room on its stack and hands it on as a
-view, and tells its caller of each token change as it happens, NET-074;
-its cookie keys, its MPTCP key source and its session lookups are
-closures of its owner, and it makes a connection), the MPTCP pipe, the Ethernet link and the endpoint
-mailboxes (they hold received messages and packets to send through the
-converted rings; the mailbox classes themselves, which own and grow the
-rings' storage, are not converted).
-They reach converted code through `LegacyArrayForms.swift`.
+connections, mailboxes and queued packets), the MPTCP pipe, the Ethernet
+link and the endpoint mailboxes (they hold received messages and packets
+to send through the converted rings; the mailbox classes themselves,
+which own and grow the rings' storage, are not converted). They reach
+converted code through `LegacyArrayForms.swift`.

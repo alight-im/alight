@@ -19,6 +19,38 @@ public func writeTcpFastOpenOption(cookie: PacketBytes?, to writer: inout Packet
   return true
 }
 
+
+/// The listener-facing Fast Open authority. Key ownership and rotation are
+/// composition business: the authority is two operations over key material
+/// the composition keeps, never key storage of the listener's. In the
+/// kernel profile those operations close over fixed key memory; the hosted
+/// cookie authority in `LegacyArrayForms.swift` adapts its array keys to
+/// the same surface.
+public struct TcpFastOpenAuthority {
+  private let issueCookie: (NetAddress, UInt64) -> TcpOptionBytes?
+  private let validCookie: (PacketBytes, NetAddress, UInt64) -> Bool
+
+  public init(
+    issue: @escaping (NetAddress, UInt64) -> TcpOptionBytes?,
+    valid: @escaping (PacketBytes, NetAddress, UInt64) -> Bool
+  ) {
+    issueCookie = issue
+    validCookie = valid
+  }
+
+  /// A cookie to grant `client` at `now`, held inline; nil when the
+  /// authority cannot or must not issue one.
+  public func issue(client: NetAddress, at now: UInt64) -> TcpOptionBytes? {
+    issueCookie(client, now)
+  }
+
+  /// Whether `cookie`, read where it lies, is one the authority granted
+  /// `client` and has not expired at `now`.
+  public func valid(_ cookie: PacketBytes, client: NetAddress, at now: UInt64) -> Bool {
+    validCookie(cookie, client, now)
+  }
+}
+
 /// A server Fast Open cookie (RFC 7413). The format is private to this
 /// implementation: eight bytes of monotonic expiry followed by eight bytes
 /// of HMAC-SHA256 over a dedicated domain, the client IP address and that
