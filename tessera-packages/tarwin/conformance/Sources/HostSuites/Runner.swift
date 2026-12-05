@@ -382,11 +382,13 @@ func hostScriptRequiresArgument(_ text: String) -> Bool {
   text.contains("${1:?") || text.contains("${1?")
 }
 
-/// Whether a script that exited zero said that it ran nothing: a line of its
-/// output holding the words NOT RUN. The rv64 probes (decision AR-059) report
-/// an emulator without the extension under test this way and exit zero.
-func hostScriptReportedNotRun(_ output: String) -> Bool {
-  output.contains("NOT RUN")
+/// Whether a script that exited zero said that positive execution evidence is
+/// absent. The rv64 probes (decision AR-059) report an emulator without the
+/// extension under test as NOT RUN and exit zero; some x64 probes instead run
+/// a bounded feature-detection path and explicitly decline positive execution
+/// evidence when the processor model lacks the measured extension.
+func hostScriptReportedNoPositiveExecution(_ output: String) -> Bool {
+  output.contains("NOT RUN") || output.contains("positive execution not claimed")
 }
 
 /// What a finished script is evidence of.
@@ -412,8 +414,8 @@ func hostScriptOutcome(
     // A silent zero exit cannot be evidence that the emulator rows ran. The
     // scripts under test print one line for each completed diagnostic.
     if !output.contains(where: { !$0.isWhitespace }) { return (.notVerified, "empty-script-output") }
-    // Nor can one whose output says that it ran nothing.
-    if hostScriptReportedNotRun(output) { return (.notVerified, "script-not-run") }
+    // Nor can one whose output says that positive execution evidence is absent.
+    if hostScriptReportedNoPositiveExecution(output) { return (.notVerified, "script-not-run") }
     return (.pass, "passed")
   case .exit(let code):
     return (.fail, "script-exit-" + String(code))

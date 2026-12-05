@@ -1,6 +1,7 @@
 #!/bin/sh
 # Execute the exact x64 machine-context object in a real two-context
-# ping-pong. On x86_64 Linux the ordinary primitive's non-CET path can run
+# ping-pong that carries every YMM register and the x87/SSE control words.
+# On x86_64 Linux the ordinary primitive's non-CET path can run
 # directly because it uses only user-visible architectural operations. Other
 # development hosts run the same object in a bare-metal QEMU machine, again
 # without replacing privileged assembly with a model.

@@ -62,10 +62,17 @@ public struct VirtioConsolePortState: Equatable, Sendable {
 
 /// Host end of a console port. The port directions are named from the
 /// device's point of view: bytes the guest transmits arrive in
-/// `writeConsolePort`; bytes the host supplies with `enqueueInput` are placed
-/// into the guest's receiveq.
+/// `acceptConsolePortBytes`; bytes the host supplies with `enqueueInput` are
+/// placed into the guest's receiveq.
+///
+/// Console output has no wire error or partial-credit answer. Acceptance is
+/// therefore atomic: true means the complete byte run was consumed exactly
+/// once, false means none of it was and the device retains the queue chain.
+/// A host whose sink is permanently gone chooses its own drop policy by
+/// accepting the bytes itself; the device never guesses that output is
+/// disposable.
 public protocol VirtioConsoleBackend: Sendable {
-  func writeConsolePort(_ port: UInt32, bytes: [UInt8])
+  func acceptConsolePortBytes(_ port: UInt32, bytes: [UInt8]) -> Bool
   func emergencyConsoleWrite(_ byte: UInt8)
   func consoleDeviceReady(success: Bool)
   func consolePortReady(_ port: UInt32, success: Bool)
@@ -79,10 +86,21 @@ extension VirtioConsoleBackend {
   public func consolePortOpenChanged(_ port: UInt32, open: Bool) {}
 }
 
+/// What one data-queue service call did. `.waiting` means a transmit chain
+/// head is retained inside the device behind definite host backpressure and
+/// nothing was published; the next call retries it before consuming younger
+/// work on that port.
+public enum VirtioConsoleQueueResult: Equatable, Sendable {
+  case idle
+  case waiting
+  case completed(interrupt: Bool)
+}
+
 public enum VirtioConsoleDeviceError: Error, Equatable, Sendable {
   case invalidPort
   case portAlreadyExists
   case portDoesNotExist
+  case portBusy
   case transmitContainsWritableBuffer
   case receiveContainsReadableBuffer
   case receiveHasNoCapacity
@@ -110,10 +128,17 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   public private(set) var columns: UInt16
   public private(set) var rows: UInt16
   public let maximumPortCount: UInt32
+  /// Embedder policy bounds of the host-input byte buffer behind each port
+  /// and of device-to-driver control records awaiting queue capacity. The
+  /// wire has no lossy drop semantic for either, so overflow is definite
+  /// backpressure to the embedder rather than silent loss.
+  public let maximumBufferedInputBytes: Int
+  public let maximumBufferedControlMessages: Int
   private let initialColumns: UInt16
   private let initialRows: UInt16
 
   private var pendingInput: [[UInt8]]
+  private var retainedTransmit: [VirtioDescriptorChain?]
   private var controlMessagesToDriver: [VirtioConsoleControlMessage]
 
   public init(
@@ -121,9 +146,12 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     columns: UInt16 = 80,
     rows: UInt16 = 25,
     emergencyWrite: Bool = true,
+    maximumBufferedInputBytes: Int = 65_536,
+    maximumBufferedControlMessages: Int = 256,
     commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
   ) {
     precondition(maximumPortCount >= 1)
+    precondition(maximumBufferedInputBytes > 0 && maximumBufferedControlMessages > 0)
     var features = commonFeatures | VirtioConsoleFeature.size
     if maximumPortCount > 1 { features |= VirtioConsoleFeature.multiport }
     if emergencyWrite { features |= VirtioConsoleFeature.emergencyWrite }
@@ -141,7 +169,10 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     initialColumns = columns
     initialRows = rows
     self.maximumPortCount = maximumPortCount
+    self.maximumBufferedInputBytes = maximumBufferedInputBytes
+    self.maximumBufferedControlMessages = maximumBufferedControlMessages
     pendingInput = [[UInt8]](repeating: [], count: count)
+    retainedTransmit = [VirtioDescriptorChain?](repeating: nil, count: count)
     controlMessagesToDriver = []
   }
 
@@ -159,6 +190,7 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     columns = initialColumns
     rows = initialRows
     for index in pendingInput.indices { pendingInput[index] = [] }
+    for index in retainedTransmit.indices { retainedTransmit[index] = nil }
     controlMessagesToDriver = []
   }
 
@@ -191,51 +223,71 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   }
 
   /// Add a port and announce it to the driver. Port zero exists at reset and
-  /// cannot be hot-added.
-  public mutating func addPort(_ port: UInt32) throws {
+  /// cannot be hot-added. False is control-event backpressure: neither the
+  /// port state nor the event stream changed.
+  @discardableResult
+  public mutating func addPort(_ port: UInt32) throws -> Bool {
     guard validPort(port), port != 0 else { throw VirtioConsoleDeviceError.invalidPort }
     guard !ports[Int(port)].exists else { throw VirtioConsoleDeviceError.portAlreadyExists }
+    guard controlMessagesToDriver.count < maximumBufferedControlMessages else { return false }
     ports[Int(port)].exists = true
     controlMessagesToDriver.append(
       VirtioConsoleControlMessage(
         port: port, event: VirtioConsoleControlEvent.deviceAdd.rawValue, value: 0))
+    return true
   }
 
-  public mutating func removePort(_ port: UInt32) throws {
+  @discardableResult
+  public mutating func removePort(_ port: UInt32) throws -> Bool {
     guard validPort(port), port != 0 else { throw VirtioConsoleDeviceError.invalidPort }
     guard ports[Int(port)].exists else { throw VirtioConsoleDeviceError.portDoesNotExist }
+    // A retained transmit chain is device-owned output. Removal cannot
+    // complete it (the data path needs the port's queue layout and memory),
+    // so the port stays present until host backpressure or a device reset
+    // resolves that ownership.
+    guard retainedTransmit[Int(port)] == nil else { throw VirtioConsoleDeviceError.portBusy }
+    guard controlMessagesToDriver.count < maximumBufferedControlMessages else { return false }
     ports[Int(port)] = VirtioConsolePortState()
     pendingInput[Int(port)] = []
     controlMessagesToDriver.append(
       VirtioConsoleControlMessage(
         port: port, event: VirtioConsoleControlEvent.deviceRemove.rawValue, value: 0))
+    return true
   }
 
-  public mutating func namePort(_ port: UInt32, utf8Name: [UInt8]) throws {
+  @discardableResult
+  public mutating func namePort(_ port: UInt32, utf8Name: [UInt8]) throws -> Bool {
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
+    guard controlMessagesToDriver.count < maximumBufferedControlMessages else { return false }
     ports[Int(port)].name = utf8Name
     controlMessagesToDriver.append(
       VirtioConsoleControlMessage(
         port: port, event: VirtioConsoleControlEvent.portName.rawValue,
         value: 0, payload: utf8Name))
+    return true
   }
 
-  public mutating func markConsolePort(_ port: UInt32) throws {
+  @discardableResult
+  public mutating func markConsolePort(_ port: UInt32) throws -> Bool {
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
+    guard controlMessagesToDriver.count < maximumBufferedControlMessages else { return false }
     ports[Int(port)].isConsole = true
     controlMessagesToDriver.append(
       VirtioConsoleControlMessage(
         port: port, event: VirtioConsoleControlEvent.consolePort.rawValue, value: 0))
+    return true
   }
 
-  public mutating func resizePort(_ port: UInt32, columns: UInt16, rows: UInt16) throws {
+  @discardableResult
+  public mutating func resizePort(_ port: UInt32, columns: UInt16, rows: UInt16) throws -> Bool {
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
+    guard controlMessagesToDriver.count < maximumBufferedControlMessages else { return false }
     if port == 0 {
       self.columns = columns
       self.rows = rows
@@ -245,53 +297,79 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
       VirtioConsoleControlMessage(
         port: port, event: VirtioConsoleControlEvent.resize.rawValue,
         value: 0, payload: bytesLE16(columns) + bytesLE16(rows)))
+    return true
   }
 
-  public mutating func setHostPortOpen(_ port: UInt32, open: Bool) throws {
+  @discardableResult
+  public mutating func setHostPortOpen(_ port: UInt32, open: Bool) throws -> Bool {
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
+    guard controlMessagesToDriver.count < maximumBufferedControlMessages else { return false }
     ports[Int(port)].hostOpen = open
     controlMessagesToDriver.append(
       VirtioConsoleControlMessage(
         port: port, event: VirtioConsoleControlEvent.portOpen.rawValue,
         value: open ? 1 : 0))
+    return true
   }
 
   public var hasControlMessageForDriver: Bool { !controlMessagesToDriver.isEmpty }
 
   /// Queue host input for a port. Bytes are consumed by receiveq processing;
   /// a buffer larger than the available input is filled only with the input's
-  /// exact length and completed.
-  public mutating func enqueueInput(port: UInt32, bytes: [UInt8]) throws {
-    guard validPort(port), ports[Int(port)].exists else {
-      throw VirtioConsoleDeviceError.portDoesNotExist
-    }
-    pendingInput[Int(port)] += bytes
-  }
-
-  /// Service one guest-to-host data buffer. Used length is zero because the
-  /// device writes nothing into transmitq descriptors.
+  /// exact length and completed. The input byte buffer is finite device
+  /// memory: false means none of `bytes` was accepted, so the embedder keeps
+  /// the whole run rather than the device inventing a partial byte-stream
+  /// boundary.
   @discardableResult
-  public mutating func processTransmit(
-    port: UInt32, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
-    backend: any VirtioConsoleBackend
-  ) throws -> Bool? {
+  public mutating func enqueueInput(port: UInt32, bytes: [UInt8]) throws -> Bool {
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
     let index = Int(port)
-    guard let chain = try transmitQueues[index].pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
+    guard bytes.count <= maximumBufferedInputBytes - pendingInput[index].count else {
+      return false
+    }
+    pendingInput[index] += bytes
+    return true
+  }
+
+  /// Service one guest-to-host data buffer. Used length is zero because the
+  /// device writes nothing into transmitq descriptors. Host backpressure
+  /// retains the chain head inside the device; no byte changes ownership and
+  /// no younger transmit buffer on the port may pass it.
+  @discardableResult
+  public mutating func processTransmit(
+    port: UInt32, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioConsoleBackend
+  ) throws -> VirtioConsoleQueueResult {
+    guard validPort(port), ports[Int(port)].exists else {
+      throw VirtioConsoleDeviceError.portDoesNotExist
+    }
+    let index = Int(port)
+    let chain: VirtioDescriptorChain
+    if let retained = retainedTransmit[index] {
+      chain = retained
+    } else {
+      guard let popped = try transmitQueues[index].pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      chain = popped
+    }
     guard chain.writableBytes == 0 else {
       throw VirtioConsoleDeviceError.transmitContainsWritableBuffer
     }
     let bytes = try gatherReadableBytes(chain, memory: memory)
-    backend.writeConsolePort(port, bytes: bytes)
-    return try transmitQueues[index].complete(
+    guard backend.acceptConsolePortBytes(port, bytes: bytes) else {
+      retainedTransmit[index] = chain
+      return .waiting
+    }
+    retainedTransmit[index] = nil
+    let interrupt = try transmitQueues[index].complete(
       chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
+    return .completed(interrupt: interrupt)
   }
 
   private func scatterConsoleBytes(
@@ -336,11 +414,16 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     guard count64 <= UInt64(Int.max) else { throw VirtioConsoleDeviceError.lengthDoesNotFitHost }
     let count = Int(count64)
     let bytes = Array(pendingInput[index].prefix(count))
-    pendingInput[index].removeFirst(count)
     try scatterConsoleBytes(bytes, into: chain, memory: memory)
-    return try receiveQueues[index].complete(
+    let interrupt = try receiveQueues[index].complete(
       chain, bytesWritten: UInt64(count), layout: layout, memory: memory,
       features: state.acceptedFeatures)
+    // Host input leaves the device only after the used record that hands it
+    // to the driver exists. Before then the bytes are still device-owned;
+    // whatever an interrupted scatter put in an unpublished buffer is not
+    // observable input.
+    pendingInput[index].removeFirst(count)
+    return interrupt
   }
 
   /// Put one pending device-to-driver control message into the control
@@ -359,15 +442,19 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     guard chain.readableBytes == 0 else {
       throw VirtioConsoleDeviceError.receiveContainsReadableBuffer
     }
-    let message = controlMessagesToDriver.removeFirst()
+    guard let message = controlMessagesToDriver.first else { return nil }
     let encoded = message.encoded
     guard UInt64(encoded.count) <= chain.writableBytes else {
       throw VirtioConsoleDeviceError.controlBufferTooSmall
     }
     try scatterConsoleBytes(encoded, into: chain, memory: memory)
-    return try controlReceiveQueue.complete(
+    let interrupt = try controlReceiveQueue.complete(
       chain, bytesWritten: UInt64(encoded.count), layout: layout,
       memory: memory, features: state.acceptedFeatures)
+    // Same ownership rule as port input: the control record is removed only
+    // after its used entry has been published.
+    controlMessagesToDriver.removeFirst()
+    return interrupt
   }
 
   /// Consume one driver-to-device control message. Unknown device-only event

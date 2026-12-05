@@ -1265,6 +1265,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.x64.vector-context", suite: "scheduling",
+    path: "tarwin-arch-x64/tests/VectorContextProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.x64.machine-check", suite: "platform",
     path: "tarwin-arch-x64/tests/MachineCheckProbe/run.sh",
     relatedCases: ["diagnostic.TARWIN-P0007", "train.diagnostics"],

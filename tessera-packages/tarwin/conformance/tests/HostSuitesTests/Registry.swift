@@ -334,6 +334,14 @@ private func tarwinRoot() -> URL {
   })
 }
 
+@Test func x64VectorContextProbeIsWiredWithItsEmulatorRequirements() throws {
+  let entry = try #require(hostSuiteEntry(id: "probe.x64.vector-context"))
+  #expect(
+    entry.suite == "scheduling" && entry.packagePath == "tarwin-arch-x64/tests/VectorContextProbe"
+      && entry.filter == "run.sh" && entry.relatedCases == ["sched.kernel-floating-point", "sched.lazy-extended-vector"]
+      && entry.additionalSuites == ["platform"] && entry.requirements == [.qemu, .timeout])
+}
+
 @Test func allSelectionIncludesEveryRegisteredEntry() {
   guard case .run(_, _, let entries) = parseHostSuiteArguments(["/tarwin", "/out", "--all"])
   else {
@@ -497,6 +505,13 @@ private func tarwinRoot() -> URL {
     output: "rv64 firmware idle: NOT RUN, no qemu-system-riscv64\n")
   #expect(notRun.status == .notVerified)
   #expect(notRun.reason != ran.reason)
+  // The x64 feature-detection probes' bounded absence path exits zero after
+  // executing no measured behavior.
+  let absent = hostScriptOutcome(
+    expired: false, termination: .exit(0),
+    output: "x64 vector context: AVX-512 XSAVE evidence absent on this processor model; positive execution not claimed\n")
+  #expect(absent.status == .notVerified)
+  #expect(absent.reason == notRun.reason)
   #expect(hostScriptOutcome(expired: false, termination: .exit(0), output: " \n").status == .notVerified)
   #expect(hostScriptOutcome(expired: false, termination: .exit(77), output: "x").status == .notVerified)
   #expect(hostScriptOutcome(expired: false, termination: .exit(2), output: "x").status == .notVerified)

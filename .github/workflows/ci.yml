@@ -13,11 +13,13 @@ name: CI
 # can drain. Canonical review already happened in Cairn, so main is validated
 # here in scheduled batches instead: once a green checkpoint exists each
 # batch diffs it to the current head, covering every later net source change
-# once rather than once per synthetic mirror commit. The first batch in a
-# checkpoint chain starts at the tested commit's parent rather than multiplying
-# expensive full matrices before the first checkpoint can land; the weekly
-# full matrix is the whole-tree backstop. Pull requests still receive an
-# independent verdict for their own merge commit.
+# once rather than once per synthetic mirror commit. Before the first green
+# checkpoint exists each batch restarts at the parent of the oldest batch
+# GitHub still reports, so a failed first batch cannot fall out of validation
+# when a later unrelated batch runs; a genuinely first batch starts at its own
+# parent rather than multiplying expensive full matrices before the checkpoint
+# chain can start. The weekly full matrix is the whole-tree backstop. Pull
+# requests still receive an independent verdict for their own merge commit.
 #
 # This high-frequency mirror workflow intentionally uses no macOS runners:
 # neither macOS jobs nor iOS simulator jobs run here. Tagged releases and
@@ -197,10 +199,13 @@ jobs:
           # manual runs checkpoint from the newest green batched validation on
           # the same branch: a failed batch is deliberately never a checkpoint,
           # so the next range still contains everything it was meant to cover.
-          # With no green checkpoint at all, the chain bootstraps from the
-          # tested commit's parent and leaves whole-tree evidence to the weekly
-          # full matrix. Pull requests are never checkpoints because their merge
-          # commits are ephemeral rather than durable mirror history.
+          # With no green checkpoint at all, the chain restarts from the parent
+          # of the oldest batch GitHub still reports. That keeps a failed first
+          # batch inside every later range instead of letting an unrelated
+          # later range turn the current head green without exercising it.
+          # Whole-tree evidence remains the weekly full matrix's job. Pull
+          # requests are never checkpoints because their merge commits are
+          # ephemeral rather than durable mirror history.
           base=""
           need_base=0
           case "$EVENT_NAME" in
@@ -227,7 +232,7 @@ jobs:
               var failure = "no response"
           }
 
-          func queryRuns(url: URL, token: String) -> Data? {
+          func queryAPI(url: URL, token: String) -> Data? {
               for attempt in 1...3 {
                   var request = URLRequest(url: url)
                   request.timeoutInterval = 20
@@ -272,19 +277,69 @@ jobs:
               return nil
           }
 
-          func validationURL(
-              repository: String, branch: String, event: String) -> URL? {
+          func runsURL(
+              repository: String, branch: String, event: String,
+              status: String?, page: Int, perPage: Int) -> URL? {
               guard var components = URLComponents(
                   string: "https://api.github.com/repos/" + repository +
                       "/actions/workflows/ci.yml/runs")
               else { return nil }
-              components.queryItems = [
+              var items = [
                   URLQueryItem(name: "branch", value: branch),
-                  URLQueryItem(name: "status", value: "success"),
                   URLQueryItem(name: "event", value: event),
-                  URLQueryItem(name: "per_page", value: "1"),
+                  URLQueryItem(name: "per_page", value: String(perPage)),
+                  URLQueryItem(name: "page", value: String(page)),
               ]
+              if let status {
+                  items.append(URLQueryItem(name: "status", value: status))
+              }
+              components.queryItems = items
               return components.url
+          }
+
+          func commitURL(repository: String, sha: String) -> URL? {
+              URL(string: "https://api.github.com/repos/" + repository +
+                  "/commits/" + sha)
+          }
+
+          func isSHA(_ value: String) -> Bool {
+              value.range(of: #"^[0-9a-f]{40}$"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+          }
+
+          struct BatchRun {
+              let sha: String
+              let created: String
+              let id: Int64
+          }
+
+          func batchRuns(
+              from data: Data, event: String)
+              -> (runs: [BatchRun], count: Int, malformed: Bool) {
+              guard let object = try? JSONSerialization.jsonObject(with: data),
+                    let response = object as? [String: Any],
+                    let runs = response["workflow_runs"] as? [[String: Any]]
+              else { return ([], 0, true) }
+              var batch: [BatchRun] = []
+              var malformed = false
+              for run in runs {
+                  guard let runEvent = run["event"] as? String,
+                        runEvent == event,
+                        let sha = run["head_sha"] as? String,
+                        isSHA(sha),
+                        let created = run["created_at"] as? String,
+                        let id = (run["id"] as? NSNumber)?.int64Value
+                  else {
+                      // The API query already filters by event, so a run that
+                      // does not carry the fields this chain needs is an API
+                      // schema change. Fail closed rather than silently losing
+                      // the oldest unvalidated batch boundary.
+                      malformed = true
+                      continue
+                  }
+                  batch.append(BatchRun(sha: sha, created: created, id: id))
+              }
+              return (batch, runs.count, malformed)
           }
 
           let environment = ProcessInfo.processInfo.environment
@@ -297,55 +352,130 @@ jobs:
           }
           var bestSHA = ""
           var bestCreated = ""
+          var bestID: Int64 = -1
           var querySucceeded = false
           var queryFailed = false
           for event in ["schedule", "workflow_dispatch"] {
-              guard let url = validationURL(
-                  repository: repository, branch: branch, event: event)
+              guard let url = runsURL(
+                  repository: repository, branch: branch, event: event,
+                  status: "success", page: 1, perPage: 1)
               else {
                   queryFailed = true
                   continue
               }
-              guard let data = queryRuns(
+              guard let data = queryAPI(
                   url: url, token: environment["GH_TOKEN"] ?? "")
               else {
                   queryFailed = true
                   continue
               }
-              guard let object = try? JSONSerialization.jsonObject(with: data),
-                    let response = object as? [String: Any],
-                    let runs = response["workflow_runs"] as? [[String: Any]]
-              else {
+              let (runs, _, malformed) = batchRuns(from: data, event: event)
+              if malformed {
                   queryFailed = true
                   continue
               }
               querySucceeded = true
-              guard let run = runs.first,
-                    let runEvent = run["event"] as? String,
-                    runEvent == event,
-                    let sha = run["head_sha"] as? String,
-                    sha.range(of: #"^[0-9a-f]{40}$"#,
-                              options: [.regularExpression, .caseInsensitive]) != nil,
-                    let created = run["created_at"] as? String
-              else { continue }
-              // GitHub's UTC timestamp shape is lexicographically ordered.
-              // Take the newer of the newest green scheduled validation and
-              // the newest green manual validation; either is a checkpoint in
-              // the same branch's validation chain.
-              if bestSHA.isEmpty || created > bestCreated {
-                  bestSHA = sha
-                  bestCreated = created
+              guard let run = runs.first else { continue }
+              // GitHub's UTC timestamp shape is lexicographically ordered;
+              // the monotonically allocated run id breaks same-second ties
+              // in creation order. Take the newer of the newest green
+              // scheduled validation and the newest green manual validation;
+              // either is a checkpoint in the same branch's validation chain.
+              if bestSHA.isEmpty || run.created > bestCreated ||
+                 (run.created == bestCreated && run.id > bestID) {
+                  bestSHA = run.sha
+                  bestCreated = run.created
+                  bestID = run.id
               }
           }
           if !bestSHA.isEmpty {
               print("sha:" + bestSHA)
-          } else if queryFailed {
-              print("error")
-          } else if querySucceeded {
-              print("none")
-          } else {
-              print("error")
+              exit(0)
           }
+          if queryFailed || !querySucceeded {
+              print("error")
+              exit(0)
+          }
+
+          // No green checkpoint exists yet. A failed first batch must not fall out
+          // of validation merely because the next batch bootstraps from its own
+          // parent: find the oldest batched run GitHub still reports and restart the
+          // chain at that run's parent. Scan several pages because an uncancelled
+          // failing chain can accumulate many hourly runs before the fix lands.
+          var oldestSHA = ""
+          var oldestCreated = ""
+          var oldestID: Int64 = 0
+          var scanFailed = false
+          var scanIncomplete = false
+          for event in ["schedule", "workflow_dispatch"] {
+              var page = 1
+              var exhausted = false
+              while page <= 5 {
+                  guard let url = runsURL(
+                      repository: repository, branch: branch, event: event,
+                      status: nil, page: page, perPage: 100)
+                  else {
+                      scanFailed = true
+                      break
+                  }
+                  guard let data = queryAPI(
+                      url: url, token: environment["GH_TOKEN"] ?? "")
+                  else {
+                      scanFailed = true
+                      break
+                  }
+                  let (runs, rawCount, malformed) = batchRuns(
+                      from: data, event: event)
+                  if malformed {
+                      scanFailed = true
+                      break
+                  }
+                  for run in runs {
+                      if oldestSHA.isEmpty || run.created < oldestCreated ||
+                         (run.created == oldestCreated && run.id < oldestID) {
+                          oldestSHA = run.sha
+                          oldestCreated = run.created
+                          oldestID = run.id
+                      }
+                  }
+                  if rawCount < 100 {
+                      exhausted = true
+                      break
+                  }
+                  page += 1
+              }
+              if scanFailed { break }
+              if !exhausted { scanIncomplete = true }
+          }
+          if scanFailed || scanIncomplete {
+              print("error")
+              exit(0)
+          }
+          if oldestSHA.isEmpty {
+              // Even the current run is not visible yet, so this is the first batch
+              // the API can know about. Its parent is enough: no earlier unvalidated
+              // batch exists to drop out of the chain.
+              print("parent")
+              exit(0)
+          }
+          guard let url = commitURL(repository: repository, sha: oldestSHA),
+                let data = queryAPI(url: url, token: environment["GH_TOKEN"] ?? ""),
+                let object = try? JSONSerialization.jsonObject(with: data),
+                let commit = object as? [String: Any],
+                let parents = commit["parents"] as? [[String: Any]]
+          else {
+              print("error")
+              exit(0)
+          }
+          guard let parent = parents.first,
+                let sha = parent["sha"] as? String,
+                isSHA(sha)
+          else {
+              // A root commit has no earlier validation boundary.
+              print("full")
+              exit(0)
+          }
+          print("retry:" + sha)
           SWIFT
             checkpoint=$(swift .ci-validation-base.swift)
             rm -f .ci-validation-base.swift
@@ -353,20 +483,27 @@ jobs:
               sha:*)
                 base=${checkpoint#sha:}
                 echo "validation base is the newest green batched run: $base" ;;
-              none)
-                # A first batch cannot checkpoint from a validation that has
-                # never completed. Bootstrapping from the whole tree would
-                # multiply one expensive full matrix once an hour while that
-                # first matrix is still running. The weekly full matrix is the
-                # whole-tree backstop, so start the incremental chain at the
-                # tested commit's parent instead.
+              retry:*)
+                base=${checkpoint#retry:}
+                echo "no green validation checkpoint; retrying from the" \
+                  "oldest unvalidated batch boundary: $base" ;;
+              parent)
+                # No earlier batch is visible at all, so this run is the
+                # start of the chain and its parent is the complete
+                # unvalidated boundary. Once an earlier batch exists, the
+                # retry case above must be used instead: bootstrapping each
+                # later run from its own parent would drop the failed first
+                # batch's range as soon as an unrelated later range passed.
                 if parent=$(git rev-parse --verify 'HEAD^' 2>/dev/null); then
                   base=$parent
-                  echo "no green validation checkpoint; bootstrapping from parent $base"
+                  echo "first validation batch; bootstrapping from parent $base"
                 else
-                  echo "no green validation checkpoint or parent;" \
+                  echo "first validation batch has no parent;" \
                     "detection treats every package as dirty" >&2
                 fi ;;
+              full)
+                echo "oldest validation batch starts at the repository root;" \
+                  "detection treats every package as dirty" ;;
               error)
                 echo "validation-base query failed after retries;" \
                   "detection treats every package as dirty" >&2 ;;
