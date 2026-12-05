@@ -57,6 +57,16 @@ public struct DriverRestartCenter {
     isolation.members(of: group)
   }
 
+  public func group(of node: UInt64) -> UInt64? {
+    isolation.group(of: node)
+  }
+
+  /// The binding currently owning an inseparable group, resolved through the
+  /// orchestrator table's group index rather than by scanning bindings.
+  public func bindingNode(forGroup group: UInt64) -> UInt64? {
+    orchestrators.node(forGroup: group)
+  }
+
   /// Add registry evidence before any binding is made from it. Membership is
   /// immutable for a node; changed evidence must arrive as removal followed by
   /// a new registry node, matching the kernel registry's topology rules.

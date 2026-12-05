@@ -2,6 +2,22 @@ import TarwinTime
 import TarwinTimeDeep
 import XCTest
 
+private struct UTCFakeHardware: DeepDeadlineTimerHardware {
+  var counter: UInt64 = 0
+  var programmed: UInt64? = nil
+
+  mutating func readCounter() -> UInt64 { counter }
+
+  mutating func programDeadline(_ counter: UInt64) -> Bool {
+    programmed = counter
+    return true
+  }
+
+  mutating func cancelDeadline() {
+    programmed = nil
+  }
+}
+
 final class DeepUTCQueueTests: XCTestCase {
   private func withQueue<Result>(
     wakesSystem: Bool = true,
@@ -100,13 +116,15 @@ final class DeepUTCQueueTests: XCTestCase {
         let now = try XCTUnwrap(clock.read(counter: 0))
         XCTAssertEqual(
           lane.nextDeadline(at: now),
-          DeepNextDeadline(domain: .boot, windowEnd: 100, boot: 100, due: false))
+          DeepNextDeadline(
+            source: source, domain: .boot, windowEnd: 100, boot: 100, due: false))
 
         XCTAssertTrue(clock.stepUTC(to: 5_000, counter: 0))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clock, counter: 0))
         XCTAssertEqual(
           lane.nextDeadline(at: now),
-          DeepNextDeadline(domain: .boot, windowEnd: 5_100, boot: 5_100, due: false))
+          DeepNextDeadline(
+            source: source, domain: .boot, windowEnd: 5_100, boot: 5_100, due: false))
       }
     }
   }
@@ -149,6 +167,53 @@ final class DeepUTCQueueTests: XCTestCase {
     }
   }
 
+  func testSplitComparatorInterruptRoutesAndDrainsUTCSourceBeforeReplan() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 19))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 12, domain: .boot))
+        XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clock, counter: 0))
+
+        var hardware = UTCFakeHardware()
+        XCTAssertEqual(
+          lane.replanComparator(clock: clock, hardware: &hardware),
+          .armed(counter: 100, changed: true, uncertain: false))
+        hardware.counter = 100
+
+        var laneOutput = Array(repeating: DeepTimerExpiration(
+          domain: .boot,
+          expiration: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)),
+          count: 1)
+        let batch = laneOutput.withUnsafeMutableBufferPointer { output in
+          lane.beginComparatorInterrupt(clock: clock, hardware: &hardware, into: output)
+        }
+        XCTAssertEqual(batch.drained, 0)
+        XCTAssertEqual(batch.counter, 100)
+        XCTAssertEqual(batch.deadline?.source, source)
+        XCTAssertEqual(batch.deadline?.due, true)
+
+        var utcOutput = Array(repeating:
+          TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false), count: 1)
+        let drained = utcOutput.withUnsafeMutableBufferPointer { output in
+          queue.takeExpirationBatchAndPublish(
+            into: &lane, key: source, clock: clock, counter: batch.counter, output: output)
+        }
+        XCTAssertEqual(drained, 1)
+        XCTAssertEqual(utcOutput[0].cookie, 19)
+        XCTAssertEqual(utcOutput[0].firedAt, 10_100)
+
+        XCTAssertEqual(
+          lane.finishComparatorInterrupt(clock: clock, hardware: &hardware),
+          .idle(cancelled: false, uncertain: false))
+        XCTAssertNil(lane.programmedComparator)
+      }
+    }
+  }
+
   /// Projection is one root-window conversion. It is constant in the number
   /// of armed UTC timers because the indexed queue has already coalesced
   /// them; interrupt and idle paths never scan the timer objects.
@@ -170,6 +235,39 @@ final class DeepUTCQueueTests: XCTestCase {
         }
       }
       XCTAssertNotEqual(observed, 0)
+    }
+  }
+
+  /// The split-interrupt drain is one bounded queue root operation plus one
+  /// center republication. A periodic timer keeps the queue nonempty so the
+  /// measurement is the steady interrupt path rather than allocation or
+  /// rearming test scaffolding.
+  func testUTCDrainAndPublishBenchmark() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        _ = try XCTUnwrap(
+          queue.armPeriodic(firstUTC: 10_001, period: 1, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 31))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 13, domain: .boot))
+        XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clock, counter: 0))
+        var expirations = Array(repeating:
+          TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false), count: 1)
+        var counter = UInt64(1)
+        var observed = 0
+        measure {
+          for _ in 0..<1_024 {
+            let drained = expirations.withUnsafeMutableBufferPointer { output in
+              queue.takeExpirationBatchAndPublish(
+                into: &lane, key: source, clock: clock, counter: counter, output: output)
+            }
+            observed += drained ?? 0
+            counter &+= 1
+          }
+        }
+        XCTAssertGreaterThan(observed, 0)
+      }
     }
   }
 }

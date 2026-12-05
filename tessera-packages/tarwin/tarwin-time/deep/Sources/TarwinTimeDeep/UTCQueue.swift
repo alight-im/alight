@@ -157,4 +157,30 @@ public struct DeepUTCTimerQueue: ~Copyable {
     guard let now = clock.read(counter: counter) else { return 0 }
     return unsafe timers.takeExpirationBatch(at: now, into: output)
   }
+
+  /// Drain one bounded UTC batch and immediately republish its post-drain
+  /// Boot projection through the lane. This is the external-owner half of a
+  /// split comparator interrupt: the lane's begin pass identifies this
+  /// queue's registration as the root source, this method drains and
+  /// republishes, and the lane's finish pass then programs exactly one
+  /// comparator from all post-drain evidence. Nil means `key` is not a live
+  /// Boot registration of the lane; in that case nothing is drained because
+  /// the composition cannot represent the batch's effect on the comparator.
+  /// After validation the publish itself cannot fail under the lane
+  /// serialization required by this package.
+  // Invariant: writes only below `output.count` through the parent queue;
+  // the caller vouches the whole output buffer is writable.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func takeExpirationBatchAndPublish(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<TimerExpiration>
+  ) -> Int? {
+    guard lane.deadlineSourceDomain(key) == .boot else { return nil }
+    let drained = unsafe takeExpirationBatch(clock: clock, counter: counter, into: output)
+    if drained != 0 {
+      _ = publish(into: &lane, key: key, clock: clock, counter: counter)
+    }
+    return drained
+  }
 }

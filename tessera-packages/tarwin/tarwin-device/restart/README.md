@@ -30,6 +30,14 @@ The package contains these pieces:
   both sides accept the same node/group/process/epoch, retires exhausted
   candidates for the next matching driver, and forgets terminal removed
   bindings rather than letting hot-plug history grow without bound.
+- `DriverRestartRuntime`, the serialized composition a DeviceKit manager
+  shell can put behind one lock or actor. It feeds process, watchdog, IOMMU,
+  containment, removal and replacement events to the center, owns the timer
+  queue those events imply, consumes only live due timer tokens, keeps early
+  or stale deliveries inert, drains bounded timer batches in deadline order,
+  and closes the shell-side timer hole on removal even though the kernel's
+  removal effect names only the group. It still returns ordered effects rather
+  than executing process, kernel, memory or launch capabilities itself.
 - `DriverRestartTimerQueue`, the shell's exact ownership of replacement
   backoff timers. A node has at most one live timer, rearming retires every
   older token, due timers fire once in deadline order, bounded draining leaves
@@ -37,6 +45,19 @@ The package contains these pieces:
   accumulating with restart history. `applyRestartEffects` arms and disarms
   those timers directly from the orchestrator's effects, including the
   implicit cancellation when launch begins or the binding fails.
+- `RestartEffectSequencer` and `DriverRestartShellRuntime`, the shell-facing
+  execution boundary. They keep every ordinary effect in causal order while
+  making the restart-state handoff explicit under asynchronous memory
+  operations: kernel containment is invoked under an exact group/epoch token,
+  an uncertain invocation answer retries the same idempotent teardown rather
+  than overlapping or forgetting it, zeroing is a tokened operation whose
+  replacement start is held until the exact token completes, an uncertain
+  answer retries the idempotent erasure under a fresh token rather than
+  releasing the start early, and removal retires both kinds of token so a
+  late completion can never launch a driver for a device that is gone.
+  Independent replacements in a shared-process
+  fan-out remain independent, and malformed zero/start pairing is rejected
+  fail-closed instead of being paired by guesswork (DV-148).
 - `RestartStateStore`, the crash-safe typed binary format inside the driver
   restart-state Memory object of DeviceKit §8.5.2, together with
   `RestartStateHandoffController`, the manager-side decision of whether the
