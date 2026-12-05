@@ -81,6 +81,11 @@ struct KeySealTests {
     #expect(try KeySeal.open(sealed, with: key, context: "test") == plaintext)
   }
 
+  @Test func emptyPlaintextRoundTrips() throws {
+    let sealed = try KeySeal.seal(Data(), with: key, context: "test")
+    #expect(try KeySeal.open(sealed, with: key, context: "test") == Data())
+  }
+
   @Test func aWrongContextFailsLikeAWrongKey() throws {
     let sealed = try KeySeal.seal(plaintext, with: key, context: "test")
     #expect(throws: KeySeal.SealError.wrongKeyOrContext) {

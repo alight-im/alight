@@ -64,7 +64,7 @@ private func withValidatedExtractedArchive<R>(
   // Extraction verifies the archive end to end before writing one object,
   // so everything validation later reads is digest-bound to the verified
   // index in this one pass over the archive.
-  let contents = try extractTrainPackage(path: path, directory: extraction.path)
+  let contents = try extractTrainPackage(path: path, directory: extraction.path, durable: false)
   let report = try validate(extraction)
   try checkArchiveHeader(contents: contents, report: report)
   return try body(extraction, report)

@@ -41,7 +41,11 @@ let package = Package(
     ),
     .testTarget(
       name: "AlightKeysTests",
-      dependencies: ["AlightKeys"],
+      dependencies: [
+        "AlightKeys",
+        "AlightKeysClient",
+        .product(name: "Crypto", package: "swift-crypto"),
+      ],
       swiftSettings: languageSettings
     ),
   ]

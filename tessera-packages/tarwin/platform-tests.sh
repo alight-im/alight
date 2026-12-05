@@ -22,7 +22,11 @@
 # verdict: a deselected gate is recorded in gate-deselected rather than
 # executed, and the closing summary counts the deselection beside the
 # executed and skipped gates so a scoped green run never reads as a full
-# one. Unset or empty, every gate runs.
+# one. A selection reaching no gate at all — a mistyped substring or a
+# gate since renamed — is not a green run either: the run executed nothing
+# and carries no evidence, so the summary reports the selection itself and
+# exits nonzero rather than letting automation lose its coverage silently.
+# Unset or empty, every gate runs.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
@@ -112,6 +116,15 @@ gate_selected() {
             *"$gate_select_word"*) gate_select_verdict=0 ;;
         esac
     done
+    if [ "$gate_select_verdict" -eq 0 ]; then
+        # A selection that reaches at least one gate is a real selection.
+        # Record the reach in a file rather than a variable because most
+        # verdicts are decided inside subshells; the closing summary reads
+        # this file to distinguish a scoped run from a vacuous one, where a
+        # mistyped or renamed selector matched no gate the harness knows
+        # and the run carries no evidence at all.
+        : >> "$out/gate-selection-reached"
+    fi
     return "$gate_select_verdict"
 }
 
@@ -3119,6 +3132,20 @@ gates_selection=
 if [ "$gates_deselected" -ne 0 ]; then
     gates_selection=", $gates_deselected gate(s) deselected by TARWIN_GATE_SELECT"
 fi
+# A selection that reached no gate is harness breakage of the same kind as
+# an unset harness variable: the operator or the automation mistyped a
+# selector or named a gate since renamed, and every gate was set aside, so
+# the run carries no evidence at all. A green exit there would read as a
+# passing validation while executing nothing — worse than a failure,
+# because the automation relying on the selection loses its coverage
+# silently. Report it as a failing verdict of the run rather than of the
+# tree under test: the diagnostic names the selection, and the nonzero exit
+# is the run's own, exactly like the gate-failure path below.
+selection_vacuous=
+if [ -n "${TARWIN_GATE_SELECT:-}" ] && [ ! -f "$out/gate-selection-reached" ]; then
+    selection_vacuous=yes
+    echo "platform-tests.sh: TARWIN_GATE_SELECT='$TARWIN_GATE_SELECT' reached no gate this harness knows (mistyped selector or renamed gate); the run executed nothing and carries no evidence" >&2
+fi
 if [ -s "$out/gate-failures" ]; then
     gates_failed=$(wc -l < "$out/gate-failures" | tr -d ' ')
     echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed ($gates_skipped gate(s) skipped for missing host equipment$gates_selection):" >&2
@@ -3128,3 +3155,4 @@ if [ -s "$out/gate-failures" ]; then
     exit 1
 fi
 echo "platform-tests.sh: $gates_executed gate(s) executed, $gates_skipped gate(s) skipped for missing host equipment$gates_selection, none failed"
+[ -z "$selection_vacuous" ]

@@ -381,8 +381,9 @@ func stageRecoveryDiskImage(
   guard !FileManager.default.fileExists(atPath: finalImage.path) else {
     throw TrainRecoveryMediaError.outputConflict(output)
   }
-  do { try FileManager.default.moveItem(at: staging, to: finalImage) }
-  catch { throw TrainRecoveryMediaError.unwritable(output) }
+  guard moveAtomicOutputIntoPlace(staging: staging, final: finalImage) else {
+    throw TrainRecoveryMediaError.unwritable(output)
+  }
   moved = true
 }
 

@@ -79,7 +79,9 @@ Enrollment trades a one-time bootstrap secret for the device key. After that,
 devices derive hourly channel keys locally and authenticate authority requests
 with HMAC signatures rather than bearer tokens. A pair-key answer is sealed
 under the requesting device's channel key; the other device pulls its own
-envelope. `KeyClientSession` is the transport seam, with
+envelope. The client accepts an answer only when its echoed device, purpose
+and explicitly requested hour match the request, and enrolled or pair keys
+only when they are 256 bits. `KeyClientSession` is the transport seam, with
 `URLSessionKeyTransport` as the system implementation.
 
 ## Develop

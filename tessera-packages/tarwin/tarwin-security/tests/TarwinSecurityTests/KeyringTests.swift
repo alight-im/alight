@@ -61,6 +61,12 @@ private final class KeyringFixture {
   }
 }
 
+private func keyringBacking(_ fixture: KeyringFixture) -> UnsafeMutableRawBufferPointer {
+  UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(fixture.storage.baseAddress!),
+    count: fixture.storage.count * MemoryLayout<KeyringSlot>.stride)
+}
+
 private let rootBytes = [UInt8](0..<32)
 
 final class KeyringPrimitiveParityTests: XCTestCase {
@@ -405,6 +411,96 @@ final class KeyringTests: XCTestCase {
     XCTAssertEqual(signature, first)
   }
 
+  func testPostQuantumSigningRefusesAliasedMessageOutputAndWorkBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let signer = fixture.derive(root, Array("identity".utf8), .postQuantumSigning)!
+    let context = Array("use".utf8)
+    let random = [UInt8](repeating: 7, count: 32)
+    var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
+    defer { storage.deallocate() }
+    for index in 0..<storage.count { storage[index] = 0x5c }
+    let before = Array(UnsafeRawBufferPointer(storage))
+    let message = UnsafeRawBufferPointer(rebasing: storage[0..<64])
+    let signature = UnsafeMutableRawBufferPointer(
+      rebasing: storage[32..<(32 + mldsa65SignatureByteCount)])
+    context.withUnsafeBytes { context in
+      random.withUnsafeBytes { random in
+        work.withUnsafeMutableBufferPointer { work in
+          XCTAssertFalse(
+            fixture.keyring.signPostQuantum(
+              message, context: context, with: signer, random: random,
+              into: signature, work: work))
+        }
+      }
+    }
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(storage)), before)
+  }
+
+  func testPostQuantumOperationsRefuseScratchOverlappingBackingBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 512)
+    let root = fixture.install(rootBytes, .derivation)!
+    let signer = fixture.derive(root, Array("identity".utf8), .postQuantumSigning)!
+    let backing = keyringBacking(fixture)
+    let work = UnsafeMutableBufferPointer<Int32>(
+      start: backing.baseAddress!.assumingMemoryBound(to: Int32.self),
+      count: mldsa65SeedSigningWorkCount)
+    let before = Array(UnsafeRawBufferPointer(backing))
+    let message = Array("statement".utf8)
+    let context = Array("use".utf8)
+    let random = [UInt8](repeating: 7, count: 32)
+    var signature = [UInt8](repeating: 0, count: mldsa65SignatureByteCount)
+    var publicKey = [UInt8](repeating: 0, count: mldsa65PublicKeyByteCount)
+    message.withUnsafeBytes { message in
+      context.withUnsafeBytes { context in
+        random.withUnsafeBytes { random in
+          signature.withUnsafeMutableBytes { signature in
+            XCTAssertFalse(
+              fixture.keyring.signPostQuantum(
+                message, context: context, with: signer, random: random,
+                into: signature, work: work))
+          }
+        }
+      }
+    }
+    publicKey.withUnsafeMutableBytes { publicKey in
+      XCTAssertFalse(
+        fixture.keyring.copyPostQuantumPublicKey(of: signer, into: publicKey, work: work))
+    }
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(backing)), before)
+  }
+
+  func testPostQuantumSigningRefusesScratchOverlappingOutputBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let signer = fixture.derive(root, Array("identity".utf8), .postQuantumSigning)!
+    let byteCount = mldsa65SeedSigningWorkCount * MemoryLayout<Int32>.stride
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 16)
+    defer { storage.deallocate() }
+    for index in 0..<storage.count { storage[index] = 0x6a }
+    let before = Array(UnsafeRawBufferPointer(storage))
+    let work = UnsafeMutableBufferPointer<Int32>(
+      start: storage.baseAddress!.assumingMemoryBound(to: Int32.self),
+      count: mldsa65SeedSigningWorkCount)
+    let signature = UnsafeMutableRawBufferPointer(
+      start: storage.baseAddress, count: mldsa65SignatureByteCount)
+    let message = Array("statement".utf8)
+    let context = Array("use".utf8)
+    let random = [UInt8](repeating: 7, count: 32)
+    message.withUnsafeBytes { message in
+      context.withUnsafeBytes { context in
+        random.withUnsafeBytes { random in
+          XCTAssertFalse(
+            fixture.keyring.signPostQuantum(
+              message, context: context, with: signer, random: random,
+              into: signature, work: work))
+        }
+      }
+    }
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(storage)), before)
+  }
+
   func testWrappedKeyReturnsOnlyUnderItsWrappingKeyAndClass() {
     let fixture = KeyringFixture(capacity: 16)
     let root = fixture.install(rootBytes, .derivation)!
@@ -443,6 +539,147 @@ final class KeyringTests: XCTestCase {
     let before = Array(UnsafeRawBufferPointer(output))
     XCTAssertFalse(fixture.keyring.wrap(mac, under: wrapper, into: output))
     XCTAssertEqual(Array(UnsafeRawBufferPointer(output)), before)
+  }
+
+  func testInstallRefusesMaterialOverlappingBackingWithoutErasingIt() {
+    let fixture = KeyringFixture()
+    let backing = keyringBacking(fixture)
+    let source = UnsafeMutableRawBufferPointer(rebasing: backing[0..<32])
+    let before = Array(UnsafeRawBufferPointer(backing))
+    XCTAssertNil(fixture.keyring.install(material: source, as: .authentication))
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(backing)), before)
+    XCTAssertEqual(fixture.keyring.liveCount, 0)
+  }
+
+  func testAuthenticationAndSigningRefuseAliasedOutputsBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let signer = fixture.derive(root, [2], .signing)!
+    var bytes = [UInt8](repeating: 0x5a, count: 128)
+    bytes.withUnsafeMutableBytes { storage in
+      let message = UnsafeRawBufferPointer(rebasing: storage[0..<64])
+      let tag = UnsafeMutableRawBufferPointer(rebasing: storage[32..<64])
+      let signature = UnsafeMutableRawBufferPointer(rebasing: storage[32..<96])
+      XCTAssertFalse(fixture.keyring.authenticate(message, with: mac, into: tag))
+      XCTAssertFalse(fixture.keyring.sign(message, with: signer, into: signature))
+    }
+    XCTAssertEqual(bytes, [UInt8](repeating: 0x5a, count: 128))
+  }
+
+  func testOperationOutputsRefuseBackingOverlapBeforeWriting() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let signer = fixture.derive(root, [2], .signing)!
+    let backing = keyringBacking(fixture)
+    let tag = UnsafeMutableRawBufferPointer(rebasing: backing[0..<32])
+    let signature = UnsafeMutableRawBufferPointer(rebasing: backing[0..<64])
+    let message = Array("message".utf8)
+    let before = Array(UnsafeRawBufferPointer(backing))
+    message.withUnsafeBytes { message in
+      XCTAssertFalse(fixture.keyring.authenticate(message, with: mac, into: tag))
+      XCTAssertFalse(fixture.keyring.sign(message, with: signer, into: signature))
+    }
+    XCTAssertFalse(fixture.keyring.copyPublicKey(of: signer, into: tag))
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(backing)), before)
+  }
+
+  func testBackingNeverServesAsOperationInput() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let signer = fixture.derive(root, [2], .signing)!
+    let sealer = fixture.derive(root, [3], .sealing)!
+    let backing = keyringBacking(fixture)
+    let input = UnsafeRawBufferPointer(rebasing: backing[0..<1])
+    let wrapped = UnsafeRawBufferPointer(
+      rebasing: backing[0..<KernelKeyring.wrappedByteCount(.authentication)])
+    let live = fixture.keyring.liveCount
+    XCTAssertNil(fixture.keyring.derive(from: root, context: input, as: .authentication))
+    XCTAssertNil(fixture.keyring.installLocked(wrapped: wrapped, as: .authentication))
+
+    var tag = [UInt8](repeating: 0, count: 32)
+    var signature = [UInt8](repeating: 0, count: 64)
+    XCTAssertFalse(
+      tag.withUnsafeMutableBytes { fixture.keyring.authenticate(input, with: mac, into: $0) })
+    XCTAssertFalse(
+      signature.withUnsafeMutableBytes { fixture.keyring.sign(input, with: signer, into: $0) })
+
+    let nonce = [UInt8](repeating: 4, count: 16)
+    let context = Array("context".utf8)
+    var sealed = [UInt8](repeating: 0, count: 33)
+    nonce.withUnsafeBytes { nonce in
+      context.withUnsafeBytes { context in
+        sealed.withUnsafeMutableBytes { sealed in
+          XCTAssertFalse(
+            fixture.keyring.seal(input, with: sealer, nonce: nonce, context: context, into: sealed))
+        }
+      }
+    }
+    XCTAssertEqual(fixture.keyring.liveCount, live)
+  }
+
+  func testDeviceOperationsRefuseBackingOverlapBeforeFailureErasure() {
+    let fixture = KeyringFixture(capacity: 512)
+    let root = fixture.install(rootBytes, .derivation)!
+    let classical = fixture.derive(root, [1], .signing)!
+    let postQuantum = fixture.derive(root, [2], .postQuantumSigning)!
+    let backing = keyringBacking(fixture)
+    let before = Array(UnsafeRawBufferPointer(backing))
+    let signature = UnsafeMutableRawBufferPointer(
+      rebasing: backing[0..<deviceSignatureByteCount])
+    let publicKey = UnsafeMutableRawBufferPointer(
+      rebasing: backing[0..<devicePublicKeyByteCount])
+    let message = Array("message".utf8)
+    let random = [UInt8](repeating: 9, count: 32)
+    var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    message.withUnsafeBytes { message in
+      random.withUnsafeBytes { random in
+        work.withUnsafeMutableBufferPointer { work in
+          XCTAssertFalse(
+            fixture.keyring.signAsDevice(
+              message, classical: classical, postQuantum: postQuantum, random: random,
+              into: signature, work: work))
+          XCTAssertFalse(
+            fixture.keyring.copyDevicePublicKey(
+              classical: classical, postQuantum: postQuantum, into: publicKey, work: work))
+        }
+      }
+    }
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(backing)), before)
+  }
+
+  func testKeyringVolumeDerivationRefusesScratchOverlappingBacking() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let parent = KernelKey(id: 1, kind: .hardwareRoot, reference: root)!
+    let identity = FilesystemVolumeIdentity(
+      partitionLow: 1, partitionHigh: 2, firstSector: 0x40, sectorCount: 0x2000,
+      keyEpoch: 7)!
+    let count = filesystemVolumeKeyContextByteCount()
+    let backing = keyringBacking(fixture)
+    let context = UnsafeMutableRawBufferPointer(rebasing: backing[0..<count])
+    let before = Array(UnsafeRawBufferPointer(backing))
+    XCTAssertTrue(
+      deriveFilesystemVolumeKey(
+        parent: parent, identity: identity, objectID: 44, contextStorage: context,
+        keyring: &fixture.keyring) == nil)
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(backing)), before)
+  }
+
+  func testAuthenticationAdmitsEndToStartMessageAndOutput() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    var bytes = [UInt8](repeating: 0, count: 96)
+    for index in 0..<64 { bytes[index] = UInt8(truncatingIfNeeded: index) }
+    XCTAssertTrue(
+      bytes.withUnsafeMutableBytes { storage in
+        let message = UnsafeRawBufferPointer(rebasing: storage[0..<64])
+        let tag = UnsafeMutableRawBufferPointer(rebasing: storage[64..<96])
+        return fixture.keyring.authenticate(message, with: mac, into: tag)
+      })
   }
 
   func testStoragePairWrapsAndItsHalvesAreIndependent() {

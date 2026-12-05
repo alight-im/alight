@@ -67,3 +67,9 @@ is the per-thread owner enforcing the rule: it retires such a port, turning
 the late answer into dead-name noise, and allocates lazily on the next call.
 A failure of the send phase owes no answer and keeps the port; the receive
 phase is bit 14 of the `mach_msg` return, the stable mach encoding.
+
+`GateClient.send` and `GateClient.receive` are the split-phase form of the
+same wire exchange for a client whose run loop cannot block in the combined
+`GateClient.call`: a successful send owes exactly one later reply on the same
+send-once edge, and the independent receive applies the same reply validation
+and timeout ownership rule.

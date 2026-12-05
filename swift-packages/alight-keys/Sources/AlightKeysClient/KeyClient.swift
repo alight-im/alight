@@ -100,6 +100,9 @@ public struct ACSKeyClient: Sendable {
       salt: Data(), info: Data("alight-keys enrollment".utf8), outputByteCount: 32)
     let key = try KeySeal.open(
       sealed, with: sealingKey, context: "device-key \(response.device)")
+    guard key.count == 32 else {
+      throw KeyClientError(status: 0, code: "decode", message: "the enrolled device key is not 256 bits")
+    }
     return KeyDeviceEnrollment(
       device: response.device, user: response.user,
       organization: response.organization, key: key)
@@ -132,7 +135,15 @@ public struct ACSKeyClient: Sendable {
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
     guard (200 ..< 300).contains(status) else {
       struct ErrorBody: Decodable { struct Inner: Decodable { var code: String; var message: String }; var error: Inner }
-      if let parsed = try? JSONDecoder().decode(ErrorBody.self, from: data) {
+      var parsed: ErrorBody?
+      do {
+        parsed = try JSONDecoder().decode(ErrorBody.self, from: data)
+      } catch {
+        // A non-JSON failure body is still the authority's failure text, not a
+        // decoding problem to hide behind the transport error.
+        parsed = nil
+      }
+      if let parsed {
         throw KeyClientError(status: status, code: parsed.error.code, message: parsed.error.message)
       }
       throw KeyClientError(status: status, code: "http", message: String(data: data, encoding: .utf8) ?? "request failed")
@@ -196,7 +207,9 @@ public struct ACSKeyDevice: Sendable {
   /// rotation pre-distributes the next hour's key so the boundary never
   /// waits on a round trip. The answer is sealed under this device's
   /// channel key — the other end pulls its own envelope — so the pair key
-  /// itself never travels open even inside the control plane.
+  /// itself never travels open even inside the control plane. The answer is
+  /// accepted only for the device, purpose and explicitly requested hour it
+  /// names; key material must be 256 bits before it enters the hierarchy.
   public func pairKey(with other: String, purpose: String, hour targetHour: UInt64? = nil) async throws -> PairKey {
     struct PairBody: Encodable { var device: String; var purpose: String; var hour: String? }
     struct PairResponse: Decodable {
@@ -218,10 +231,19 @@ public struct ACSKeyDevice: Sendable {
     else {
       throw KeyClientError(status: 0, code: "decode", message: "the pair answer is malformed")
     }
+    guard response.device == other, response.purpose == purpose else {
+      throw KeyClientError(status: 0, code: "mismatch", message: "the pair answer names another device or purpose")
+    }
+    if let targetHour, answerHour != targetHour {
+      throw KeyClientError(status: 0, code: "mismatch", message: "the pair answer names another hour than requested")
+    }
     let ordered = [enrollment.device, other].sorted()
     let key = try KeySeal.open(
       sealed, with: channelKey(hour: answerHour),
       context: "pair-key \(enrollment.device) \(ordered[0]) \(ordered[1]) \(answerHour) \(purpose)")
+    guard key.count == 32 else {
+      throw KeyClientError(status: 0, code: "decode", message: "the pair key is not 256 bits")
+    }
     return PairKey(
       device: enrollment.device, device: other,
       key: SymmetricKey(data: key), hour: answerHour)

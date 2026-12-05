@@ -390,8 +390,9 @@ private func stageReleaseTree(
   guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
     throw TrainReleaseLayoutError.outputConflict(output)
   }
-  do { try FileManager.default.moveItem(at: staging, to: finalRoot) }
-  catch { throw TrainReleaseLayoutError.unwritable(output) }
+  guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {
+    throw TrainReleaseLayoutError.unwritable(output)
+  }
   moved = true
   return inventory
 }

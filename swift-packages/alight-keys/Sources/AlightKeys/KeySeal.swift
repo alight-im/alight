@@ -32,7 +32,7 @@ public enum KeySeal {
   public static func open(
     _ sealed: Data, with key: SymmetricKey, context: Data
   ) throws -> Data {
-    guard sealed.count > 12 + 16 else { throw SealError.malformed }
+    guard sealed.count >= 12 + 16 else { throw SealError.malformed }
     do {
       let box = try AES.GCM.SealedBox(combined: sealed)
       return try AES.GCM.open(box, using: key, authenticating: context)

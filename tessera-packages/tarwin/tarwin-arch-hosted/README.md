@@ -189,6 +189,13 @@ Run `swift build` and `swift test`. The exception tests run an isolated helper
 process with a thread-level exception port, deliberately fault at address
 0x1000, check decoded registers/address, then test both resumption and task
 termination. No fault is deliberately raised in the XCTest process.
+`HostEventQueueBenchmarks` prints the cost of timer and Mach port
+registration and cancellation, readiness dispatch and one gate-shape combined
+send and receive at a small and a large size: the first three are the
+evidence that registration, cancellation and dispatch do not follow the
+number of registrations the queue holds, and the round trip is the hosted
+evidence for the gate budget of TarwinHosted.md section 6 beside unrelated
+queued traffic.
 
 ## The hosted architecture port
 

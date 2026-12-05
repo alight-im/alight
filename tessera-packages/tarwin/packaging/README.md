@@ -736,6 +736,22 @@ framing violations. Validation keeps each extraction private and removes it
 on every path; the discovery proof completes before any image object is
 fetched, so a broken catalog never costs an image transfer.
 
+## Output durability
+
+Every operator-visible output of this package, whether a single artifact or a
+staged directory tree, is written below a private temporary sibling and moved
+into place only after its complete bytes are synchronized. Directory trees are
+walked once at that boundary, children before parents, so the objects inside
+the tree and the directory entries that name them reach the host platform's
+durability barrier before the root rename. After the rename the output
+directory chain is synchronized upward; macOS uses its full power-cut barrier
+where the volume provides one. A failure of any barrier fails the operation:
+release automation never receives success for output whose namespace or bytes
+were not ordered. The tree pass is bounded by the publication format's object
+count and the directory pass by path depth, so durability adds release-time
+work proportional to the objects being published rather than to mirror or
+release history.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the

@@ -516,6 +516,25 @@ final class TrainPackageArchiveTests: XCTestCase {
     }
   }
 
+  func testAtomicTreeSynchronizesChildrenBeforeParents() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let child = root.appendingPathComponent("child", isDirectory: true)
+    let object = child.appendingPathComponent("object", isDirectory: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    try Data([1, 2, 3]).write(to: object)
+    var order: [String] = []
+    let synchronized = synchronizeAtomicTree(at: root) { url, _ in
+      order.append(url.standardizedFileURL.path)
+      return true
+    }
+    let objectIndex = try XCTUnwrap(order.firstIndex(of: object.standardizedFileURL.path))
+    let childIndex = try XCTUnwrap(order.firstIndex(of: child.standardizedFileURL.path))
+    let rootIndex = try XCTUnwrap(order.firstIndex(of: root.standardizedFileURL.path))
+    XCTAssertTrue(synchronized && objectIndex < childIndex && childIndex < rootIndex)
+  }
+
   func testLargePublicationPackingThroughput() throws {
     let (root, _) = try makePublication(objectBytes: 4 * 1024 * 1024)
     defer { try? FileManager.default.removeItem(at: root) }

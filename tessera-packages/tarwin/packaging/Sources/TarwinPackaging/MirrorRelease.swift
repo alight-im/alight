@@ -263,7 +263,8 @@ private func stageMirrorReleaseSource(
 ) throws -> MirrorReleaseLeaf {
   let releaseRoot = mirrorReleaseRootURL(staging, prefix: source.releasePrefix)
   let objects = releaseRoot.appendingPathComponent("objects", isDirectory: true)
-  let contents = try extractTrainPackage(path: source.packagePath, directory: objects.path)
+  let contents = try extractTrainPackage(
+    path: source.packagePath, directory: objects.path, durable: false)
   let report = try validate(objects)
   try checkArchiveHeader(contents: contents, report: report)
   let metadata = try deriveMirrorReleaseMetadata(contents: contents, extraction: objects)
@@ -309,8 +310,9 @@ private func stageTrainMirrorRelease(
   try writeMirrorReleaseFile(
     staging.appendingPathComponent(trainReleaseCatalogObjectName), bytes: encodedCatalog)
 
-  do { try FileManager.default.moveItem(at: staging, to: finalRoot) }
-  catch { throw TrainMirrorReleaseError.unwritable(output) }
+  guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {
+    throw TrainMirrorReleaseError.unwritable(output)
+  }
   moved = true
   return makeMirrorReleaseReport(
     catalog: catalog, leaves: leaves, catalogBytes: UInt64(encodedCatalog.count))
@@ -353,7 +355,8 @@ private func validateMirrorReleaseSource(
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
-  let contents = try extractTrainPackage(path: source.packagePath, directory: extraction.path)
+  let contents = try extractTrainPackage(
+    path: source.packagePath, directory: extraction.path, durable: false)
   let report = try validate(extraction)
   try checkArchiveHeader(contents: contents, report: report)
   let metadata = try deriveMirrorReleaseMetadata(contents: contents, extraction: extraction)
