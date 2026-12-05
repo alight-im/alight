@@ -4006,7 +4006,33 @@ public struct MemoryObjectSpace: ~Copyable {
   ) -> ReclaimMechanism {
     unsafe reclaimStep(
       compressedPool: &pool, ledger: &ledger, key: key, device: device,
-      coldThreshold: coldThreshold, frameScratch: frameScratch,
+      compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
+      frameScratch: frameScratch,
+      compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
+      table: &table, unpinFilePage: unpinFilePage, revokeTranslations: { _, _ in true })
+  }
+
+  /// The translation-free step with the exact policy ages of its two cold
+  /// mechanisms: resident compression candidacy and compressed-block swap
+  /// candidacy. They are not one threshold: section 13.6 compresses a cold
+  /// resident page, while section 13.7 writes out only the coldest
+  /// compressed segments.
+  // Invariant: as for the uniform-threshold step above.
+  public borrowing func reclaimStep<H: MatchTable>(
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    swapOutput: SwapFrameSink,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    table: inout H,
+    unpinFilePage: FilePageUnpin? = nil
+  ) -> ReclaimMechanism {
+    unsafe reclaimStep(
+      compressedPool: &pool, ledger: &ledger, key: key, device: device,
+      compressionColdThreshold: compressionColdThreshold, swapColdThreshold: swapColdThreshold,
+      frameScratch: frameScratch,
       compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
       table: &table, unpinFilePage: unpinFilePage, revokeTranslations: { _, _ in true })
   }
@@ -4033,6 +4059,30 @@ public struct MemoryObjectSpace: ~Copyable {
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
     device: SwapDeviceClass, coldThreshold: UInt8,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    swapOutput: SwapFrameSink,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    table: inout H,
+    unpinFilePage: FilePageUnpin? = nil,
+    revokeTranslations: PageTranslationRevoke
+  ) -> ReclaimMechanism {
+    unsafe reclaimStep(
+      compressedPool: &pool, ledger: &ledger, key: key, device: device,
+      compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
+      frameScratch: frameScratch,
+      compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
+      table: &table, unpinFilePage: unpinFilePage, revokeTranslations: revokeTranslations)
+  }
+
+  /// The translating kernel's step with the exact policy ages of resident
+  /// compression and compressed-block swap. See the translation-free form
+  /// above for why the two mechanisms never share one coldness boundary.
+  // Invariant: as for the uniform-threshold step above.
+  public borrowing func reclaimStep<H: MatchTable>(
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     swapOutput: SwapFrameSink,
@@ -4093,7 +4143,7 @@ public struct MemoryObjectSpace: ~Copyable {
       first = next
     }
     var age = 0
-    while age <= Int(coldThreshold) {
+    while age <= Int(compressionColdThreshold) {
       var candidate = index.pointee.compressionAgeHeads[age]
       while candidate >= 0 {
         compressionVisits += 1
@@ -4126,7 +4176,7 @@ public struct MemoryObjectSpace: ~Copyable {
       // keeps the original fixed 64-candidate bound so one pressure step never
       // grows with compressed-pool capacity or history.
       var ownerProbes = 0
-      var compressed = pool.swapCandidate(coldThreshold: coldThreshold)
+      var compressed = pool.swapCandidate(coldThreshold: swapColdThreshold)
       var candidateAttempts = 0
       index.pointee.lastCompressedCandidateAttempts = 0
       while let candidate = compressed, candidateAttempts < 64 {
@@ -4148,7 +4198,7 @@ public struct MemoryObjectSpace: ~Copyable {
             return .swap
           }
         }
-        compressed = pool.swapCandidate(coldThreshold: coldThreshold, after: candidate)
+        compressed = pool.swapCandidate(coldThreshold: swapColdThreshold, after: candidate)
       }
       index.pointee.lastCompressedCandidateVisits = ownerProbes
     }

@@ -100,9 +100,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;vContSupported+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;vContSupported+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -130,7 +130,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;qXfer:features:read+")
+  #expect(unpack(result.1) == "PacketSize=1000;qXfer:features:read+;vContSupported+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -262,6 +262,9 @@ func remoteProtocolInstallsAndRemovesOnlyWellFormedBreakpointsWhileStopped() {
 private struct ThreadedMachine {
   var registers: [[UInt8]]
   var selected: UInt64 = 1
+  var runThread: UInt64 = 0
+  var continued = false
+  var stepped = false
   var session = RemoteStop()
   let spans: [(offset: UInt64, bytes: UInt64)] = [(0, 8), (8, 4)]
 
@@ -275,6 +278,9 @@ private struct ThreadedMachine {
     var output: [UInt8] = []
     var registers = self.registers
     var selected = self.selected
+    var runThread = self.runThread
+    var continued = self.continued
+    var stepped = self.stepped
     let spans = self.spans
     let count = UInt64(registers.count)
     _ = handleDebugPacket(
@@ -286,7 +292,14 @@ private struct ThreadedMachine {
         return true
       },
       readMemory: { _ in nil }, writeMemory: { _, _ in false },
-      continueAll: { true }, stepAll: { true },
+      continueAll: {
+        continued = true
+        return true
+      },
+      stepAll: {
+        stepped = true
+        return true
+      },
       threadCount: count, currentThread: selected,
       selectThread: { thread in
         guard thread >= 1, thread <= count else { return false }
@@ -294,9 +307,17 @@ private struct ThreadedMachine {
         return true
       },
       registerSpan: { $0 < 2 ? spans[Int($0)] : nil },
+      selectRunThread: { thread in
+        guard thread <= count else { return false }
+        runThread = thread
+        return true
+      },
       send: { output.append($0) })
     self.registers = registers
     self.selected = selected
+    self.runThread = runThread
+    self.continued = continued
+    self.stepped = stepped
     return unpack(output)
   }
 }
@@ -366,6 +387,49 @@ private struct ThreadedMachine {
   // the debugger would retry.
   #expect(machine.send("p2") == "")
   #expect(machine.send("P2=00") == "")
+}
+
+
+@Test func vContContinuesOrStepsTheNamedProcessorOnlyInAllStopForm() {
+  var machine = ThreadedMachine(cpus: 4)
+  #expect(machine.send("vCont?") == "vCont;c;s")
+  machine.continued = false
+  #expect(machine.send("vCont;c") == nil)
+  #expect(machine.continued)
+  #expect(machine.session.running)
+
+  // Once the synchronous stop is reported, a step action names its processor
+  // directly rather than depending on a separate Hc packet.
+  let stoppedForStep = machine.session.stopEvent()
+  #expect(stoppedForStep)
+  machine.stepped = false
+  #expect(machine.send("vCont;s:3") == nil)
+  #expect(machine.stepped && machine.runThread == 3)
+  #expect(machine.session.running)
+
+  // No partial processor model is invented: lists, per-thread continue actions
+  // and malformed forms are unsupported while the exact all-stop forms remain.
+  let stoppedForRefusals = machine.session.stopEvent()
+  #expect(stoppedForRefusals)
+  machine.stepped = false
+  machine.continued = false
+  #expect(machine.send("vCont;c:2") == "")
+  #expect(machine.send("vCont;c:0") == "")
+  #expect(machine.send("vCont;c;s:2") == "")
+  #expect(machine.send("vCont;s:5") == "E01")
+  #expect(machine.send("vCont;s:zz") == "E01")
+  #expect(machine.send("vCont;s") == "")
+  #expect(machine.send("vCont;s:-1") == "")
+  #expect(!machine.continued && !machine.stepped)
+  #expect(machine.send("vCont;s:0") == nil)
+  #expect(machine.stepped && machine.runThread == 0)
+
+  // The all-thread continue designator is the same whole-machine transition.
+  let stoppedForContinueAll = machine.session.stopEvent()
+  #expect(stoppedForContinueAll)
+  machine.continued = false
+  #expect(machine.send("vCont;c:-1") == nil)
+  #expect(machine.continued && machine.session.running)
 }
 
 @Test func aSingleProcessorStubAnswersAsBefore() {

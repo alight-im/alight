@@ -57,7 +57,7 @@ extension KernelScheduler {
     guard let record = unsafe Platform.record(of: thread) else { return false }
     let resident = unsafe record.pointee.resident
     guard resident >= 0, resident < cpuCount,
-      unsafe heart(resident).pointee.propagateWorkIntervalBoost(thread, enabled: false, now: now)
+      unsafe heart(resident).pointee.stateWorkIntervalBoost(thread, enabled: false, now: now)
     else { return false }
     notify(resident, from: Platform.currentCPU())
     return true

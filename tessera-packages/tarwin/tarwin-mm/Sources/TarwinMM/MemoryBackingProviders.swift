@@ -351,7 +351,22 @@ extension MemoryComposition {
   public func reclaimStep(
     device: SwapDeviceClass, coldThreshold: UInt8
   ) -> ReclaimMechanism? {
-    reclaimStep(device: device, coldThreshold: coldThreshold, revokeTranslations: { _, _ in true })
+    reclaimStep(
+      device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
+      revokeTranslations: { _, _ in true })
+  }
+
+  /// One pressure-reclamation step with the exact age boundaries of resident
+  /// compression and compressed-block swap. The two are separate because a
+  /// merely cold page enters the compressed pool, while only a coldest
+  /// compressed segment is written to swap.
+  // Invariant: as for the uniform-threshold step above.
+  public func reclaimStep(
+    device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8
+  ) -> ReclaimMechanism? {
+    reclaimStep(
+      device: device, compressionColdThreshold: compressionColdThreshold,
+      swapColdThreshold: swapColdThreshold, revokeTranslations: { _, _ in true })
   }
 
   /// The step of a kernel whose pages are published in translation tables:
@@ -362,11 +377,24 @@ extension MemoryComposition {
   public func reclaimStep(
     device: SwapDeviceClass, coldThreshold: UInt8, revokeTranslations: PageTranslationRevoke
   ) -> ReclaimMechanism? {
+    reclaimStep(
+      device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
+      revokeTranslations: revokeTranslations)
+  }
+
+  /// The translating kernel's step with distinct compression and swap
+  /// coldness boundaries.
+  // Invariant: as for the step above.
+  public func reclaimStep(
+    device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8,
+    revokeTranslations: PageTranslationRevoke
+  ) -> ReclaimMechanism? {
     guard let providers = backingProviders else { return nil }
     return unsafe objects.reclaimStep(
       compressedPool: &providers.compressedPool.pointee,
       ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
-      device: device, coldThreshold: coldThreshold,
+      device: device, compressionColdThreshold: compressionColdThreshold,
+      swapColdThreshold: swapColdThreshold,
       frameScratch: providers.frameScratch,
       compressedScratch: providers.compressedScratch,
       swapOutput: providers.swapOutput,

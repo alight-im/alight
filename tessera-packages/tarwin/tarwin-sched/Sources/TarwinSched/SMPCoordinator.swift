@@ -501,6 +501,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// the first queue mutation; the caller holds the composition and interval
   /// locks, so the second pass cannot observe different residency. Applying
   /// an inactive or completed interval clears the boost it previously raised.
+  /// Only queue state changes here: each resident processor must dispatch its
+  /// own heart after notification, since machine register state is never
+  /// switched through another processor's heart.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is an
@@ -528,7 +531,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
         return
       }
       let needed = interval.boostNeeded(thread, now: now)
-      if unsafe !cpus[cpu].heart.pointee.propagateWorkIntervalBoost(thread, enabled: needed, now: now) {
+      if unsafe !cpus[cpu].heart.pointee.stateWorkIntervalBoost(thread, enabled: needed, now: now) {
         applied = false
       }
     }
