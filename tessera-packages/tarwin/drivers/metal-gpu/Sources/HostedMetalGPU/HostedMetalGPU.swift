@@ -168,10 +168,12 @@ public final class HostedMetalGPU {
       let sourceKey = SurfaceKey(client: client, context: context, surface: id)
       guard sourceKey != key, readable.contains(id), let source = surfaces[sourceKey],
         !source.retiring, source.pending == nil, source.grant.epoch == entry.grant.epoch,
-        source.grant.compositor == entry.grant.compositor
+        source.grant.compositor == entry.grant.compositor, let texture = source.texture,
+        let proof = MosaicMetalSourceGrant(
+          image: id, client: client, context: context, epoch: entry.grant.epoch, texture: texture)
       else { return nil }
       readSource = sourceKey
-      return source.texture
+      return proof
     } ?? .notSubmitted
     if case .accepted = result {
       entry.pending = command
@@ -240,6 +242,22 @@ public final class HostedMetalGPU {
     output.latched = nil
     output.mode = nil
     output.generation = generation
+    output.backings.removeAll()
+  }
+
+  private func backing(for output: Output, mode: HostedOutputMode) -> OutputBacking? {
+    if let existing = output.backings.first(where: {
+      output.pending?.backing !== $0 && output.latched?.backing !== $0
+    }) { return existing }
+    // One backing can be latched for scanout while one is copied or offered.
+    // A replacement latch is the compositor's positive drain evidence for the
+    // backing it replaced, so two are sufficient without per-frame allocation.
+    guard output.backings.count < 2,
+      let (surface, texture) = MetalBacking.make(device: device, width: mode.width, height: mode.height)
+    else { return nil }
+    let backing = OutputBacking(surface: surface, texture: texture)
+    output.backings.append(backing)
+    return backing
   }
 
   public func compose(
@@ -259,12 +277,11 @@ public final class HostedMetalGPU {
       keys.append(key)
       layers.append(MosaicLayer(device: gpu, frame: p.command, x: p.x, y: p.y))
     }
-    guard let (surface, texture) = MetalBacking.make(
-      device: device, width: mode.width, height: mode.height),
+    guard let backing = backing(for: output, mode: mode),
       let copy = MosaicComposition.begin(
-        by: compositor, backbuffer: texture, queue: queue, layers: layers)
+        by: compositor, backbuffer: backing.texture, queue: queue, layers: layers)
     else { return false }
-    enqueue(output, mode: mode, surface: surface, copy: .guest(copy, keys))
+    enqueue(output, mode: mode, backing: backing, copy: .guest(copy, keys))
     return true
   }
 
@@ -286,12 +303,11 @@ public final class HostedMetalGPU {
       else { return false }
       sources.append(source)
     }
-    guard let (surface, texture) = MetalBacking.make(
-      device: device, width: mode.width, height: mode.height),
+    guard let backing = backing(for: output, mode: mode),
       let copy = HostImportCopy.begin(
-        sources: sources, placements: importedPlacements, target: texture, queue: queue)
+        sources: sources, placements: importedPlacements, target: backing.texture, queue: queue)
     else { return false }
-    enqueue(output, mode: mode, surface: surface, copy: .hostPending(copy))
+    enqueue(output, mode: mode, backing: backing, copy: .hostPending(copy))
     return true
   }
 
@@ -305,13 +321,13 @@ public final class HostedMetalGPU {
   }
 
   private func enqueue(
-    _ output: Output, mode: HostedOutputMode, surface: IOSurface, copy: Composition.Copy
+    _ output: Output, mode: HostedOutputMode, backing: OutputBacking, copy: Composition.Copy
   ) {
     output.serial += 1
     let frame = HostedOutputFrame(
       id: HostedFrameID(output: mode.output, generation: mode.generation, serial: output.serial),
-      surface: surface)
-    output.pending = Composition(frame: frame, copy: copy)
+      surface: backing.surface)
+    output.pending = Composition(frame: frame, copy: copy, backing: backing)
   }
 
   /// A successful collect returns producer receipts even if the output was resized.
@@ -423,6 +439,16 @@ public final class HostedMetalGPU {
     }
   }
 
+  private final class OutputBacking {
+    let surface: IOSurface
+    let texture: any MTLTexture
+
+    init(surface: IOSurface, texture: any MTLTexture) {
+      self.surface = surface
+      self.texture = texture
+    }
+  }
+
   private final class Output {
     var mode: HostedOutputMode?
     var compositor: UInt64 = 0
@@ -430,6 +456,7 @@ public final class HostedMetalGPU {
     var serial: UInt64 = 0
     var pending: Composition?
     var latched: Composition?
+    var backings: [OutputBacking] = []
   }
 
   private final class Composition {
@@ -441,11 +468,13 @@ public final class HostedMetalGPU {
 
     let frame: HostedOutputFrame
     var copy: Copy
+    let backing: OutputBacking
     var offered = false
 
-    init(frame: HostedOutputFrame, copy: Copy) {
+    init(frame: HostedOutputFrame, copy: Copy, backing: OutputBacking) {
       self.frame = frame
       self.copy = copy
+      self.backing = backing
     }
 
     func includes(_ key: SurfaceKey) -> Bool {

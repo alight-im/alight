@@ -59,7 +59,7 @@ private func withInterface(
 }
 
 @discardableResult
-private func load(
+private func loadOutcome(
   _ interface: inout TvGpuDeviceInterface, _ machine: inout Rig,
   _ offset: UInt64, bytes: Int = 4
 ) -> TvGpuInterfaceOutcome {
@@ -78,11 +78,11 @@ private func store(
     .store, offset: offset, bytes: bytes, value: value, machine: &machine, imageInUse: inUse)
 }
 
-private func value(
+private func readValue(
   _ interface: inout TvGpuDeviceInterface, _ machine: inout Rig,
   _ offset: UInt64, bytes: Int = 4
 ) -> UInt64? {
-  if case .load(let word) = load(&interface, &machine, offset, bytes: bytes) { return word }
+  if case .load(let word) = loadOutcome(&interface, &machine, offset, bytes: bytes) { return word }
   return nil
 }
 
@@ -112,7 +112,7 @@ private func negotiate(
     &interface, &machine, client: client, context: context,
     commandRing: commandRing, receiptRing: receiptRing)
   store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
-  return value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset)
+  return readValue(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset)
 }
 
 private func writeImage(
@@ -131,44 +131,44 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
   func testIdentityRegistersAreExact() throws {
     withInterface { interface, machine in
       XCTAssertEqual(
-        value(&interface, &machine, TvGpuDeviceInterface.magicOffset),
+        readValue(&interface, &machine, TvGpuDeviceInterface.magicOffset),
         UInt64(TvGpuDeviceInterface.magic))
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.versionOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.versionOffset), 1)
       XCTAssertEqual(
-        value(&interface, &machine, TvGpuDeviceInterface.featuresOffset, bytes: 8),
+        readValue(&interface, &machine, TvGpuDeviceInterface.featuresOffset, bytes: 8),
         UInt64(TvGpuParavirtualFeature.validMask))
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.maxCommandCapacityOffset), 256)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.maxReceiptCapacityOffset), 256)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneCountOffset), 2)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.deviceEpochOffset, bytes: 8), 3)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.maxCommandCapacityOffset), 256)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.maxReceiptCapacityOffset), 256)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneCountOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.deviceEpochOffset, bytes: 8), 3)
     }
   }
 
   func testBadWidthsAlignmentsAndRangesFault() throws {
     withInterface { interface, machine in
-      XCTAssertEqual(load(&interface, &machine, 0, bytes: 1), .fault)
-      XCTAssertEqual(load(&interface, &machine, 0, bytes: 2), .fault)
-      XCTAssertEqual(load(&interface, &machine, 2, bytes: 4), .fault)
-      XCTAssertEqual(load(&interface, &machine, 8, bytes: 4), .fault)
-      XCTAssertEqual(load(&interface, &machine, 204, bytes: 4), .fault)
-      XCTAssertEqual(load(&interface, &machine, 4096, bytes: 4), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 0, bytes: 1), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 0, bytes: 2), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 2, bytes: 4), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 8, bytes: 4), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 204, bytes: 4), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 4096, bytes: 4), .fault)
       XCTAssertEqual(store(&interface, &machine, 0, 1), .fault)
-      XCTAssertEqual(load(&interface, &machine, 200, bytes: 4), .fault)
-      XCTAssertEqual(load(&interface, &machine, 96, bytes: 4), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 200, bytes: 4), .fault)
+      XCTAssertEqual(loadOutcome(&interface, &machine, 96, bytes: 4), .fault)
       XCTAssertEqual(
         interface.access(
           .fetch, offset: 0, bytes: 4, value: 0, machine: &machine) { _, _ in false },
         .fault)
       XCTAssertEqual(
-        load(&interface, &machine, interface.regionBytes, bytes: 4), .fault)
+        loadOutcome(&interface, &machine, interface.regionBytes, bytes: 4), .fault)
     }
   }
 
   func testNegotiationPublishesALiveLaneWithFreshEpochs() throws {
     withInterface { interface, machine in
       XCTAssertEqual(negotiate(&interface, &machine), 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 1)
-      let firstEpoch = value(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 1)
+      let firstEpoch = readValue(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8)
       XCTAssertNotNil(firstEpoch)
       XCTAssertNotEqual(firstEpoch, 0)
       XCTAssertEqual(machine.zeroed.count, 2)
@@ -183,7 +183,7 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1)
       interface.completeTeardown(0)
       XCTAssertEqual(negotiate(&interface, &machine), 1)
-      let secondEpoch = value(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8)
+      let secondEpoch = readValue(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8)
       XCTAssertNotEqual(secondEpoch, firstEpoch)
     }
   }
@@ -193,33 +193,33 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       writeNegotiation(&interface, &machine)
       store(&interface, &machine, TvGpuDeviceInterface.reqFeaturesOffset, 1 << 9, bytes: 8)
       store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8), 0)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8), 0)
 
       writeNegotiation(&interface, &machine)
       store(&interface, &machine, TvGpuDeviceInterface.reqCommandCapacityOffset, 65_536)
       store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
 
       writeNegotiation(&interface, &machine)
       store(&interface, &machine, TvGpuDeviceInterface.commandRingBaseOffset, 0x100, bytes: 8)
       store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
 
       writeNegotiation(&interface, &machine)
       store(
         &interface, &machine, TvGpuDeviceInterface.receiptRingBaseOffset,
         machine.ramBase + 0x1000, bytes: 8)
       store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
 
       writeNegotiation(&interface, &machine)
       store(
         &interface, &machine, TvGpuDeviceInterface.commandRingBaseOffset,
         machine.ramBase + 0x1000 + 64, bytes: 8)
       store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset), 2)
 
       XCTAssertEqual(negotiate(&interface, &machine, client: 0), 2)
       XCTAssertEqual(negotiate(&interface, &machine, context: 0), 2)
@@ -231,7 +231,7 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
     withInterface { interface, machine in
       machine.failZero = true
       XCTAssertEqual(negotiate(&interface, &machine), 2)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
     }
   }
 
@@ -253,7 +253,7 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
     withInterface { interface, machine in
       XCTAssertEqual(
         store(&interface, &machine, TvGpuDeviceInterface.laneSelectOffset, 1), .stored)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneSelectOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneSelectOffset), 1)
       XCTAssertEqual(negotiate(&interface, &machine, client: 21, context: 22), 1)
       XCTAssertEqual(interface.laneStatus(1), .live)
       XCTAssertEqual(interface.laneStatus(0), .idle)
@@ -302,14 +302,14 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
     withInterface { interface, machine in
       XCTAssertEqual(negotiate(&interface, &machine), 1)
       store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 1)
       XCTAssertEqual(
         store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1), .fault)
       XCTAssertEqual(
         store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1), .fault)
       interface.completeTeardown(0)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8), 0)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneEpochOffset, bytes: 8), 0)
       XCTAssertFalse(interface.laneNeedsTeardown(0))
       XCTAssertNil(interface.liveLane(0))
     }
@@ -319,12 +319,12 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
     withInterface { interface, machine in
       XCTAssertEqual(negotiate(&interface, &machine), 1)
       interface.quarantineLane(0)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 2)
       XCTAssertEqual(
         store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1), .fault)
       store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1)
       interface.completeTeardown(0)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.laneStatusOffset), 0)
       XCTAssertEqual(negotiate(&interface, &machine), 1)
     }
   }
@@ -335,30 +335,30 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       let backing = machine.ramBase + 0x20_0000
       writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       let image = interface.resolveImage(lane: 0, id: 5)
       XCTAssertEqual(image?.width, 64)
       XCTAssertEqual(image?.base, backing)
 
       writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
 
       writeImage(&interface, &machine, id: 6, base: backing, bytes: 64 * 64 * 4 - 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
 
       writeImage(&interface, &machine, id: 6, base: backing + 8, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
 
       writeImage(&interface, &machine, id: 6, base: backing, bytes: 64 * 64 * 4, width: 16_385, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
 
       writeImage(&interface, &machine, id: 6, base: 0x1000, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
 
       XCTAssertNil(interface.resolveImage(lane: 1, id: 5))
     }
@@ -370,7 +370,7 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       let backing = machine.ramBase + 0x20_0000
       writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
 
       // A second lane cannot take either ring memory or registered backing
       // of the first. In particular the refusal happens before ring zeroing.
@@ -396,23 +396,23 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       writeImage(&interface, &machine, id: 8, base: backing + 0x1000, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
       XCTAssertEqual(
-        value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2,
+        readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2,
         "backing overlapping another lane refuses")
       writeImage(&interface, &machine, id: 8, base: lane1Command, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
       XCTAssertEqual(
-        value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2,
+        readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2,
         "backing overlapping the lane's own command ring refuses")
       writeImage(&interface, &machine, id: 8, base: machine.ramBase + 0x300000, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
 
       // Same-context aliases remain registrations of that context; execution
       // still rejects their use as overlapping source and destination.
       store(&interface, &machine, TvGpuDeviceInterface.laneSelectOffset, 0)
       writeImage(&interface, &machine, id: 6, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
     }
   }
 
@@ -431,15 +431,15 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       let backing = machine.ramBase + 0x20_0000
       writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 2) { _, _ in true }
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
       XCTAssertNotNil(interface.resolveImage(lane: 0, id: 5))
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 2) { _, _ in false }
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       XCTAssertNil(interface.resolveImage(lane: 0, id: 5))
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 2) { _, _ in false }
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
     }
   }
 
@@ -451,24 +451,24 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       XCTAssertNil(interface.surfaceImage(lane: 0))
       writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 3)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       // The surface resolves both as the lane's surface and as an image.
       XCTAssertEqual(interface.surfaceImage(lane: 0)?.id, 5)
       XCTAssertNotNil(interface.resolveImage(lane: 0, id: 5))
       // A second surface on the same lane refuses; a plain image registers.
       writeImage(&interface, &machine, id: 6, base: backing + 0x10000, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 3)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       // Retiring the surface clears the role; a new surface can register.
       store(&interface, &machine, TvGpuDeviceInterface.regIdOffset, 5, bytes: 8)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 2)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       XCTAssertNil(interface.surfaceImage(lane: 0))
       writeImage(&interface, &machine, id: 7, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 3)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       XCTAssertEqual(interface.surfaceImage(lane: 0)?.id, 7)
       // Teardown drops the surface with every other registration.
       store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1)
@@ -483,7 +483,7 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       let backing = machine.ramBase + 0x20_0000
       writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
       store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
-      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(readValue(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
       store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1)
       XCTAssertEqual(
         store(&interface, &machine, TvGpuDeviceInterface.regIdOffset, 6, bytes: 8), .fault)
