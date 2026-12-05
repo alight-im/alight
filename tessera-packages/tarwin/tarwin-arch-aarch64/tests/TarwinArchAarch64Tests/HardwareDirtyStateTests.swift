@@ -161,6 +161,37 @@ private let readOnlyBit = UInt64(1) << 7
   #expect(sealed & dirtyBit == 0)
 }
 
+@Test func dirtyTrackedPrivateDataRemainsWritableEvidenceAfterWriteTransition() throws {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16384, alignment: 16)
+  defer { storage.deallocate() }
+  let root: UInt64 = 0x80000
+  guard var tables = ArmUserTranslation(backing: storage, physical: root) else {
+    Issue.record("failed to open owned arena")
+    return
+  }
+  let va: UInt64 = 1 << 32
+  let pa: UInt64 = 0x24000
+  #expect(tables.insertCached(
+    virtual: va, physical: pa, write: true, execute: false, cachePolicy: .writeBack,
+    dirtyTracked: true))
+
+  let words = storage.bindMemory(to: UInt64.self)
+  let leafIndex = try #require(words.indices.first {
+    armStageOneDescriptorKind(words[$0], level: 3) == .leaf
+      && ArmDescriptorFormat.bits48.outputAddress(words[$0]) == pa
+  })
+  let clean = words[leafIndex]
+  #expect(armDirectDirtyState(of: clean, level: 3, layout: .direct) == .writableClean)
+  let dirty = armDirectDirtyAfterWriteEntry(clean, level: 3, layout: .direct)
+  #expect(dirty != 0)
+  words[leafIndex] = dirty
+
+  // The AP transition is evidence consumption, not loss of the page's
+  // writable-private-data role. Exact physical ownership still has to match.
+  #expect(tables.mapsPrivateDataPage(va, physical: pa))
+  #expect(!tables.mapsPrivateDataPage(va, physical: pa + 16384))
+}
+
 @Test func userTranslationRefusesImpossibleDirtyTracking() throws {
   let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16384, alignment: 16)
   defer { storage.deallocate() }
@@ -237,6 +268,28 @@ private let readOnlyBit = UInt64(1) << 7
       armDirectDirtyState(of: $0, level: 2, layout: .direct) == .writableClean
         && ArmDescriptorFormat.bits48.outputAddress($0) == blockPA
     })
+
+  // Once hardware or the software fault path consumes the first write, the
+  // same large translations remain writable dirty-tracked translations. Exact
+  // physical and permission evidence must survive the per-leaf AP transition.
+  for index in words.indices {
+    let state = armDirectDirtyState(of: words[index], level: 3, layout: .direct)
+    let output = ArmDescriptorFormat.bits48.outputAddress(words[index])
+    if state == .writableClean,
+      output >= contiguousPA, output < contiguousPA + armContiguous2MiBSize {
+      words[index] = armDirectDirtyAfterWriteEntry(words[index], level: 3, layout: .direct)
+    }
+    if armDirectDirtyState(of: words[index], level: 2, layout: .direct) == .writableClean,
+      output == blockPA {
+      words[index] = armDirectDirtyAfterWriteEntry(words[index], level: 2, layout: .direct)
+    }
+  }
+  let mapsWrittenContiguous = tables.mapsContiguous2MiB(
+    contiguousVA, physical: contiguousPA, write: true, execute: false, dirtyTracked: true)
+  let mapsWrittenBlock = tables.mapsBlock32MiB(
+    blockVA, physical: blockPA, write: true, execute: false, dirtyTracked: true)
+  #expect(mapsWrittenContiguous)
+  #expect(mapsWrittenBlock)
 }
 
 @Test func softwareDirtyTransitionAcceptsOnlyAWritePermissionFaultOfACleanLeaf() {

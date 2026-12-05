@@ -7,17 +7,31 @@ public struct RVStageOneConfiguration: Equatable, Sendable {
   /// this stage-one translation regime. Without that evidence the write-only
   /// leaf encoding is reserved rather than a shadow-stack page.
   public var shadowStack: Bool
+  /// Whether Svnapot's 64 KiB contiguous leaf encoding is exposed. Without
+  /// that evidence the N bit is reserved rather than a translation hint.
+  public var svnapot: Bool
+  /// Whether Svpbmt's memory-type override field is exposed. Without that
+  /// evidence every nonzero PBMT encoding is reserved.
+  public var svpbmt: Bool
+  /// Whether Svrsw60t59b is exposed. With that evidence bits 60...59 are
+  /// supervisor-software state ignored by translation in every PTE; without
+  /// it those bits are reserved future-standard metadata.
+  public var softwareBits60To59: Bool
 
   public init(
     levels: UInt8 = 4, physicalBits: UInt8 = 50,
     supervisorUserMemoryAccess: Bool = false, accessAndDirtyBits: Bool = true,
-    shadowStack: Bool = false
+    shadowStack: Bool = false, svnapot: Bool = false, svpbmt: Bool = false,
+    softwareBits60To59: Bool = false
   ) {
     self.levels = levels
     self.physicalBits = physicalBits
     self.supervisorUserMemoryAccess = supervisorUserMemoryAccess
     self.accessAndDirtyBits = accessAndDirtyBits
     self.shadowStack = shadowStack
+    self.svnapot = svnapot
+    self.svpbmt = svpbmt
+    self.softwareBits60To59 = softwareBits60To59
   }
 
   public var valid: Bool {
@@ -31,9 +45,13 @@ public struct RVStageOneConfiguration: Equatable, Sendable {
 /// exposed and the leaf has the architecture's 4 KiB shadow-stack encoding.
 /// That encoding is not ordinary write permission: ordinary reads use it,
 /// ordinary writes and instruction fetches fault, and the shadow-stack store
-/// form is outside TVISA. PBMT, global and software bits do not change
-/// address translation here; Svnapot's one architectural 64 KiB contiguous
-/// shape is implemented.
+/// form is outside TVISA. With Svpbmt exposed, PBMT memory types do not
+/// change address translation here; without it every nonzero PBMT encoding
+/// is reserved. Svnapot's one architectural 64 KiB contiguous shape is
+/// implemented only when exposed; the walker substitutes the low virtual
+/// page-number bits exactly as the direct walk specifies. Svrsw60t59b is
+/// likewise evidence-gated: bits 60...59 are software state only when that
+/// extension is exposed and otherwise remain reserved.
 public struct RVStageOneWalker: Sendable {
   public let configuration: RVStageOneConfiguration
 
@@ -52,6 +70,9 @@ public struct RVStageOneWalker: Sendable {
   private static let pbmtMask: UInt64 = 3 << 61
 
   private var virtualBits: UInt64 { UInt64(configuration.levels) * 9 + 12 }
+  private var upperReservedMask: UInt64 {
+    configuration.softwareBits60To59 ? 0x1f << 54 : 0x7f << 54
+  }
 
   private func canonical(_ va: UInt64) -> Bool {
     let used = virtualBits
@@ -117,16 +138,23 @@ public struct RVStageOneWalker: Sendable {
         // have no meaning on a table reference.
         guard level > 0,
           entry & (Self.user | Self.accessed | Self.dirty | Self.napot | Self.pbmtMask) == 0,
-          entry & (0x7f << 54) == 0
+          entry & upperReservedMask == 0
         else { return .fault(.stage1Reserved(virtualAddress)) }
         table = physicalAddress(in: entry)
         level -= 1
         continue
       }
-      // Bits 58...54 are reserved. Bits 60 and 59 are the architecture's
-      // software-reserved extension and do not alter translation. PBMT 3 is
-      // reserved; the other memory types do not alter permissions or address.
-      guard entry & (0x1f << 54) == 0, entry & Self.pbmtMask != 3 << 61 else {
+      // Bits 58...54 are reserved for future standard metadata. Bits 60...59
+      // join the ordinary RSW bits as supervisor-software state only when
+      // Svrsw60t59b is exposed; without that evidence they are reserved too.
+      // Without Svpbmt the whole nonzero PBMT field is reserved, and PBMT 3
+      // remains reserved even with the feature. Neither field alters
+      // permissions or address translation here.
+      let pbmt = entry & Self.pbmtMask
+      guard entry & upperReservedMask == 0,
+        pbmt != 3 << 61,
+        pbmt == 0 || configuration.svpbmt
+      else {
         return .fault(.stage1Reserved(virtualAddress))
       }
       let writeWithoutRead = entry & Self.write != 0 && entry & Self.read == 0
@@ -145,8 +173,11 @@ public struct RVStageOneWalker: Sendable {
         // Svnapot's one currently architectural NAPOT shape is 64 KiB at the
         // 4 KiB leaf level. The order marker is PPN bit three (1000 in the low
         // nibble); the walker clears that marker to form the naturally aligned
-        // base. Any other encoding is reserved.
-        guard level == 0, (physicalAddress(in: entry) >> 12) & 0xf == 8 else {
+        // base. Without Svnapot evidence the N bit itself is reserved, as is
+        // every other NAPOT shape.
+        guard configuration.svnapot, level == 0,
+          (physicalAddress(in: entry) >> 12) & 0xf == 8
+        else {
           return .fault(.stage1Reserved(virtualAddress))
         }
       } else {

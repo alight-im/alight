@@ -378,6 +378,26 @@ final class WalkerTests: XCTestCase {
     return (root, leafEntryAddress)
   }
 
+  private func rvNapotLeaf(_ physical: UInt64, flags: UInt64) -> UInt64 {
+    let basePPN = (physical >> 12) & ~UInt64(0xf)
+    return (((basePPN | 8) << 10) | 1 | flags) | UInt64(1) << 63
+  }
+
+  private func makeRVNapotTables(
+    _ memory: FlatMemory, leaf: UInt64, va: UInt64
+  ) -> (root: UInt64, leafTable: UInt64) {
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x11000
+    let level0: UInt64 = 0x12000
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(2) * 8, rvTable(level1))
+    _ = memory.store64(level1 + index(1) * 8, rvTable(level0))
+    for copy in 0..<UInt64(16) {
+      _ = memory.store64(level0 + copy * 8, leaf)
+    }
+    return (root, level0)
+  }
+
   func testRVWritableLeafTranslatesAndUpdatesAccessDirtyState() {
     let (memory, stage2) = makeIdentityMachine()
     let data: UInt64 = 0x20000
@@ -651,7 +671,8 @@ final class WalkerTests: XCTestCase {
 
     let rvConfiguration = RVStageOneConfiguration(
       levels: 4, physicalBits: 56,
-      supervisorUserMemoryAccess: true, accessAndDirtyBits: true, shadowStack: true)
+      supervisorUserMemoryAccess: true, accessAndDirtyBits: true,
+      shadowStack: true, svnapot: true, svpbmt: true, softwareBits60To59: true)
     let rv = NestedStageOneDescription.rv64(
       configuration: rvConfiguration, rootIntermediateAddress: 0x12000)
     XCTAssertEqual(
@@ -661,9 +682,9 @@ final class WalkerTests: XCTestCase {
       rv)
     XCTAssertNil(
       NestedStageOneDescription(
-        mode: rv.mode, packedConfiguration: rv.packedConfiguration | 1 << 19,
+        mode: rv.mode, packedConfiguration: rv.packedConfiguration | 1 << 22,
         rootIntermediateAddress: rv.rootIntermediateAddress),
-      "rv64 configuration bit 19 is reserved")
+      "rv64 configuration bit 22 is reserved")
     XCTAssertNil(
       NestedStageOneDescription(
         mode: 0, packedConfiguration: 0, rootIntermediateAddress: 0x1000))
@@ -707,6 +728,133 @@ final class WalkerTests: XCTestCase {
     }
   }
 
+  func testRVSvnapotEncodingIsReservedWithoutEvidence() {
+    let (memory, stage2) = makeIdentityMachine()
+    let frame: UInt64 = 0x40000
+    let va: UInt64 = 0x4678
+    let leaf = rvNapotLeaf(frame, flags: 1 << 1 | 1 << 2 | 1 << 4)
+    let table = makeRVNapotTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+    XCTAssertEqual(memory.readWord(table.leafTable), leaf)
+  }
+
+  func testRVSvnapotReplicationTranslatesAcrossTheContiguousRange() {
+    let (memory, stage2) = makeIdentityMachine()
+    let frame: UInt64 = 0x40000
+    let firstVA: UInt64 = 0x4678
+    let lastVA: UInt64 = 0xf000
+    let leaf = rvNapotLeaf(frame, flags: 1 << 1 | 1 << 2 | 1 << 4)
+    let table = makeRVNapotTables(memory, leaf: leaf, va: firstVA)
+    // RSW state is software-owned and does not make one copy a different
+    // translation. Hardware access-state updates are likewise per 4 KiB copy.
+    _ = memory.store64(table.leafTable, leaf | 1 << 8)
+    let walker = RVStageOneWalker(
+      configuration: RVStageOneConfiguration(levels: 3, svnapot: true))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: firstVA, rootIntermediateAddress: table.root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: frame + firstVA, intermediateAddress: frame + firstVA,
+        permissions: [.read, .write]))
+
+    let firstIndex = (firstVA >> 12) & 511
+    XCTAssertEqual(memory.readWord(table.leafTable + firstIndex * 8), leaf | 1 << 6 | 1 << 7)
+    XCTAssertEqual(memory.readWord(table.leafTable), leaf | 1 << 8)
+
+    // Accessed/dirty divergence across aliases is normal hardware state; the
+    // direct walk consumes the PTE its own index selects.
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: lastVA, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: frame + lastVA, intermediateAddress: frame + lastVA,
+        permissions: [.read, .write]))
+  }
+
+  func testRVSvnapotRejectsWrongShapeEvenWithEvidence() {
+    let (memory, stage2) = makeIdentityMachine()
+    let va: UInt64 = 0x678
+    // The low-PPN pattern is 1 rather than the architecture's 64 KiB marker 8.
+    let leaf = rvLeaf(0x41000, flags: 1 << 1 | 1 << 2 | 1 << 4) | UInt64(1) << 63
+    let table = makeRVTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(
+      configuration: RVStageOneConfiguration(levels: 3, svnapot: true))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+  func testRVPBMTIsReservedWithoutSvpbmtEvidence() {
+    let (memory, stage2) = makeIdentityMachine()
+    let va: UInt64 = 0x678
+    let leaf = rvLeaf(0x20000, flags: 1 << 1 | 1 << 2 | 1 << 4) | UInt64(1) << 61
+    let table = makeRVTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+  func testRVPBMTThreeAndUpperExtensionBitsAreReservedWithSvpbmtEvidence() {
+    for metadata in [UInt64(3) << 61, UInt64(1) << 59, UInt64(1) << 60] {
+      let (memory, stage2) = makeIdentityMachine()
+      let va: UInt64 = 0x678
+      let leaf = rvLeaf(0x20000, flags: 1 << 1 | 1 << 2 | 1 << 4) | metadata
+      let table = makeRVTables(memory, leaf: leaf, va: va)
+      let walker = RVStageOneWalker(
+        configuration: RVStageOneConfiguration(levels: 3, svpbmt: true))
+
+      XCTAssertEqual(
+        walker.translate(
+          virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+          privilege: .user, stage2: stage2, memory: memory),
+        .fault(.stage1Reserved(va)))
+    }
+  }
+
+  func testRVUpperSoftwareBitsTranslateOnlyWithSvrswEvidence() {
+    let metadata = UInt64(1) << 59 | UInt64(1) << 60
+    for softwareBits in [false, true] {
+      let (memory, stage2) = makeIdentityMachine()
+      let data: UInt64 = 0x20000
+      let va: UInt64 = 0x678
+      let leaf = rvLeaf(data, flags: 1 << 1 | 1 << 2 | 1 << 4) | metadata
+      let table = makeRVTables(memory, leaf: leaf, va: va)
+      // Svrsw60t59b applies to every PTE, including table references. This
+      // virtual address selects index zero at both upper levels.
+      _ = memory.store64(table.root, memory.readWord(table.root) | metadata)
+      _ = memory.store64(0x11000, memory.readWord(0x11000) | metadata)
+      let walker = RVStageOneWalker(
+        configuration: RVStageOneConfiguration(
+          levels: 3, physicalBits: 56, softwareBits60To59: softwareBits))
+
+      XCTAssertEqual(
+        walker.translate(
+          virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+          privilege: .user, stage2: stage2, memory: memory),
+        softwareBits
+          ? .translated(
+            hostAddress: data + va, intermediateAddress: data + va,
+            permissions: [.read, .write])
+          : .fault(.stage1Reserved(va)))
+    }
+  }
+
   func testRVPBMTMetadataDoesNotBecomePhysicalAddressOrFaultTranslation() {
     for pbmt in [UInt64(1), 2] {
       let (memory, stage2) = makeIdentityMachine()
@@ -715,7 +863,7 @@ final class WalkerTests: XCTestCase {
       let leaf = rvLeaf(data, flags: 1 << 1 | 1 << 2 | 1 << 4) | pbmt << 61
       let table = makeRVTables(memory, leaf: leaf, va: va)
       let walker = RVStageOneWalker(
-        configuration: RVStageOneConfiguration(levels: 3, physicalBits: 56))
+        configuration: RVStageOneConfiguration(levels: 3, physicalBits: 56, svpbmt: true))
 
       XCTAssertEqual(
         walker.translate(

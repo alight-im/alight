@@ -6,6 +6,13 @@ Harmony, the Swift AI assistant, is open source as well but published in
 its own repository, [alight-im/harmony](https://github.com/alight-im/harmony);
 it is not part of this mirror.
 
+The mirror is an export, not the canonical history. Cairn can force-replace
+the branch when correcting or regenerating that export, so mirror commit
+hashes and ancestry are ephemeral transport details rather than release
+provenance. Validate a tagged release, a signed artifact or the tree at a
+fetched head rather than treating an untagged mirror commit as durable
+identification.
+
 | Folder | Holds |
 | --- | --- |
 | [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |

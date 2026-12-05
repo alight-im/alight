@@ -12,6 +12,13 @@ private func tarwinRoot() -> URL {
     .deletingLastPathComponent()  // tarwin
 }
 
+private func hostedKernelPopulationKeys(_ script: String) -> [String]? {
+  guard let open = script.range(of: "hosted_kernel_cases='") else { return nil }
+  let rest = script[open.upperBound...]
+  guard let close = rest.firstIndex(of: "'") else { return nil }
+  return rest[..<close].split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+}
+
 private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   guard let entry = hostSuiteEntry(id: id) else { return [id, "missing"] }
   let kind: String
@@ -127,6 +134,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
     "integration.qemu-network-guest", "integration.metal-hosted",
     "integration.hosted-io-preflight", "integration.hosted-kernel-conformance",
+    "integration.hosted-kernel-extended-conformance",
     "platform.composition-boundaries", "boot.w0-boundaries",
     "boot.section6-chain", "boot.section6-scenarios", "boot.section6-probes",
   ])
@@ -197,12 +205,69 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
 
   let script = try String(
     contentsOf: tarwinRoot().appendingPathComponent(path), encoding: .utf8)
+  let common = try String(
+    contentsOf: tarwinRoot().appendingPathComponent("conformance/hosted-kernel-conformance-common.sh"),
+    encoding: .utf8)
   for key in captures {
     #expect(script.contains(key), Comment(rawValue: key))
   }
-  #expect(script.contains("--output \"$evidence\""))
-  #expect(script.contains("tarwin-hosted-conformance"))
-  #expect(script.contains("tarwin-hosted-case"))
+  let population = try #require(hostedKernelPopulationKeys(script))
+  #expect(population == captures)
+  #expect(script.contains("hosted-kernel-conformance-common.sh"))
+  #expect(common.contains("--output \"$evidence\""))
+  #expect(common.contains("tarwin-hosted-conformance"))
+  #expect(common.contains("tarwin-hosted-case"))
+}
+
+@Test func hostedKernelExtendedConformancePublishesFreshMachineEvidence() throws {
+  let entry = try #require(hostSuiteEntry(id: "integration.hosted-kernel-extended-conformance"))
+  guard case .script(let path) = entry.execution else {
+    Issue.record("extended hosted kernel conformance is not registered as a script")
+    return
+  }
+  #expect(path == "conformance/check-hosted-kernel-extended-conformance.sh")
+  #expect(entry.suite == "system-calls")
+  #expect(entry.requirements == [.apple])
+  #expect(entry.takesWorkDirectory)
+  let captures = [
+    "power.10000-cycles", "power.connected-standby", "power.wake", "power.thermal",
+    "device.dma-isolation", "device.interrupts", "device.restart-under-load", "device.hotplug-removal",
+    "probes.verifier-positive", "probes.verifier-negative", "probes.hooks",
+    "limits.physical-memory", "limits.processes", "limits.threads-default", "limits.threads-policy",
+    "limits.handles-default", "limits.handles-policy", "limits.channel-bytes", "limits.channel-handles",
+    "limits.queue-default", "limits.queue-option", "limits.port-packets",
+    "limits.ring-range-and-power-of-two", "limits.mappings", "limits.memory-object-bytes",
+    "limits.timers", "limits.virtual-machines", "limits.vcpus", "limits.probe-instructions",
+    "limits.probe-map-entries",
+    "trace.log-filter-ring", "trace.per-cpu-events", "trace.user-ring", "trace.monotonic",
+    "trace.counters-ownership", "trace.counter-callchains", "trace.panic-warm-reset",
+  ]
+  #expect(entry.workEvidenceFiles.count == captures.count + 1)
+  #expect(entry.workEvidenceFiles.contains("evidence/hosted-conformance.tsv"))
+  for key in captures {
+    #expect(entry.workEvidenceFiles.contains("evidence/\(key).log"), Comment(rawValue: key))
+    #expect(entry.relatedCases.contains(key), Comment(rawValue: key))
+  }
+  for suite in ["devices", "power", "probes", "limits"] {
+    #expect(entry.additionalSuites.contains(suite), Comment(rawValue: suite))
+  }
+  let core = try #require(hostSuiteEntry(id: "integration.hosted-kernel-conformance"))
+  #expect(Set(entry.relatedCases).isDisjoint(with: Set(core.relatedCases)))
+
+  let script = try String(
+    contentsOf: tarwinRoot().appendingPathComponent(path), encoding: .utf8)
+  let common = try String(
+    contentsOf: tarwinRoot().appendingPathComponent("conformance/hosted-kernel-conformance-common.sh"),
+    encoding: .utf8)
+  for key in captures {
+    #expect(script.contains(key), Comment(rawValue: key))
+  }
+  let population = try #require(hostedKernelPopulationKeys(script))
+  #expect(population == captures)
+  #expect(script.contains("hosted-kernel-conformance-common.sh"))
+  #expect(common.contains("--output \"$evidence\""))
+  #expect(common.contains("tarwin-hosted-conformance"))
+  #expect(common.contains("tarwin-hosted-case"))
 }
 
 // Every conformance-owned check script is a runner entry. The scripts are
