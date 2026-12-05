@@ -751,27 +751,32 @@ public actor MeshAgent {
   /// Completion retries until the bootstrap lands or dies trying: the
   /// authority expires bootstraps after an hour, so a device whose first
   /// attempt met an unreachable authority still rotates within the hour —
-  /// never silently classical forever. One loop at a time; a fresh
-  /// enrollment's bootstrap supersedes.
+  /// never silently classical forever.
   private var acsCompletionTask: Task<Void, Never>?
 
   private func startACSCompletionLoop() {
-    acsCompletionTask?.cancel()
+    // Both enrollment and bring-up can reach here. Cancelling an exchange
+    // already on the wire can lose the response to a consumed bootstrap.
+    guard acsCompletionTask == nil else { return }
     acsCompletionTask = Task { [weak self] in
-      var backoff = 5.0
-      let deadline = Date().addingTimeInterval(3300)
-      while !Task.isCancelled, Date() < deadline {
-        await self?.completeACSEnrollment()
-        guard let self, FileManager.default.fileExists(
-          atPath: self.configuration.stateDir.appending(path: "acs-bootstrap").path())
-        else { return }
-        do {
-          try await Task.sleep(for: .seconds(backoff))
-        } catch {
-          return
-        }
-        backoff = min(backoff * 2, 300)
+      await self?.runACSCompletionLoop()
+    }
+  }
+
+  private func runACSCompletionLoop() async {
+    defer { acsCompletionTask = nil }
+    var backoff = 5.0
+    let deadline = Date().addingTimeInterval(3300)
+    let bootstrap = configuration.stateDir.appending(path: "acs-bootstrap")
+    while !Task.isCancelled, Date() < deadline {
+      await completeACSEnrollment()
+      guard FileManager.default.fileExists(atPath: bootstrap.path()) else { return }
+      do {
+        try await Task.sleep(for: .seconds(backoff))
+      } catch {
+        return
       }
+      backoff = min(backoff * 2, 300)
     }
   }
 
@@ -789,6 +794,7 @@ public actor MeshAgent {
         throw MeshScaleError.malformed("acs authority url is invalid")
       }
       let acsEnrollment = try await ACSKeyClient(baseURL: authorityURL).enroll(bootstrap: bootstrap)
+      guard try String(contentsOf: bootstrapPath, encoding: .utf8) == bootstrap else { return }
       let state = ACSDeviceState(
         device: acsEnrollment.device, user: acsEnrollment.user,
         organization: acsEnrollment.organization,
