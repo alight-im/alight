@@ -112,8 +112,12 @@ private func withEvacuationPool(
     #expect(state.continuationVictim == 0)
     #expect(segment.shardUsedBytes(0) != originalVictimBytes)
 
+    // The second quantum has room to scan past the last moved occupant.
+    // That extra scan is what proves victim exhaustion in the same pass; a
+    // quantum ending exactly on the final move cannot distinguish completion
+    // from more unseen occupants and must continue once more.
     let second = executeVirtEvacuationMaintenance(
-      state: &state, directory: directory, blocks: 1,
+      state: &state, directory: directory, blocks: 2,
       withPoolSegment: { index, body in
         guard index == segmentIndex else { return false }
         body(&segment)

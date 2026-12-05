@@ -155,11 +155,12 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         case 0:
           return (Array([0, 0, 0, 2, 0xb0, 0xb2].prefix(inputLength)), 0)
         case 0xb0:
-          var page = [UInt8](repeating: 0, count: 28)
+          var page = [UInt8](repeating: 0, count: 64)
           page[1] = 0xb0
-          page[3] = 24
+          page[3] = 60
           page[23] = 64
           page[27] = 1
+          page[43] = 128
           return (Array(page.prefix(inputLength)), 0)
         case 0xb2:
           return (Array([0, 0xb2, 0, 4, 0, 0x80, 0, 0].prefix(inputLength)), 0)
@@ -182,6 +183,12 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
       answer.replaceSubrange(8..<16, with: Array("TARWIN  ".utf8))
       answer.replaceSubrange(16..<32, with: Array("XHCI DISK       ".utf8))
       return (Array(answer.prefix(inputLength)), 0)
+    case 0xa3:  // REPORT SUPPORTED OPERATION CODES, one-command format.
+      guard case .directAccess = unit, cdb.count >= 12, cdb[1] == 0x0c, cdb[2] == 1
+      else { return failed() }
+      var answer = [UInt8](repeating: 0, count: inputLength)
+      if cdb[3] == 0x41 || cdb[3] == 0x93, answer.count >= 2 { answer[1] = 3 }
+      return (answer, 0)
     case 0x03:  // REQUEST SENSE: the key the unit last recorded, taken once.
       var sense = [UInt8](repeating: 0, count: 18)
       sense[0] = 0x70
@@ -252,7 +259,9 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         if !good { senseKeys[lun] = 5 }
         phase = .status(tag: tag, status: good ? 0 : 1, residue: 0)
       } else {
-        guard cdb[0] == 0x2a || cdb[0] == 0x42, case .directAccess = units[lun] else {
+        guard cdb[0] == 0x2a || cdb[0] == 0x42 || cdb[0] == 0x41 || cdb[0] == 0x93,
+          case .directAccess = units[lun]
+        else {
           senseKeys[lun] = 5
           phase = .status(tag: tag, status: 1, residue: transferBytes)
           return .ack
@@ -279,6 +288,19 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         let end = start + count * Self.blockBytes
         if count * Self.blockBytes == bytes.count, end <= media[lun, default: []].count {
           media[lun]?.replaceSubrange(start..<end, with: bytes)
+        } else {
+          status = 1
+        }
+      } else if cdb[0] == 0x41 || cdb[0] == 0x93 {
+        let wide = cdb[0] == 0x93
+        let lba = wide ? big(cdb[2..<10]) : big(cdb[2..<6])
+        let count = wide ? big(cdb[10..<14]) : big(cdb[7..<9])
+        let start = lba * Self.blockBytes
+        let end = start + count * Self.blockBytes
+        if bytes.count == Self.blockBytes, count != 0, end <= media[lun, default: []].count {
+          for position in start..<end {
+            media[lun]?[position] = bytes[position % Self.blockBytes]
+          }
         } else {
           status = 1
         }
@@ -452,11 +474,12 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
         case 0:
           return (Array([0, 0, 0, 2, 0xb0, 0xb2].prefix(inputLength)), 0)
         case 0xb0:
-          var page = [UInt8](repeating: 0, count: 28)
+          var page = [UInt8](repeating: 0, count: 64)
           page[1] = 0xb0
-          page[3] = 24
+          page[3] = 60
           page[23] = 64
           page[27] = 1
+          page[43] = 128
           return (Array(page.prefix(inputLength)), 0)
         case 0xb2:
           return (Array([0, 0xb2, 0, 4, 0, 0x80, 0, 0].prefix(inputLength)), 0)
@@ -471,6 +494,11 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
       answer.replaceSubrange(8..<16, with: Array("TARWIN  ".utf8))
       answer.replaceSubrange(16..<32, with: Array("UAS DISK        ".utf8))
       return (Array(answer.prefix(inputLength)), 0)
+    case 0xa3:  // REPORT SUPPORTED OPERATION CODES, one-command format.
+      guard cdb.count >= 12, cdb[1] == 0x0c, cdb[2] == 1 else { return ([], 1) }
+      var answer = [UInt8](repeating: 0, count: inputLength)
+      if cdb[3] == 0x41 || cdb[3] == 0x93, answer.count >= 2 { answer[1] = 3 }
+      return (answer, 0)
     case 0xa0:  // REPORT LUNS: every served unit in peripheral-address form.
       var answer = [UInt8](repeating: 0, count: 8)
       let length = servedLUNs.count * 8
@@ -516,7 +544,9 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
     case 0x25: return .input(8)
     case 0x28: return .input(big(cdb[7..<9]) * Self.blockBytes)
     case 0xa0: return .input(big(cdb[6..<10]))
+    case 0xa3: return .input(big(cdb[6..<10]))
     case 0x2a: return .output(big(cdb[7..<9]) * Self.blockBytes)
+    case 0x41, 0x93: return .output(Self.blockBytes)
     case 0x42: return .output(big(cdb[7..<9]))
     default: return .none
     }
@@ -607,6 +637,22 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
         let end = start + count * Self.blockBytes
         if var medium = media[lun], end <= medium.count {
           medium.replaceSubrange(start..<end, with: bytes)
+          media[lun] = medium
+        } else {
+          status = 1
+        }
+      } else if cdb[0] == 0x41 || cdb[0] == 0x93 {
+        let wide = cdb[0] == 0x93
+        let lba = wide ? big(cdb[2..<10]) : big(cdb[2..<6])
+        let count = wide ? big(cdb[10..<14]) : big(cdb[7..<9])
+        let start = lba * Self.blockBytes
+        let end = start + count * Self.blockBytes
+        if bytes.count == Self.blockBytes, count != 0, var medium = media[lun],
+          end <= medium.count
+        {
+          for position in start..<end {
+            medium[position] = bytes[position % Self.blockBytes]
+          }
           media[lun] = medium
         } else {
           status = 1
@@ -709,6 +755,9 @@ final class XHCIStorageTests: XCTestCase {
     XCTAssertEqual(
       try disk.read(lba: 1, blocks: 1), [UInt8](repeating: 0, count: SimulatedMassStorage.blockBytes))
     XCTAssertEqual(try disk.read(lba: 2, blocks: 1), Array(written.suffix(SimulatedMassStorage.blockBytes)))
+    try disk.zero(lba: 2, blocks: 1)
+    XCTAssertEqual(
+      try disk.read(lba: 2, blocks: 1), [UInt8](repeating: 0, count: SimulatedMassStorage.blockBytes))
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
   }
@@ -772,6 +821,10 @@ final class XHCIStorageTests: XCTestCase {
       [UInt8](repeating: 0, count: SimulatedUASStorage.blockBytes))
     XCTAssertEqual(
       try disk.read(lba: 2, blocks: 1), Array(written.suffix(SimulatedUASStorage.blockBytes)))
+    try disk.zero(lba: 2, blocks: 1)
+    XCTAssertEqual(
+      try disk.read(lba: 2, blocks: 1),
+      [UInt8](repeating: 0, count: SimulatedUASStorage.blockBytes))
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
   }

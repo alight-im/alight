@@ -22,7 +22,7 @@ public struct USBBlockService: ~Copyable {
         capacity: disk.blocks,
         blockBytes: UInt32(disk.blockBytes), maxVectors: 32, flush: true,
         fua: disk.forceUnitAccess && !disk.readOnly, discard: disk.maxDiscardBlocks != 0,
-        zero: false,
+        zero: disk.maxZeroBlocks != 0,
         readOnly: disk.readOnly)
     else { throw StorageError.bounds }
     self.maxBlocks = UInt32(BulkOnly.limit / disk.blockBytes)
@@ -40,7 +40,8 @@ public struct USBBlockService: ~Copyable {
     func done(_ status: BlockStatus) -> BlockCompletion {
       BlockCompletion(id: r.id, epoch: r.epoch, queue: r.queue, status: status)
     }
-    let maximum = r.op == .discard ? disk.maxDiscardBlocks : maxBlocks
+    let maximum =
+      r.op == .discard ? disk.maxDiscardBlocks : r.op == .zero ? disk.maxZeroBlocks : maxBlocks
     guard limits.supports(r), r.blocks <= UInt64(maximum) else { return done(.unsupported) }
     do {
       if r.op == .flush {
@@ -49,6 +50,10 @@ public struct USBBlockService: ~Copyable {
       }
       if r.op == .discard {
         try disk.discard(lba: r.lba, blocks: UInt32(r.blocks))
+        return done(.ok)
+      }
+      if r.op == .zero {
+        try disk.zero(lba: r.lba, blocks: UInt32(r.blocks))
         return done(.ok)
       }
       let bytes = Int(r.blocks) * Int(limits.blockBytes)

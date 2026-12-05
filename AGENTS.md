@@ -115,6 +115,10 @@ or UI target. Keep private resources and configuration in the internal
 target. GitHub builds the Cairn client on Linux; build its macOS extension
 locally.
 
+## Documentation in DocKit
+
+All documentation lives in DocKit, never in markdown files. When you change public API surface — types, methods, enums, syscalls — write or update the inline `///` documentation on the declarations you touch as part of the same change, never as a follow-up. Conceptual, architecture and guide documentation is written as DocKit `@DocPage` Swift files (one file per page, sharded by subsystem) under the subsystem's documentation tree, using the flat `[DocNode]` builder and the chainable modifiers; never author new `.md` documentation. DocKit itself lives in `swift-packages/dokit` and stays zero-dependency and decoupled so KiOS can adopt it.
+
 ## Building and testing through the queue
 
 On a shared build machine every compile and test run goes through the

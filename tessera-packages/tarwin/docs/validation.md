@@ -164,7 +164,10 @@ conformance row is recorded exactly once because the duplicated loop was
 dropped from the Darwin gate. Machine-local `not run` diagnostics are still
 missing evidence,
 not failures; the boot matrix's exit status 2 keeps that distinction rather
-than being folded into a boot contradiction.
+than being folded into a boot contradiction. A host Swift suite whose command
+exits green must still produce non-skipped execution evidence in its XCTest
+log or xUnit output; a green build with no executed non-skipped test case is
+recorded as that suite's failure, never as a pass.
 
 Two wiring rows are easy to misread. The lifecycle gate compiles
 `TarwinTaskLifecycle` with the launch, memory, security, scheduling, IPC and
@@ -255,6 +258,16 @@ counter is explicit missing evidence. Its pass means discovery, exact
 kernel-only programming, kernel counting, user-mode exclusion and the
 stopped-counter guarantee executed on QEMU, not physical-processor
 acceptance.
+
+The aarch64 generic-watchdog probe at
+`tarwin-arch-aarch64/tests/GenericWatchdogProbe/run.sh` executes the
+production SBSA watchdog driver on QEMU's emulated `sbsa-gwdt`. Its positive
+verdict means exact identification and quiescent initial state, revision-one
+timeout programming, enable readback, one refresh for one new dispatch,
+first-stage timeout evidence and refusal to service after that warning. It is
+watchdog device-model evidence, not physical watchdog or platform-reset
+acceptance. Missing QEMU is missing harness evidence; a QEMU or probe failure
+is a failed probe, not a pass.
 
 `tarwin-arch-rv64/tests/check-conformance.sh` is intentionally not invoked by
 the root gate: it is the package-local parallel aggregate of the rv64 compile,
@@ -348,11 +361,15 @@ The hosted implementation is real, but its scope is exact:
   tasks. It spawns with no inherited file descriptors, an empty environment
   and clean signal state, starts suspended by default, requires a bootstrap
   send right rather than exposing the parent's ambient bootstrap namespace,
-  is meant to have its exit edge registered before user code resumes, reaps
-  nonblocking and caches exact exit-or-signal status once, refuses recycled
-  process-number evidence and destroys an unreaped child by killing and
-  reaping it. The launch benchmark
-  compares cost beside unrelated live processes. This is process-supervision
+  can install a borrowed task-exception send right in the same spawn in the
+  `EXCEPTION_DEFAULT` plus `MACH_EXCEPTION_CODES`/`ARM_THREAD_STATE64` form
+  `HostExceptionPort` serves (so the first user instruction cannot fault
+  before its handler exists), is meant to have its exit edge registered
+  before user code resumes, reaps nonblocking and caches exact exit-or-signal
+  status once, refuses recycled process-number evidence and destroys an
+  unreaped child by killing and reaping it. The launch benchmark compares
+  ordinary and exception-port launch cost beside unrelated live processes.
+  This is process-supervision
   evidence only; it is not yet the complete verified guest application
   launch path.
 - `tessera/build/tarwin-hosted` composes Tarwind, the hosted kernel, as a
@@ -380,12 +397,11 @@ The hosted implementation is real, but its scope is exact:
   `TarwinArchHostedMachine`, drives production kernel packages on hosted
   virtual CPUs and writes captures using the acceptance outcome vocabulary
   under a `tarwin-hosted` system identity that cannot be misread as native
-  acceptance. Its implemented inventory includes the six Loader and code
-  signing keys `loader.relocations`, `loader.image-integrity`,
-  `loader.page-integrity`, `loader.expiry-revocation`,
-  `loader.train-target` and `loader.trust-state`, driven over production
-  TarwinLoader admission, page-in verification, relocation and trust-state
-  machinery. The host-suite registry also has an end-to-end
+  acceptance. Its recurring cross-suite population is owned by the runner
+  registry rather than this guide and currently spans object enforcement,
+  IPC, syscall dispatch/user-copy isolation, scheduling and time behavior,
+  memory, allocator, loader, security, boot/update behavior and exact CPU
+  limits. The host-suite registry also has an end-to-end
   `integration.hosted-kernel-conformance` row: it builds the real runner
   through the compile queue, executes the registry's current cross-suite
   population with one fresh hosted kernel composition per case, and publishes
@@ -563,6 +579,16 @@ tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> \
   --release-root <root-certificate.der> \
   --boot-driver <archive-member>
 
+tarwin-package-pack macosarchivematerialize --release-archive <release.zip> \
+  --output <release-directory> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
+tarwin-package-pack macosimagematerialize --release-disk-image <release.dmg> \
+  --output <release-directory> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
 tarwin-package-pack releasebundle --package <archive> --output <bundle> \
   --recovery-boot-set <archive> --recovery-signature <signature> \
   --release-root <root-certificate.der> \
@@ -613,6 +639,14 @@ artifact. `macosimage` never replaces an existing output. Likewise,
 `.DS_Store` and `._*` names are tolerated only as macOS metadata in
 carried-media layouts; recovery never interprets them.
 
+The two `materialize` forms are the only supported return path from those
+transports to a release layout. They decode into a private sibling, apply the
+same canonical transport checks as the corresponding checker, authenticate
+that exact tree under installation trust, synchronize it and rename it only
+after success. Never unpack a transport with a general-purpose host tool and
+treat the result as installable: malformed or unauthentic input must leave no
+operator-visible release directory.
+
 Release CI ships the install layout and its two macOS transports as one
 family, because validating `release/`, `release.zip` and `release.dmg`
 separately proves each artifact authentic but not that all three belong to
@@ -658,11 +692,16 @@ it invokes release-validation filters with `swift test -c release` so
 debug-only conditional compilation, assertions or optimizer-visible behavior
 cannot stand in for the optimized artifacts being published. A debug filtered
 run remains useful development evidence, not release-validation evidence.
-Push and pull-request validation also run a lighter release-plan smoke when
-package manifests, mirror-boundary files, validation sources or vetted plugin
-inputs change. The smoke uses the same planner as manual release dispatch to
-plan every currently source-containable registered Linux release against the
-real checkout. MeshScale is explicitly deferred while its closure still has a
+Linux release artifact validation also inspects the ELF program interpreter:
+a dynamically linked executable must carry exactly the platform loader
+(`/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`); a toolchain,
+foreign-architecture, duplicate, malformed, unreported or missing interpreter
+fails validation rather than producing an artifact that cannot start on the
+target system. Push and pull-request validation also run a lighter
+release-plan smoke when package manifests, mirror-boundary files, validation
+sources or vetted plugin inputs change. The smoke uses the same planner as
+manual release dispatch to plan every currently source-containable registered
+Linux release against the real checkout. MeshScale is explicitly deferred while its closure still has a
 remote Swift package dependency; that deferral is printed evidence of the
 boundary, not a silent pass. The smoke proves registry and closure wiring,
 not that any artifact was built or booted.

@@ -508,6 +508,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var composition = EarlyBootComposition()
   #expect(admitComposition(fixture, into: &composition) == nil)
   #expect(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  #expect(admitCompositionKernelImage(fixture, into: &composition) == nil)
   let usable = establishCompositionInventory(fixture, into: &composition)
   #expect(usable == nil && composition.usableMemoryBytes == fixture.usableBytes)
 
@@ -568,13 +569,49 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   }
   #expect(composition.bootEntropyAdmitted && !composition.bootEntropySeedHeld)
   guard case .success(let layout) = composition.establishHeap(
-    allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   else { Issue.record("heap establishment refused"); return }
   // 16 MiB of usable memory sizes the extent at the 4 MiB clamp: the sizing
-  // is the inventory's evidence, not a caller assertion.
+  // is the inventory's evidence, not a caller assertion. The allocator base
+  // is deliberately outside the fixture kernel's virtual image extent.
   #expect(
     layout.heapExtent.length == 4 << 20 && composition.heapEstablished
-      && layout.heapExtent.base == 0xffff_8000_0000_0000 + 5 * 4096)
+      && layout.heapExtent.base == 0xffff_9000_0000_0000 + 5 * 4096)
+}
+
+@Test func heapEstablishmentRequiresTheMeasuredKernelExtent() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  try prepareCompositionForHeap(
+    fixture, scratch: scratch, into: &composition, admitKernelImage: false)
+
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(
+    failure == .kernelImageExtentNotAdmitted && composition.heapLayout == nil
+      && !composition.heapEstablished)
+}
+
+@Test func heapAllocatorRangeCannotOverlapTheKernelVirtualImage() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = EarlyBootComposition()
+  try prepareCompositionForHeap(fixture, scratch: scratch, into: &composition)
+
+  let allocatorBase: UInt64 = 0xffff_8000_0000_0000
+  let allocatorLength: UInt64 = 64 << 20
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: allocatorBase, allocatorRangeLength: allocatorLength, pageSize: 4096)
+  { failure = exact }
+  #expect(
+    failure == .allocatorRangeOverlapsKernelImage(
+      allocatorBase: allocatorBase, allocatorLength: allocatorLength,
+      kernelBase: fixture.info.kernelVirtual, kernelLength: 0x1000)
+      && composition.heapLayout == nil && !composition.heapEstablished)
 }
 
 @Test func aProducerOutsideTheApprovedTrainWindowCannotEnterTheComposition() {
@@ -868,6 +905,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
@@ -2183,6 +2221,62 @@ private func establishedComposition(
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   return composition
+}
+
+/// Drive the fixture machine through every heap prerequisite. The kernel
+/// extent is optional only so the missing-artifact test can leave that one
+/// input absent while every ordering, measurement, entropy, processor and
+/// security requirement is already satisfied.
+private func prepareCompositionForHeap(
+  _ fixture: CompositionFixture, scratch: CompositionACPIInventoryScratch,
+  into composition: inout EarlyBootComposition, admitKernelImage: Bool = true
+) throws {
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  if admitKernelImage {
+    try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
+  }
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+
+  var capabilityStates = [UInt8](repeating: 0, count: 2)
+  var activated = false
+  capabilityStates.withUnsafeMutableBufferPointer { state in
+    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
+      .admit(population: 2, states: state)
+    else { return }
+    var features = MachineFeatureWords()
+    features.insert(bit: 3)
+    for index in 0..<2 {
+      guard case .success = reduction.publish(
+        inventoryIndex: index,
+        evidence: BitsetCapabilityEvidence(
+          features: features, physicalAddressBits: 46, virtualAddressBits: 48))
+      else { return }
+    }
+    if case .success = composition.activateMachineSecurity(reduction: reduction) {
+      activated = true
+    }
+  }
+  try #require(activated)
+
+  var entropyAdmitted = false
+  if case .success = composition.admitBootEntropy() { entropyAdmitted = true }
+  try #require(entropyAdmitted)
+  var seedTaken = false
+  if case .success = composition.takeBootEntropySeed() { seedTaken = true }
+  try #require(seedTaken)
 }
 
 private func compositionDrive(
@@ -3813,6 +3907,25 @@ private func admitCompositionDeviceTreeInventoryFamily(
   #expect(
     wrongMap == .memoryMapAddressMismatch(
       admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+}
+
+@Test func kernelImageAdmissionRefusesAWrappedVirtualExtent() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.kernelVirtual = 0xffff_ffff_ffff_f000
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitKernelImageExtent(
+      physicalBase: fixture.info.kernelPhysical, length: 0x1000,
+      map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(
+    failure == .malformedKernelVirtualExtent(base: 0xffff_ffff_ffff_f000, length: 0x1000)
+      && composition.kernelImageExtent == nil)
 }
 
 @Test func kernelImageOwnershipNamesUsableNonReservedAndIncompleteCoverage() throws {

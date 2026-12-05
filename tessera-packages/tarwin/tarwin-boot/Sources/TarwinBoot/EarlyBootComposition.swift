@@ -282,10 +282,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// the immutable handoff evidence itself or nothing backed at all —
   /// or straddle a hole no single region backs.
   case x64TrampolineOutsideUsableMemory(address: UInt64)
-  /// aarch64 or rv64 startup over a direct kernel-memory entry requires
-  /// the admitted measured-kernel extent. Without that artifact the
-  /// composition can prove allocator memory wrong but cannot prove the
-  /// presented entry is kernel memory at all.
+  /// aarch64 or rv64 startup over a direct kernel-memory entry, and heap
+  /// establishment over a randomized allocator range, require the admitted
+  /// measured-kernel extent. Without that artifact the composition can prove
+  /// allocator memory wrong but can prove neither that a presented entry is
+  /// kernel memory nor that the allocator draw is disjoint from the kernel
+  /// image.
   case kernelImageExtentNotAdmitted
   /// The complete measured-kernel extent artifact already exists. The
   /// boot's authority is the first extent proven against the immutable
@@ -299,6 +301,20 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// structural kernel prefix handoff admission already proved, or not
   /// representable without wraparound.
   case malformedKernelImageExtent(base: UInt64, length: UInt64)
+  /// The same measured length does not form a representable virtual extent
+  /// at the immutable kernel virtual base. Tarwin's loader installs one
+  /// zero-based image extent by sliding it to that base, so the physical and
+  /// virtual reservations have the same length; a wrapped virtual extent can
+  /// never be the image the handoff describes.
+  case malformedKernelVirtualExtent(base: UInt64, length: UInt64)
+  /// The randomized allocator range presented for heap establishment
+  /// overlaps the measured kernel image's virtual extent. Mapping heap
+  /// backing there would destroy or contend with kernel code and data, so
+  /// the draw is exact pre-establishment refusal evidence rather than a
+  /// layout the composition may consume.
+  case allocatorRangeOverlapsKernelImage(
+    allocatorBase: UInt64, allocatorLength: UInt64,
+    kernelBase: UInt64, kernelLength: UInt64)
   /// The immutable handoff memory map does not own the complete measured
   /// kernel reservation as reserved memory, or the pinned map bytes were
   /// mutated after admission.
@@ -986,9 +1002,13 @@ public struct EarlyBootComposition {
   /// memory-map bytes handoff admission validated. Coverage may be
   /// piecewise across sorted reserved entries, but usable-memory overlap,
   /// overlap with another map owner or a hole is exact refusal evidence.
-  /// Validation is one-shot and inert and is therefore not an IM-044
-  /// phase; aarch64 and rv64 startup drives cannot positively prove their
-  /// direct kernel-memory entry without the artifact.
+  /// The same length must also form a representable virtual extent at the
+  /// immutable kernel virtual base because the loader installs one zero-based
+  /// image extent by sliding it to that base. Validation is one-shot and
+  /// inert and is therefore not an IM-044 phase; aarch64 and rv64 startup
+  /// drives cannot positively prove their direct kernel-memory entry without
+  /// the artifact, and heap establishment cannot prove its allocator draw
+  /// disjoint from the virtual image without it.
   @unsafe public mutating func admitKernelImageExtent(
     physicalBase: UInt64, length: UInt64,
     map: UnsafeRawBufferPointer, at mapAddress: UInt64
@@ -1001,6 +1021,9 @@ public struct EarlyBootComposition {
     }
     guard length >= 4096, validExtent(physicalBase, length: length) else {
       return .failure(.malformedKernelImageExtent(base: physicalBase, length: length))
+    }
+    guard validExtent(info.kernelVirtual, length: length) else {
+      return .failure(.malformedKernelVirtualExtent(base: info.kernelVirtual, length: length))
     }
     guard physicalBase == info.kernelPhysical else {
       return .failure(
@@ -1901,13 +1924,18 @@ public struct EarlyBootComposition {
   /// no seed-ownership evidence behind it. The measured-boot artifact must
   /// likewise already exist: a machine whose live PCRs were never proven
   /// against the handed log has no measured-boot authority for the kernel
-  /// heap that makes the boot usable.
+  /// heap that makes the boot usable. The measured-kernel extent is the
+  /// remaining ownership input: the same length that is physically reserved
+  /// is the length of the zero-based image extent at the immutable virtual
+  /// base, so only then can the composition prove the randomized allocator
+  /// range disjoint from kernel memory before consuming the one-shot heap
+  /// transition.
   public mutating func establishHeap(
     allocatorRangeBase: UInt64,
     allocatorRangeLength: UInt64,
     pageSize: UInt64
   ) -> Result<KernelHeapLayout, EarlyBootCompositionFailure> {
-    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard let usable = usableMemoryBytes else {
       return .failure(.ordering(.memoryInventoryNotEstablished))
     }
@@ -1918,6 +1946,38 @@ public struct EarlyBootComposition {
     guard bootEntropyAdmitted else { return .failure(.bootEntropyNotAdmitted) }
     guard bootSeedConsumed else { return .failure(.bootSeedNotTaken) }
     guard measuredBootEvidence != nil else { return .failure(.measuredBootNotAdmitted) }
+    guard let kernelImageExtent else { return .failure(.kernelImageExtentNotAdmitted) }
+    if let refusal = ordering.heapOrderingFailure { return .failure(.ordering(refusal)) }
+    switch KernelHeapLayout.plan(
+      usableMemoryBytes: usable,
+      allocatorRangeBase: allocatorRangeBase,
+      allocatorRangeLength: allocatorRangeLength,
+      pageSize: pageSize)
+    {
+    case .success:
+      break
+    case .failure(let failure):
+      return .failure(.ordering(.invalidHeapLayout(failure)))
+    }
+    // The allocator range and kernel image are independently randomized
+    // upper-half virtual extents. Layout validation proves only the range's
+    // arithmetic and size; disjointness from the measured image is separate
+    // ownership evidence and must exist before the one-shot heap phase is
+    // consumed. Adjacency is valid: overlap bytes, not nearby positions,
+    // are what would give two owners the same virtual memory.
+    if bootOwnershipOverlap(
+      allocatorRangeBase, allocatorRangeLength,
+      info.kernelVirtual, kernelImageExtent.length) != 0
+    {
+      return .failure(
+        .allocatorRangeOverlapsKernelImage(
+          allocatorBase: allocatorRangeBase, allocatorLength: allocatorRangeLength,
+          kernelBase: info.kernelVirtual, kernelLength: kernelImageExtent.length))
+    }
+    // The preflight plan above is deterministic, so reaching the ordering
+    // transition here either produces that same layout or preserves the more
+    // exact one-shot ordering refusal. No mapping or phase state changes
+    // during the overlap proof itself.
     switch ordering.establishHeap(
       usableMemoryBytes: usable,
       allocatorRangeBase: allocatorRangeBase,

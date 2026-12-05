@@ -14,7 +14,7 @@
 ///   is the connection's own emit — the pipe never touches the wire.
 /// - endpoint writes go to `write`, reads come from `read`.
 public struct MpPipe {
-  public private(set) var session: MpSession
+  public private(set) var session: MpPipeSession
   private var scheduler: MpPipeScheduler
   private var plane: MpPipeReceivePlane
   /// Endpoint SendBuffer budget for this session's connection-level send
@@ -197,7 +197,7 @@ public struct MpPipe {
     addressEchoStore = echoes
     addressEchoes = MpAddressEchoQueue(
       formatting: echoes.words, capacity: MpAddressEchoStore.echoes)!
-    self.session = session
+    self.session = MpPipeSession(freezing: session)
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
     plane = MpPipeReceivePlane(idsn: session.peerIdsn &+ 1, byteCapacity: receiveBufferLimit)
@@ -1194,4 +1194,161 @@ final class MpReadableStore {
   }
 
   deinit { bytes.deallocate() }
+}
+
+/// Hosted owner of one pipe's session-table storage (decision NET-129).
+/// Creation fixes the memory geometry: four records per subflow the
+/// integrity registry can hold — one for the subflow itself, the rest for
+/// the target, observed and advertised history its peer identifier
+/// carries — covers every correct wire exchange, because a subflow's
+/// attachment replaces the oldest same-identifier target or observation
+/// before it ever needs memory beyond that bound. A local-address or
+/// advertisement count beyond it is refused exactly like a full integrity
+/// registration: exact memory accounting rather than lazy growth. When
+/// the pipe layout exists this memory becomes composition owner supply
+/// exactly as the other pipe stores' does.
+final class MpPipeSessionStore {
+  static var records: Int { 4 * MpIntegrityStore.subflows }
+  let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    // The capacity is a small compile-time constant, so the geometry is
+    // always valid.
+    let count = MpSessionTable.storageWords(records: Self.records)
+    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    words.initialize(repeating: 0)
+  }
+
+  deinit {
+    words.deinitialize()
+    words.deallocate()
+  }
+}
+
+/// The pipe-owned session: the same wire state `MpSession` carries, over
+/// memory fixed at pipe creation rather than lazily grown arrays
+/// (decision NET-129). The growing form remains the composition and test
+/// surface that creates a session; the pipe freezes it — keys, role,
+/// checksum decision, nonce draws, withdrawal history and every live
+/// record — into the fixed words at adoption, after which every operation
+/// is exact memory accounting: what the table cannot hold is refused or
+/// degenerates exactly as `MpSessionTable` specifies, never grown into.
+/// The array-rendered queries are the hosted reading surface; the table
+/// core compiled in the kernel profile remains the mechanism authority.
+public struct MpPipeSession {
+  public typealias Role = MpSessionTable.Role
+  public typealias Subflow = MpSession.Subflow
+  public typealias PeerAdvertisement = MpSession.PeerAdvertisement
+
+  private var core: MpSessionTable
+  private let store: MpPipeSessionStore
+
+  /// Freeze a growing session's exact state into fixed memory. Pipe
+  /// adoption happens at session birth, where live records are the
+  /// initial local address at most; the fixed capacity holds four records
+  /// per admissible subflow, so a session that cannot freeze never
+  /// existed in correct composition.
+  init(freezing source: MpSession) {
+    let store = MpPipeSessionStore()
+    guard let frozen = source.frozen(records: MpPipeSessionStore.records) else {
+      preconditionFailure("session records exceed the pipe's fixed session memory")
+    }
+    frozen.words.withUnsafeBufferPointer { frozenWords in
+      store.words.baseAddress!.update(from: frozenWords.baseAddress!, count: frozenWords.count)
+    }
+    self.store = store
+    core = frozen.core
+  }
+
+  public var role: Role { core.role }
+  public var localKey: UInt64 { core.localKey }
+  public var peerKey: UInt64 { core.peerKey }
+  public var checksumRequired: Bool { core.checksumRequired }
+  public var receiverToken: UInt32 { core.receiverToken }
+  public var localIdsn: UInt64 { core.localIdsn }
+  public var peerIdsn: UInt64 { core.peerIdsn }
+  public var peerToken: UInt32 { core.peerToken }
+  public var subflowCount: Int { core.subflowCount }
+
+  public mutating func drawNonce() -> UInt32? { core.drawNonce() }
+
+  @discardableResult
+  public mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return core.setInitialLocalAddress(address, store.words)
+  }
+  mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
+    guard let address = NetAddress(address) else { return }
+    core.restrictPeerSourceJoins(address: address, port: port)
+  }
+  func permitsPeerJoin(address: [UInt8], port: UInt16) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return core.permitsPeerJoin(address: address, port: port, store.words)
+  }
+  mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return core.reserveLocalAddress(address, id: id, store.words)
+  }
+  mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
+    guard let address = NetAddress(localAddress) else { return nil }
+    return core.joinParameters(localAddress: address, store.words)
+  }
+  public mutating func joinInitiator(localAddress: [UInt8], backup: Bool = false)
+    -> (handshake: MpJoinHandshake, addressId: UInt8)?
+  {
+    guard let address = NetAddress(localAddress) else { return nil }
+    return core.joinInitiator(localAddress: address, backup: backup, store.words)
+  }
+  @discardableResult
+  public mutating func attach(_ subflow: Subflow) -> Bool {
+    guard let local = NetAddress(subflow.local), let remote = NetAddress(subflow.remote) else {
+      return false
+    }
+    let tuple = MpSubflowTuple(
+      local: local, remote: remote, localPort: subflow.localPort,
+      remotePort: subflow.remotePort, localAddressId: subflow.localAddressId,
+      remoteAddressId: subflow.remoteAddressId, active: subflow.active)
+    return core.attach(tuple, store.words)
+  }
+  var subflows: [Subflow] {
+    var all: [Subflow] = []
+    core.forEachSubflow(store.words) {
+      all.append(
+        Subflow(
+          local: $0.local.bytes, remote: $0.remote.bytes, localPort: $0.localPort,
+          remotePort: $0.remotePort, localAddressId: $0.localAddressId,
+          remoteAddressId: $0.remoteAddressId, active: $0.active))
+    }
+    return all
+  }
+  public func observedPeerAddresses(for id: UInt8) -> [[UInt8]] {
+    var all: [[UInt8]] = []
+    core.forEachObservedPeerAddress(for: id, store.words) { all.append($0.bytes) }
+    return all
+  }
+  public func advertisedPeerAddresses(for id: UInt8) -> [PeerAdvertisement] {
+    var all: [PeerAdvertisement] = []
+    core.forEachAdvertisedPeerAddress(for: id, store.words) {
+      all.append(PeerAdvertisement(address: $0.bytes, port: $1))
+    }
+    return all
+  }
+  mutating func recordPeerAdvertisement(
+    id: UInt8, address: [UInt8], port: UInt16?, sourcePort: UInt16
+  ) -> Bool {
+    guard let address = NetAddress(address) else { return false }
+    return core.recordPeerAdvertisement(
+      id: id, address: address, port: port, sourcePort: sourcePort, store.words)
+  }
+  mutating func withdrawPeerAddress(id: UInt8) -> Bool {
+    core.withdrawPeerAddress(id: id, store.words)
+  }
+  @discardableResult
+  public mutating func detach(local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16)
+    -> Bool
+  {
+    guard let local = NetAddress(local), let remote = NetAddress(remote) else { return false }
+    return core.detach(
+      local: local, remote: remote, localPort: localPort, remotePort: remotePort, store.words)
+  }
 }

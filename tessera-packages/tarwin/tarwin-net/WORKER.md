@@ -781,6 +781,24 @@ intermediate hosted owners in `MpPipe`; when the pipe layout exists their
 words become composition owner supply. The checker compiles `MpControl`
 allocation-free for all three targets.
 
+NET-129 continues the pipe conversion with its session ownership. `MpPipe`
+no longer retains the growing `MpSession` form: the session's keys, role,
+checksum decision, nonce draws, withdrawal history and live records freeze
+into a `MpSessionTable` over fixed owner words at pipe creation, held by the
+`MpPipeSessionStore` intermediate hosted owner exactly as in NET-122 through
+NET-128. The capacity is memory geometry — four records per subflow the
+integrity registry admits, covering the subflow record itself plus the
+target, observed and advertised history its peer identifier carries, because
+attachment replaces the oldest same-identifier record before needing more —
+so correct pipe operation never reaches the full state, and what does not
+fit is refused exactly as the table specifies rather than lazily grown into.
+Pipe adoption happens at session birth, where the growing form holds the
+initial local address at most, so freezing is exact; the array-rendered
+queries (`subflows`, `observedPeerAddresses`, `advertisedPeerAddresses`) stay
+the hosted reading surface over the same fixed words, and composition sees
+no API change. When the pipe layout exists the session words become
+composition owner supply like every other pipe store.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

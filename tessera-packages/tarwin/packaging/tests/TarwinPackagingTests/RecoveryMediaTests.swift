@@ -1827,8 +1827,48 @@ final class RecoveryMediaTests: XCTestCase {
     let staged = try stageReleaseBundleFixture(fixture: fixture, input: input, output: bundle)
     let names = try FileManager.default.contentsOfDirectory(atPath: bundle.path)
     XCTAssertEqual(Set(names), Set(trainReleaseBundleObjectNames))
+    let inventoryBytes = try XCTUnwrap(
+      FileManager.default.contents(
+        atPath: bundle.appendingPathComponent(trainReleaseBundleInventoryObjectName).path))
+    XCTAssertEqual(Data(encodeTrainReleaseBundleInventory(staged.inventory)), inventoryBytes)
+    XCTAssertEqual(try decodeTrainReleaseBundleInventory([UInt8](inventoryBytes)), staged.inventory)
     let validated = try validateReleaseBundleFixture(fixture: fixture, input: input, bundle: bundle)
     XCTAssertEqual(validated, staged)
+  }
+
+  func testReleaseBundleValidationRejectsASubstitutedFamilyInventory() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let bundle = parent.appendingPathComponent("bundle", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let staged = try stageReleaseBundleFixture(fixture: fixture, input: input, output: bundle)
+    let inventoryURL = bundle.appendingPathComponent(trainReleaseBundleInventoryObjectName)
+
+    var forged = staged.inventory
+    var digestBytes = (0..<32).map { forged.archive.digest.byte($0) }
+    digestBytes[0] ^= 1
+    forged.archive.digest = digestBytes.withUnsafeBytes { Digest256($0, at: 0) }
+    try Data(encodeTrainReleaseBundleInventory(forged)).write(to: inventoryURL)
+    XCTAssertThrowsError(
+      try validateReleaseBundleFixture(fixture: fixture, input: input, bundle: bundle)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainReleaseBundleError,
+        .objectDigestMismatch(trainReleaseBundleArchiveObjectName))
+    }
+
+    var damaged = Data(encodeTrainReleaseBundleInventory(forged))
+    damaged[20] ^= 1
+    try damaged.write(to: inventoryURL)
+    XCTAssertThrowsError(
+      try validateReleaseBundleFixture(fixture: fixture, input: input, bundle: bundle)
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseBundleError, .inventoryDigestMismatch)
+    }
   }
 
   func testReleaseBundleValidationRejectsAMixedTransportFamily() throws {

@@ -143,8 +143,10 @@ the rings' memory can be reused.
 32 pinned vectors and 1 MiB of data are allowed per request. Every vector is
 validated before USB I/O; CPU mappings remain pinned for the serialized
 call, and only private bounce data reaches the controller. Malformed or
-old-epoch records have no completion. Unsupported operations (including
-zero, zones and atomic writes) do not touch the disk. The block
+old-epoch records have no completion. Zero operations use WRITE SAME only
+when the unit positively reports it, send one zero pattern block however long
+the range is, and honor the reported block ceiling. Zones and atomic writes
+remain unsupported and do not touch the disk. The block
 scheduler owns ring publication, pin retirement and client port completion.
 
 `PolledUSBStorage` is the dependency-free panic/dump-writer target. It is

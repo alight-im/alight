@@ -607,9 +607,11 @@ final class VirtPressurePassTests: XCTestCase {
   /// Background shard evacuation shares the unified maintenance turn: one
   /// aging epoch leaves the hot noise blocks below the recompression threshold,
   /// so recompression proves its victim class empty and the unused fixed
-  /// quantum begins packing the fragmented victim shard. A one-block quantum
-  /// continues on the next non-aging turn against exactly the same victim, and
-  /// compressed identities remain valid without any backing retargeting.
+  /// quantum begins packing the fragmented victim shard. One-block quanta
+  /// continue on later non-aging turns against exactly the same victim; the
+  /// final move cannot itself prove exhaustion because the fixed scan ended,
+  /// so one empty-victim confirmation quantum clears the continuation.
+  /// Compressed identities remain valid without any backing retargeting.
   func testPressureMaintenanceEvacuatesFragmentedShardInSharedQuantum() {
     guard let harness = PressurePassHarness(poolShardCount: 3), let marks = passWatermarks()
     else { return XCTFail("fixture") }
@@ -666,10 +668,23 @@ final class VirtPressurePassTests: XCTestCase {
     XCTAssertEqual(second.evacuation?.segment, harness.poolSegment)
     XCTAssertEqual(second.evacuation?.pass.victim, 0)
     XCTAssertEqual(second.evacuation?.pass.movement.moved, 1)
-    XCTAssertEqual(second.evacuation?.pass.movement.exhaustedVictim, true)
-    XCTAssertEqual(second.evacuation?.continuationPending, false)
-    XCTAssertFalse(state.evacuationContinuationPending)
+    XCTAssertEqual(second.evacuation?.pass.movement.exhaustedVictim, false)
+    XCTAssertEqual(second.evacuation?.continuationPending, true)
+    XCTAssertTrue(state.evacuationContinuationPending)
     XCTAssertEqual(harness.poolPointer.pointee.shardUsedBytes(0), 0)
+
+    let third = harness.runMaintenancePass(
+      state: &state, freePages: 10, watermarks: marks,
+      freePagesAfter: 10, recompressionBlocks: 1)
+
+    XCTAssertFalse(third.reclaim.ranAgingEpoch)
+    XCTAssertNil(third.recompression)
+    XCTAssertEqual(third.evacuation?.continued, true)
+    XCTAssertEqual(third.evacuation?.pass.victim, 0)
+    XCTAssertEqual(third.evacuation?.pass.movement.attempted, 0)
+    XCTAssertEqual(third.evacuation?.pass.movement.exhaustedVictim, true)
+    XCTAssertEqual(third.evacuation?.continuationPending, false)
+    XCTAssertFalse(state.evacuationContinuationPending)
     for reference in keptVictimOccupants {
       XCTAssertNotNil(harness.poolPointer.pointee.references(reference))
       XCTAssertNotEqual(harness.poolPointer.pointee.storageShard(of: reference), 0)

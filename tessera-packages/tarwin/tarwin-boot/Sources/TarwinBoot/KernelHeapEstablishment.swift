@@ -221,6 +221,27 @@ public struct KernelHeapEstablishment {
 
   public var heapEstablished: Bool { phase == .heapEstablished }
 
+  /// The ordering refusal `establishHeap` would produce before looking at
+  /// the layout. Composition code needs the same preflight because it proves
+  /// the draw's virtual ownership after layout validation but before the
+  /// one-shot heap phase may be consumed.
+  var heapOrderingFailure: KernelHeapEstablishmentFailure? {
+    switch phase {
+    case .entry:
+      return .handoffNotAdmitted
+    case .handoffAdmitted:
+      return .memoryInventoryNotEstablished
+    case .memoryInventoryEstablished:
+      return .processorPopulationNotPublished
+    case .processorPopulationPublished:
+      return .machineSecurityNotActivated
+    case .heapEstablished:
+      return .heapAlreadyEstablished
+    case .machineSecurityActivated:
+      return nil
+    }
+  }
+
   public mutating func admitHandoff() -> Result<Void, KernelHeapEstablishmentFailure> {
     guard phase == .entry else { return .failure(.handoffAlreadyAdmitted) }
     phase = .handoffAdmitted
@@ -280,20 +301,7 @@ public struct KernelHeapEstablishment {
     allocatorRangeLength: UInt64,
     pageSize: UInt64
   ) -> Result<KernelHeapLayout, KernelHeapEstablishmentFailure> {
-    switch phase {
-    case .entry:
-      return .failure(.handoffNotAdmitted)
-    case .handoffAdmitted:
-      return .failure(.memoryInventoryNotEstablished)
-    case .memoryInventoryEstablished:
-      return .failure(.processorPopulationNotPublished)
-    case .processorPopulationPublished:
-      return .failure(.machineSecurityNotActivated)
-    case .heapEstablished:
-      return .failure(.heapAlreadyEstablished)
-    case .machineSecurityActivated:
-      break
-    }
+    if let refusal = heapOrderingFailure { return .failure(refusal) }
 
     switch KernelHeapLayout.plan(
       usableMemoryBytes: usableMemoryBytes,

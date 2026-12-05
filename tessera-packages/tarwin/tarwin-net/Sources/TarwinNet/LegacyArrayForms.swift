@@ -3168,6 +3168,22 @@ public struct MpSession {
       core.detach(local: local, remote: remote, localPort: localPort, remotePort: remotePort, words)
     }
   }
+
+  /// The exact table core — keys, role, checksum decision, nonce draws and
+  /// withdrawal history — with its live records copied into memory of
+  /// `records` fixed capacity (decision NET-129). Live records are packed
+  /// in the first `recordCount` slots of the growing words, so the copy
+  /// loses nothing the table knows. Nil when the live records exceed the
+  /// fixed capacity: a pipe adopts sessions at birth, where the count is
+  /// the initial local address at most, so a refusal is owner-memory
+  /// geometry damage rather than wire pressure.
+  func frozen(records capacity: Int) -> (core: MpSessionTable, words: [UInt64])? {
+    guard core.recordCount <= capacity else { return nil }
+    var frozen = [UInt64](repeating: 0, count: MpSessionTable.storageWords(records: capacity))
+    let live = core.recordCount * MpSessionTable.recordWords
+    if live > 0 { frozen.replaceSubrange(0..<live, with: words.prefix(live)) }
+    return (core, frozen)
+  }
 }
 
 /// Registry for hosts holding multiple sessions: the token-indexed lookup

@@ -122,6 +122,62 @@ final class LifecycleWorkerTests: XCTestCase {
     }
   }
 
+  /// A footprint violation is enforcement for level state, not an event that
+  /// may kill with an older value. If another publication passes while the
+  /// worker's retry is in job accounting, the worker must discard that stale
+  /// verdict, leave the process alive and enforce the newest footprint.
+  func testSupersededFootprintViolationRetriesCurrentFootprintWithoutJetsam() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      withUnsafeMutablePointer(to: &registry) { registryPointer in
+        let process = fixture.makeProcess()
+        var admitted: LifecycleProcessToken?
+        switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+        case .success(let token): admitted = token
+        case .failure(let failure): XCTFail("admission failed: \(failure)")
+        }
+        guard let token = admitted else { return }
+        let machine = LifecycleMachine(
+          base: WorkerBaseMachine(), registry: registryPointer, tasks: fixture.tasks)
+
+        registry.gate.lock()
+        let baselineFootprint = registry.records[token.slot].footprint
+        registry.gate.unlock()
+        let publication = registry.setExternalFootprint(
+          of: token, to: 1 << 30, tasks: fixture.tasks, machine: machine)
+        XCTAssertEqual(publication?.jobAccountingApplied, false)
+
+        let superseded = registry.drainFootprintViolations(
+          tasks: fixture.tasks, maximum: 1, machine: machine,
+          observingAccounting: {
+            registryPointer.pointee.gate.lock()
+            registryPointer.pointee.records[token.slot].externalFootprint = 0
+            registryPointer.pointee.records[token.slot].footprint = baselineFootprint
+            registryPointer.pointee.records[token.slot].footprintPublication &+= 1
+            registryPointer.pointee.gate.unlock()
+          })
+        XCTAssertEqual(superseded.popped, 1)
+        XCTAssertEqual(superseded.superseded, 1)
+        XCTAssertEqual(superseded.terminationRequested, 0)
+        XCTAssertTrue(superseded.remaining)
+
+        registry.gate.lock()
+        XCTAssertEqual(registry.records[token.slot].state, LifecycleProcessRecord.live)
+        registry.gate.unlock()
+
+        let current = registry.drainFootprintViolations(
+          tasks: fixture.tasks, maximum: 1, machine: machine, observingAccounting: nil)
+        XCTAssertEqual(current.popped, 1)
+        XCTAssertEqual(current.resolved, 1)
+        XCTAssertEqual(current.terminationRequested, 0)
+        XCTAssertFalse(current.remaining)
+        registry.gate.lock()
+        XCTAssertEqual(registry.records[token.slot].state, LifecycleProcessRecord.live)
+        registry.gate.unlock()
+      }
+    }
+  }
+
   /// A successfully queued address-space teardown is not in the retry chain,
   /// yet it is still lifecycle-owned memory until the completion edge. The
   /// worker must not call the round idle merely because every drain chain is
