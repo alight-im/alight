@@ -122,6 +122,14 @@ public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
   public func breaksFunctionValue(_ hook: Hook) { hook.run() }
 #endif
 
+#if ESCAPING_PARAMETER
+  // A non-escaping parameter is checked where the caller supplies it. An
+  // escaping parameter has no such caller-side obligation: the body may run
+  // after that call, so nonblocking code cannot invoke it as declared context.
+  @_semantics("tarwin.context.any")
+  public func breaksEscapingParameter(_ body: @escaping () -> Void) { body() }
+#endif
+
 #if ACCESSOR
   public struct Trap {
     public var value: Int {
@@ -150,6 +158,15 @@ public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
 #if RECURSION_LIMIT_ONE
   @_semantics("tarwin.recursion.bound.1")
   public func limitedToOne(_ depth: Int) -> Int { depth == 0 ? 0 : limitedToOne(depth &- 1) }
+#endif
+
+#if INDIRECT_RECURSION
+  // The local function value is indirect for context purposes, but its
+  // provenance still denotes this function in the closed-world recursion graph.
+  public func indirectUnbounded() {
+    let body: () -> Void = indirectUnbounded
+    body()
+  }
 #endif
 
 #if MUTUAL_RECURSION

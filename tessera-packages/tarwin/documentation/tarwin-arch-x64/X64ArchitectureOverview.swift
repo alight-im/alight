@@ -47,7 +47,7 @@ enum X64ArchitectureOverview {
         DocText("Subsystems").docHeading(1).tocID("subsystems")
 
         DocText(#"""
-        The port's translation surfaces cover four- and five-level paging, canonical-address validation, PCID and broadcast invalidation forms, live table edits and VT-d stage translation. Its execution surfaces cover entry frames, exceptions, FRED where available, user copy, user and supervisor control-flow state, XSAVE layout, lazy vector state, APX and AVX-512 optional state. Its processor surfaces cover identity, feature admission, entropy, inter-processor interrupts, hard lockup, machine check, corrected memory, idle wait and deadline programming.
+        The port's translation surfaces cover four- and five-level paging, canonical-address validation, PCID and broadcast invalidation forms, live table edits, exact accessed/dirty evidence and VT-d stage translation. Its execution surfaces cover entry frames, exceptions, FRED where available, user copy, user and supervisor control-flow state, stop-stack topology, XSAVE layout, lazy vector state, APX and AVX-512 optional state. Its processor surfaces cover identity, feature admission, entropy, inter-processor interrupts, hard lockup, machine check, corrected memory, idle wait, user timestamp-counter access and deadline programming.
         """#)
 
         DocText(#"""
