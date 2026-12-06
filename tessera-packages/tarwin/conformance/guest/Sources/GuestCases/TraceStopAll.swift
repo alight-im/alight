@@ -838,8 +838,15 @@ private func stopAll(_ context: inout CaseContext) {
   context.capture.text("\tinterrupts\t")
   context.capture.decimal(record.interrupts)
   context.capture.byte(10)
+  context.completeBehavior()
 }
 
 func debugStopCases() -> [GuestCase] {
-  [GuestCase("trace.stop-all") { context in stopAll(&context) }]
+  [
+    GuestCase("trace.stop-all") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "stop-all", stopAll)
+    }
+  ]
 }

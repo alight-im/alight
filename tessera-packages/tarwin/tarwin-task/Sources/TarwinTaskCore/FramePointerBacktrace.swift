@@ -1,8 +1,11 @@
-/// Why frame-pointer unwinding stopped. Every terminator except
-/// `zeroFramePointer` is exact evidence about the bounded or malformed chain;
-/// it is not an exception-delivery failure. A faulting thread must still be
-/// reported with the frames that were proved before the terminator.
+/// Why frame-pointer unwinding stopped. Apart from `captureNotAttempted`,
+/// every terminator other than `zeroFramePointer` is exact evidence about the
+/// bounded or malformed chain; it is not an exception-delivery failure. A
+/// faulting thread must still be reported with the frames that were proved
+/// before the terminator.
 public enum FrameBacktraceTermination: UInt8, Equatable, Sendable {
+  // Existing raw values are stable execution evidence. New terminators are
+  // appended rather than renumbering the capture outcomes already defined.
   /// The chain reached the architectural empty-frame sentinel.
   case zeroFramePointer
   /// The caller-pinned output storage was full before the chain ended.
@@ -18,6 +21,9 @@ public enum FrameBacktraceTermination: UInt8, Equatable, Sendable {
   /// A frame record carried a zero return address or a non-increasing caller
   /// frame pointer, neither of which can be a valid downward-stack chain edge.
   case invalidFrameChain
+  /// No unwind was attempted because execution evidence was rejected before
+  /// memory-owner reads were valid to perform.
+  case captureNotAttempted
 }
 
 /// Result of one bounded unwind. `frameCount` is the exact prefix written to
@@ -135,14 +141,56 @@ public struct CapturedExceptionMessage {
   }
 }
 
+/// Result of attempting one exception-message capture. The capture metadata
+/// is present even when no routable message can be formed (for example when
+/// the fixed output cannot hold even the interrupted PC), so trap composition
+/// can report invalid evidence precisely instead of collapsing it into a
+/// missing-message failure.
+public struct ExceptionCaptureResult {
+  public let backtraceCapture: FrameBacktraceCapture
+  public let message: ExceptionMessage?
+
+  public init(backtraceCapture: FrameBacktraceCapture, message: ExceptionMessage?) {
+    self.backtraceCapture = backtraceCapture
+    self.message = message
+  }
+}
+
 public enum ExceptionCapture {
-  /// Build the section 11.4 exception message for a synchronous fault. The
-  /// architecture supplies its ISA, the interrupted PC and the frame pointer
-  /// from its trap frame; the memory owner supplies the fault-safe process
-  /// word read. The backtrace storage must be pinned for the whole routing
-  /// walk because the returned message borrows the exact prefix this capture
-  /// wrote. Frame record layout is architectural and is never inferred from
-  /// the compiling host.
+  /// Capture the frame chain and build the section 11.4 exception message
+  /// when the evidence is minimally routable. The architecture supplies its
+  /// ISA, the interrupted PC and the frame pointer from its trap frame; the
+  /// memory owner supplies the fault-safe process word read. The backtrace
+  /// storage must be pinned for the whole routing walk because a successful
+  /// returned message borrows the exact prefix this capture wrote. Frame
+  /// record layout is architectural and is never inferred from the compiling
+  /// host.
+  @unsafe public static func capture(
+    isa: TaskISA,
+    kind: SynchronousFaultKind,
+    faultingAddress: UInt64,
+    interruptedPC: UInt64,
+    framePointer: UInt64,
+    registers: UnsafeBufferPointer<UInt64>,
+    backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
+    readWord: (UInt64) -> UInt64?
+  ) -> ExceptionCaptureResult {
+    let capture = FramePointerBacktrace.capture(
+      isa: isa, interruptedPC: interruptedPC, framePointer: framePointer,
+      into: backtraceStorage, readWord: readWord)
+    guard capture.frameCount != 0, let base = backtraceStorage.baseAddress else {
+      return ExceptionCaptureResult(backtraceCapture: capture, message: nil)
+    }
+    let backtrace = UnsafeBufferPointer(start: base, count: capture.frameCount)
+    let message = ExceptionMessage(
+      kind: kind, faultingAddress: faultingAddress,
+      registers: registers, backtrace: backtrace)
+    return ExceptionCaptureResult(backtraceCapture: capture, message: message)
+  }
+
+  /// Build the section 11.4 exception message for a synchronous fault. This
+  /// is the convenience form of `capture` for callers that do not need the
+  /// exact capture terminator when message construction itself fails.
   @unsafe public static func message(
     isa: TaskISA,
     kind: SynchronousFaultKind,
@@ -153,15 +201,12 @@ public enum ExceptionCapture {
     backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
     readWord: (UInt64) -> UInt64?
   ) -> CapturedExceptionMessage? {
-    let capture = FramePointerBacktrace.capture(
-      isa: isa, interruptedPC: interruptedPC, framePointer: framePointer,
-      into: backtraceStorage, readWord: readWord)
-    guard capture.frameCount != 0, let base = backtraceStorage.baseAddress else { return nil }
-    let backtrace = UnsafeBufferPointer(start: base, count: capture.frameCount)
-    guard let message = ExceptionMessage(
-      kind: kind, faultingAddress: faultingAddress,
-      registers: registers, backtrace: backtrace)
-    else { return nil }
-    return CapturedExceptionMessage(message: message, backtraceCapture: capture)
+    let result = capture(
+      isa: isa, kind: kind, faultingAddress: faultingAddress,
+      interruptedPC: interruptedPC, framePointer: framePointer,
+      registers: registers, backtraceStorage: backtraceStorage, readWord: readWord)
+    guard let message = result.message else { return nil }
+    return CapturedExceptionMessage(
+      message: message, backtraceCapture: result.backtraceCapture)
   }
 }

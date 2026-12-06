@@ -85,7 +85,7 @@ private struct PlatformPackageAuthority: TrainPackageAuthority {
   }
 }
 
-private func emptyRevocations(train: TarwinBoot.TarwinTrainVersion) -> [UInt8] {
+func emptyRevocations(train: TarwinBoot.TarwinTrainVersion) -> [UInt8] {
   var bytes = [UInt8](repeating: 0, count: 20)
   bytes[0] = 0x54
   bytes[1] = 0x52

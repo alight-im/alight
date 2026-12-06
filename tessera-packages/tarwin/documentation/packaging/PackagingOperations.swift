@@ -37,6 +37,31 @@ enum PackagingOperationsGuide {
         None of these gates is target boot acceptance. They do not prove the train boots on QEMU or hardware, that section 34 suites pass or that performance gates are met. Conversely, a boot-tested train is not releasable until these packaging gates pass: release automation needs both evidence classes and must not read one as the other.
         """#)
 
+        DocText("Machine-readable validation evidence").docHeading(1).tocID("validation-evidence")
+
+        DocText(#"""
+        Offline artifact-validation commands can retain a successful result as one canonical TVV1 record with `--evidence`. TVV1 is a fixed-width digest-trailered audit record: it names the operation, train, kernel architecture, security facts, validation instant, anti-rollback floor and root/driver/revocation populations; carries the target root, kernel digest, validation subject size and digest; and binds one digest of the complete semantic validation report plus one digest of the exact ordered installation-policy inputs. It is audit and reproduction evidence, not installation trust and not a signature.
+        """#)
+
+        DocText(#"""
+        For a train package or macOS transport the subject is the artifact's whole byte object. Train-package evidence uses the size and digest the archive validation pass itself proved rather than reopening the mutable input afterward. For a release layout the subject is the canonical TRL1 inventory and for a bundle the canonical TRB1 inventory, so the record stays small while remaining tied to the object digests validation established. Evidence output is atomic and never overwrites an existing audit record.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack releasecheck --release <release-directory> --evidence <validation.tvv> \
+          (--release-root <der> | --platform-root <der>)... --boot-driver <member>... \
+          [--trust certified|standard] [--revocations <member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack evidencecheck --evidence <validation.tvv> --release <release-directory> \
+          (--release-root <der> | --platform-root <der>)... --boot-driver <member>... \
+          [--trust certified|standard] [--revocations <member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        `evidencecheck` is deliberately not a digest-only shortcut. It decodes the retained record, chooses the artifact input required by the operation stored inside it, runs the complete validation again under the explicitly supplied policy, reconstructs the evidence and requires exact structural equality. The validation instant and security floor recorded in the evidence are reused unless explicitly overridden; roots, trust class, revocation bytes and boot drivers remain explicit operator inputs. A stale artifact, wrong operation, deliberately wrong validation instant or floor, changed root order, changed driver order or changed revocation member fails closed.
+        """#)
+
         DocText("Parallelism and scale").docHeading(1).tocID("parallelism-scale")
 
         DocText(#"""
@@ -54,7 +79,7 @@ enum PackagingOperationsGuide {
         DocText("Library surface").docHeading(1).tocID("library-surface")
 
         DocText(#"""
-        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the `TrainPublicationValidationError` cases a caller can present. The report carries the kernel architecture established by boot-set artifact validation. `validateTrainPackage` is the end-to-end artifact gate.
+        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the `TrainPublicationValidationError` cases a caller can present. The report carries the kernel architecture established by boot-set artifact validation. `validateTrainPackage` is the end-to-end artifact gate; `validateTrainPackageArtifact` is that same gate together with the package size and whole-object digest validation itself verified.
         """#)
 
         DocText(#"""
@@ -73,10 +98,14 @@ enum PackagingOperationsGuide {
         Complete release artifacts use `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the self-contained release layout carrying both recovery image forms and its canonical inventory codec; `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for the macOS-native ZIP64 transport, plus `materializeMacOSTrainReleaseArchive` for atomically returning that transport to its authenticated layout; `stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage` for the attachable read-only UDIF transport, plus `materializeMacOSTrainReleaseDiskImage` for the same authenticated materialization path; and `stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic layout/ZIP64/UDIF release family and its mixed-artifact validation. The `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec is the canonical TRB1 family inventory boundary.
         """#)
 
+        DocText(#"""
+        Validation audit uses the `make*ValidationEvidence` constructors for packages, layouts, macOS transports and bundles; `emitTrainValidationEvidence` for atomic no-overwrite output; `verifyTrainValidationEvidence` and `checkTrainValidationEvidence` for retained-record parsing and exact reproduction; and the `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the canonical TVV1 record.
+        """#)
+
         DocText("Command surfaces").docHeading(1).tocID("command-surfaces")
 
         DocText(#"""
-        `tarwin-package-check` validates an already materialized publication directory. `tarwin-package-pack` owns artifact production and validation: packing, extraction, archive validation, metadata and catalog emission/checking, mirror staging and checking, carried and bootable recovery media, recovery volume and disk images, release layouts, macOS transports and materialization, release bundles, served-mirror validation and canonical mirror reconstruction.
+        `tarwin-package-check` validates an already materialized publication directory. `tarwin-package-pack` owns artifact production and validation: packing, extraction, archive validation, metadata and catalog emission/checking, mirror staging and checking, carried and bootable recovery media, recovery volume and disk images, release layouts, macOS transports and materialization, release bundles, offline validation-evidence emission and reproduction, served-mirror validation and canonical mirror reconstruction.
         """#)
 
         DocText(#"""

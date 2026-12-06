@@ -10,7 +10,7 @@ enum DecisionShardSY {
         DocText("SY decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 30 Tarwin implementation decision pages whose identifier prefix is SY.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is SY.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

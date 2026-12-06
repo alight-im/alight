@@ -10,7 +10,7 @@ enum DecisionShardNET {
         DocText("NET decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 127 Tarwin implementation decision pages whose identifier prefix is NET.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is NET.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

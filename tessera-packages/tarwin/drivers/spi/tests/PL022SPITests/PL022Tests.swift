@@ -61,6 +61,12 @@ final class PL022Tests: XCTestCase {
     XCTAssertEqual(
       bus.transfer(to: wrongChip, outgoing: [0], additionalReadFrames: 0),
       .failure(.unsupported("the PL022 has only chip select zero")))
+    let activeHigh = SPITarget(
+      chipSelect: 0, frameBits: 8, mode: .mode0, hertz: 1_000_000,
+      chipSelectPolarity: .activeHigh)!
+    XCTAssertEqual(
+      bus.transfer(to: activeHigh, outgoing: [0], additionalReadFrames: 0),
+      .failure(.unsupported("the PL022 drives chip select active low")))
     XCTAssertEqual(model.writes.count, before)
   }
 

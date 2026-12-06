@@ -10,7 +10,7 @@ enum DecisionShardGP {
         DocText("GP decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 84 Tarwin implementation decision pages whose identifier prefix is GP.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is GP.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

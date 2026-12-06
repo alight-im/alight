@@ -31,8 +31,17 @@ public enum SPIMode: UInt8, Equatable, Hashable, Sendable, CaseIterable {
   public var clockPhaseSecondEdge: Bool { rawValue & 1 != 0 }
 }
 
-/// One device on an SPI bus as firmware names it: its chip-select index,
-/// frame width, clock mode and highest tolerated clock.
+/// The polarity with which a device expects its chip select to be
+/// asserted. Most devices are active low; firmware evidence is carried
+/// exactly rather than normalised away because driving the wrong polarity
+/// selects no device, or every device, on a shared bus.
+public enum SPIChipSelectPolarity: UInt8, Equatable, Hashable, Sendable, CaseIterable {
+  case activeLow = 0
+  case activeHigh = 1
+}
+
+/// One device on an SPI bus as firmware names it: its chip-select index
+/// and polarity, frame width, clock mode and highest tolerated clock.
 public struct SPITarget: Equatable, Hashable, Sendable {
   public let chipSelect: UInt16
   /// Bits in one frame. Standard SPI permits controller-specific widths;
@@ -40,15 +49,21 @@ public struct SPITarget: Equatable, Hashable, Sendable {
   public let frameBits: UInt8
   public let mode: SPIMode
   public let hertz: UInt32
+  public let chipSelectPolarity: SPIChipSelectPolarity
 
   /// Nil for a frame width outside four through sixteen bits or a rate of
-  /// zero. Controllers may further restrict the chip-select index.
-  public init?(chipSelect: UInt16, frameBits: UInt8 = 8, mode: SPIMode = .mode0, hertz: UInt32) {
+  /// zero. Controllers may further restrict the chip-select index and the
+  /// polarities they can drive.
+  public init?(
+    chipSelect: UInt16, frameBits: UInt8 = 8, mode: SPIMode = .mode0, hertz: UInt32,
+    chipSelectPolarity: SPIChipSelectPolarity = .activeLow
+  ) {
     guard frameBits >= 4, frameBits <= 16, hertz > 0 else { return nil }
     self.chipSelect = chipSelect
     self.frameBits = frameBits
     self.mode = mode
     self.hertz = hertz
+    self.chipSelectPolarity = chipSelectPolarity
   }
 
   /// The largest value one frame carries.

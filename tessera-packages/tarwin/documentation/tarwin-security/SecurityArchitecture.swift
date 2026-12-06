@@ -27,6 +27,10 @@ enum SecurityArchitecture {
         The same element is the custody boundary for hardware-root-derived keys. Its compound identifier never enters kernel memory. Tarwin sends one fixed 64-byte derivation label carrying the root-key domain, keyring class, half number, caller-context length and SHA-256 of the exact context; interface version 1 additionally binds the answer to every measurement already folded into that identifier. A storage pair is two independent halves under half numbers zero and one, never one key split or repeated. Filesystem volume derivation uses the canonical TRFS volume-key context as that input, so the installed object is measurement-bound, purpose-separated and immediately usable only through the keyring's XTS operation. Transfer scratch is zeroed before use, erased on every path, never overlaps keyring backing and is rejected when it aliases the derivation context; a derivation, validation or installation failure leaves no partial child key and exposes no root material.
         """#)
 
+        DocText(#"""
+        The device signing identity is one explicit pair of keyring references, not two loosely associated integers. `DeviceSigningKeyPair` requires distinct nonzero references, while pair generation creates the Ed25519 and ML-DSA-65 halves directly inside keyring storage and destroys the first half if the second cannot be generated. Validation is per operation because destruction or locking either half immediately invalidates the pair. Compile-service sealing uses the canonical composition of that pair: rebuild the fixed `TWSEAL1` transcript from the claimed seal facts, prove transcript, signature, randomness, keyring backing and ML-DSA scratch disjoint before the first write, then sign the transcript with both halves. Verification likewise rebuilds the transcript rather than trusting a second copy beside the signature, so signed kind, architecture, train, page geometry and content digest cannot be substituted after the fact.
+        """#)
+
         DocText("Attestation and measured boot").docHeading(1).tocID("attestation")
 
         DocText(#"""

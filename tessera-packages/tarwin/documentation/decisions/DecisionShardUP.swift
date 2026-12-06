@@ -10,7 +10,7 @@ enum DecisionShardUP {
         DocText("UP decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 79 Tarwin implementation decision pages whose identifier prefix is UP.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is UP.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

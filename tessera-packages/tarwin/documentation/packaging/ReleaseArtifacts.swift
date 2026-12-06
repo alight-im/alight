@@ -26,7 +26,7 @@ enum ReleaseArtifactsGuide {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
-        tarwin-package-pack releasecheck --release <release-directory> \
+        tarwin-package-pack releasecheck --release <release-directory> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -65,7 +65,7 @@ enum ReleaseArtifactsGuide {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
-        tarwin-package-pack macosarchivecheck --release-archive <zip> \
+        tarwin-package-pack macosarchivecheck --release-archive <zip> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -96,7 +96,7 @@ enum ReleaseArtifactsGuide {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
-        tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> \
+        tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -147,7 +147,7 @@ enum ReleaseArtifactsGuide {
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
-        tarwin-package-pack releasebundlecheck --release-bundle <bundle> \
+        tarwin-package-pack releasebundlecheck --release-bundle <bundle> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \

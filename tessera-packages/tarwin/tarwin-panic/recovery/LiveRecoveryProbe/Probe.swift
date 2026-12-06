@@ -250,42 +250,6 @@ struct RAMMemory: DiagnosticMemory {
   }
 }
 
-/// The probe's own log: what it did since it started, one line each.
-struct ProbeLog: DiagnosticBytes {
-  static var memory: UnsafeMutableRawBufferPointer {
-    ram(Layout.work + UInt(3 * 4096), Layout.logBytes)
-  }
-
-  static func note(_ text: StaticString) {
-    machineNote(text)
-    let memory = memory
-    var used = Int(truncatingIfNeeded: word(memory, 0))
-    text.withUTF8Buffer {
-      guard used + $0.count + 1 <= memory.count - 8 else { return }
-      for byte in $0 {
-        memory[8 + used] = byte
-        used += 1
-      }
-      memory[8 + used] = 0x0a
-      used += 1
-    }
-    setWord(memory, 0, UInt64(used))
-  }
-
-  mutating func byteCount() -> UInt64? {
-    let used = word(Self.memory, 0)
-    return used == 0 ? nil : used
-  }
-
-  mutating func read(at offset: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
-    let used = word(Self.memory, 0)
-    guard offset <= used, UInt64(into.count) <= used - offset else { return false }
-    let from = 8 + Int(offset)
-    into.copyMemory(from: UnsafeRawBufferPointer(rebasing: Self.memory[from..<(from + into.count)]))
-    return true
-  }
-}
-
 struct ProbeMachine: RecoveryMachine {
   var authority = ModelAuthority()
   var drivers = NoDrivers()
@@ -294,8 +258,9 @@ struct ProbeMachine: RecoveryMachine {
   var bootSets = BlockBootSets()
   var slots = BlockSlots()
   var element = ModelElement()
-  var diagnostics: BootDiagnosticSource<RAMMemory, ProbeLog, NoDiagnosticBytes>
+  var diagnostics: BootDiagnosticSource<RAMMemory, MemoryRecoveryLog, NoDiagnosticBytes>
   var carried = NoCarriedTrains()
+  var audit: MemoryRecoveryLog
 
   var watchdogResetIndication: Bool? {
     switch deviceBlock[Device.watchdogResetIndication] {
@@ -318,7 +283,6 @@ func serveRecovery(info: BootInfo, bootSlot: TarwinPanic.BootSlot) -> UInt32 {
   guard let port = machinePort() else { return 12 }
 
   let page = 4096
-  setWord(ProbeLog.memory, 0, 0)
   let work = UnsafeMutableBufferPointer<UInt64>(
     start: ram(Layout.work + UInt(4 * page), Layout.workWords * 8).baseAddress!
       .bindMemory(to: UInt64.self, capacity: Layout.workWords),
@@ -332,10 +296,14 @@ func serveRecovery(info: BootInfo, bootSlot: TarwinPanic.BootSlot) -> UInt32 {
     let snapshots = TrfsSlotVolumes(a: a, b: b, scratch: ram(Layout.work + UInt(2 * page), page))
   else { return 13 }
 
+  guard
+    let audit = MemoryRecoveryLog(memory: ram(Layout.work + UInt(3 * 4096), Layout.logBytes))
+  else { return 14 }
   let machine = ProbeMachine(
     images: images, snapshots: snapshots,
     diagnostics: BootDiagnosticSource(
-      info: info, memory: RAMMemory(), recoveryLog: ProbeLog(), kernelDump: NoDiagnosticBytes()))
+      info: info, memory: RAMMemory(), recoveryLog: audit, kernelDump: NoDiagnosticBytes()),
+    audit: audit)
   let frame = ram(Layout.work + UInt(4 * page + Layout.workWords * 8), Layout.frameBytes)
   guard
     var program = RecoveryProgram(
@@ -344,18 +312,10 @@ func serveRecovery(info: BootInfo, bootSlot: TarwinPanic.BootSlot) -> UInt32 {
       staging: ram(Layout.staging, Layout.stagingBytes), frame: frame)
   else { return 14 }
 
-  ProbeLog.note("recovery: serving the host over the serial line")
   while true {
     switch program.serve() {
-    case .answered(let kind):
-      switch kind {
-      case .recover: ProbeLog.note("recovery: slots recovered as answered")
-      case .erase, .continueErase: ProbeLog.note("recovery: erase answered")
-      case .export: ProbeLog.note("recovery: diagnostics exported")
-      default: break
-      }
-    case .rejected:
-      ProbeLog.note("recovery: a frame was rejected")
+    case .answered, .rejected:
+      continue
     case .restart:
       // The host has its answer once the line is empty.
       guard program.link.drain() else { return 15 }

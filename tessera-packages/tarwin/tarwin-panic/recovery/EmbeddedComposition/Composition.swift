@@ -234,8 +234,9 @@ struct GateMachine: RecoveryMachine {
   var bootSets = GateBootSets()
   var slots = GateSlots()
   var element = GateElement()
-  var diagnostics: BootDiagnosticSource<GateMemory, GateLog, NoDiagnosticBytes>
+  var diagnostics: BootDiagnosticSource<GateMemory, MemoryRecoveryLog, NoDiagnosticBytes>
   var carried = NoCarriedTrains()
+  var audit: MemoryRecoveryLog
 }
 
 /// The recovery kernel's main loop: serve the host until it asks for a
@@ -248,7 +249,7 @@ public func recoveryGateServe(
   _ bootSlot: UInt8, _ debugImage: Bool, _ mapAddress: UInt64, _ mapCount: UInt64,
   _ panicRecord: UInt64, _ logAddress: UInt64, _ logSize: UInt64,
   _ memory: UnsafeMutableRawPointer, _ memoryBytes: Int, _ workWords: Int, _ stagingBytes: Int,
-  _ recoveryLog: UnsafeRawPointer?, _ recoveryLogBytes: Int
+  _ recoveryLog: UnsafeMutableRawPointer?, _ recoveryLogBytes: Int
 ) -> UInt8 {
   let page = 4096
   guard workWords >= 0, stagingBytes >= 0, workWords <= Int.max / 16,
@@ -278,13 +279,15 @@ public func recoveryGateServe(
   info.panicRecord = panicRecord
   info.logAddress = logAddress
   info.logSize = logSize
+  guard
+    let audit = unsafe MemoryRecoveryLog(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
+      memory: UnsafeMutableRawBufferPointer(start: recoveryLog, count: recoveryLogBytes))
+  else { return 0 }
   let machine = unsafe GateMachine(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     images: images, snapshots: snapshots,
     diagnostics: BootDiagnosticSource(
-      info: info, memory: GateMemory(),
-      recoveryLog: GateLog(
-        bytes: UnsafeRawBufferPointer(start: recoveryLog, count: recoveryLogBytes)),
-      kernelDump: NoDiagnosticBytes()))
+      info: info, memory: GateMemory(), recoveryLog: audit, kernelDump: NoDiagnosticBytes()),
+    audit: audit)
   guard
     var program = unsafe RecoveryProgram(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       bootSlot: slot, image: debugImage ? .debug : .release, machine: machine, link: GateLink(),

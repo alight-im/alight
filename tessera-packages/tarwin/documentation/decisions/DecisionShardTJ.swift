@@ -10,7 +10,7 @@ enum DecisionShardTJ {
         DocText("TJ decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 9 Tessera implementation decision log pages whose identifier prefix is TJ.
+        This shard navigation page links the Tessera implementation decision log pages whose identifier prefix is TJ.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

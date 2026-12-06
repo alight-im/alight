@@ -21,6 +21,7 @@ public protocol RecoveryMachine {
   associatedtype Element: EraseDevice
   associatedtype Diagnostics: DiagnosticSource
   associatedtype Carried: SlotTrainSource
+  associatedtype Audit: RecoveryAudit
 
   var authority: Authority { get }
   var drivers: Drivers { get }
@@ -38,6 +39,10 @@ public protocol RecoveryMachine {
   /// The trains the device carries (`NoCarriedTrains` when it has none); a
   /// slot it has none for is fetched from the host.
   var carried: Carried { get set }
+  /// The recovery kernel's bounded operation audit. The program records the
+  /// requests it accepts and their outcomes here; the composition normally
+  /// makes the same memory the recovery-log diagnostic artifact.
+  var audit: Audit { get set }
 }
 
 extension RecoveryMachine {
@@ -103,6 +108,10 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
     let split = frame.count - controlAreaBytes
     data = unsafe FrameArea(memory: UnsafeMutableRawBufferPointer(rebasing: frame[0..<split]))
     control = unsafe FrameArea(memory: UnsafeMutableRawBufferPointer(rebasing: frame[split...]))
+    self.machine.audit.note(
+      RecoveryAuditEvent(
+        kind: .boot, outcome: .started, subject: UInt64(bootSlot.rawValue),
+        detail: UInt64(image.rawValue)))
   }
 
   /// The erase step that is due, when an erase is unfinished.
@@ -217,21 +226,36 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
       return reject(sound ? .malformed : .checksum)
     }
 
+    machine.audit.note(
+      RecoveryAuditEvent(
+        kind: auditKind(kind), outcome: .started, subject: UInt64(kind.rawValue),
+        detail: UInt64(count)))
     switch kind {
     case .status:
+      machine.audit.note(RecoveryAuditEvent(kind: .status, outcome: .answered))
       return answer(kind, .statusAnswer, statusAnswer())
     case .recover:
-      return answer(kind, .recoverAnswer, encode(recoverBothSlots()))
+      let result = recoverBothSlots()
+      noteRecovery(result)
+      return answer(kind, .recoverAnswer, encode(result))
     case .erase:
       let result = unsafe erase(credential: UnsafeRawBufferPointer(payload))
       unsafe scrub(payload)
+      noteErase(result)
       return answer(kind, .eraseAnswer, encode(result))
     case .continueErase:
-      return answer(kind, .eraseAnswer, encode(resumeErase()))
+      let result = resumeErase()
+      noteErase(result)
+      return answer(kind, .eraseAnswer, encode(result))
     case .export:
       var sink = HostSink(link: link, data: data, control: control)
       let report = unsafe export(to: &sink, scratch: data.payload)
       link = sink.link
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .export, outcome: report.failed == 0 ? .finished : .failed,
+          subject: UInt64(report.exported) | (UInt64(report.absent) << 8),
+          detail: UInt64(report.withheld) | (UInt64(report.failed) << 8)))
       let out = unsafe data.payload
       unsafe out[0] = report.exported
       unsafe out[1] = report.absent
@@ -242,6 +266,10 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
       // A device restarted in the middle of an erase would look erased to
       // nothing that asks and hold user data blocks still.
       let refused = session.pendingEraseStep != nil
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .restart, outcome: refused ? .refused : .answered,
+          subject: refused ? 1 : 0))
       unsafe data.payload[0] = refused ? 1 : 0
       guard data.send(.restartAnswer, 1, on: &link) else { return .linkLost }
       return refused ? .answered(kind) : .restart
@@ -262,8 +290,91 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
 
   // Invariant: staging and frame memory is caller-owned, valid for its count and non-overlapping, and every bounded payload range is checked before use.
   private mutating func reject(_ why: RecoveryRejection) -> RecoveryServed {
+    machine.audit.note(
+      RecoveryAuditEvent(kind: .rejected, outcome: .refused, subject: UInt64(why.rawValue)))
     unsafe data.payload[0] = why.rawValue
     return data.send(.rejected, 1, on: &link) ? .rejected(why) : .linkLost
+  }
+
+  private func auditKind(_ kind: RecoveryFrameKind) -> RecoveryAuditKind {
+    switch kind {
+    case .status: return .status
+    case .recover: return .recover
+    case .erase, .continueErase: return .erase
+    case .export: return .export
+    case .restart: return .restart
+    default: return .rejected
+    }
+  }
+
+  /// The recovery log's stable encoding of `RecoveryRefusal`, which is not
+  /// itself a raw-valued wire enum. These numbers are part of the log format.
+  private func auditRefusalCode(_ refusal: RecoveryRefusal) -> UInt64 {
+    switch refusal {
+    case .notASystemSlot: return 1
+    case .signatureInvalid: return 2
+    case .belowRollbackVersion: return 3
+    case .wrongTarget: return 4
+    case .slotDamaged: return 5
+    case .credentialNotConfirmed: return 6
+    case .busy: return 7
+    }
+  }
+
+  private func auditVerdictCode(_ verdict: CredentialVerdict) -> UInt64 {
+    switch verdict {
+    case .confirmed: return 0
+    case .rejected: return 1
+    case .lockedOut: return 2
+    case .notEnrolled: return 3
+    }
+  }
+
+  private func auditSlotOutcomeCode(_ outcome: SlotRecoveryOutcome) -> UInt64 {
+    switch outcome {
+    case .repaired: return 0
+    case .restored: return 1
+    case .unrecovered: return 2
+    }
+  }
+
+  private mutating func noteRecovery(_ result: DeviceRecoveryResult) {
+    switch result {
+    case .finished(let a, let b, let bootsNext, let rebuilt):
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .recover, outcome: .finished, subject: UInt64(bootsNext?.rawValue ?? 0xff),
+          detail: auditSlotOutcomeCode(a) | (auditSlotOutcomeCode(b) << 8)
+            | ((rebuilt ? UInt64(1) : UInt64(0)) << 16)))
+    case .interrupted(let slot, let artifact, let offset):
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .recover, outcome: .interrupted,
+          subject: UInt64(slot.rawValue) | (UInt64(artifact.rawValue) << 8), detail: offset))
+    case .refused(let refusal):
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .recover, outcome: .refused, detail: auditRefusalCode(refusal)))
+    }
+  }
+
+  private mutating func noteErase(_ result: EraseResult) {
+    switch result {
+    case .erased:
+      machine.audit.note(RecoveryAuditEvent(kind: .erase, outcome: .finished, subject: 0))
+    case .notConfirmed(let verdict):
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .erase, outcome: .refused, subject: 1, detail: auditVerdictCode(verdict)))
+    case .refused(let refusal):
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .erase, outcome: .refused, subject: 2, detail: auditRefusalCode(refusal)))
+    case .stopped(let step):
+      machine.audit.note(
+        RecoveryAuditEvent(
+          kind: .erase, outcome: .interrupted, subject: 3, detail: UInt64(step.rawValue)))
+    }
   }
 
   private mutating func answer(

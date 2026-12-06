@@ -439,6 +439,8 @@ private func perProcessorEvents(_ checks: inout Observations, actors: Int) {
   }
   checks.expect(isolated, "what one processor's ring went through changed no other ring")
   checks.expect(pages.guardsIntact, "nothing was written outside the storage of the rings")
+
+  checks.completeSegment(0)
 }
 
 /// A clock for cases that are not about the clock: each reading, on any
@@ -583,6 +585,8 @@ private func monotonicTimes(_ checks: inout Observations, actors: Int) {
       && producer.newestMonotonicNanos == instant &+ 1,
     "a ring producer refuses a record older than its newest and stores nothing for it")
   checks.expect(pages.guardsIntact, "nothing was written outside the storage of the rings")
+
+  checks.completeSegment(0)
 }
 
 // MARK: - trace.user-ring
@@ -924,6 +928,8 @@ private func userRing(_ checks: inout Observations, actors: Int) {
     (threads + made).deinitialize(count: 1)
   }
   threads.deallocate()
+
+  checks.completeSegment(0)
 }
 
 // MARK: - trace.log-filter-ring
@@ -1295,6 +1301,8 @@ private func logFilterAndRing(_ checks: inout Observations, actors: Int) {
     view.lost == lostBefore &+ losses,
     "the ring counts exactly the entries a processor could not write")
   checks.expect(pages.guardsIntact, "nothing was written outside the storage of the log")
+
+  checks.completeSegment(0)
 }
 
 // MARK: - trace.counters-ownership
@@ -1449,6 +1457,8 @@ private func countersOwnership(_ checks: inout Observations) {
     unavailable = !programmed && third.hardware == 0
   }
   checks.expect(unavailable, "a start the processor has no counter for leaves the session stopped")
+
+  checks.completeSegment(0)
 }
 
 // MARK: - trace.counter-callchains
@@ -1673,6 +1683,8 @@ private func counterCallChains(_ checks: inout Observations) {
     session, caller: owner, target: thread, backend: .framePointer, capabilities: frameOnly,
     shadows: 3, room: capacity)
   checks.expect(closed == nil, "a destroyed session takes no sample")
+
+  checks.completeSegment(0)
 }
 
 private func word(_ bytes: UnsafeMutablePointer<UInt8>, _ offset: UInt64) -> UInt64 {
@@ -1689,21 +1701,41 @@ func traceCases() -> [GuestCase] {
   [
     GuestCase("trace.log-filter-ring") { context in
       let actors = context.actors
-      measured(&context) { logFilterAndRing(&$0, actors: actors) }
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "log-filter-ring"
+      ) { logFilterAndRing(&$0, actors: actors) }
     },
-    GuestCase("trace.counters-ownership") { context in measured(&context, countersOwnership) },
+    GuestCase("trace.counters-ownership") { context in
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "counters-ownership", countersOwnership)
+    },
     GuestCase("trace.per-cpu-events") { context in
       let actors = context.actors
-      measured(&context) { perProcessorEvents(&$0, actors: actors) }
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "per-cpu-events"
+      ) { perProcessorEvents(&$0, actors: actors) }
     },
     GuestCase("trace.user-ring") { context in
       let actors = context.actors
-      measured(&context) { userRing(&$0, actors: actors) }
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "user-ring"
+      ) { userRing(&$0, actors: actors) }
     },
     GuestCase("trace.monotonic") { context in
       let actors = context.actors
-      measured(&context) { monotonicTimes(&$0, actors: actors) }
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "monotonic"
+      ) { monotonicTimes(&$0, actors: actors) }
     },
-    GuestCase("trace.counter-callchains") { context in measured(&context, counterCallChains) },
+    GuestCase("trace.counter-callchains") { context in
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "counter-callchains", counterCallChains)
+    },
   ]
 }

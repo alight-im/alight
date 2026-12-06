@@ -37,107 +37,115 @@ enum TarwinImplementationDecisionLedger {
         Markdown table delimiters are not decision text. A pipe escaped for the markdown table with a preceding backslash is therefore decoded to the literal vertical bar the table renderer would show, while bitwise-or and concatenation operators written with vertical bars remain inside the decision or reason cell that owns them.
         """#)
 
+        DocText("Conversion integrity").docHeading(1).tocID("conversion-integrity")
+
+        DocText(#"""
+        The conversion-integrity page records the fidelity rules, irregular source rows, digest scheme, repeatable render gate and verification evidence for both decision ledgers without replacing their row pages.
+        """#)
+
+        DocLink(title: "Decision ledger conversion integrity", destination: "doc:tarwin/decisions/conversion-integrity").docListItem()
+
         DocText("Shard navigation").docHeading(1).tocID("shard-navigation")
 
         DocText(#"""
-        The links below are derived navigation to the Tarwin row shards. They carry no compressed decision text: each shard page links its row pages in markdown-ledger source order, and every row page preserves the full decision, rationale, references and provenance. The nine-row Tessera implementation decision log is linked directly from its own context page.
+        The links below are derived navigation to the Tarwin row shards. They carry no compressed decision text: each shard page links its row pages in markdown-ledger source order, and every row page preserves the full decision, rationale, references and provenance. Their labels deliberately omit volatile page counts so a later row addition changes only its additive row page and owning shard navigation, not this ledger context. The nine-row Tessera implementation decision log is linked directly from its own context page.
         """#)
 
-        DocLink(title: "AA shard — 76 pages", destination: "doc:tarwin/decisions/shards/aa").docListItem()
+        DocLink(title: "AA shard", destination: "doc:tarwin/decisions/shards/aa").docListItem()
 
-        DocLink(title: "AC shard — 45 pages", destination: "doc:tarwin/decisions/shards/ac").docListItem()
+        DocLink(title: "AC shard", destination: "doc:tarwin/decisions/shards/ac").docListItem()
 
-        DocLink(title: "AH shard — 86 pages", destination: "doc:tarwin/decisions/shards/ah").docListItem()
+        DocLink(title: "AH shard", destination: "doc:tarwin/decisions/shards/ah").docListItem()
 
-        DocLink(title: "AR shard — 78 pages", destination: "doc:tarwin/decisions/shards/ar").docListItem()
+        DocLink(title: "AR shard", destination: "doc:tarwin/decisions/shards/ar").docListItem()
 
-        DocLink(title: "AX shard — 73 pages", destination: "doc:tarwin/decisions/shards/ax").docListItem()
+        DocLink(title: "AX shard", destination: "doc:tarwin/decisions/shards/ax").docListItem()
 
-        DocLink(title: "BO shard — 148 pages", destination: "doc:tarwin/decisions/shards/bo").docListItem()
+        DocLink(title: "BO shard", destination: "doc:tarwin/decisions/shards/bo").docListItem()
 
-        DocLink(title: "BR shard — 1 page", destination: "doc:tarwin/decisions/shards/br").docListItem()
+        DocLink(title: "BR shard", destination: "doc:tarwin/decisions/shards/br").docListItem()
 
-        DocLink(title: "DG shard — 1 page", destination: "doc:tarwin/decisions/shards/dg").docListItem()
+        DocLink(title: "DG shard", destination: "doc:tarwin/decisions/shards/dg").docListItem()
 
-        DocLink(title: "DV shard — 162 pages", destination: "doc:tarwin/decisions/shards/dv").docListItem()
+        DocLink(title: "DV shard", destination: "doc:tarwin/decisions/shards/dv").docListItem()
 
-        DocLink(title: "E2E shard — 4 pages", destination: "doc:tarwin/decisions/shards/e2e").docListItem()
+        DocLink(title: "E2E shard", destination: "doc:tarwin/decisions/shards/e2e").docListItem()
 
-        DocLink(title: "EN shard — 2 pages", destination: "doc:tarwin/decisions/shards/en").docListItem()
+        DocLink(title: "EN shard", destination: "doc:tarwin/decisions/shards/en").docListItem()
 
-        DocLink(title: "EV shard — 1 page", destination: "doc:tarwin/decisions/shards/ev").docListItem()
+        DocLink(title: "EV shard", destination: "doc:tarwin/decisions/shards/ev").docListItem()
 
-        DocLink(title: "EX shard — 217 pages", destination: "doc:tarwin/decisions/shards/ex").docListItem()
+        DocLink(title: "EX shard", destination: "doc:tarwin/decisions/shards/ex").docListItem()
 
-        DocLink(title: "FZ shard — 47 pages", destination: "doc:tarwin/decisions/shards/fz").docListItem()
+        DocLink(title: "FZ shard", destination: "doc:tarwin/decisions/shards/fz").docListItem()
 
-        DocLink(title: "GP shard — 84 pages", destination: "doc:tarwin/decisions/shards/gp").docListItem()
+        DocLink(title: "GP shard", destination: "doc:tarwin/decisions/shards/gp").docListItem()
 
-        DocLink(title: "HK shard — 24 pages", destination: "doc:tarwin/decisions/shards/hk").docListItem()
+        DocLink(title: "HK shard", destination: "doc:tarwin/decisions/shards/hk").docListItem()
 
-        DocLink(title: "HS shard — 17 pages", destination: "doc:tarwin/decisions/shards/hs").docListItem()
+        DocLink(title: "HS shard", destination: "doc:tarwin/decisions/shards/hs").docListItem()
 
-        DocLink(title: "HV shard — 37 pages", destination: "doc:tarwin/decisions/shards/hv").docListItem()
+        DocLink(title: "HV shard", destination: "doc:tarwin/decisions/shards/hv").docListItem()
 
-        DocLink(title: "IM shard — 59 pages", destination: "doc:tarwin/decisions/shards/im").docListItem()
+        DocLink(title: "IM shard", destination: "doc:tarwin/decisions/shards/im").docListItem()
 
-        DocLink(title: "IP shard — 101 pages", destination: "doc:tarwin/decisions/shards/ip").docListItem()
+        DocLink(title: "IP shard", destination: "doc:tarwin/decisions/shards/ip").docListItem()
 
-        DocLink(title: "JT shard — 7 pages", destination: "doc:tarwin/decisions/shards/jt").docListItem()
+        DocLink(title: "JT shard", destination: "doc:tarwin/decisions/shards/jt").docListItem()
 
-        DocLink(title: "KC shard — 28 pages", destination: "doc:tarwin/decisions/shards/kc").docListItem()
+        DocLink(title: "KC shard", destination: "doc:tarwin/decisions/shards/kc").docListItem()
 
-        DocLink(title: "LD shard — 156 pages", destination: "doc:tarwin/decisions/shards/ld").docListItem()
+        DocLink(title: "LD shard", destination: "doc:tarwin/decisions/shards/ld").docListItem()
 
-        DocLink(title: "LT shard — 69 pages", destination: "doc:tarwin/decisions/shards/lt").docListItem()
+        DocLink(title: "LT shard", destination: "doc:tarwin/decisions/shards/lt").docListItem()
 
-        DocLink(title: "MM shard — 242 pages", destination: "doc:tarwin/decisions/shards/mm").docListItem()
+        DocLink(title: "MM shard", destination: "doc:tarwin/decisions/shards/mm").docListItem()
 
-        DocLink(title: "NET shard — 127 pages", destination: "doc:tarwin/decisions/shards/net").docListItem()
+        DocLink(title: "NET shard", destination: "doc:tarwin/decisions/shards/net").docListItem()
 
-        DocLink(title: "OB shard — 128 pages", destination: "doc:tarwin/decisions/shards/ob").docListItem()
+        DocLink(title: "OB shard", destination: "doc:tarwin/decisions/shards/ob").docListItem()
 
-        DocLink(title: "OH shard — 1 page", destination: "doc:tarwin/decisions/shards/oh").docListItem()
+        DocLink(title: "OH shard", destination: "doc:tarwin/decisions/shards/oh").docListItem()
 
-        DocLink(title: "PD shard — 134 pages", destination: "doc:tarwin/decisions/shards/pd").docListItem()
+        DocLink(title: "PD shard", destination: "doc:tarwin/decisions/shards/pd").docListItem()
 
-        DocLink(title: "PN shard — 73 pages", destination: "doc:tarwin/decisions/shards/pn").docListItem()
+        DocLink(title: "PN shard", destination: "doc:tarwin/decisions/shards/pn").docListItem()
 
-        DocLink(title: "PO shard — 1 page", destination: "doc:tarwin/decisions/shards/po").docListItem()
+        DocLink(title: "PO shard", destination: "doc:tarwin/decisions/shards/po").docListItem()
 
-        DocLink(title: "PR shard — 62 pages", destination: "doc:tarwin/decisions/shards/pr").docListItem()
+        DocLink(title: "PR shard", destination: "doc:tarwin/decisions/shards/pr").docListItem()
 
-        DocLink(title: "PT shard — 3 pages", destination: "doc:tarwin/decisions/shards/pt").docListItem()
+        DocLink(title: "PT shard", destination: "doc:tarwin/decisions/shards/pt").docListItem()
 
-        DocLink(title: "PW shard — 151 pages", destination: "doc:tarwin/decisions/shards/pw").docListItem()
+        DocLink(title: "PW shard", destination: "doc:tarwin/decisions/shards/pw").docListItem()
 
-        DocLink(title: "QE shard — 21 pages", destination: "doc:tarwin/decisions/shards/qe").docListItem()
+        DocLink(title: "QE shard", destination: "doc:tarwin/decisions/shards/qe").docListItem()
 
-        DocLink(title: "RC shard — 28 pages", destination: "doc:tarwin/decisions/shards/rc").docListItem()
+        DocLink(title: "RC shard", destination: "doc:tarwin/decisions/shards/rc").docListItem()
 
-        DocLink(title: "RV shard — 5 pages", destination: "doc:tarwin/decisions/shards/rv").docListItem()
+        DocLink(title: "RV shard", destination: "doc:tarwin/decisions/shards/rv").docListItem()
 
-        DocLink(title: "SE shard — 87 pages", destination: "doc:tarwin/decisions/shards/se").docListItem()
+        DocLink(title: "SE shard", destination: "doc:tarwin/decisions/shards/se").docListItem()
 
-        DocLink(title: "ST shard — 87 pages", destination: "doc:tarwin/decisions/shards/st").docListItem()
+        DocLink(title: "ST shard", destination: "doc:tarwin/decisions/shards/st").docListItem()
 
-        DocLink(title: "SW shard — 1 page", destination: "doc:tarwin/decisions/shards/sw").docListItem()
+        DocLink(title: "SW shard", destination: "doc:tarwin/decisions/shards/sw").docListItem()
 
-        DocLink(title: "SY shard — 30 pages", destination: "doc:tarwin/decisions/shards/sy").docListItem()
+        DocLink(title: "SY shard", destination: "doc:tarwin/decisions/shards/sy").docListItem()
 
-        DocLink(title: "TA shard — 24 pages", destination: "doc:tarwin/decisions/shards/ta").docListItem()
+        DocLink(title: "TA shard", destination: "doc:tarwin/decisions/shards/ta").docListItem()
 
-        DocLink(title: "TCP shard — 1 page", destination: "doc:tarwin/decisions/shards/tcp").docListItem()
+        DocLink(title: "TCP shard", destination: "doc:tarwin/decisions/shards/tcp").docListItem()
 
-        DocLink(title: "TH shard — 5 pages", destination: "doc:tarwin/decisions/shards/th").docListItem()
+        DocLink(title: "TH shard", destination: "doc:tarwin/decisions/shards/th").docListItem()
 
-        DocLink(title: "TL shard — 5 pages", destination: "doc:tarwin/decisions/shards/tl").docListItem()
+        DocLink(title: "TL shard", destination: "doc:tarwin/decisions/shards/tl").docListItem()
 
-        DocLink(title: "TS shard — 194 pages", destination: "doc:tarwin/decisions/shards/ts").docListItem()
+        DocLink(title: "TS shard", destination: "doc:tarwin/decisions/shards/ts").docListItem()
 
-        DocLink(title: "UP shard — 79 pages", destination: "doc:tarwin/decisions/shards/up").docListItem()
+        DocLink(title: "UP shard", destination: "doc:tarwin/decisions/shards/up").docListItem()
 
-        DocLink(title: "VM shard — 79 pages", destination: "doc:tarwin/decisions/shards/vm").docListItem()
+        DocLink(title: "VM shard", destination: "doc:tarwin/decisions/shards/vm").docListItem()
 
         DocText("LibTessera on Tarwin (§31, `libtessera/`)").docHeading(1).tocID("libtessera-section")
 

@@ -24,7 +24,7 @@ enum DecisionsConversionIntegrity {
         DocText("Shard navigation").docHeading(1).tocID("shard-navigation")
 
         DocText(#"""
-        The 49 navigation pages are root files named `DecisionShard<prefix>.swift` with page paths under `tarwin/decisions/shards`. Each links exactly the decision pages of its prefix shard in markdown-ledger source order. These pages are derived navigation only: their labels are ledger identifiers and they carry no compressed decision or rationale text, so the full-fidelity row pages remain the only converted ledger content. The Tarwin ledger context links the 48 Tarwin shards; the Tessera log context links the TJ shard as well as its nine row pages directly.
+        The 49 navigation pages are root files named `DecisionShard<prefix>.swift` with page paths under `tarwin/decisions/shards`. Each links exactly the decision pages of its prefix shard in markdown-ledger source order. These pages are derived navigation only: their labels are ledger identifiers and they carry no compressed decision or rationale text, so the full-fidelity row pages remain the only converted ledger content. Navigation prose and the Tarwin ledger context use stable shard names rather than volatile page counts, so a later row in an existing shard does not edit the ledger context or rewrite shard prose merely to update derived metadata; the Tessera log context links the TJ shard as well as its nine row pages directly.
         """#)
 
         DocText("Fidelity rules").docHeading(1).tocID("fidelity-rules")
@@ -67,6 +67,26 @@ enum DecisionsConversionIntegrity {
 
         DocText("Verification").docHeading(1).tocID("verification")
 
+        DocText("Repeatable render gate").docHeading(2).tocID("repeatable-render-gate")
+
+        DocText(#"""
+        The render gate for this tree is strict compilation of exactly the decisions input, with the output directory chosen by the operator outside the repository:
+        """#)
+
+        DocCode(#"""
+        output_directory="$(mktemp -d)"
+        dockit build \
+          --pages tessera-packages/tarwin/documentation/decisions \
+          --output "$output_directory/decisions" \
+          --base-url /docs \
+          --strict \
+          --verbose
+        """#, language: "sh")
+
+        DocText(#"""
+        A passing gate means the extractor emitted no diagnostics, every `doc:` link in the row, shard-navigation and context pages resolved, catalog validation emitted no diagnostics and all four compiler artifacts were written. The gate is intentionally narrower than the whole Tarwin documentation tree: it proves this conversion renders without making decision-ledger validation depend on unrelated subsystem pages.
+        """#)
+
         DocText(#"""
         The converted tree was verified against the markdown sources in both directions. In the forward direction, every source-derived content section of every one of the 3,100 decision pages appears verbatim in the markdown row its provenance names after normalising whitespace and decoding table escapes. The only conversion-authored prose inside a decision page is the explanation introducing the OB-093 stray suffix; the quoted suffix itself is exactly the whole of ledger line 2897 after whitespace normalisation and is also an exact suffix of the OB-093 decision row.
         """#)
@@ -88,7 +108,11 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        Extraction and catalog compilation through the portable DocKit page pipeline were verified with the same zero-dependency `DocPageExtractor`, `DocumentationSectionProjection` and `DocCatalogCompiler` sources used by the `dockit` executable before shard navigation was added. The 3,103 Swift files then in this tree produced 3,103 documentation units, 18,732 flat nodes and 9,354 projected sections. Every unit path and every unit title was unique, extraction emitted zero diagnostics and catalog compilation emitted zero diagnostics. The 49 navigation pages use only the same `DocText` and `DocLink` surface; their source-parse and destination audit is recorded above.
+        An independent repeat audit whose markdown inputs were unchanged at main sequence 20548 checked the same digests in both directions without relying on the conversion generator. Every source-derived content section of all 3,100 row pages was found in its provenance-named markdown row after whitespace normalisation and table-escape decoding. Removing those sections in source order left only row markers, identifiers, table delimiters and whitespace in every row. The audit also compared all 49 shard-navigation link sequences with the provenance line order of their shard files and found no ordering, missing-link or extra-link mismatch. In this revision, after conversion-integrity navigation was added to both ledger context pages, all 3,160 explicit `doc:` links in the tree resolve to an existing `@DocPage` path. The OB-093 conversion-authored stray-suffix explanation was excluded as metadata, while the quoted line-2897 suffix itself was again found exactly.
+        """#)
+
+        DocText(#"""
+        The repeatable strict render gate above was run in this revision on a workspace based on main sequence 20548, after shard navigation, conversion-integrity cross-links and count-free additive navigation were in place. The 3,152 Swift files in this tree produced 3,152 documentation units, 22,191 flat nodes and 9,506 projected sections. Every unit identifier and every unit title was unique; extraction, link resolution and catalog validation emitted zero diagnostics, strict mode completed with zero warnings and all four compiler artifacts were written. This whole-tree result supersedes the earlier pre-navigation extraction check of 3,103 files, while the source-parse and destination audits recorded above remain part of the conversion evidence.
         """#)
     }
 }

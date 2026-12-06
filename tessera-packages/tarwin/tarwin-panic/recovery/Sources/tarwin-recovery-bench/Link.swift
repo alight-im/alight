@@ -125,6 +125,7 @@ struct BenchMachine: RecoveryMachine {
   var element = BenchElement()
   var diagnostics = BenchDiagnostics()
   var carried = NoCarriedTrains()
+  var audit = DiscardingRecoveryAudit()
 }
 
 func runLink() {

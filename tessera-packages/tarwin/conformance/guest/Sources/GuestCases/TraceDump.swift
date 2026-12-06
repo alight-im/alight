@@ -324,8 +324,15 @@ private func debugDump(_ context: inout CaseContext) {
   write(&context.capture, "nvme", nvme)
   write(&context.capture, "virtio-blk", virtio)
   write(&context.capture, "ufs", ufs)
+  context.completeBehavior()
 }
 
 func debugDumpCases() -> [GuestCase] {
-  [GuestCase("trace.debug-dump") { context in debugDump(&context) }]
+  [
+    GuestCase("trace.debug-dump") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "debug-dump", debugDump)
+    }
+  ]
 }

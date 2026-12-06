@@ -116,17 +116,22 @@ public struct TrainPackageContents: Equatable {
   /// SHA-256 of every archive byte before the trailer: the artifact's name
   /// in release metadata and the tag reproduction is checked against.
   public var packageDigest: Digest256
+  /// SHA-256 of the complete archive object, including its trailer. Parsing
+  /// alone leaves this zero; verification, extraction and packing establish it.
+  public var wholePackageDigest: Digest256
   public var packageBytes: UInt64
 
   public init(
     train: TarwinTrainVersion, securityVersion: UInt64, systemRoot: Digest256,
-    entries: [TrainPackageEntry], packageDigest: Digest256, packageBytes: UInt64
+    entries: [TrainPackageEntry], packageDigest: Digest256, packageBytes: UInt64,
+    wholePackageDigest: Digest256 = .zero
   ) {
     self.train = train
     self.securityVersion = securityVersion
     self.systemRoot = systemRoot
     self.entries = entries
     self.packageDigest = packageDigest
+    self.wholePackageDigest = wholePackageDigest
     self.packageBytes = packageBytes
   }
 }
@@ -408,9 +413,12 @@ func packTrainPublication(
       written += entry.size
     }
     var trailer = [UInt8](repeating: 0, count: trainPackageTrailerBytes)
+    var wholeHash = hash
     let packageDigest = hash.finish()
     for index in 0..<32 { trailer[index] = packageDigest.byte(index) }
     try outputHandle.write(contentsOf: trailer)
+    trailer.withUnsafeBytes { wholeHash.update($0) }
+    let wholePackageDigest = wholeHash.finish()
     written += UInt64(trainPackageTrailerBytes)
     do { try atomicOutput.finish() }
     catch { throw TrainPackageArchiveError.unwritable(output) }
@@ -418,7 +426,7 @@ func packTrainPublication(
     return TrainPackageContents(
       train: manifest.train, securityVersion: manifest.securityVersion,
       systemRoot: manifest.targetRoot, entries: entries, packageDigest: packageDigest,
-      packageBytes: written)
+      packageBytes: written, wholePackageDigest: wholePackageDigest)
   } catch let error as TrainPackageArchiveError {
     throw error
   } catch {
@@ -655,6 +663,9 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
     trailerData.count == trainPackageTrailerBytes
   else { throw TrainPackageArchiveError.malformedArchive("short trailer") }
   let trailerDigest = trailerData.withUnsafeBytes { Digest256($0, at: 0) }
+  var wholeHash = hash
+  trailerData.withUnsafeBytes { wholeHash.update($0) }
+  let wholePackageDigest = wholeHash.finish()
   let packageDigest = hash.finish()
   guard packageDigest == trailerDigest else {
     throw TrainPackageArchiveError.packageDigestMismatch
@@ -664,6 +675,7 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
   }
   var contents = parsed.contents
   contents.packageDigest = packageDigest
+  contents.wholePackageDigest = wholePackageDigest
   return contents
 }
 

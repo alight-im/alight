@@ -847,9 +847,25 @@ public struct JobTable: ~Copyable {
     return true
   }
 
+  /// Visit nonzero job exception lanes nearest-first without requiring routing
+  /// scratch storage. The visitor returns false to stop early, normally because
+  /// a lane handled the exception. The result is true only when the whole live
+  /// ancestry was visited; false means either the job is absent or the visitor
+  /// stopped the walk. Exception delivery validates job existence separately,
+  /// so the routing hot path does not need to copy a variable-length ancestry
+  /// into caller-pinned storage before offering the first job lane.
+  public func forEachExceptionChannel(of job: UInt64, body: (UInt64) -> Bool) -> Bool {
+    ancestors(of: job) { i in
+      let channel = slots[i].exceptionChannel
+      return channel == 0 || body(channel)
+    }
+  }
+
   /// Collect nonzero job exception channels nearest-first, starting with the
   /// process's owning job. `output` must have room for the whole chain; failure
   /// writes no partial prefix that routing could mistake for complete fallback.
+  /// New routing composition should prefer `forEachExceptionChannel`, which
+  /// streams the same order without a depth-sized scratch buffer.
   public func exceptionChannelChain(
     of job: UInt64, into output: UnsafeMutableBufferPointer<UInt64>
   ) -> Int? {

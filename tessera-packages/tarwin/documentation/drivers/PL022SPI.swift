@@ -16,7 +16,17 @@ enum SPIAndPL022 {
         """#)
 
         DocText(#"""
-        Device drivers receive a scoped endpoint, not raw controller access. The endpoint pins the chip-select index, frame width, clock mode and maximum clock rate that firmware or composition evidence assigned to that device. A driver for flash, a touchscreen controller or a sensor cannot accidentally or maliciously reprogram another device's electrical mode merely because both share a controller.
+        Device drivers receive a scoped endpoint, not raw controller access. The endpoint pins the chip-select index and assertion polarity, frame width, clock mode and maximum clock rate that firmware or composition evidence assigned to that device. A driver for flash, a touchscreen controller or a sensor cannot accidentally or maliciously reprogram another device's electrical mode merely because both share a controller.
+        """#)
+
+        DocText("Platform composition").docHeading(1).tocID("platform-composition")
+
+        DocText(#"""
+        Firmware says more than a bare chip-select number. ACPI `SpiSerialBus` resources and device-tree `spi-*` properties name the controller path, select polarity, wire form, frame width, clock phase and polarity and maximum rate. `PlatformSPIRegistry` joins that evidence to the controller's registry node and returns a scoped endpoint whose target is exactly the firmware target. It refuses unbound controllers, absent or ambiguous connections, frame widths outside the family contract and three-wire devices rather than narrowing evidence silently.
+        """#)
+
+        DocText(#"""
+        The present SPI family is a full-duplex contract, so a three-wire half-duplex peripheral cannot be represented honestly by it. The correct expansion is an explicit half-duplex family surface, not an undocumented narrowing of the transfer result. Chip-select polarity is representable and is carried through the target: active-high devices may compose against controllers that implement it, while a controller that cannot drive that polarity must refuse before touching its register file.
         """#)
 
         DocText("PL022 evidence").docHeading(1).tocID("pl022-evidence")
@@ -30,7 +40,7 @@ enum SPIAndPL022 {
         """#)
 
         DocText(#"""
-        The PL022 has one native chip-select output. Systems that put several SPI devices behind GPIO-controlled demultiplexing must describe that routing honestly as board composition. The controller driver must not invent chip-select numbers it cannot electrically select.
+        The PL022 has one native chip-select output, driven active low. Systems that put several SPI devices behind GPIO-controlled demultiplexing, or whose peripheral expects an active-high select, must describe that routing honestly as board composition. The controller driver must not invent chip-select numbers it cannot electrically select or assert the opposite polarity silently.
         """#)
 
         DocText("What simulation proves").docHeading(1).tocID("simulation")

@@ -10,7 +10,7 @@ enum DecisionShardTS {
         DocText("TS decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 194 Tarwin implementation decision pages whose identifier prefix is TS.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is TS.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

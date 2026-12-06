@@ -15,6 +15,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
 | `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt and owned-line resources to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt`, and an owned ACPI `GpioIo` line keeps its direction restriction on the endpoint |
 | `PlatformI2CRegistry` | Joins a consumer node's I2C bus connection to the controller's registry node and scopes the controller implementation to exactly the address and speed firmware assigned, refusing absent, ambiguous or unbound controller evidence |
+| `PlatformSPIRegistry` | Joins a consumer node's SPI bus connection to the controller's registry node and scopes the controller implementation to exactly the chip-select number and polarity, frame width, clock mode and maximum clock firmware assigned; three-wire evidence is refused because the full-duplex family cannot represent it |
 | `PlatformPowerRegistry` | Joins a consumer node's power-plane dependencies — clocks, resets, power domains, interconnect paths and supplies — to the registry nodes of the controllers firmware names, so the manager learns exactly which dependencies the implementation it connects answers for; GPIO lines and pin-control states are dependencies of their own families, not of this index |
 | `PlatformPinControlRegistry` | Joins every state a consumer's `pinctrl-N` properties list to the registry node of the pin controller below which the state is described, preserving the property position, name, firmware handle and state path so the manager can select exactly the states one controller implementation answers for |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
@@ -55,6 +56,17 @@ way: the controller's firmware path and everything the driver needs to speak
 to it — chip select, wire mode, signaling and clock for SPI (ACPI
 `SpiSerialBus`; in a device tree, `reg` under a node named `spi` with the
 `spi-*` properties), line settings for UART (decision PD-134).
+
+`PlatformSPI`'s `PlatformSPIRegistry` is the indexed family-connection view
+of the SPI resource, built as `PlatformI2CRegistry` is. `devices(of:)`
+answers every connection in resource order, `device(of:on:)` selects the one
+connection an undiscriminated family connection can mean, and
+`scopedDevice(for:controller:)` narrows the implementation the manager
+connected to exactly the target firmware assigned. Chip-select polarity is
+carried through the `SPI` family rather than normalised away; a controller
+that cannot drive it refuses before touching hardware. Three-wire evidence
+is refused at the boundary because the family's present contract is full
+duplex.
 
 A pin of an ACPI `GpioIo` descriptor becomes one `.gpioLine` resource for
 each pin, in pin-table order. The controller path, pin number and exact

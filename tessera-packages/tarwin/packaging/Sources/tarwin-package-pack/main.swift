@@ -23,7 +23,7 @@ let usageText = """
          tarwin-package-pack catalogcheck --catalog <catalog>
            --release-prefix <path> --metadata <trm>
            [--release-prefix <path> --metadata <trm>]...
-         tarwin-package-pack validate --package <archive>
+         tarwin-package-pack validate --package <archive> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -80,7 +80,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack releasecheck --release <release-directory>
+         tarwin-package-pack releasecheck --release <release-directory> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -90,7 +90,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack macosarchivecheck --release-archive <zip>
+         tarwin-package-pack macosarchivecheck --release-archive <zip> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -105,7 +105,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack macosimagecheck --release-disk-image <release.dmg>
+         tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -121,7 +121,15 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack releasebundlecheck --release-bundle <bundle>
+         tarwin-package-pack releasebundlecheck --release-bundle <bundle> [--evidence <tvv>]
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack evidencecheck --evidence <tvv>
+           (--package <archive> | --release <release-directory> |
+            --release-archive <zip> | --release-disk-image <release.dmg> |
+            --release-bundle <bundle>)
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -254,7 +262,7 @@ guard let mode = arguments.first,
     "releasebundlecheck", "mirrorstage",
     "mirrorlayoutcheck", "mirrorrelease",
     "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
-    "mirrorfetch", "mirrorselect", "mirrorfetchselected", "catalog", "catalogcheck",
+    "mirrorfetch", "mirrorselect", "mirrorfetchselected", "catalog", "catalogcheck", "evidencecheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -275,6 +283,7 @@ var releasePath: String?
 var releaseArchivePath: String?
 var releaseDiskImagePath: String?
 var releaseBundlePath: String?
+var evidencePath: String?
 var mirrorLayoutPath: String?
 var mirrorHost: String?
 var mirrorPort: UInt16 = 80
@@ -289,7 +298,9 @@ var roots: [TrustedSigningRoot] = []
 var revocations: [UInt8]?
 var trustText = "certified"
 var now = Int64(Date().timeIntervalSince1970)
+var nowSupplied = false
 var securityFloor: UInt64 = 0
+var securityFloorSupplied = false
 while !arguments.isEmpty {
   let name = arguments.removeFirst()
   guard !arguments.isEmpty else { stop(2, "\(name) needs a value") }
@@ -346,6 +357,7 @@ while !arguments.isEmpty {
   case "--release-archive": releaseArchivePath = value
   case "--release-disk-image": releaseDiskImagePath = value
   case "--release-bundle": releaseBundlePath = value
+  case "--evidence": evidencePath = value
   case "--mirror": mirrorLayoutPath = value
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
@@ -372,9 +384,11 @@ while !arguments.isEmpty {
   case "--now":
     guard let instant = Int64(value) else { stop(2, "--now is not an integer") }
     now = instant
+    nowSupplied = true
   case "--security-floor":
     guard let floor = Int64(value), floor >= 0 else { stop(2, "--security-floor is not a version") }
     securityFloor = UInt64(floor)
+    securityFloorSupplied = true
   default: stop(2, "unknown option \(name)")
   }
 }
@@ -383,6 +397,14 @@ if pendingCatalogPrefix != nil {
 }
 if pendingMirrorReleasePrefix != nil {
   stop(2, "--release-prefix needs its --package")
+}
+if evidencePath != nil,
+  ![
+    "validate", "releasecheck", "macosarchivecheck", "macosimagecheck",
+    "releasebundlecheck", "evidencecheck",
+  ].contains(mode)
+{
+  stop(2, "--evidence is valid only for offline artifact validation commands")
 }
 
 func catalogSourceArguments(
@@ -426,6 +448,36 @@ func objectBytes(_ path: String) -> [UInt8] {
   return TrainPublicationValidationOptions(
     trustedRoots: roots, trust: trust, bootDrivers: drivers, revocations: revocations,
     now: now, securityFloor: securityFloor)
+}
+
+func operationName(_ operation: TrainValidationEvidenceOperation) -> String {
+  switch operation {
+  case .trainPackage: return "train package"
+  case .releaseLayout: return "release layout"
+  case .macOSArchive: return "macOS ZIP64 transport"
+  case .macOSDiskImage: return "macOS UDIF transport"
+  case .releaseBundle: return "release bundle"
+  }
+}
+
+func printValidationEvidence(_ evidence: TrainValidationEvidence) {
+  print("validation evidence \(operationName(evidence.operation))")
+  print("train \(evidence.train.year).\(evidence.train.month).\(evidence.train.week)")
+  print("kernel architecture \(architectureName(evidence.kernelArchitecture))")
+  print("system root \(hex(evidence.systemRoot))")
+  print("security version \(evidence.securityVersion)")
+  print("validation instant \(evidence.now)")
+  print("security floor \(evidence.securityFloor)")
+  print("subject bytes \(evidence.subject.bytes)")
+  print("subject digest \(hex(evidence.subject.digest))")
+  print("outcome digest \(hex(evidence.outcomeDigest))")
+  print("policy digest \(hex(evidence.policyDigest))")
+}
+
+@MainActor func emitRequestedEvidence(_ evidence: TrainValidationEvidence) throws {
+  guard let evidencePath else { return }
+  try emitTrainValidationEvidence(evidence, output: evidencePath)
+  printValidationEvidence(evidence)
 }
 
 func printReport(_ report: TrainPublicationReport) {
@@ -596,7 +648,15 @@ do {
         catalog: catalogPath, sources: catalogSourceArguments(catalogSourcesInput)))
   case "validate":
     guard let package else { usage() }
-    printReport(try validateTrainPackage(path: package, options: validationOptions()))
+    let options = validationOptions()
+    if evidencePath != nil {
+      let report = try validateTrainPackageArtifact(path: package, options: options)
+      printReport(report.train)
+      try emitRequestedEvidence(
+        makeTrainPackageValidationEvidence(report: report, options: options))
+    } else {
+      printReport(try validateTrainPackage(path: package, options: options))
+    }
   case "media":
     guard let package, let output else { usage() }
     printReport(
@@ -663,8 +723,13 @@ do {
         options: validationOptions()))
   case "releasecheck":
     guard let releasePath else { usage() }
-    printReleaseReport(
-      try validateTrainReleaseLayout(release: releasePath, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainReleaseLayout(release: releasePath, options: options)
+    printReleaseReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainReleaseLayoutValidationEvidence(report: report, options: options))
+    }
   case "macosarchive":
     guard let releasePath, let output else { usage() }
     printMacOSArchiveReport(
@@ -672,9 +737,14 @@ do {
         release: releasePath, output: output, options: validationOptions()))
   case "macosarchivecheck":
     guard let releaseArchivePath else { usage() }
-    printReleaseReport(
-      try validateMacOSTrainReleaseArchive(
-        path: releaseArchivePath, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateMacOSTrainReleaseArchive(path: releaseArchivePath, options: options)
+    printReleaseReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeMacOSArchiveValidationEvidence(
+          path: releaseArchivePath, report: report, options: options))
+    }
   case "macosarchivematerialize":
     guard let releaseArchivePath, let output else { usage() }
     printReleaseReport(
@@ -687,9 +757,15 @@ do {
         release: releasePath, output: output, options: validationOptions()))
   case "macosimagecheck":
     guard let releaseDiskImagePath else { usage() }
-    printMacOSDiskImageReport(
-      try validateMacOSTrainReleaseDiskImage(
-        path: releaseDiskImagePath, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateMacOSTrainReleaseDiskImage(
+      path: releaseDiskImagePath, options: options)
+    printMacOSDiskImageReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeMacOSDiskImageValidationEvidence(
+          path: releaseDiskImagePath, report: report, options: options))
+    }
   case "macosimagematerialize":
     guard let releaseDiskImagePath, let output else { usage() }
     printReleaseReport(
@@ -705,9 +781,45 @@ do {
         options: validationOptions()))
   case "releasebundlecheck":
     guard let releaseBundlePath else { usage() }
-    printReleaseBundleReport(
-      try validateTrainReleaseBundle(
-        bundle: releaseBundlePath, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainReleaseBundle(bundle: releaseBundlePath, options: options)
+    printReleaseBundleReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainReleaseBundleValidationEvidence(report: report, options: options))
+    }
+  case "evidencecheck":
+    guard let evidencePath else { usage() }
+    let retained = try verifyTrainValidationEvidence(path: evidencePath)
+    if !nowSupplied { now = retained.now }
+    if !securityFloorSupplied { securityFloor = retained.securityFloor }
+    let options = validationOptions()
+    let expected: TrainValidationEvidence
+    switch retained.operation {
+    case .trainPackage:
+      guard let package else { usage() }
+      let report = try validateTrainPackageArtifact(path: package, options: options)
+      expected = try makeTrainPackageValidationEvidence(report: report, options: options)
+    case .releaseLayout:
+      guard let releasePath else { usage() }
+      let report = try validateTrainReleaseLayout(release: releasePath, options: options)
+      expected = try makeTrainReleaseLayoutValidationEvidence(report: report, options: options)
+    case .macOSArchive:
+      guard let releaseArchivePath else { usage() }
+      let report = try validateMacOSTrainReleaseArchive(path: releaseArchivePath, options: options)
+      expected = try makeMacOSArchiveValidationEvidence(
+        path: releaseArchivePath, report: report, options: options)
+    case .macOSDiskImage:
+      guard let releaseDiskImagePath else { usage() }
+      let report = try validateMacOSTrainReleaseDiskImage(path: releaseDiskImagePath, options: options)
+      expected = try makeMacOSDiskImageValidationEvidence(
+        path: releaseDiskImagePath, report: report, options: options)
+    case .releaseBundle:
+      guard let releaseBundlePath else { usage() }
+      let report = try validateTrainReleaseBundle(bundle: releaseBundlePath, options: options)
+      expected = try makeTrainReleaseBundleValidationEvidence(report: report, options: options)
+    }
+    printValidationEvidence(try checkTrainValidationEvidence(path: evidencePath, expected: expected))
   case "mirrorstage":
     guard let package, let output else { usage() }
     printMirrorLayoutReport(
@@ -804,6 +916,8 @@ do {
 } catch let error as MacOSReleaseDiskImageError {
   stop(1, error.description)
 } catch let error as TrainReleaseBundleError {
+  stop(1, error.description)
+} catch let error as TrainValidationEvidenceError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")

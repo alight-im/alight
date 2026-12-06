@@ -22,7 +22,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord`, and `readPanicEvidence` the validated streaming reader for archived boot-failure evidence; `tarwin-panic-inspect` the host renderer that turns exact exported records into a canonical human-readable diagnosis |
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
-| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts with panic records gated by `validatePanicRecordEvidence`, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
+| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts with panic records gated by `validatePanicRecordEvidence`, `MemoryRecoveryLog` is the bounded canonical recovery-operation audit exported as the recovery-log artifact, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
 | Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64, x64 and rv64 machines against `tarwin-recover` (PN-057, PN-066). |
 | Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64, x64 and rv64, the boot information decoded and the recovery slot required, the runs that have `tarboot` verify the set and enter it on emulated aarch64 and rv64 machines (PN-059, PN-060), the x64 kernel-image build and entry (PN-067) and the q35 UEFI recovery-chain harness (PN-076). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
@@ -271,13 +271,13 @@ previous kernel's panic record at the boot information block's address,
 only when that address is inside the memory map's panic-record extent and
 `validatePanicRecordEvidence` validates the committed record, every CPU
 section and every complete log and trace tail record there, as exactly that
-record's bytes; the TCG event log the block names; the recovery log and the dump as
+record's bytes; the TCG event log the block names; the recovery log as the program-written bounded audit (`MemoryRecoveryLog`, PN-080) and the dump as
 byte ranges the composition holds (PN-052, PN-069).
 
 **The program** (`RecoveryProgram`, PN-053) is what the recovery boot set's
 kernel runs. It holds the one `RecoverySession`, the device's parts (a
 `RecoveryMachine`: key chain, driver inventory, slot volumes, boot-set
-store, protected slot state, secure element, diagnostic source, the trains
+store, protected slot state, secure element, diagnostic source, bounded recovery audit, the trains
 the device carries) and a `RecoveryLink`, an ordered byte stream to a host.
 `serve()` takes one frame from the host and performs it: `status`,
 `recover` (`recoverSlots`), `erase` with the credential the user entered,
@@ -294,7 +294,10 @@ revision, payload length, CRC-32C) and a payload; `Link.swift` and
 damaged, too long, of an unknown kind or out of place is answered
 `rejected` and changes nothing; bytes that are not a frame are passed over
 until one begins. The credential's bytes are zeroed in the frame memory
-before the answer is sent, also when the frame carrying them is refused.
+before the answer is sent, also when the frame carrying them is refused. Every
+accepted request and its outcome, refusal and restart decision is one fixed-width
+entry in the audit; credential bytes and user data are never event fields
+(PN-080).
 The program allocates nothing: it works in the frame and staging memory it
 is given.
 

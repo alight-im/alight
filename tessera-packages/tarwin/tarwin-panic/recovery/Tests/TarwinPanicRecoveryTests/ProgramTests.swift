@@ -8,6 +8,11 @@ import Testing
 // Tarwin §30.3: the recovery program, asked over its link by a host
 // (decision PN-053).
 
+struct RecordingRecoveryAudit: RecoveryAudit {
+  var events: [RecoveryAuditEvent] = []
+  mutating func note(_ event: RecoveryAuditEvent) { events.append(event) }
+}
+
 struct TestMachine: RecoveryMachine {
   var authority: ModelAuthority
   var drivers: ModelDrivers
@@ -19,6 +24,7 @@ struct TestMachine: RecoveryMachine {
   var diagnostics = ModelDiagnostics()
   var watchdogResetIndication: Bool? = nil
   var carried = ModelSlotTrains()
+  var audit = RecordingRecoveryAudit()
 }
 
 /// The host at the other end of the cable. It answers what the device asks
@@ -237,6 +243,26 @@ private func offset(_ answer: [UInt8]) -> UInt64 {
     #expect(device.request(.erase, [UInt8](repeating: 1, count: most)).0 == .answered(.erase))
     device.host.toDevice += ModelHost.frame(.erase, [UInt8](repeating: 1, count: most + 1))
     #expect(device.program.serve() == .rejected(.tooLong))
+  }
+
+
+  @Test func requestsAndRejectionsAreWrittenToTheRecoveryAudit() {
+    let device = LinkedDevice()
+    #expect(device.program.machine.audit.events.map(\.kind) == [.boot])
+    let (served, _) = device.request(.status)
+    #expect(served == .answered(.status))
+    device.host.toDevice += ModelHost.frame(.erase, [UInt8](repeating: 0xa7, count: 2_000))
+    #expect(device.program.serve() == .rejected(.tooLong))
+
+    let events = device.program.machine.audit.events
+    #expect(events.map(\.kind) == [.boot, .status, .status, .rejected])
+    #expect(events[1].outcome == .started)
+    #expect(events[1].detail == 0)
+    #expect(events[2].outcome == .answered)
+    #expect(events[3].outcome == .refused)
+    #expect(events[3].subject == UInt64(RecoveryRejection.tooLong.rawValue))
+    // The fixed-width event carries the request's length, never its bytes.
+    #expect(events.allSatisfy { $0.subject != 0xa7a7a7a7a7a7a7a7 && $0.detail != 0xa7a7a7a7a7a7a7a7 })
   }
 
   @Test func intactSlotsAreRepairedWithoutAskingTheHostForATrain() {
