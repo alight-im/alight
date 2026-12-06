@@ -80,6 +80,35 @@
     public let bytes: Int
   }
 
+  /// EFI_BUFFER_TOO_SMALL on the 64-bit UEFI targets tarboot supports.
+  private let efiBufferTooSmall: UInt = 0x8000_0000_0000_0005
+
+  /// EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID in UEFI's mixed-endian memory form.
+  private func simpleFileSystemGUID() -> (UInt64, UInt64) {
+    (UInt64(0x11d2_6459_964e_5b22).littleEndian, UInt64(0x3b72_69c9_a000_398e).littleEndian)
+  }
+
+  /// The complete byte count firmware requires for the simple-file-system
+  /// handle inventory, or nil when firmware cannot establish that inventory.
+  ///
+  /// UEFI's sizing contract is part of the enumeration evidence: passing zero
+  /// length must produce either EFI_BUFFER_TOO_SMALL and the required byte
+  /// count or, for a genuinely empty inventory, success with a zero count.
+  /// The canonical nil buffer makes an implementation write in the sizing
+  /// call impossible by construction.
+  func requiredSimpleFileSystemHandleBytes(_ handles: LocateHandles) -> UInt? {
+    var guid = simpleFileSystemGUID()
+    var length: UInt = 0
+    return withUnsafeBytes(of: &guid) { bytes in
+      let status = handles(2, bytes.baseAddress!, nil, &length, nil)
+      if status == 0, length == 0 { return 0 }
+      guard status == efiBufferTooSmall, length > 0,
+        length % UInt(MemoryLayout<UInt>.stride) == 0
+      else { return nil }
+      return length
+    }
+  }
+
   // All function tables here are supplied by the active EFI firmware. The file
   // and root handles cannot outlive the closure; this shared open/close shape
   // keeps a size query and the subsequent read inside one file lifetime.
@@ -215,7 +244,7 @@
         UInt64(UInt(bitPattern: list)), UInt64(scratch.count),
         UnsafeRawPointer(filename), path.count * MemoryLayout<UInt16>.stride)
     else { return nil }
-    var guid = (UInt64(0x11d2_6459_964e_5b22).littleEndian, UInt64(0x3b72_69c9_a000_398e).littleEndian)
+    var guid = simpleFileSystemGUID()
     var length = UInt(scratch.count)
     let found: UnsafeRawPointer? = withUnsafeBytes(of: &guid) { bytes in
       guard handles(2, bytes.baseAddress!, nil, &length, list) == 0,
@@ -316,7 +345,7 @@
         UInt64(UInt(bitPattern: list)), UInt64(scratch.count),
         UnsafeRawPointer(signatureName), signaturePath.count * MemoryLayout<UInt16>.stride)
     else { return nil }
-    var guid = (UInt64(0x11d2_6459_964e_5b22).littleEndian, UInt64(0x3b72_69c9_a000_398e).littleEndian)
+    var guid = simpleFileSystemGUID()
     var length = UInt(scratch.count)
     let found: UnsafeRawPointer? = withUnsafeBytes(of: &guid) { bytes in
       guard handles(2, bytes.baseAddress!, nil, &length, list) == 0,

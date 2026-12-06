@@ -152,6 +152,166 @@ public struct RoundTripResult: Equatable, Sendable {
   }
 }
 
+
+/// The canonical `.log` capture of one IPC round-trip trial. This is the
+/// Tarwin-side counterpart of the capture `linux/ping-pong.c` prints: the
+/// same version, fields, order, units and decimal value format, so the two
+/// systems' evidence differs only in the measured system and numbers. The
+/// writer is fixed-storage and write-nothing: it first sizes every decimal
+/// field, and a buffer too small for the whole capture or a trial with no
+/// value yields 0 with `output` untouched.
+public enum RoundTripCapture {
+  private static func digits(_ value: UInt64) -> Int {
+    var value = value
+    var count = 1
+    while value >= 10 {
+      value /= 10
+      count += 1
+    }
+    return count
+  }
+
+  private static func append(
+    _ output: UnsafeMutableRawBufferPointer, at position: inout Int, _ byte: UInt8
+  ) {
+    unsafe output[position] = byte
+    position += 1
+  }
+
+  private static func append(
+    _ output: UnsafeMutableRawBufferPointer, at position: inout Int, _ text: StaticString
+  ) {
+    for index in 0..<text.utf8CodeUnitCount {
+      unsafe append(output, at: &position, unsafe text.utf8Start[index])
+    }
+  }
+
+  private static func append(
+    _ output: UnsafeMutableRawBufferPointer, at position: inout Int,
+    _ text: UnsafeRawBufferPointer
+  ) {
+    for index in 0..<text.count {
+      unsafe append(output, at: &position, unsafe text[index])
+    }
+  }
+
+  private static func appendDecimal(
+    _ output: UnsafeMutableRawBufferPointer, at position: inout Int, _ value: UInt64
+  ) {
+    var digits = InlineArray<20, UInt8>(repeating: 0)
+    var value = value
+    var count = 0
+    repeat {
+      digits[count] = UInt8(ascii: "0") + UInt8(value % 10)
+      value /= 10
+      count += 1
+    } while value != 0
+    while count != 0 {
+      count -= 1
+      unsafe append(output, at: &position, digits[count])
+    }
+  }
+
+  private static func field(
+    _ output: UnsafeMutableRawBufferPointer, at position: inout Int,
+    name: StaticString, value: UInt64
+  ) {
+    unsafe append(output, at: &position, name)
+    unsafe append(output, at: &position, UInt8(ascii: "\t"))
+    unsafe appendDecimal(output, at: &position, value)
+    unsafe append(output, at: &position, UInt8(ascii: "\n"))
+  }
+
+  private static func field(
+    _ output: UnsafeMutableRawBufferPointer, at position: inout Int,
+    name: StaticString, value: UnsafeRawBufferPointer
+  ) {
+    unsafe append(output, at: &position, name)
+    unsafe append(output, at: &position, UInt8(ascii: "\t"))
+    unsafe append(output, at: &position, value)
+    unsafe append(output, at: &position, UInt8(ascii: "\n"))
+  }
+
+  private static func tokenValid(_ token: UnsafeRawBufferPointer) -> Bool {
+    if unsafe token.isEmpty { return false }
+    for index in 0..<token.count {
+      let byte = unsafe token[index]
+      if byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\n")
+        || byte == UInt8(ascii: "\r") {
+        return false
+      }
+    }
+    return true
+  }
+
+  /// Serialize one successful trial. `system` and `workload` are raw capture
+  /// tokens (`tarwin` or `linux`; `pipe`, `unix-socket` or `futex`) without
+  /// horizontal whitespace or line endings; they are evidence metadata, not
+  /// parsed back by this package. `cpu` is the processor both sides were
+  /// pinned to and `warmup` the untimed rounds the measurement used.
+  ///
+  /// Returns the exact byte count written. A malformed metadata token,
+  /// a valueless trial or insufficient output is not a partial capture: the
+  /// answer is 0 and no output byte is written.
+  public static func write(
+    result: RoundTripResult, system: UnsafeRawBufferPointer,
+    workload: UnsafeRawBufferPointer, cpu: UInt64, warmup: UInt64,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Int {
+    guard let picoseconds = result.picosecondsEach,
+      unsafe tokenValid(system), unsafe tokenValid(workload)
+    else { return 0 }
+    let wholeDigits = digits(picoseconds / 1_000_000)
+    let decimalCount = wholeDigits + 7
+
+    // Field-name lengths include their tab and newline. This fixed sum is
+    // computed before the first write, preserving the capture's
+    // write-nothing boundary.
+    let fixed = 25  // "tarwin-ipc-round-trip\tv1\n"
+      + 8 + system.count  // "system\t?\n"
+      + 10 + workload.count  // "workload\t?\n"
+      + 5 + digits(cpu)  // "cpu\t?\n"
+      + 7 + digits(UInt64(RoundTripMessage.byteCount))  // "bytes\t?\n"
+      + 8 + digits(warmup)  // "warmup\t?\n"
+      + 8 + digits(result.rounds)  // "rounds\t?\n"
+      + 13 + digits(result.nanoseconds)  // "nanoseconds\t?\n"
+      + 10 + digits(result.failures)  // "failures\t?\n"
+      + 14 + decimalCount  // "microseconds\t?\n"
+    guard output.count >= fixed else { return 0 }
+
+    var position = 0
+    unsafe append(output, at: &position, "tarwin-ipc-round-trip\tv1\n")
+    unsafe field(output, at: &position, name: "system", value: system)
+    unsafe field(output, at: &position, name: "workload", value: workload)
+    unsafe field(output, at: &position, name: "cpu", value: cpu)
+    unsafe field(output, at: &position, name: "bytes", value: UInt64(RoundTripMessage.byteCount))
+    unsafe field(output, at: &position, name: "warmup", value: warmup)
+    unsafe field(output, at: &position, name: "rounds", value: result.rounds)
+    unsafe field(output, at: &position, name: "nanoseconds", value: result.nanoseconds)
+    unsafe field(output, at: &position, name: "failures", value: result.failures)
+    unsafe append(output, at: &position, "microseconds")
+    unsafe append(output, at: &position, UInt8(ascii: "\t"))
+
+    // Exactly the `RoundTripResult.microseconds` rendering, written into the
+    // already-sized capture without a temporary allocation.
+    var whole = picoseconds / 1_000_000
+    for index in stride(from: position + wholeDigits - 1, through: position, by: -1) {
+      unsafe output[index] = UInt8(ascii: "0") + UInt8(whole % 10)
+      whole /= 10
+    }
+    position += wholeDigits
+    unsafe append(output, at: &position, UInt8(ascii: "."))
+    var fraction = picoseconds % 1_000_000
+    for index in stride(from: position + 5, through: position, by: -1) {
+      unsafe output[index] = UInt8(ascii: "0") + UInt8(fraction % 10)
+      fraction /= 10
+    }
+    position += 6
+    unsafe append(output, at: &position, UInt8(ascii: "\n"))
+    return position
+  }
+}
+
 /// The calling process.
 public enum RoundTripClient {
   /// Make `warmup` untimed calls, then time `rounds` of them as one

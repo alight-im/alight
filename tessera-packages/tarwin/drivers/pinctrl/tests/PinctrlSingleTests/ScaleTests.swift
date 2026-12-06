@@ -31,7 +31,11 @@ final class ScaleTests: XCTestCase {
     // One more that wants a pin of the first group.
     states.append(state("overlap", UInt32(pins), [(0, 3)]))
     return PinctrlSingleDescription(
-      registerWidth: 32, functionMask: 0x7, functionOff: 0x7, configurable: true, states: states)
+      registerWidth: 32, functionMask: 0x7, functionOff: 0x7, configurable: true, states: states,
+      gpioRanges: [
+        PinctrlSingleGPIORange(
+          handle: 0xffff, nodeName: "gpio", pinBase: 0, pinCount: UInt32(pins), gpioFunction: 6)
+      ])
   }
 
   func testStartingTouchesNoRegisterHoweverManyPinsThereAre() async throws {
@@ -99,6 +103,29 @@ final class ScaleTests: XCTestCase {
     XCTAssertEqual(costs[0].last, 0)
   }
 
+  func testGPIORequestAndReleaseCostStaysFlatHoweverManyPinsThereAre() async throws {
+    var costs: [Int] = []
+    for pins in [8, 60_000] {
+      let bench = Bench(description(pins: pins), registers: pins, compatible: "pinconf-single")
+      try await bench.start().get()
+      let gpio = try XCTUnwrap(try bench.pins as? any PinGPIOController)
+      let pin = pins - 1
+      let before = bench.model.accesses
+      try gpio.requestGPIO(pin: pin).get()
+      try gpio.releaseGPIO(pin: pin).get()
+      costs.append(bench.model.accesses - before)
+      try measure("GPIO request and release, \(pins) pins", 20_000) {
+        for _ in 0..<20_000 {
+          try gpio.requestGPIO(pin: pin).get()
+          try gpio.releaseGPIO(pin: pin).get()
+        }
+      }
+      XCTAssertEqual(bench.model.findings, [])
+    }
+    // One read and one write to mux, and one read and one write to park.
+    XCTAssertEqual(costs, [4, 4])
+  }
+
   func testATurnedOffControllerIsSavedAndRestoredInOnePassOverItsRegisters() async throws {
     for pins in [8, 60_000] {
       let bench = Bench(description(pins: pins), registers: pins, compatible: "pinconf-single")
@@ -121,13 +148,17 @@ final class ScaleTests: XCTestCase {
   func testReadingTheTreeIsOnePassOverIt() throws {
     typealias Node = SimulatedTreeNode
     for states in [2, 15_000] {
-      let children = (0..<states).map { index in
-        Node(
-          "group\(index)",
-          [
-            ("phandle", Node.cells([UInt32(index + 1)])),
-            ("pinctrl-single,pins", Node.cells((0..<4).flatMap { [UInt32(index * 16 + $0 * 4), 1] })),
-          ])
+      var children: [SimulatedTreeNode] = []
+      children.reserveCapacity(states)
+      for index in 0..<states {
+        let pinCells: [UInt32] = (0..<4).flatMap { [UInt32(index * 16 + $0 * 4), 1] }
+        children.append(
+          Node(
+            "group\(index)",
+            [
+              ("phandle", Node.cells([UInt32(index + 1)])),
+              ("pinctrl-single,pins", Node.cells(pinCells)),
+            ]))
       }
       let blob = Node(
         "", [],

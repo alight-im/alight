@@ -13,6 +13,9 @@ public struct PinctrlSingleCounters: Equatable, Sendable {
   public var selections = 0
   public var releases = 0
   public var refusedSelections = 0
+  public var gpioRequests = 0
+  public var gpioReleases = 0
+  public var refusedGPIORequests = 0
   public var restoredRegisters = 0
 }
 
@@ -41,6 +44,13 @@ struct PinctrlSinglePins: Sendable {
     let configuration: PinConfiguration
     var selected = false
   }
+  /// One valid firmware GPIO range, already converted into pin numbers.
+  struct GPIORange: Sendable {
+    let name: String
+    let pinBase: Int
+    let pinCount: Int
+    let gpioFunction: UInt32
+  }
 
   private let backend: any MmioRegisterBackend
   private let width: MmioAccessWidth
@@ -55,12 +65,22 @@ struct PinctrlSinglePins: Sendable {
   let pinCount: Int
   private(set) var states: [State] = []
   private var byHandle: [UInt32: Int] = [:]
+  /// The GPIO range that owns each pin, first in firmware order when
+  /// ranges overlap. Building the inversion once keeps a request indexed
+  /// rather than a scan over range history.
+  private var gpioRangeByPin: [Int: GPIORange] = [:]
+  /// Owners of pins. State indexes are nonnegative; `gpioHolder` is the
+  /// one owner that is not a state.
   private var holders: [Int: Int] = [:]
   /// Every register, kept while the controller is without power.
   private var saved: [UInt32]?
   private(set) var counters = PinctrlSingleCounters()
-  /// States of the description that are not offered, with why.
+  /// States and GPIO ranges of the description that are not offered, with why.
   private(set) var diagnostics: [String] = []
+
+  /// The owner value of a pin held for GPIO. State indexes are nonnegative,
+  /// so this sentinel cannot be mistaken for one.
+  private static let gpioHolder = -1
 
   init(
     backend: any MmioRegisterBackend, description: PinctrlSingleDescription
@@ -105,6 +125,36 @@ struct PinctrlSinglePins: Sendable {
       throw .unsupported("register block of \(backend.byteCount) bytes")
     }
     pinCount = Int(registers) * perRegister
+
+    // GPIO ranges are validated against the real pin numbering before any
+    // request can arrive. Malformed ranges are exact diagnostics rather than
+    // partially usable evidence; overlaps resolve to the first firmware
+    // range, which is the binding's ordering rule.
+    for raw in description.gpioRanges {
+      let end = UInt64(raw.pinBase) + UInt64(raw.pinCount)
+      // Linux writes the binding's value directly under the whole-register
+      // function mask. With bit-per-mux it is the selector within one pin's
+      // field and is shifted to that pin's field instead.
+      let functionFits = bitPerMux
+        ? raw.gpioFunction <= functionMask : raw.gpioFunction & ~functionMask == 0
+      guard raw.pinCount != 0, end <= UInt64(pinCount) else {
+        diagnostics.append(
+          "GPIO range \(raw.nodeName) is not offered: it is outside the controller's pins")
+        continue
+      }
+      guard functionFits else {
+        diagnostics.append(
+          "GPIO range \(raw.nodeName) is not offered: its GPIO function does not fit the mask")
+        continue
+      }
+      let range = GPIORange(
+        name: raw.nodeName, pinBase: Int(raw.pinBase), pinCount: Int(raw.pinCount),
+        gpioFunction: raw.gpioFunction)
+      for offset in 0..<range.pinCount {
+        let pin = range.pinBase + offset
+        if gpioRangeByPin[pin] == nil { gpioRangeByPin[pin] = range }
+      }
+    }
 
     states.reserveCapacity(description.states.count)
     for raw in description.states {
@@ -340,7 +390,8 @@ struct PinctrlSinglePins: Sendable {
 
   func holder(pin: Int) throws(DriverError) -> Int? {
     _ = try field(pin)
-    return holders[pin]
+    guard let holder = holders[pin], holder != Self.gpioHolder else { return nil }
+    return holder
   }
 
   /// Puts a pin nothing holds any more on the function for unused pins.
@@ -348,6 +399,47 @@ struct PinctrlSinglePins: Sendable {
     guard let functionOff else { return }
     let selector = functionOff << UInt32(setting.mask.trailingZeroBitCount) & setting.mask
     try write(setting.register, try read(setting.register) & ~setting.mask | selector)
+  }
+
+  /// Muxes one pin to the GPIO function of the first firmware range that
+  /// covers it. The pin is owned before the write is published internally
+  /// only after the hardware write succeeds; every ownership refusal is
+  /// made before the first register access.
+  mutating func requestGPIO(pin: Int) throws(DriverError) {
+    let place = try field(pin)
+    guard let range = gpioRangeByPin[pin] else {
+      counters.refusedGPIORequests += 1
+      throw .invalidRequest("pin \(pin) is not in a GPIO range")
+    }
+    if let holder = holders[pin] {
+      counters.refusedGPIORequests += 1
+      if holder == Self.gpioHolder {
+        throw .invalidRequest("pin \(pin) is already held for GPIO")
+      }
+      throw .invalidRequest("pin \(pin) is held by state \(holder)")
+    }
+    let gpio: UInt32
+    if bitPerMux {
+      gpio = range.gpioFunction << UInt32(place.mask.trailingZeroBitCount) & place.mask
+    } else {
+      gpio = range.gpioFunction & place.mask
+    }
+    try write(place.register, try read(place.register) & ~place.mask | gpio)
+    holders[pin] = Self.gpioHolder
+    counters.gpioRequests += 1
+  }
+
+  /// Releases a GPIO hold and applies the controller's unused-pin parking
+  /// rule. The hold is kept when parking fails, because a failed MMIO write
+  /// is not evidence that the pin stopped being GPIO.
+  mutating func releaseGPIO(pin: Int) throws(DriverError) {
+    let place = try field(pin)
+    guard holders[pin] == Self.gpioHolder else {
+      throw .invalidRequest("pin \(pin) is not held for GPIO")
+    }
+    try park(Setting(pin: pin, register: place.register, mask: place.mask, value: 0))
+    holders[pin] = nil
+    counters.gpioReleases += 1
   }
 
   mutating func select(state: Int, replacing: Int?) throws(DriverError) {
@@ -360,6 +452,9 @@ struct PinctrlSinglePins: Sendable {
     for setting in states[wanted].settings {
       if let holder = holders[setting.pin], holder != leaving {
         counters.refusedSelections += 1
+        if holder == Self.gpioHolder {
+          throw .invalidRequest("pin \(setting.pin) is held for GPIO")
+        }
         throw .invalidRequest("pin \(setting.pin) is held by state \(holder)")
       }
     }
@@ -404,7 +499,7 @@ struct PinctrlSinglePins: Sendable {
 
   func configuration(pin: Int) throws(DriverError) -> PinConfiguration {
     let place = try field(pin)
-    guard let holder = holders[pin] else { return PinConfiguration() }
+    guard let holder = holders[pin], holder != Self.gpioHolder else { return PinConfiguration() }
     return Self.configuration(try read(place.register), states[holder].encoding)
   }
 
@@ -413,7 +508,7 @@ struct PinctrlSinglePins: Sendable {
     guard !change.isEmpty else { return }
     // How a pin's configuration is written is something only a state's
     // node says, so a pin no state holds has none to change.
-    guard let holder = holders[pin] else {
+    guard let holder = holders[pin], holder != Self.gpioHolder else {
       throw .unsupported("pin \(pin) is held by no state that says how it is configured")
     }
     let value = try read(place.register)
@@ -448,6 +543,6 @@ struct PinctrlSinglePins: Sendable {
   var summary: String {
     "\(pinCount) pins, \(states.count) states, \(holders.count) pins held, "
       + "\(counters.selections) selections, \(counters.releases) releases, "
-      + "\(counters.refusedSelections) refused"
+      + "\(counters.refusedSelections) refused, \(counters.gpioRequests) GPIO requests"
   }
 }

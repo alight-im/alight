@@ -18,6 +18,8 @@ enum IPCRoundTrip {
 
         DocText(#"""
         `TarwinIPCRoundTrip` is the workload a reference device runs, written against three system calls and a clock and nothing else: blocking `Channel.call` on the client's end, `Service.receive` on the server's end and `Service.reply` in its waiting form, which answers one transaction and takes the next request in one system call. The same loops run over LibTessera on a device and over the kernel's service context in the tests, so the workload itself is exercised wherever the kernel is. Tarwin's value is the same for the three budgets: the `Channel.call` round trip of section 16.4 is its answer to all three.
+
+        `RoundTripCapture.write` is the evidence boundary for that measurement. It serializes the canonical version-1 capture into caller-supplied storage with no allocation and no partial write: system and workload tokens, pinned CPU, warm-up count, rounds, interval and failure count are validated and sized before the first byte, and the microsecond value uses exactly the comparator's picosecond-rounded decimal form. A malformed token, a failed trial or insufficient storage yields an empty result rather than evidence that truncates the facts a reviewer needs.
         """#)
 
         DocText(#"""
@@ -27,7 +29,7 @@ enum IPCRoundTrip {
         DocText("The Linux side").docHeading(1).tocID("linux")
 
         DocText(#"""
-        `linux/ping-pong.c` is the comparator, run by `linux/run.sh` on a Linux machine: ten trials of each workload, each trial's capture written beside the output directory, one line per trial of key, trial, value and unit. A trial without a value stops the run, because a comparator that cannot produce its measurement is missing evidence, never a pass. The comparator measures the same round trip the same way — same message size, same body mutation, same pinning and warm-up rules — so the comparison section 34.2 demands is of two measurements of one thing, not two benchmarks that happen to share a name.
+        `linux/ping-pong.c` is the comparator, run by `linux/run.sh` on a Linux machine: ten trials of each workload, each trial's capture written beside the output directory, one line per trial of key, trial, value and unit. A trial without a value stops the run, because a comparator that cannot produce its measurement is missing evidence, never a pass. The comparator measures the same round trip the same way — same message size, same body mutation, same pinning and warm-up rules — so the comparison section 34.2 demands is of two measurements of one thing, not two benchmarks that happen to share a name. Its printed capture has the same version, field order, units and decimal rounding as `RoundTripCapture.write`, which the round-trip tests pin byte for byte.
         """#)
 
         DocCode(#"""

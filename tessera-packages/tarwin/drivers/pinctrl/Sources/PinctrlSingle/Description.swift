@@ -64,9 +64,12 @@ public struct PinctrlSingleState: Equatable, Sendable {
 }
 
 /// One GPIO range of the controller: pins `pinBase` through
-/// `pinBase + pinCount - 1` become GPIO lines when their function selector is
-/// `gpioFunction`. `handle` is the phandle of the range's own node below the
-/// controller, which a GPIO controller uses in its `gpio-ranges` binding.
+/// `pinBase + pinCount - 1` become GPIO lines when muxed by `gpioFunction`.
+/// The value is exactly the binding's value: a selector within one pin's
+/// field with `bit-per-mux`, or the already placed bits under the whole
+/// register's function mask without it. `handle` is the phandle of the
+/// range's own node below the controller, as the controller's
+/// `pinctrl-single,gpio-range` tuple names it.
 public struct PinctrlSingleGPIORange: Equatable, Sendable {
   public var handle: UInt32
   public var nodeName: String
