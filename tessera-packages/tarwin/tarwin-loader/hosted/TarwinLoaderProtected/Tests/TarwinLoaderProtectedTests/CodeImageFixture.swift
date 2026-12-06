@@ -58,7 +58,8 @@ struct CodeImageFixture: @unchecked Sendable {
 
   init(
     variant: UInt8 = 0, data: Bool = false, records: Bool = false, tls: Bool = false,
-    exports: [String] = [], imports: [(module: String, symbol: String)] = []
+    exports: [String] = [], imports: [(module: String, symbol: String)] = [],
+    initializers: Bool = false
   ) throws {
     let framework = !exports.isEmpty
     var file = [UInt8](repeating: 0, count: records ? 0x16000 : data ? 0x15000 : 0x9000)
@@ -93,6 +94,14 @@ struct CodeImageFixture: @unchecked Sendable {
     // 0x4010 so the tag inside the same executable segment precedes it.
     put(UInt64(TarwinProcessEntry.typeTag), 0x400c, 4)
     put(0xd503_245f, 0x4010, 4)  // AArch64 `bti c`
+    if initializers {
+      // Two more fixed-tag local entries for `.tirinit` below. They are in
+      // the same executable segment and use one nonzero TVISA type tag.
+      put(0xd441_5060, 0x401c, 4)
+      put(0xd503_245f, 0x4020, 4)
+      put(0xd441_5060, 0x402c, 4)
+      put(0xd503_245f, 0x4030, 4)
+    }
     let noteProgram = data ? 3 : 1
     let noteStart = data ? 0x14000 : 0x8000
     if data {
@@ -187,9 +196,10 @@ struct CodeImageFixture: @unchecked Sendable {
 
       let sectionTableAt = 0x15400
       let namesAt = 0x15680
+      let baseSectionCount = framework ? 9 : 6
       put(UInt64(sectionTableAt), 40, 8)
       put(64, 58, 2)
-      put(framework ? 9 : 6, 60, 2)
+      put(UInt64(baseSectionCount + (initializers ? 1 : 0)), 60, 2)
       put(5, 62, 2)
       var names: [UInt8] = [0]
       func name(_ text: String) -> UInt64 {
@@ -243,6 +253,27 @@ struct CodeImageFixture: @unchecked Sendable {
         file[stringsAt..<stringsAt + strings.count] = strings[...]
         put(UInt64(names.count), at + 32, 8)
       }
+      if initializers {
+        // `.tirinit` v1: two canonical records, priority 3 before priority 4.
+        // The section is unloaded metadata (flags zero), so it describes the
+        // signed image without itself becoming process memory.
+        let initializersAt = 0x15c00
+        header(baseSectionCount, ".tirinit", 1, 0, 0, UInt64(initializersAt), 56)
+        put(0x494e_4954, initializersAt, 4)  // bytes "TINI"
+        put(1, initializersAt + 4, 2)
+        put(2, initializersAt + 8, 4)
+        put(0x4020, initializersAt + 16, 8)
+        put(0xd441_5060, initializersAt + 24, 4)
+        put(3, initializersAt + 28, 2)
+        put(7, initializersAt + 32, 4)
+        put(0x4030, initializersAt + 36, 8)
+        put(0xd441_5060, initializersAt + 44, 4)
+        put(4, initializersAt + 48, 2)
+        put(8, initializersAt + 52, 4)
+      }
+      // Later section headers add names after `.shstrtab` itself is written;
+      // publish the final string-table size only once every name exists.
+      put(UInt64(names.count), sectionTableAt + 5 * 64 + 32, 8)
       file[namesAt..<namesAt + names.count] = names[...]
     }
     // Canonical non-segment bytes on the first code page prove that prepare

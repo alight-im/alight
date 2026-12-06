@@ -136,7 +136,8 @@ public enum ProcessMainThreadArea {
   }
 
   /// Make the main thread's area of a process whose initial images are
-  /// `images`, in load order (the executable first), at `base`, an address
+  /// `images`, in process load order (dependencies before their dependents),
+  /// at `base`, an address
   /// the caller drew for it (section 13.9) with room for the geometry and a
   /// guard on each side. `layout` is the process's layout with every one of
   /// those images reserved and the surplus reserved after them. `scratch`

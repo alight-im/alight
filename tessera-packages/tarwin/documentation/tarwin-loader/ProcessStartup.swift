@@ -12,7 +12,7 @@ enum TarwinProcessStartupGuide {
         DocText("The thread-pointer area precedes user code").docHeading(1).tocID("thread-pointer-area")
 
         DocText(#"""
-        TVISA code may read its thread pointer from its first instruction. The main thread cannot therefore bootstrap its own control block in user code, as later threads can through LibTessera. The loader-memory layer builds the initial thread control block and static TLS area as one anonymous memory object, copies every initial image's template from the process's relocated image data, writes the control block's self pointer, and only then maps the object read-write and non-executable with guard pages on both sides.
+        TVISA code may read its thread pointer from its first instruction. The main thread cannot therefore bootstrap its own control block in user code, as later threads can through LibTessera. The loader-memory layer builds the initial thread control block and static TLS area as one anonymous memory object, copies every initial image's template from the process's relocated image data, writes the control block's self pointer, and only then maps the object read-write and non-executable with guard pages on both sides. The initial image count is frozen when the late-load surplus is published, so an image loaded later can never be retroactively copied into the initial area.
         """#)
 
         DocText(#"""
@@ -47,6 +47,10 @@ enum TarwinProcessStartupGuide {
 
         DocText(#"""
         `admitInitialProcessEntry` combines the independent facts that must hold immediately before handoff: the executable belongs to the initial process, process-main-thread initializers are complete, the system-call range exists when the ABI requires it, the startup entry is structurally valid and the entry page's final protections are present, readable and executable. It returns the final entry PC, bootstrap-channel argument and system-call range rather than a boolean, so a caller cannot invent those values after admission succeeds.
+        """#)
+
+        DocText(#"""
+        `prepareInitialThread` is the loader-memory composition edge. It makes or recognizes the thread area, drives initializers, and only then reads the executable's own installer slot for the immutable file, inspected image, binder machine and final protection plan used by `admitInitialProcessEntry`. Caller-supplied parallel evidence cannot therefore describe a different file or a speculative protection plan. Retry is exact rather than repeated startup: `.alreadyMade` supplies the same thread pointer and the initializer cursor resumes at the first record not consumed.
         """#)
 
         DocText(#"""

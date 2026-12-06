@@ -30,13 +30,16 @@ public func armSystemExit(
 }
 
 /// VS synchronous traps. A virtual-supervisor environment call is classified
-/// before the virtual-instruction decoder; otherwise handle only WFI and CSR
-/// reads with suppressed writes. RMW, write-only, privileged and unknown
-/// operations remain in the kernel's architecture exception path.
+/// before the virtual-instruction decoder; otherwise handle WFI and the CSR
+/// operations one exit record can express exactly: pure reads (CSRRS/CSRRC
+/// with a zero source) and pure writes (CSRRW/CSRRWI with x0 as destination).
+/// Read-modify-write operations, privileged operations and unknown operations
+/// remain in the kernel's architecture exception path because one direction
+/// and datum cannot represent their two ordered effects.
 public func rvSystemExit(
   cause: UInt64, hstatus: UInt64, pc: UInt64, stval: UInt64,
   interruptPending: Bool, fetch: (UInt64) -> UInt16?,
-  allowRead: (UInt64) -> Bool
+  allow: (UInt64, Bool) -> Bool, readGPR: (UInt64) -> UInt64
 ) -> ExitRecord? {
   if let hypercall = rvHypercallExit(cause: cause) { return hypercall }
   guard cause == 22, hstatus & 0x180 == 0x180, pc & 1 == 0, pc <= UInt64.max - 4 else { return nil }
@@ -48,13 +51,46 @@ public func rvSystemExit(
     inst = stval
   }
   if inst == 0x1050_0073 && !interruptPending { return idleExit() }
+  guard inst >> 32 == 0, inst & 0x7f == 0x73 else { return nil }
   let kind = inst >> 12 & 7
-  guard inst >> 32 == 0, inst & 0x7f == 0x73, inst & 0xf8000 == 0,
-    kind == 2 || kind == 3 || kind == 6 || kind == 7, allowRead(inst >> 20)
-  else { return nil }
+  let sourceSelector = inst >> 15 & 31
+  let destination = inst >> 7 & 31
+  let write: Bool
+  if kind == 1 || kind == 5 {
+    // x0 as rd suppresses the CSR read side of CSRRW/CSRRWI, making this a
+    // single writable effect exactly representable in an exit record.
+    guard destination == 0 else { return nil }
+    write = true
+  } else if kind == 2 || kind == 3 || kind == 6 || kind == 7 {
+    // A zero source suppresses the write side of CSRRS/CSRRC and their
+    // immediate forms. The read remains architectural even when rd is x0.
+    guard sourceSelector == 0 else { return nil }
+    write = false
+  } else {
+    return nil
+  }
+  let csr = inst >> 20
+  guard allow(csr, write) else { return nil }
+  let source = kind >= 5 ? sourceSelector : write ? readGPR(sourceSelector) : 0
   return ExitRecord(
-    reason: .systemRegister, address: inst >> 20, width: 8, write: false,
-    data: 0, registerIndex: inst >> 7 & 31)
+    reason: .systemRegister, address: csr, width: 8, write: write,
+    data: write ? source : 0,
+    registerIndex: write ? (kind == 1 ? sourceSelector : 0) : destination)
+}
+
+/// Compatibility form of the pre-write-delegation decoder. It preserves the
+/// old contract exactly: delegated CSR writes are refused and no guest GPR is
+/// consulted. New composition uses the `allow`/`readGPR` form above so pure
+/// CSRRW/CSRRWI operations can become system-register exits.
+public func rvSystemExit(
+  cause: UInt64, hstatus: UInt64, pc: UInt64, stval: UInt64,
+  interruptPending: Bool, fetch: (UInt64) -> UInt16?,
+  allowRead: (UInt64) -> Bool
+) -> ExitRecord? {
+  rvSystemExit(
+    cause: cause, hstatus: hstatus, pc: pc, stval: stval,
+    interruptPending: interruptPending, fetch: fetch,
+    allow: { csr, write in !write && allowRead(csr) }, readGPR: { _ in 0 })
 }
 
 private func idleExit() -> ExitRecord {

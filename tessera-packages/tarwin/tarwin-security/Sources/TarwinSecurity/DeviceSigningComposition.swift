@@ -179,3 +179,34 @@ public func sealedCodeDeviceSignatureValid(
       signature: signature, work: work)
   }
 }
+
+extension SealedCodeObject {
+  /// Seal this Code object using the canonical device-signature evidence.
+  ///
+  /// This is the production composition of the object's state machine and the
+  /// device key proof. The object still owns freezing, writable/executable
+  /// mapping accounting and the single transition into `sealed`; this method
+  /// only supplies the verification half. The verifier reconstructs the
+  /// transcript from the object's immutable kind, architecture, page geometry,
+  /// train and measured digest, so the signature is evidence for those facts
+  /// rather than merely for an opaque byte string supplied by the producer.
+  /// A verification failure leaves the object unsealed through the underlying
+  /// `seal` transition and never makes it executable.
+  public mutating func sealWithDeviceSignature(
+    by proof: CompileServiceRoleProof, role: CompileServiceRole,
+    train: TarwinTrainVersion, digest measured: Measurement256,
+    publicKey: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>
+  ) -> SealedCodeSealResult {
+    let objectKind = kind
+    let objectArchitecture = architecture
+    let objectPageBytes = pageBytes
+    let objectPageCount = pageCount
+    return seal(by: proof, role: role, train: train, digest: measured) { _ in
+      sealedCodeDeviceSignatureValid(
+        kind: objectKind, architecture: objectArchitecture, train: train,
+        pageBytes: objectPageBytes, pageCount: objectPageCount, digest: measured,
+        publicKey: publicKey, signature: signature, work: work)
+    }
+  }
+}

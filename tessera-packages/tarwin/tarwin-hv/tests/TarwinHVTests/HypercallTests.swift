@@ -54,7 +54,8 @@ import Testing
     fetch: { _ in
       fetches += 1
       return nil
-    }, allowRead: { _ in false })
+    },
+    allow: { _, _ in false }, readGPR: { _ in 0 })
   #expect(integrated?.hypercall?.kind == .sbiEcall)
   #expect(fetches == 0)
 }

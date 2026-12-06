@@ -508,6 +508,7 @@ extension ProcessImageMemoryInstaller {
     // publication refusal can roll that process state back as exactly as
     // the images, bindings and opens.
     let tlsBefore = tlsLayoutSnapshot()
+    let initialImageCountBefore = initialImageCount
     let installedResult = process.mutateModulesForBatchResolution { modules in
       installLinkClosure(
         images: images, slots: slots, order: order, addresses: addresses,
@@ -549,6 +550,7 @@ extension ProcessImageMemoryInstaller {
       // that published it may keep using it. This load never published, so
       // the pre-batch layout is the exact process state to restore.
       restoreTLSLayoutAfterRefusedBatch(tlsBefore)
+      initialImageCount = initialImageCountBefore
       process.mutateModulesForBatchResolution { modules in
         withdrawLinkClosureBindings(
           handles: handles, order: order, moduleRecords: moduleRecords,

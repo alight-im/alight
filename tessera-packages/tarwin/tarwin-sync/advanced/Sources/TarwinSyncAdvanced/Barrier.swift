@@ -46,8 +46,9 @@ public enum BarrierArriveResult: Equatable {
   /// The arrival is committed and occupies fixed FIFO storage until its
   /// generation completes or timeout/cancellation retracts it.
   case queued(BarrierTicket)
-  /// The arrival did not complete the generation and fixed waiter storage had
-  /// no slot. The arrival was not counted.
+  /// Fixed waiter storage had no slot even though initialization proved the
+  /// capacity invariant. This is defensive corruption evidence rather than a
+  /// state a well-formed pinned barrier can reach; the arrival was not counted.
   case full
   /// The thread identifier was zero.
   case invalid
@@ -117,11 +118,12 @@ public struct KernelBarrier: ~Copyable {
   /// adoption the queue is private to the barrier and cannot be used as an
   /// independently serialized object. `parties` must be nonzero.
   ///
-  /// A full barrier normally needs queue capacity for `parties - 1`
-  /// simultaneous waiters. This initializer deliberately does not impose that
-  /// shape because the queue does not expose capacity as synchronization
-  /// state; smaller storage is instead exact `.full` backpressure evidence at
-  /// admission and never counts an arrival that could not be committed.
+  /// The queue must have capacity for `parties - 1` simultaneous waiters.
+  /// That shape makes admission storage exact rather than a secondary dynamic
+  /// limit: whenever fewer than `parties - 1` arrivals are committed, a slot
+  /// must exist, and when `parties - 1` are committed the next arrival is the
+  /// final one and needs no slot. An undersized queue is rejected here because
+  /// it could never complete the rendezvous.
   // Invariant: The caller's promise, taken once (see the type's comment):
   // the state storage is initialized, pinned and reached only through this
   // value for as long as it exists.
@@ -131,7 +133,7 @@ public struct KernelBarrier: ~Copyable {
     queue: consuming KernelWaitQueue,
     parties: UInt64
   ) {
-    guard parties != 0 else { return nil }
+    guard parties != 0, UInt64(queue.capacity()) >= parties - 1 else { return nil }
     let state = unsafe AdvancedPinnedCell(state)
     state.pointee = KernelBarrierState()
     state.pointee.parties = parties

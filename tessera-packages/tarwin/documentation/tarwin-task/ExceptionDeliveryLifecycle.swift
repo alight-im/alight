@@ -7,7 +7,7 @@ import DocKit
 enum ExceptionDeliveryLifecycleGuide {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        `ProcessExecutionLifecycle.deliverException` joins Tarwin's exception route to the execution states that own its lanes. A synchronous fault is offered first to the exact faulting thread generation, then to the live process, then to each ancestor job nearest-first, and finally to the system crash handler. The first lane that resumes or terminates the thread ends the walk. If no lane handles the fault, the crash-report edge runs and the process death claim is made as `.crashed`.
+        `ProcessExecutionLifecycle.deliverException` joins Tarwin's exception route to the execution states that own its lanes. A synchronous fault is offered first to the exact faulting thread generation, then to the live process, then to each ancestor job nearest-first, and finally to the system crash handler. The first lane that resumes or terminates the thread ends the walk. If no lane handles the fault, the process reporter and system crash-record edges run in order and the process death claim is then made as `.crashed`.
         """#)
 
         DocText("Lane identity follows execution lifetime").docHeading(1).tocID("lane-identity-follows-execution-lifetime")
@@ -43,7 +43,7 @@ enum ExceptionDeliveryLifecycleGuide {
         DocText("Unhandled faults become crash death").docHeading(1).tocID("unhandled-faults-become-crash-death")
 
         DocText(#"""
-        When every lane is absent or unavailable, the composition records the crash report before claiming process death. A report sink that cannot accept the report does not keep the process alive: the Boolean is diagnostic evidence, not a termination veto. The `.crashed` claim then sweeps active members exactly like every other external process death claim, except that the faulting thread itself is already known to be at a safe point. Independent running members still owe their architecture or scheduler safe points, so termination effects remain blocked until they are quiescent.
+        When every lane is absent or unavailable, the composition first offers the process-registered reporter write, then records the system crash report, and only then claims process death. A reporter or record sink that cannot accept the report does not keep the process alive: that evidence is diagnostic, not a termination veto. The `.crashed` claim then sweeps active members exactly like every other external process death claim, except that the faulting thread itself is already known to be at a safe point. Independent running members still owe their architecture or scheduler safe points, so termination effects remain blocked until they are quiescent.
         """#)
 
         DocText("Capture composition").docHeading(1).tocID("capture-composition")
@@ -55,7 +55,7 @@ enum ExceptionDeliveryLifecycleGuide {
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Host tests cover lane order, lane erasure, handler-directed termination, last-thread process death, crash-report ordering shape, trap safe-point evidence, malformed capture evidence, buffered/streamed job-chain parity and a 1,024-deep job ancestry routed without scratch storage. They do not themselves implement IPC channel delivery, crash-report serialization, architecture trap entry or object-rights validation. Those owners consume this boundary; the execution lifecycle supplies the exact ordering and identity rules they must preserve.
+        Host tests cover lane order, lane erasure, handler-directed termination, last-thread process death, reporter, crash-record and death-claim ordering, trap safe-point evidence, malformed capture evidence, buffered/streamed job-chain parity and a 1,024-deep job ancestry routed without scratch storage. They do not themselves implement IPC channel delivery, crash-report serialization, architecture trap entry or object-rights validation. Those owners consume this boundary; the execution lifecycle supplies the exact ordering and identity rules they must preserve.
         """#)
     }
 }

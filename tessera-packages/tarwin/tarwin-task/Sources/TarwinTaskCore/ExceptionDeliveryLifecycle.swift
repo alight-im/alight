@@ -12,9 +12,9 @@ public enum ProcessExceptionDeliveryOutcome: Equatable, Sendable {
   /// removing that member made it the process's last live thread and therefore
   /// produced the ordinary `.lastThreadExited` process death.
   case threadTerminated(channel: UInt64, processTermination: ProcessTerminationEffects?)
-  /// No lane handled the fault. The crash report edge ran first, then crash
-  /// won the process death claim and condemned every active member in the
-  /// same serialized composition.
+  /// No lane handled the fault. The process reporter and system crash-record
+  /// edges ran first, then crash won the process death claim and condemned
+  /// every active member in the same serialized composition.
   case processTerminated(
     effects: ProcessTerminationEffects,
     sweep: ThreadStopSweep,
@@ -76,18 +76,20 @@ extension ProcessExecutionLifecycle {
   ///
   /// Handler-directed thread termination is immediate because the faulting
   /// thread is already stopped at the trap boundary. If no lane handles the
-  /// fault, `recordCrashReport` runs before the process death claim. It must
-  /// not reenter this lifecycle. Its Boolean is evidence for diagnostics only:
-  /// report failure must not leave a crashed process alive. The crash sweep
-  /// treats the faulting thread
-  /// itself as already at a safe point and combines that evidence with the
-  /// caller's architecture/freeze evidence for every other member.
+  /// fault, `sendCrashReport` is offered first for the process-registered
+  /// reporter composition, then `recordCrashReport` records the system crash
+  /// report, and only then does the process death claim begin. Both callbacks
+  /// must not reenter this lifecycle. Report failure must not leave a crashed
+  /// process alive. The crash sweep treats the faulting thread itself as
+  /// already at a safe point and combines that evidence with the caller's
+  /// architecture/freeze evidence for every other member.
   public mutating func deliverException(
     _ message: ExceptionMessage,
     faulting token: ThreadExecutionToken,
     jobs: borrowing JobTable,
     systemCrashHandler: UInt64?,
     resources: ProcessResourceSummary,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
     deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult,
     recordCrashReport: (ExceptionMessage) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
@@ -127,7 +129,14 @@ extension ProcessExecutionLifecycle {
         return .inconsistentTerminationState
       }
     case .processTerminated(let recordCrash):
-      let crashReportRecorded = recordCrash ? recordCrashReport(message) : false
+      var crashReportRecorded = false
+      if recordCrash {
+        // LibTessera crash reporters receive their process-local report
+        // before the system crash record; neither write may veto or delay
+        // the death claim that follows.
+        sendCrashReport(message)
+        crashReportRecorded = recordCrashReport(message)
+      }
       let claim = terminate(
         .crashed,
         resources: resources,
@@ -166,6 +175,7 @@ extension ProcessExecutionLifecycle {
     systemCrashHandler: UInt64?,
     resources: ProcessResourceSummary,
     readWord: (UInt64) -> UInt64?,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
     deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult,
     recordCrashReport: (ExceptionMessage) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
@@ -211,6 +221,7 @@ extension ProcessExecutionLifecycle {
       jobs: jobs,
       systemCrashHandler: systemCrashHandler,
       resources: resources,
+      sendCrashReport: sendCrashReport,
       deliver: deliver,
       recordCrashReport: recordCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)

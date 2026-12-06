@@ -540,6 +540,15 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// negative evidence because deciding that no console exists is still a
   /// decision about the machine.
   case deviceTreeSerialConsoleOwnership(DeviceTreeOwnershipFailure)
+  /// The machine's panic-record handoff answer already exists. A positive
+  /// extent and the exact negative answer that the boot carries no previous
+  /// record are both immutable machine evidence; neither may be replaced by
+  /// a later reading of mutable map bytes.
+  case panicRecordAlreadyAdmitted
+  /// The immutable memory map cannot produce the exact panic-record extent
+  /// whose base the admitted block carries. The nested evidence names the
+  /// truncated, malformed, incomplete or mutated descriptor stream exactly.
+  case panicRecordOwnership(PanicRecordOwnershipFailure)
 }
 
 /// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
@@ -618,6 +627,16 @@ public struct EarlyBootComposition {
   /// The admitted boot information block, present from the moment the
   /// structural handoff is admitted.
   public private(set) var bootInfo: BootInfo?
+  /// Whether the machine's panic-record handoff answer has been admitted.
+  /// The bit is separate from `panicRecordExtent` because a boot with no
+  /// previous record produces the exact negative answer nil; that answer is
+  /// immutable machine evidence too and cannot be reconsidered.
+  public private(set) var panicRecordEvidenceAdmitted = false
+  /// The exact physical extent of the previous kernel's panic record, or nil
+  /// when the admitted handoff carries no previous record. The artifact joins
+  /// the block's base address with the length and attributes of its owning
+  /// memory-map descriptor; it neither maps nor reads the record.
+  public private(set) var panicRecordExtent: PanicRecordExtent?
   /// The validated UEFI runtime services of a UEFI boot, present only after
   /// their complete table chain has been admitted inside pinned firmware
   /// memory. Raw firmware boots carry no such object.
@@ -813,6 +832,50 @@ public struct EarlyBootComposition {
       bootMapMemory = compositionBufferExtent(
         map.baseAddress, byteCount: Int(info.mapCount) * 32)
       return .success(())
+    }
+  }
+
+  /// Admit the machine's previous-panic-record handoff answer.
+  ///
+  /// Revision 1 of the boot-information block carries only the record base at
+  /// offset 208. For a nonzero base this method rewalks the same pinned
+  /// memory-map bytes handoff admission validated and binds that base to the
+  /// complete panic-record-kind descriptor owning it, producing the exact
+  /// physical extent a diagnostic or recovery consumer may read. The complete
+  /// descriptor stream is validated even after a match: trailing mutation is
+  /// still mutation of the immutable handoff evidence. A zero base is the
+  /// positive negative answer that the boot carries no previous record; it is
+  /// not a failure and needs no descriptor search.
+  ///
+  /// Admission is independent of the heap-ordering chain because exporting or
+  /// preserving panic evidence can precede memory inventory. It writes
+  /// nothing, maps nothing and reads no byte of the record itself. Validation
+  /// refusals consume nothing, while either a positive extent or the negative
+  /// answer is exact-once: mutable map bytes cannot later manufacture a
+  /// different machine answer. The returned artifact is ownership evidence
+  /// only; its consumer must still validate the committed panic-record format
+  /// before believing its contents.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitPanicRecord(
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<PanicRecordExtent?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard !panicRecordEvidenceAdmitted else { return .failure(.panicRecordAlreadyAdmitted) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    guard info.panicRecord != 0 else {
+      panicRecordEvidenceAdmitted = true
+      return .success(nil)
+    }
+    switch bindPanicRecordOwnership(base: info.panicRecord, map: map, mapCount: info.mapCount) {
+    case .failure(let failure):
+      return .failure(.panicRecordOwnership(failure))
+    case .success(let extent):
+      panicRecordEvidenceAdmitted = true
+      panicRecordExtent = extent
+      return .success(extent)
     }
   }
 
