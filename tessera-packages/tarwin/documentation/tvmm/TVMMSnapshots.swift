@@ -22,7 +22,7 @@ enum TVMMSnapshots {
         DocText("Stopped-state records").docHeading(1).tocID("stopped-state")
 
         DocText(#"""
-        A stopped-state record is untrusted input on restore. CPU records are produced from validated hypervisor register-set reads and installed only into a machine of the same shape before it runs. PCI function records carry transport state, MSI-X state and the device model's queue positions followed by device-specific state. The record must decode exactly and completely: trailing bytes, impossible queue shapes, mismatched bus-master ownership or device-specific refusal leave the target untouched or reset, never half migrated.
+        A stopped-state record is untrusted input on restore. CPU records are produced from validated hypervisor register-set reads and installed only into a machine of the same shape before it runs. PCI function records carry transport state, MSI-X state and the device model's queue positions followed by device-specific state. The record must decode exactly and completely: trailing bytes, impossible queue shapes, mismatched bus-master ownership or device-specific refusal leave the target untouched or reset, never half migrated. virtio-net's configurable RSS state is such device state only while RSS is the driver's currently selected steering mode. Its extension carries the exact key, hash types, unclassified queue, indirection table and transmit ceiling; an older automatic-steering record has no extension and remains valid rather than being reinterpreted as a new format.
         """#)
 
         DocText(#"""
@@ -42,7 +42,7 @@ enum TVMMSnapshots {
         DocText("Migration relationship").docHeading(1).tocID("migration")
 
         DocText(#"""
-        Live migration uses the same canonical memory and stopped-state payloads as snapshots but frames them in revisioned, authenticated envelopes. Memory migration proceeds through initial precopy, iterative dirty passes and final stop-and-copy. The source tracks an exact accepted-page frontier so backpressure or reconnection retransmits the unaccepted suffix rather than restarting history or skipping pages. The stopped-state stream is separately framed but may share one confidential byte stream through explicit demultiplexing; authentication binds stream, direction, epoch, sequence and complete canonical frame bytes.
+        Live migration uses the same canonical memory and stopped-state payloads as snapshots but frames them in revisioned, authenticated envelopes. Memory migration proceeds through initial precopy, iterative dirty passes and final stop-and-copy. The source tracks an exact accepted-page frontier so backpressure or reconnection retransmits the unaccepted suffix rather than restarting history or skipping pages. The stopped-state stream is separately framed but may share one confidential byte stream through explicit demultiplexing; authentication binds stream, direction, epoch, sequence and complete canonical frame bytes. Writable disks and virtio-pmem now have the same exactness rule in migration: an explicit `TVMT` storage stream names each object by kind, index and byte count, uses host sparse extents only as transfer evidence, requires contiguous complete coverage and finishes every object before the stream finish. Its frontier is one sequence, object ordinal and byte offset rather than a scan of transfer history.
         """#)
 
         DocText(#"""
@@ -52,7 +52,7 @@ enum TVMMSnapshots {
         DocText("Open boundaries").docHeading(1).tocID("open-boundaries")
 
         DocText(#"""
-        The remaining migration work is not hidden by the snapshot implementation: production control-plane key provisioning, confidential network transport, every backend CPU/device payload installation, TRFS placement on a booted Tarwin and job charging are separate requirements. A snapshot passing on KVM does not prove those surfaces. Device payload coverage must be extended device by device with behavioral restore tests, never by serializing convenient host objects and calling the result complete.
+        The remaining migration work is not hidden by the snapshot implementation: host backing read/extent/write composition for the storage stream, every backend CPU/device payload installation, TRFS placement on a booted Tarwin and job charging are separate requirements. Migration key provisioning and confidential network transport now exist locally, but a snapshot passing on KVM still does not prove production host composition. Device payload coverage must be extended device by device with behavioral restore tests, never by serializing convenient host objects and calling the result complete.
         """#)
     }
 }

@@ -26,6 +26,8 @@ enum TraceDebugRecovery {
 
     DocText(#"""
     Device-specific stopped-machine state machines stay below the debug image's layering boundary. `TarwinDebugImage` composes them through one `PolledBlockDevice` contract: NVMe, UFS, virtio-blk and USB mass storage are panic-path writers beside the dump planner rather than dependencies on their running user-space driver services. That boundary carries register access, the reserved work area, partition geometry and bounded waits exactly. USB support is deliberately the direct root-port Bulk-Only boot-device case; hubs, UAS and multi-device topology stay out of the panic path, and the debug image does not create a second runtime USB enumeration or storage policy.
+
+    UFS link bring-up is likewise evidence-oriented rather than controller folklore. The writer performs the standard reset, link start-up, capability readback, lane/gear/termination programming and power-mode change itself. A controller that needs proprietary programming supplies one bounded `PolledUfsLink.vendorSetup` callback at the four fixed composition phases; a missing or failing required setup means no dump bytes are written, never a silent partial-link fallback. Controllers without vendor programming use exactly the same standard sequence with no callback.
     """#)
 
     DocText("Remote debugging").docHeading(1).tocID("remote-debugging")

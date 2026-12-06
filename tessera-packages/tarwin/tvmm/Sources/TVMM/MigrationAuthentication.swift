@@ -1,5 +1,5 @@
 // §24.4 authenticated migration transport. The canonical memory and stopped-state
-// frames deliberately leave peer authentication to this layer. A migration control
+// and storage frames deliberately leave peer authentication to this layer. A migration control
 // plane provisions one fresh 256-bit session key for one migration attempt; this
 // envelope authenticates the exact stream, direction, epoch, sequence and complete
 // canonical frame before any migration receiver can consume it.
@@ -18,6 +18,11 @@ public enum MigrationAuthenticatedStream: UInt16, Sendable {
   /// either data stream, so a control record can never be transplanted into
   /// a memory or stopped-state position.
   case control = 3
+  /// Explicitly transferred non-RAM backing bytes. Storage is not a kind of
+  /// memory and does not share memory page ordering, dirty logging or state
+  /// object identity, so a storage frame can never be transplanted into either
+  /// revision-one machine-state stream.
+  case storage = 4
 }
 
 public enum MigrationAuthenticationDirection: UInt16, Sendable {
@@ -37,9 +42,9 @@ public enum MigrationAuthenticationError: Error, Equatable, Sendable {
 }
 
 public enum MigrationAuthenticationLimit {
-  /// The largest canonical revision-1 payload is a memory frame: its fixed
-  /// 44-byte header plus the shared 1 MiB migration payload bound.
-  public static let frameBytes = 1_048_576 + 44
+  /// The largest canonical revision-1 payload is a storage data frame: its
+  /// fixed 56-byte header plus the shared 1 MiB migration payload bound.
+  public static let frameBytes = 1_048_576 + 56
 }
 
 /// A 256-bit migration session key. The value is caller-provisioned because
@@ -121,7 +126,7 @@ private func migrationAuthenticationTagsEqual(_ left: ArraySlice<UInt8>, _ right
 ///
 /// - bytes 0...3: magic `TVMA`
 /// - bytes 4...5: version 1
-/// - bytes 6...7: stream, 1 memory or 2 stopped state
+/// - bytes 6...7: stream: 1 memory, 2 stopped state, 3 control or 4 storage
 /// - bytes 8...9: direction, 1 source→destination or 2 destination→source
 /// - bytes 10...11: flags, zero in revision 1
 /// - bytes 12...19: migration epoch
@@ -244,6 +249,21 @@ private func migrationAuthenticatedStateFrame(
   }
 }
 
+private func migrationAuthenticatedStorageFrame(
+  _ payload: [UInt8], epoch: UInt64, sequence: UInt64
+) -> Result<MigrationStorageFrame, MigrationAuthenticationError> {
+  switch decodeMigrationStorageFrame(payload) {
+  case .failure:
+    return .failure(.malformed)
+  case .success(let decoded):
+    guard decoded.consumed == payload.count else { return .failure(.malformed) }
+    guard decoded.frame.epoch == epoch, decoded.frame.sequence == sequence else {
+      return .failure(.frameMismatch)
+    }
+    return .success(decoded.frame)
+  }
+}
+
 /// Seal one canonical memory-precopy frame for the source→destination stream.
 public func sealAuthenticatedMigrationMemoryFrame(
   key: MigrationAuthenticationKey, frame: MigrationFrame
@@ -318,6 +338,52 @@ public func openExactAuthenticatedMigrationStateFrame(
   key: MigrationAuthenticationKey, bytes: [UInt8]
 ) -> Result<MigrationStateFrame, MigrationAuthenticationError> {
   switch openAuthenticatedMigrationStateFrame(key: key, bytes: bytes) {
+  case .failure(let error): return .failure(error)
+  case .success(let decoded):
+    guard decoded.consumed == bytes.count else { return .failure(.trailingBytes) }
+    return .success(decoded.frame)
+  }
+}
+
+/// Seal one canonical storage-transfer frame for the source→destination
+/// storage stream. Like memory and stopped state, the exact inner epoch and
+/// sequence are repeated in the authenticated envelope so a valid frame cannot
+/// be replayed at another position.
+public func sealAuthenticatedMigrationStorageFrame(
+  key: MigrationAuthenticationKey, frame: MigrationStorageFrame
+) -> [UInt8]? {
+  guard let payload = encodeMigrationStorageFrame(frame) else { return nil }
+  return MigrationAuthentication.seal(
+    key: key, stream: .storage, direction: .sourceToDestination,
+    epoch: frame.epoch, sequence: frame.sequence, payload: payload)
+}
+
+/// Open one authenticated storage envelope from the front of a byte stream.
+/// Authentication, canonical storage validation and inner epoch/sequence
+/// binding all complete before the frame is returned.
+public func openAuthenticatedMigrationStorageFrame(
+  key: MigrationAuthenticationKey, bytes: [UInt8]
+) -> Result<(frame: MigrationStorageFrame, consumed: Int), MigrationAuthenticationError> {
+  switch MigrationAuthentication.open(
+    key: key, stream: .storage, direction: .sourceToDestination, bytes: bytes)
+  {
+  case .failure(let error): return .failure(error)
+  case .success(let envelope):
+    switch migrationAuthenticatedStorageFrame(
+      envelope.payload, epoch: envelope.epoch, sequence: envelope.sequence)
+    {
+    case .failure(let error): return .failure(error)
+    case .success(let frame): return .success((frame, envelope.consumed))
+    }
+  }
+}
+
+/// Open one authenticated storage envelope that must occupy its complete byte
+/// array. A suffix is protocol drift, not an ignorable implementation detail.
+public func openExactAuthenticatedMigrationStorageFrame(
+  key: MigrationAuthenticationKey, bytes: [UInt8]
+) -> Result<MigrationStorageFrame, MigrationAuthenticationError> {
+  switch openAuthenticatedMigrationStorageFrame(key: key, bytes: bytes) {
   case .failure(let error): return .failure(error)
   case .success(let decoded):
     guard decoded.consumed == bytes.count else { return .failure(.trailingBytes) }

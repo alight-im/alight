@@ -80,16 +80,24 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
   public init?(
     transfer: MigrationSourceTransfer,
     keys: MigrationProvisionedKeys,
-    connection: UInt64 = 1
+    connection: UInt64 = 1,
+    storagePlan: MigrationStoragePlan? = nil
   ) {
     guard transfer.epoch == keys.epoch,
       let session = MigrationSourceSession(transfer: transfer),
       let transport = MigrationConfidentialPeer(
         role: .source, transport: keys.transport, epoch: keys.epoch, connection: connection)
     else { return nil }
-    self.init(
-      endpoint: MigrationSourceEndpoint(session: session, key: keys.authentication),
-      transport: transport)
+    let endpoint: MigrationSourceEndpoint
+    if let storagePlan {
+      guard let storageEndpoint = MigrationSourceEndpoint(
+        session: session, key: keys.authentication, storagePlan: storagePlan)
+      else { return nil }
+      endpoint = storageEndpoint
+    } else {
+      endpoint = MigrationSourceEndpoint(session: session, key: keys.authentication)
+    }
+    self.init(endpoint: endpoint, transport: transport)
   }
 
   public var bufferedInputBytes: Int { transport.bufferedInputBytes + endpoint.bufferedInputBytes }
@@ -188,6 +196,28 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
         case .failure: return false
         }
       })
+    self.transport = transport
+    return completed
+  }
+
+  /// Emit the explicit non-RAM storage stream. The plaintext endpoint gates
+  /// emission on captured stopped-machine evidence; this composition only
+  /// protects each complete storage envelope before network acceptance.
+  public mutating func emitStorage(
+    extents: (MigrationStorageObject) -> [MigrationStorageExtent]?,
+    read: (MigrationStorageObject, UInt64, Int) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
+    emit: (MigrationStorageFrame, [UInt8]) -> Bool
+  ) -> Bool {
+    var transport = self.transport
+    let completed = endpoint.emitStorage(
+      extents: extents, read: read, cancellation: cancellation
+    ) { frame, plaintext in
+      switch transport.protectWhenAccepted(plaintext, accept: { emit(frame, $0) }) {
+      case .success(let accepted): return accepted
+      case .failure: return false
+      }
+    }
     self.transport = transport
     return completed
   }
@@ -342,7 +372,9 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
   public mutating func acceptSourceBytes(
     _ ciphertext: [UInt8],
     write: (UInt64, [UInt8]) -> Bool,
-    apply: (MigrationStateFrameContent) -> Bool
+    apply: (MigrationStateFrameContent) -> Bool,
+    writeStorage: (MigrationStorageObject, UInt64, [UInt8]) -> Bool = { _, _, _ in false },
+    zeroStorage: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
   ) -> Result<Int, MigrationConfidentialEndpointError> {
     guard !endpointInputFailed else { return .failure(.inputPoisoned) }
     let messages: [MigrationConfidentialMessage]
@@ -357,7 +389,8 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
       // confidential connection, but each protected plaintext remains exactly
       // one complete envelope.
       switch endpoint.acceptSourceEnvelope(
-        message.plaintext, write: write, apply: apply)
+        message.plaintext, write: write, apply: apply,
+        writeStorage: writeStorage, zeroStorage: zeroStorage)
       {
       case .failure(let error):
         endpointInputFailed = true

@@ -40,7 +40,7 @@ enum SPIAndPL022 {
         """#)
 
         DocText(#"""
-        The PL022 has one native chip-select output, driven active low. Systems that put several SPI devices behind GPIO-controlled demultiplexing, or whose peripheral expects an active-high select, must describe that routing honestly as board composition. The controller driver must not invent chip-select numbers it cannot electrically select or assert the opposite polarity silently.
+        The PL022 has one native chip-select output, driven active low. Direct one-GPIO-per-device routing is represented by the GPIO chip-select composition documented separately: it rewrites logical targets to the PL022's one physical target while owning each device's select line around the whole transaction. The controller driver itself still does not invent chip-select numbers it cannot electrically select or assert the opposite polarity silently; further demultiplexers need their own exact board evidence.
         """#)
 
         DocText("What simulation proves").docHeading(1).tocID("simulation")

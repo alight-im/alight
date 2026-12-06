@@ -33,6 +33,10 @@ enum TarwinTimeArchitecture {
         A paravirtual machine uses the same ownership rule even when the host publishes a fractional conversion. Its scaling record is not rounded into an integer frequency: machine-stable scale/counter snapshots feed a synthetic nanosecond counter, and the x64 deep adapter converts compare words back through the exact inverse in the scale epoch it just proved. Clock reads, UTC seeding and comparator programming therefore share one interpretation of host evidence instead of three approximations.
         """#)
 
+        DocText(#"""
+        On aarch64 the virtual counter is architectural only when its per-CPU offset is exactly zero. Counter samples cannot prove that equality because virtual and physical reads are sequential; the privileged offset register is the evidence. Boot composition therefore proves or establishes zero through the architecture-supplied register operations before a virtual-counter deadline adapter may exist. A failed write or readback selects another clocksource or refuses CPU admission; it never manufactures a virtual epoch.
+        """#)
+
         DocText("Publication and the time page").docHeading(1).tocID("time-page")
 
         DocText(#"""

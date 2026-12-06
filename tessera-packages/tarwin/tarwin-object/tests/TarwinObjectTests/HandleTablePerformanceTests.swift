@@ -73,6 +73,60 @@ final class HandleTablePerformanceTests: XCTestCase {
     XCTAssertEqual(accepted % UInt64(lookupCount), 0)
   }
 
+  /// Handle.info is the metadata half of the same hot lookup path. It copies
+  /// immutable facts without taking an object reference and must remain a
+  /// direct-index epoch read with a full default-limit table.
+  func testHandleInfoLookupBenchmarkAtDefaultLimit() {
+    let capacity = Int(HandleLayout.defaultSlots)
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+    var table = HandleTable(storage: storage, salt: 0x74)!
+    let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    object.initialize(
+      to: ObjectHeader(
+        source: KoidSource(), ownerJob: 1, kind: TarwinKind.port,
+        maximumRights: TarwinRights.defaultCreated)!)
+    defer {
+      table.drain { _ in }
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      object.deinitialize(count: 1)
+      object.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+
+    var names: [UInt64] = []
+    names.reserveCapacity(capacity)
+    for i in 0..<capacity {
+      guard case .installed(let name) = table.install(
+        UnsafePointer(object), rights: TarwinRights.wait | TarwinRights.inspect)
+      else { return XCTFail("default-capacity table filled early at \(i)") }
+      names.append(name)
+    }
+
+    let lookupCount = 8192
+    var state: UInt64 = 0x243f_6a88_85a3_08d3
+    var accepted: UInt64 = 0
+    measureKernelOperations {
+      for _ in 0..<lookupCount {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let name = names[Int(state % UInt64(capacity))]
+        switch table.reader.infoWithinEpoch(name) {
+        case .found(let info):
+          if info.kind == TarwinKind.port, info.objectID == object.pointee.koid,
+            info.rights == TarwinRights.wait | TarwinRights.inspect
+          {
+            accepted &+= 1
+          }
+        case .invalidHandle:
+          XCTFail("full-table information lookup rejected a live handle")
+        }
+      }
+    }
+    XCTAssertEqual(accepted, UInt64(lookupCount))
+  }
+
   /// Mutation is the path that carries exact closeable-handle accounting. At
   /// a nearly full table it must remain direct-index work: close and recreate
   /// one slot without scanning the unrelated live population.

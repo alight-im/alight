@@ -13,6 +13,9 @@ let package = Package(
     .package(path: "../kcore"), .package(path: "../tarwin-boot"),
     .package(path: "../tarwin-syscall"), .package(path: "../tarboot"),
     .package(path: "../tarwin-image"),
+    // Test-only parity with the guest driver's independent control-wire
+    // encoder; the device-model library itself does not depend on it.
+    .package(path: "../drivers/virtio"),
   ],
   targets: [
     .target(name: "AndroidWire"),
@@ -58,6 +61,7 @@ let package = Package(
       name: "TVMMTests",
       dependencies: [
         "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost", "TVMMLinux", "TVMMTarwin",
+        .product(name: "VirtioGuest", package: "VirtioGuest"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),

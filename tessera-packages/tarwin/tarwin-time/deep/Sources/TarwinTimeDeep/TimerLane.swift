@@ -562,6 +562,33 @@ public struct DeepTimerLane: ~Copyable {
     return DeepTimerReplanResult(mutation: batch, comparator: update)
   }
 
+  /// Sleep admission of the two lane-owned queues. A Monotonic wake source
+  /// refuses system sleep because that clock stops for exactly the sleep
+  /// interval and no independent alarm can make it advance. Ordinary
+  /// Monotonic timers and every Boot timer are admissible; Boot wake-source
+  /// timing is carried separately by `nextWakeForSystemSleep`.
+  @_semantics("tarwin.context.any")
+  public var systemSleepAdmission: TimerSleepAdmission {
+    monotonicTimers.systemSleepAdmission == .admissible
+      && bootTimers.systemSleepAdmission == .admissible
+      ? .admissible : .refuseMonotonicWakeSource
+  }
+
+  /// The independent-alarm obligation of the lane-owned queues for system
+  /// sleep. This deliberately is not the lane's idle wake plan: the center's
+  /// earliest deadline includes timers that are not wake sources and external
+  /// registrations whose owners have not supplied sleep evidence. Here only
+  /// lane-owned timers individually marked as wake sources participate.
+  /// Monotonic wake sources produce no alarm even though they refuse sleep
+  /// through `systemSleepAdmission`; Boot wake sources contribute the end of
+  /// their coalesced windows. An unreadable clock remains `.unavailable`
+  /// rather than being treated as no alarm.
+  @_semantics("tarwin.context.any")
+  public func nextWakeForSystemSleep(clock: SystemClocks, counter: UInt64) -> TimerWakePlan {
+    monotonicTimers.nextWake(clock: clock, counter: counter, preparingSleep: true)
+      .including(bootTimers.nextWake(clock: clock, counter: counter, preparingSleep: true))
+  }
+
   /// Read the per-timer system-wake mark without interpreting one queue's
   /// key generation as the other's. The result is evidence for sleep and
   /// migration composition; changing the mark remains a serialized mutation.
@@ -707,16 +734,20 @@ public struct DeepTimerLane: ~Copyable {
     return DeepTimerReplanResult<Bool>(mutation: true, comparator: update)
   }
 
-  /// Fold both lane-owned queues into system-sleep admission. The composer
-  /// calls this while holding the same serialization as arming and draining,
-  /// after draining all due timers. Other centers/sources are included by
-  /// their owners in the same `SystemSleepTimers` value.
+  /// Fold both lane-owned queues into system-sleep admission without
+  /// exposing their storage. The composer calls this while holding the same
+  /// serialization as arming and draining, after draining all due timers.
+  /// External deadline-center registrations are deliberately excluded: UTC
+  /// queues, timer-object tables and scheduler-owned sources fold their own
+  /// wake evidence into the same `SystemSleepTimers` value because the
+  /// center records only a projected window, not the underlying wake mark.
   @_semantics("tarwin.context.any")
   public func includeSleepTimers(
     in folded: inout SystemSleepTimers, clock: SystemClocks, counter: UInt64
   ) {
-    folded.include(monotonicTimers, clock: clock, counter: counter)
-    folded.include(bootTimers, clock: clock, counter: counter)
+    folded.include(
+      wakePlan: nextWakeForSystemSleep(clock: clock, counter: counter),
+      admission: systemSleepAdmission)
   }
 
   /// Drain due lane-owned timers into caller storage, bounded exactly by

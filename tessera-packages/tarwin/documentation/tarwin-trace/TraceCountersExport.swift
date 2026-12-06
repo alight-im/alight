@@ -58,6 +58,16 @@ enum TraceCountersExport {
     `performanceCounterOverflow` is the one architecture-port join between the PMU and session sampling. The machine owns counter exclusion through `withCpuCounters`; the counter space owns token lookup, object admission and transport writes. The bridge runs the CPU's overflow acknowledgment once, serializes every token and optional statistical-extension sample while the interrupted context is still present, and returns an exact partition of stored, non-sampling, invalid, writer-busy and ring-full outcomes. It never scans sessions, allocates or waits: contended and full transports become explicit sample-ring loss, while a zero report tells the architecture that the interrupt was not recognized counter evidence.
     """#)
 
+    DocText("Interrupt chain capture").docHeading(1).tocID("interrupt-chain-capture")
+
+    DocText(#"""
+    Frame-pointer decoding is not improvised inside each architecture port. `PerformanceFrameWalker` carries the exact aarch64, x64 or rv64 record layout, the interrupted context's exact stack range, alignment validation, signed-offset arithmetic and a strict monotonic caller-link rule. A zero link ends the chain only after the outermost return PC; unreadable, misaligned, zero-PC or regressing bytes truncate before that frame can become evidence. `PerformanceReturnStack` likewise interprets the canonical newest-to-older shadow topology inside its own exact range and stops at the sample format's chain cap. Architecture-specific restore tokens and control entries are filtered by the nonfaulting architecture reader rather than being reinterpreted as return PCs.
+    """#)
+
+    DocText(#"""
+    `KernelCounterInterruptLanes` is the fixed scratch ownership beneath that capture: one cache-line-isolated maximum-record lane per CPU in pinned memory, established outside the interrupt path. `performanceCounterOverflowWithWalkers` joins exact lane selection, canonical thread/process/system scope membership, validated frame and return-stack iteration and the OB-141 bridge after an architecture decodes its live trap frame. The port supplies only the facts it owns, namely the interrupted target, process and PC, initial frame pointer, stack ranges and nonfaulting word readers. A CPU without a lane is composition damage, so the wrapper does not acknowledge the PMU; consuming the interrupt anyway would destroy the very evidence the kernel is required to preserve.
+    """#)
+
     DocText("Sample export").docHeading(1).tocID("sample-export")
 
     DocText(#"""

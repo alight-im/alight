@@ -213,6 +213,77 @@ public func checkParavirtualClockStartInstance() -> UInt64 {
 
 // Invariant: `memory` is pinned backing for `slotCount` deadline slots,
 // exclusively held for the center this compile-time instance represents.
+
+// Instantiate the paravirtual CPU charge counter and fixed machine table in
+// the same no-allocation profile. The caller supplies pinned slot backing;
+// the record pointer is never dereferenced by this compile-only composition
+// unless the function is called with a real registered record.
+public func checkParavirtualCPUChargeInstance(
+  slotMemory: UnsafeMutablePointer<ParavirtualCPUChargeSlot>, slotCount: Int
+) -> UInt64 {
+  var seen = UInt64(1)
+  let slots = unsafe UnsafeMutableBufferPointer(start: slotMemory, count: slotCount)
+  for index in slots.indices {
+    unsafe slots.initializeElement(at: index, to: ParavirtualCPUChargeSlot())
+  }
+  guard var machine = unsafe ParavirtualCPUChargeMachine(storage: slots),
+    let record = unsafe UnsafeRawPointer(bitPattern: 4_096),
+    let lane = unsafe ParavirtualStealLane(
+      cpu: 0, cpuCount: UInt64(slotCount), format: .x64, record: record)
+  else { return 0 }
+  if machine.admit(cpu: 0, lane: lane, at: 0, barrier: {}) == .admitted { seen &+= 2 }
+  switch machine.account(
+    cpu: 0, occupancy: .thread, at: 1_000, barrier: {})
+  {
+  case .outcome(.advanced(let sample)):
+    seen &+= sample.chargeable & 1
+  case .outcome(.unavailable):
+    seen &+= 4
+  case .outcome(.monotonicRegressed), .outcome(.stealRegressed),
+    .outcome(.chargeExhausted), .outcome(.corrupted):
+    seen &+= 8
+  case .invalidCPU:
+    seen &+= 16
+  case .unadmitted:
+    seen &+= 32
+  }
+  if machine.activeThreadSample(cpu: 0, at: 1_000, barrier: {}) != nil { seen &+= 64 }
+
+  // The scheduler boundary join and coherent process/thread samplers are
+  // instantiated here as well. One stack-held accounting lane is enough: the
+  // compile proves ownership, closure capture and no-allocation code shape,
+  // while tests supply real registered records and multi-lane behavior.
+  var accountingLane = CPUTimeLane()
+  withUnsafeMutablePointer(to: &accountingLane) { lanePointer in
+    let processLanes = unsafe UnsafeMutableBufferPointer(start: lanePointer, count: 1)
+    if var process = ProcessCPUTime(
+      id: 90, frequency: ParavirtualCPUChargeLane.frequency, lanes: processLanes),
+      var thread = ThreadCPUTime(id: 91, process: 90)
+    {
+      if case .begun(_, let run) = machine.beginThreadAccounting(
+        process: &process, thread: &thread, cpu: 0, at: 1_000, barrier: {})
+      {
+        if case .ended = machine.endThreadAccounting(
+          process: &process, thread: &thread, run: run, at: 1_100, barrier: {})
+        {
+          seen &+= 128
+        }
+      }
+      if machine.sampleThreadCPUTime(
+        process: process, thread: thread, at: 1_100, barrier: {}) != nil
+      {
+        seen &+= 256
+      }
+      if machine.sampleProcessCPUAccounting(
+        process: process, at: 1_100, barrier: {}) != nil
+      {
+        seen &+= 512
+      }
+    }
+  }
+  return seen &+ (machine.sample(cpu: 0) ?? 0)
+}
+
 public func checkDeepTimekeepingInstance(
   _ memory: UnsafeMutableRawPointer, _ slotCount: Int, _ clocks: UnsafePointer<SystemClocks>
 ) -> UInt64 {
@@ -250,10 +321,14 @@ public func checkDeepTimekeepingInstance(
     seen &+= physical.readCounter() & 1
     if physical.programDeadline(seen) { seen += 256 }
     physical.cancelDeadline()
-    var virtual = DeepArmVirtualDeadlineHardware()
-    seen &+= virtual.readCounter() & 1
-    if virtual.programDeadline(seen) { seen += 512 }
-    virtual.cancelDeadline()
+    if case .success(let epoch) = proveArmVirtualCounterZeroOffset(
+      cpu: 0, currentCPU: { 0 }, readOffset: { 0 })
+    {
+      var virtual = DeepArmVirtualDeadlineHardware(counterProof: epoch)
+      seen &+= virtual.readCounter() & 1
+      if virtual.programDeadline(seen) { seen += 512 }
+      virtual.cancelDeadline()
+    }
   #elseif arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
     var tsc = DeepX64TscDeadlineHardware()
     seen &+= tsc.readCounter() & 1

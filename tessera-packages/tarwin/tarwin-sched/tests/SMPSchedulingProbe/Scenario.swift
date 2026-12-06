@@ -27,6 +27,11 @@
 //   processor that runs one thread (sections 12.7, 12.8 and 17.2);
 // - with more threads than processors none is idle, and a processor that
 //   becomes idle pulls a waiting thread (section 12.8);
+// - two Normal threads whose required synthetic ISA feature only one
+//   processor has stay on that processor even while every other processor
+//   is idle, and direct runnable-to-runnable switches between them prove
+//   same-processor preemption rather than mere machine-wide progress
+//   (sections 12.2, 12.6 rule 3 and 12.8);
 // - a UserInteractive thread runs at once on every wake-up while Default
 //   threads occupy every processor (section 12.2);
 // - with processors offline their threads share the rest, and periodic
@@ -129,6 +134,29 @@ nonisolated(unsafe) var foreignCoreJobEnabled: UInt64 = 0
 /// exact sibling-execution overlap evidence of the isolated-core scenario.
 nonisolated(unsafe) var coreRunningJobs = InlineArray<4, UInt64>(repeating: 0)
 nonisolated(unsafe) var coreOverlapViolations: UInt64 = 0
+
+// Same-processor preemption evidence. Bit 62 is a synthetic feature of this
+// probe alone: the boot processor publishes it only on the processor opposite
+// itself, and while the scenario is installed exactly threads 8 and 9 require
+// it. Placement therefore has to keep both spinning threads on that one
+// processor even though the rest of the machine is idle. This uses section
+// 12.6 rule 3's hard ISA eligibility rather than a pinning interface.
+let preemptionFirstThread: UInt64 = 8
+let preemptionSecondThread: UInt64 = 9
+let preemptionFeatureBit: UInt64 = 1 << 62
+nonisolated(unsafe) var preemptionProbeCPU: UInt64 = 0
+nonisolated(unsafe) var preemptionPairEnabled: UInt64 = 0
+nonisolated(unsafe) var preemptionPairSwitches: UInt64 = 0
+
+func preemptionRequiredFeatures(for thread: UInt64) -> UInt64 {
+  if preemptionPairEnabled != 0,
+    thread == preemptionFirstThread || thread == preemptionSecondThread
+  {
+    return preemptionFeatureBit
+  }
+  return 0
+}
+
 /// Hot-plug evacuation scans every resident in one pass. Sixteen words are
 /// the coordinator's thread limit; narrower scans can report a transient
 /// timer-owner fault before that owner's thread slot has been visited.
@@ -307,13 +335,28 @@ struct ProbeMachine: SchedulerMachine {
       word(thread, Field.wokenAt).pointee = at
       woken = thread
       wokenAt = at
-    case .contextSwitch(let cpu, _, _, let to, _, let at):
+    case .contextSwitch(let cpu, let from, let fromRunnable, let to, _, let at):
       switches &+= 1
       // A wake-up is followed by its dispatch at the same instant: a switch
       // to the woken thread then is the wake-up's own.
       if to != 0, to == woken, at == wokenAt { word(to, Field.ranAtOnce).pointee &+= 1 }
       woken = 0
-      if let index = eventProcessor(cpu) {
+      let processor = eventProcessor(cpu)
+      if preemptionPairEnabled != 0 {
+        let pairFrom = from == preemptionFirstThread || from == preemptionSecondThread
+        let pairTo = to == preemptionFirstThread || to == preemptionSecondThread
+        if pairFrom || pairTo {
+          if let confined = processor, confined == preemptionProbeCPU {
+            // Neither worker ever yields or blocks in its spinning phase, so
+            // a direct switch from one to the other with the outgoing thread
+            // still runnable is the same-processor preemption being proved.
+            if pairFrom, pairTo, fromRunnable { preemptionPairSwitches &+= 1 }
+          } else {
+            consistent = false
+          }
+        }
+      }
+      if let index = processor {
         let cpuIndex = Int(index)
         let incomingJob = to == 0 ? 0 : corePlacementJob(to)
         coreRunningJobs[cpuIndex] = incomingJob
@@ -527,10 +570,14 @@ enum ProbePlatform: KernelSchedulerPlatform {
       + Int(thread)
   }
 
+  /// Placement facts a kernel thread object would supply. Besides the
+  /// isolated-core job bit, the preemption scenario's two threads carry a
+  /// hard synthetic ISA requirement while it is installed; wake placement,
+  /// idle pull, balancing and evacuation all read the same fact.
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
     SchedulerThreadPlacement(
-      job: corePlacementJob(thread), requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
-      jobLimitPpb: jobLimitPpb, entitled: true)
+      job: corePlacementJob(thread), requiredFeatures: preemptionRequiredFeatures(for: thread),
+      demand: 0, jobUsedPpb: 0, jobLimitPpb: jobLimitPpb, entitled: true)
   }
 
   /// The synthetic operating points of the probe's one cluster, once the
@@ -954,6 +1001,71 @@ func controller() -> Never {
     note("idle.interactive.predicted.ns", idleLastPredictionNS[interactiveCPU])
     note("idle.plans", idlePlans[interactiveCPU])
     guard case .removed = scheduler.remove(3) else { fail(0x86) }
+  }
+
+  // Same-processor preemption (sections 12.2, 12.6 rule 3 and 12.8): the
+  // two spinning workers require the synthetic feature only
+  // `preemptionProbeCPU` publishes. With the rest of the machine idle, any
+  // incorrect pull or migration would take the waiting worker away; instead
+  // both must remain there, each must receive a substantial minority of the
+  // window, and the event stream must contain direct switches from one to
+  // the other with the outgoing worker still runnable. Because Mode.spin
+  // never yields or blocks, those switches can only be preemption.
+  do {
+    let target = Int(preemptionProbeCPU)
+    let targetBit = UInt64(1) << UInt64(target)
+    preemptionPairSwitches = 0
+    preemptionPairEnabled = 1
+    start(preemptionFirstThread, qos: SchedClass.normal, mode: Mode.spin)
+    start(preemptionSecondThread, qos: SchedClass.normal, mode: Mode.spin)
+    guard resident(preemptionFirstThread) == target,
+      resident(preemptionSecondThread) == target,
+      let countsBefore = scheduler.processorCounts(target)
+    else { fail(0xa2) }
+
+    let switchesBefore = preemptionPairSwitches
+    let firstServiceBefore = service(preemptionFirstThread)
+    let secondServiceBefore = service(preemptionSecondThread)
+    let began = monotonic()
+    rest(120 * millisecond)
+    let elapsed = monotonic() &- began
+    let firstService = service(preemptionFirstThread) &- firstServiceBefore
+    let secondService = service(preemptionSecondThread) &- secondServiceBefore
+    let firstShare = firstService * 100 / elapsed
+    let secondShare = secondService * 100 / elapsed
+    guard firstShare >= 35, secondShare >= 35 else { fail(0xa4) }
+    guard resident(preemptionFirstThread) == target,
+      resident(preemptionSecondThread) == target,
+      word(preemptionFirstThread, Field.ranOn).pointee == targetBit,
+      word(preemptionSecondThread, Field.ranOn).pointee == targetBit
+    else { fail(0xa3) }
+    let pairSwitches = preemptionPairSwitches &- switchesBefore
+    guard let countsAfter = scheduler.processorCounts(target) else { fail(0xa5) }
+    let timerInterrupts = countsAfter.timerInterrupts &- countsBefore.timerInterrupts
+    guard pairSwitches >= 4, timerInterrupts >= 2 else { fail(0xa5) }
+    let leastShare = min(firstShare, secondShare)
+    note("preemption.same-cpu.switches", pairSwitches)
+    note("preemption.same-cpu.timer-interrupts", timerInterrupts)
+    note("preemption.same-cpu.share.least.percent", leastShare)
+
+    // Hand both workers a completed periodic shape. Their next quantum end
+    // parks them cooperatively, after which removal cannot wait behind the
+    // controller even if it is itself resident on the confined processor.
+    word(preemptionFirstThread, Field.releasesLeft).pointee = 0
+    word(preemptionFirstThread, Field.mode).pointee = Mode.periodic
+    word(preemptionSecondThread, Field.releasesLeft).pointee = 0
+    word(preemptionSecondThread, Field.mode).pointee = Mode.periodic
+    var waited: UInt64 = 0
+    while word(preemptionFirstThread, Field.finished).pointee == 0 ||
+      word(preemptionSecondThread, Field.finished).pointee == 0
+    {
+      guard waited < 20 else { fail(0xa6) }
+      rest(millisecond)
+      waited &+= 1
+    }
+    preemptionPairEnabled = 0
+    guard case .removed = scheduler.remove(preemptionFirstThread) else { fail(0xa7) }
+    guard case .removed = scheduler.remove(preemptionSecondThread) else { fail(0xa8) }
   }
 
   // Wake placement and ticklessness (sections 12.8, 12.7 rule 2 and 17.2
@@ -1680,13 +1792,18 @@ func runProbe() -> UInt64 {
   deepLanesAddress = UInt(bitPattern: deepLanes)
   deepSchedulerSourcesAddress = UInt(bitPattern: deepSources)
 
-  // One cluster of equally capable processors, paired as two vulnerable
-  // physical cores of two hardware threads each.
+  // One cluster of processors with identical capacity, energy and core
+  // pairing. The one synthetic asymmetry is the preemption probe's feature
+  // bit, present only opposite the boot processor; no ordinary thread
+  // requires it, so it does not perturb the other scenarios.
+  preemptionProbeCPU = UInt64((platformCurrentCPU() + 2) % cpuCount)
   let described = reserve(KernelSchedulerCPU.self, cpuCount)
   for cpu in 0..<cpuCount {
+    var features = UInt64.max ^ preemptionFeatureBit
+    if cpu == Int(preemptionProbeCPU) { features = UInt64.max }
     unsafe (described + cpu).initialize(
       to: KernelSchedulerCPU(
-        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
+        cluster: 0, features: features, capacity: 1_000, energy: 1, efficiency: false,
         core: UInt32(cpu / 2), vulnerableToSiblingLeak: true))
   }
   guard

@@ -13,26 +13,6 @@ import Testing
   }
 }
 
-@Test func means() throws {
-  #expect(geometricMean([1, 2]) == nil)
-  for invalid in [0.0, -.infinity, .infinity, .nan] {
-    #expect(geometricMean([invalid] + Array(repeating: 1, count: 9)) == nil)
-  }
-  #expect(abs((geometricMean([1, 4, 1, 4, 1, 4, 1, 4, 1, 4]) ?? 0) - 2) < 1e-10)
-  let large = try #require(
-    geometricMean(
-      Array(repeating: Double.greatestFiniteMagnitude, count: 9)
-        + [Double.greatestFiniteMagnitude / 2]))
-  #expect(large.isFinite && large >= .greatestFiniteMagnitude / 2)
-  #expect(large <= .greatestFiniteMagnitude)
-  let tiny = try #require(
-    geometricMean(
-      Array(repeating: Double.leastNonzeroMagnitude, count: 9)
-        + [Double.leastNonzeroMagnitude * 2]))
-  #expect(tiny >= .leastNonzeroMagnitude && tiny <= .leastNonzeroMagnitude * 2)
-  #expect(positive("1foo") == nil)
-}
-
 @Test func catalog() {
   let keys = cases() + budgets(true).map(\.name)
   #expect(Set(keys).count == keys.count)

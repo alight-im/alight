@@ -226,6 +226,11 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
     var digestScratch = ProbeBlake3Scratch()
     guard let identifier = unsafe probeBlake3(image, scratch: &digestScratch)
     else { return .malformedInput }
+    // Without an installed train there is no authenticated revocation state
+    // either. Report the missing train fact rather than misnaming that absence
+    // as a signer revocation; the post-signature read below remains the exact
+    // admission train because a live update may publish while cryptography runs.
+    guard trust.probeAdmissionTrain() != nil else { return .trainUnavailable }
     if trust.probeDeviceKeyRevoked() { return .signerRevoked }
     if trust.probeImageRevoked(identifier) { return .imageRevoked(identifier) }
 

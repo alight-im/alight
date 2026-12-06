@@ -11,6 +11,101 @@ private struct ExactOnlyHardware: CalibrationHardware {
 }
 
 final class DeepSleepAndClocksourceTests: XCTestCase {
+  private func withLane<Result>(
+    wakesSystem: Bool = true,
+    _ body: (inout DeepTimerLane) throws -> Result
+  ) throws -> Result {
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 32)
+    var bootSlots = Array(repeating: TimerSlot(), count: 32)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 8)
+    return try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+      try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+        try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
+          guard var lane = DeepTimerLane(
+            monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+            centerStorage: centerStorage,
+            identities: DeepTimerLaneIdentities(monotonicQueue: 11, bootQueue: 22, center: 33)!,
+            wakesSystem: wakesSystem)
+          else {
+            XCTFail("lane refused valid fixed storage")
+            throw XCTSkip("lane construction failed")
+          }
+          return try body(&lane)
+        }
+      }
+    }
+  }
+
+  func testLaneSleepFoldUsesOnlyMarkedBootWakeSources() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 500, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 1, wakeSource: false))
+      var folded = SystemSleepTimers()
+      lane.includeSleepTimers(in: &folded, clock: clock, counter: 0)
+      XCTAssertEqual(folded.wake, .none)
+      XCTAssertEqual(folded.admission, .admissible)
+
+      let wake = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 1_000, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 2, wakeSource: true))
+      folded = SystemSleepTimers()
+      lane.includeSleepTimers(in: &folded, clock: clock, counter: 0)
+      XCTAssertEqual(folded.wake, .atBoot(1_000))
+      XCTAssertEqual(
+        deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+        .alarm(counter: 1_000, boot: 1_000))
+
+      XCTAssertTrue(lane.setWakeSource(wake, false, clock: clock, counter: 0))
+      folded = SystemSleepTimers()
+      lane.includeSleepTimers(in: &folded, clock: clock, counter: 0)
+      XCTAssertEqual(folded.wake, .none)
+    }
+  }
+
+  func testLaneSleepFoldRefusesMonotonicWakeWithoutTreatingOrdinaryTimersAsAlarms() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      _ = try XCTUnwrap(
+        lane.arm(on: .monotonic, deadline: 100, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 1, wakeSource: false))
+      var folded = SystemSleepTimers()
+      lane.includeSleepTimers(in: &folded, clock: clock, counter: 0)
+      XCTAssertEqual(folded.wake, .none)
+      XCTAssertEqual(folded.admission, .admissible)
+
+      _ = try XCTUnwrap(
+        lane.arm(on: .monotonic, deadline: 200, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 2, wakeSource: true))
+      folded = SystemSleepTimers()
+      lane.includeSleepTimers(in: &folded, clock: clock, counter: 0)
+      XCTAssertEqual(folded.wake, .none)
+      XCTAssertEqual(folded.admission, .refuseMonotonicWakeSource)
+      XCTAssertEqual(
+        deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+        .refuseMonotonicWakeSource)
+    }
+  }
+
+  func testLaneSleepFoldIgnoresComparatorCenterEvidenceFromExternalSources() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let external = try XCTUnwrap(lane.registerDeadlineSource(token: 99, domain: .boot))
+      XCTAssertTrue(lane.publishDeadlineSource(external, publication: .windowEnd(10)))
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 500, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 1, wakeSource: false))
+
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      XCTAssertEqual(lane.nextDeadline(at: now)?.boot, 10)
+      var folded = SystemSleepTimers()
+      lane.includeSleepTimers(in: &folded, clock: clock, counter: 0)
+      XCTAssertEqual(folded.wake, .none)
+      XCTAssertEqual(folded.admission, .admissible)
+    }
+  }
+
   func testSleepPlanProgramsOnlyAFutureWakeSourceWindow() throws {
     let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
     let now = try XCTUnwrap(clock.read(counter: 0))

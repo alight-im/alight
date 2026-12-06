@@ -21,11 +21,15 @@ enum ProbeVerificationAndTrust {
         DocText("Train trust").docHeading(1).tocID("train-trust")
 
         DocText(#"""
-        Live trust is a two-slot canonical-wire revocation directory. An authenticated train update is copied into the inactive slot, validated in that exact copy, required to be a permitted monotone update of the published member and atomically published. Lookups binary-search canonical bytes and do not parse revocations into a heap representation or scan probe history. Before the first train installs, lookup is fail-closed.
+        Live trust is a two-slot canonical-wire revocation directory. An authenticated train update is copied into the inactive slot, validated in that exact copy, required to be a permitted monotone update of the published member and atomically published. Lookups binary-search canonical bytes and do not parse revocations into a heap representation or scan probe history. Before the first train installs, lookup is fail-closed and admission reports the missing train evidence rather than misnaming that absence as a signer revocation.
         """#)
 
         DocText(#"""
-        `ProbeTrainVerificationTrust` joins that directory to pinned probe-role public-key halves, the exact device-key certificate serial and externally established device locality. The train admitted for probe verification follows the installed revocation train. Once both signature halves verify, the verifier extracts the target and train from the complete canonical manifest in those authenticated bytes and requires exact equality with the trust fact. A validly signed old-train image is therefore a train mismatch, not an admitted probe and not an image-revocation false positive; publishing the newer train immediately makes that answer fail closed. Copying key halves through `copyProbeDeviceVerificationKeys` is the boundary at which keyring-held key material becomes immutable public verification evidence; private halves never leave the keyring.
+        `ProbeTrainRevocationStorageLayout` makes the live-trust backing exact at boot: two equal canonical-wire copies, two validated-list slots, the immutable 32-byte Ed25519 public half, the immutable 1,952-byte ML-DSA-65 public half and the exact one-through-twenty-byte device-signer serial live in one checked page-rounded extent. Its install operation initializes only a directory object proved aligned and disjoint from every backing byte, and the directory itself refuses typed list storage overlapping either wire copy. The key halves are still copied through `copyProbeDeviceVerificationKeys`; private halves never leave the keyring.
+        """#)
+
+        DocText(#"""
+        `ProbeTrainVerificationTrust` joins that directory to the pinned public-key halves, exact certificate serial and externally established device locality. The train admitted for probe verification follows the installed revocation train. Once both signature halves verify, the verifier extracts the target and train from the complete canonical manifest in those authenticated bytes and requires exact equality with the trust fact. A validly signed old-train image is therefore a train mismatch, not an admitted probe and not an image-revocation false positive; publishing the newer train immediately makes that answer fail closed.
         """#)
 
         DocText("Backing protection").docHeading(1).tocID("backing-protection")
@@ -43,7 +47,7 @@ enum ProbeVerificationAndTrust {
         DocText("Remaining integration evidence").docHeading(1).tocID("remaining-integration-evidence")
 
         DocText(#"""
-        These mechanisms are production-shaped kernel surfaces, but host tests alone do not prove end-to-end attach on a booted reference kernel. Complete evidence additionally requires the kernel composition to construct the probe space and verifier, use the lifecycle-integrated call machine and provider, connect the architecture's per-CPU instruction-meter arming evidence to the attach gate, register hook sites, forward architecture trap recovery, and attach armed filters through the trace and network services.
+        These mechanisms are production-shaped kernel surfaces, but host tests alone do not prove end-to-end attach on a booted reference kernel. `VerifiedProbeBootStorageLayout` closes the memory-composition part of that evidence by deriving the probe image slots from the verifier maximum plus signature, placing probe-space, verifier, backing-store, dispatcher and live-trust backing in one checked extent, and atomically installing all six object locations only when they are mutually disjoint and the policy CPU population exactly matches execution. Complete evidence still requires a booted reference kernel to use that composition, connect architecture per-CPU instruction-meter arming to the attach gate, register hook sites, forward architecture trap recovery, and attach armed filters through the trace and network services.
         """#)
     }
 }

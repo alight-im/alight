@@ -7,7 +7,7 @@ import DocKit
 enum LockFreeRings {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        Sleeping synchronization is not the correct shape for every kernel data-transfer edge. Interrupt publication, telemetry, fixed object-token handoff and bounded machine evidence often need a queue that can accept or deliver one word without owning a thread, inheriting priority or allocating a node. `KernelSpscWordRing` and `KernelMpmcWordRing` are that layer of the synchronization vocabulary. They transfer word-sized evidence through caller-pinned storage with exact full and empty outcomes, while deliberate blocking remains a composition of the wait queues and scheduler-boundary adapters documented in the other synchronization pages.
+        Sleeping synchronization is not the correct shape for every kernel data-transfer edge. Interrupt publication, telemetry, fixed object-token handoff and bounded machine evidence often need a queue that can accept or deliver one word without owning a thread, inheriting priority or allocating a node. `KernelSpscWordRing`, `KernelMpscWordRing` and `KernelMpmcWordRing` are that layer of the synchronization vocabulary. They transfer word-sized evidence through caller-pinned storage with exact full and empty outcomes, while deliberate blocking remains a composition of the wait queues and scheduler-boundary adapters documented in the other synchronization pages.
         """#)
 
         DocText("Words are evidence tokens").docHeading(1).tocID("word-evidence")
@@ -24,6 +24,16 @@ enum LockFreeRings {
 
         DocText(#"""
         The positions are monotonically increasing wrapping positions rather than circular indexes. Capacity is therefore the complete pinned slot count: no slot is sacrificed to distinguish full from empty. A power-of-two capacity makes slot selection one mask operation. Because neither operation waits for the other's progress, the ring is naturally suitable for an interrupt path when that interrupt path is the sole producer or sole consumer. Reusing it with two producers or two consumers is not a performance trade-off; it violates the ownership protocol.
+        """#)
+
+        DocText("Many producers, one drain owner").docHeading(1).tocID("mpsc-drain")
+
+        DocText(#"""
+        `KernelMpscWordRing` is the asymmetric form for machine evidence that many contexts produce and exactly one context drains. Producers use the same position-claim and cell-generation protocol as the general ring, so interruption, telemetry and object-token publication can contend without a gate. The consumer side is singular by contract and therefore needs no position compare-exchange: it observes its next position, recognizes exactly the occupied generation, copies the payload, releases the cell and only then advances its position. That is not merely a smaller implementation of the general ring; it is a stronger ownership contract with a cheaper hot consumer edge.
+        """#)
+
+        DocText(#"""
+        A claimed but not yet published producer position can make the next cell look empty to the drain owner. That `.empty` answer is linearizable before the publication and does not skip the generation: the consumer never advances until the occupied sequence exists and the payload has been copied. Later cells can already be occupied behind that position, but position order means they are not allowed to overtake it. A subsystem needing work stealing or multiple drain owners must use the general multi-consumer ring rather than weakening this contract.
         """#)
 
         DocText("Multi-producer generation protocol").docHeading(1).tocID("mpmc-generations")
@@ -49,7 +59,7 @@ enum LockFreeRings {
         DocText("Validation and scale evidence").docHeading(1).tocID("validation-scale")
 
         DocText(#"""
-        The host tests exercise the behavioral contract rather than implementation constants: malformed capacities are refused, quiescent rings are FIFO, full and empty outcomes do not mutate state, generation reuse preserves slot ownership across wraparound, a concurrent single-producer transfer delivers every word exactly once, and a four-producer/four-consumer transfer delivers every published word exactly once at fixed capacity. Benchmarks cover uncontended turnover for both forms, the hot paths that must remain constant-time rather than scanning capacity.
+        The host tests exercise the behavioral contract rather than implementation constants: malformed capacities are refused, quiescent rings are FIFO, full and empty outcomes do not mutate state, generation reuse preserves slot ownership across wraparound, a concurrent single-producer transfer delivers every word exactly once, a four-producer/single-consumer transfer preserves exactly-once generation ownership without skipping a pending publication, and a four-producer/four-consumer transfer delivers every published word exactly once at fixed capacity. Benchmarks cover uncontended turnover for all three forms plus contended multi-producer/single-consumer transfer, the hot paths that must remain constant-time rather than scanning capacity.
         """#)
 
         DocText(#"""

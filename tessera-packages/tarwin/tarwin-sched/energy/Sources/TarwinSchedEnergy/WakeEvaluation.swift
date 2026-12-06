@@ -13,7 +13,10 @@ import TarwinSched
 /// equally exact machine-specific proof and publish each CPU's class in
 /// `KernelSchedulerCPU.energyPlacementClass` (or the corresponding platform
 /// reference), so the scheduler's representative CPU really is equivalent to
-/// every member of its class.
+/// every member of its class. In the kernel composition layer that proof is
+/// `KernelEnergyPlacementClasses`, normally built together with this table by
+/// `KernelEnergyBootComposition`; this lower-level package deliberately keeps
+/// both operations available for machine-specific boot proofs.
 @safe
 public struct EnergyWakeEvaluationTable: @unchecked Sendable {
   private let cpus: UnsafeBufferPointer<EnergyPlacementCPU>

@@ -47,6 +47,10 @@ enum TarwinSchedulerKernelComposition {
         Placement-class identity includes the boot-computed energy class as well as ISA, capacity, static energy, efficiency and sibling isolation. Two CPUs with equal static summaries but different normalized table content therefore cannot be hidden behind one representative. This is the correctness condition that makes representative evaluation exact rather than a sampling heuristic.
         """#)
 
+        DocText(#"""
+        `KernelEnergyBootComposition` is the fail-closed boot form of that condition. It validates the wake/frequency tables and exact classification before writing finished scheduler CPU descriptions, and `KernelEnergyPlacementClasses` publishes only nonzero identifiers derived from record-by-record normalized table equality. The hosted adapter uses the same classifier rather than a host-only approximation, while still treating its generated operating points as development evidence rather than firmware truth. A platform that intentionally has no energy evaluation leaves the class zero; a platform that composes evaluation may not mix that absence marker with partial evidence.
+        """#)
+
         DocText("WorkIntervals, donation and accounting").docHeading(1).tocID("workintervals-donation-accounting")
 
         DocText(#"""

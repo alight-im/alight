@@ -200,3 +200,14 @@ private func rejectedPerformanceSession(
   #expect(statistical == PerformanceSampleLayout.headerBytes + 8)
   #expect(frameCalls == 1 && bytes[1] == PerformanceSampleBackend.armSPE.rawValue)
 }
+
+@Test func performanceCounterScopeMembershipUsesExactInterruptedThreadAndProcess() {
+  #expect(
+    [
+      performanceCounterTargetInScope(.thread, 11, interruptedThread: 11, interruptedProcess: 21),
+      performanceCounterTargetInScope(.thread, 11, interruptedThread: 12, interruptedProcess: 21),
+      performanceCounterTargetInScope(.process, 21, interruptedThread: 12, interruptedProcess: 21),
+      performanceCounterTargetInScope(.process, 21, interruptedThread: 11, interruptedProcess: 22),
+      performanceCounterTargetInScope(.system, 0, interruptedThread: 0, interruptedProcess: 0),
+    ] == [true, false, true, false, true])
+}

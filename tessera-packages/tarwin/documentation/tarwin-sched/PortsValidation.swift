@@ -38,7 +38,7 @@ enum TarwinSchedulerPortsValidation {
         """#)
 
         DocText(#"""
-        QEMU probes supply machine-level evidence for architecture instructions, exception masks and multiprocessor inter-processor behavior. Their result is narrower than their appearance: emulation proves the encoded operation and test protocol, not timer calibration, power draw, cache behavior, firmware tables or reference-device performance. A probe result must therefore be described as emulated machine evidence.
+        QEMU probes supply machine-level evidence for architecture instructions, exception masks and multiprocessor inter-processor behavior. The SMP scheduling probe uses the production placement contract rather than a pinning side channel for its preemption case: only one synthetic CPU publishes the feature bit its two spinning threads require, so idle pull, wake migration and balancing all have a hard reason to keep the pair together. The probe then counts direct context switches between the two with the outgoing thread still runnable. Mutual progress alone would not prove same-processor preemption; those events do, subject to the emulator boundary. Their result is narrower than their appearance: emulation proves the encoded operation and test protocol, not timer calibration, power draw, cache behavior, firmware tables or reference-device performance. A probe result must therefore be described as emulated machine evidence.
         """#)
 
         DocText("Evidence that is not yet acceptance").docHeading(1).tocID("evidence-not-acceptance")

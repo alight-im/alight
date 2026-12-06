@@ -53,13 +53,30 @@ public struct VirtioNetProfile {
   /// From the guest: TCP segmentation descriptions whose ECN bit the link
   /// can honor rather than rejecting as an unknown offload type.
   public let hostEcn: Bool
+  /// Whether the device offers configurable receive-side scaling. RSS is a
+  /// device-wide capability, not a preference for one queue: offering it
+  /// publishes the key, indirection-table and hash-type capabilities in the
+  /// fixed virtio-net configuration layout.
+  public let rss: Bool
+  /// The hash types the device can calculate. tvmm implements the untunneled
+  /// IPv4/IPv6, TCP and UDP forms and deliberately does not offer the
+  /// extension-header-specific forms whose home-address and type-2 routing
+  /// evidence it does not model.
+  public let rssHashTypes: UInt32
+
+  /// Every RSS hash type the reference device model calculates: IPv4,
+  /// TCP/IPv4, UDP/IPv4, IPv6, TCP/IPv6 and UDP/IPv6, in virtio's bit order.
+  public static let supportedRssHashTypes: UInt32 = 0x3f
 
   public init(
     mac: [UInt8], mtu: UInt64, pairs: Int, checksum: Bool, tso4: Bool, tso6: Bool,
     receiveChecksum: Bool = false, receiveTso4: Bool = false, receiveTso6: Bool = false,
     receiveEcn: Bool = false, mergeable: Bool = false, linkUp: Bool = true,
-    hostEcn: Bool = false
+    hostEcn: Bool = false, rss: Bool = false,
+    rssHashTypes: UInt32 = VirtioNetProfile.supportedRssHashTypes
   ) {
+    self.rss = rss
+    self.rssHashTypes = rssHashTypes
     self.receiveChecksum = receiveChecksum
     self.receiveTso4 = receiveTso4
     self.receiveTso6 = receiveTso6
@@ -240,6 +257,236 @@ struct NetSteering {
   mutating func clear() { pairs = [UInt8](repeating: 0, count: NetSteering.slots) }
 }
 
+/// One accepted configurable-RSS steering state. Queue numbers are the
+/// zero-based receive pairs encoded by virtio's `rss_rq_id` (bits 1...16 of
+/// the receive virtqueue index). `keyBits` is the key expanded once to 320
+/// zero-padded MSB-first bits, so every packet hash is linear in tuple bytes.
+struct NetRssState: Equatable {
+  static let keyByteLimit = 40
+  static let indirectionLimit = 128
+  /// IPv4, TCPv4, UDPv4, IPv6, TCPv6 and UDPv6. The three extension-header
+  /// forms are intentionally outside the model.
+  static let supportedHashTypes = VirtioNetProfile.supportedRssHashTypes
+
+  var hashTypes: UInt32
+  var key: [UInt8]
+  var keyBits: [UInt8]
+  /// Byte-indexed Toeplitz contributions, flattened as 36 rows of 256
+  /// words. RSS is on every receive packet, so the per-packet path must be
+  /// table lookup and xor rather than bit-by-bit key compression.
+  var hashTable: [UInt32]
+  var unclassifiedPair: Int
+  var indirection: [UInt16]
+  var maxTransmitPairs: Int
+
+  var mask: UInt32 { UInt32(indirection.count - 1) }
+
+  static func keyBits(_ key: [UInt8]) -> [UInt8] {
+    var bits = [UInt8](repeating: 0, count: 320)
+    for (index, byte) in key.enumerated() {
+      for bit in 0..<8 {
+        let at = index * 8 + bit
+        if at < bits.count { bits[at] = UInt8((Int(byte) >> (7 - bit)) & 1) }
+      }
+    }
+    return bits
+  }
+
+  init?(
+    hashTypes: UInt32, key: [UInt8], unclassifiedPair: Int, indirection: [UInt16],
+    maxTransmitPairs: Int, pairLimit: Int
+  ) {
+    guard hashTypes & ~Self.supportedHashTypes == 0,
+      key.count <= Self.keyByteLimit,
+      !indirection.isEmpty, indirection.count & (indirection.count - 1) == 0,
+      indirection.count <= Self.indirectionLimit,
+      unclassifiedPair >= 0, unclassifiedPair < pairLimit,
+      indirection.allSatisfy({ Int($0) < pairLimit }),
+      maxTransmitPairs >= 1, maxTransmitPairs <= pairLimit
+    else { return nil }
+    self.hashTypes = hashTypes
+    self.key = key
+    keyBits = Self.keyBits(key)
+    hashTable = NetToeplitz.byteTable(keyBits)
+    self.unclassifiedPair = unclassifiedPair
+    self.indirection = indirection
+    self.maxTransmitPairs = maxTransmitPairs
+  }
+
+  /// The pair selected for one frame: the classified hash through the
+  /// indirection table, or the unclassified queue when no enabled hash type
+  /// applies. This is the queue-selection half of virtio §5.1.6.5.7.3.
+  func pair(for frame: [UInt8]) -> Int {
+    guard
+      let result = NetToeplitz.classify(
+        frame, enabled: hashTypes, keyBits: keyBits, hashTable: hashTable)
+    else { return unclassifiedPair }
+    return Int(indirection[Int(result.value & mask)])
+  }
+}
+
+/// The calculated hash and the virtio hash-report type of one frame, before
+/// queue indirection. The report values make the classifier explicit and are
+/// the same values a future HASH_REPORT feature writes into the extended
+/// virtio-net header.
+struct NetRssHash: Equatable {
+  var value: UInt32
+  var report: UInt16
+}
+
+/// Toeplitz hashing and packet classification for virtio RSS. The canonical
+/// input is source then destination address, followed by source then
+/// destination port for transport hashes. Key bytes beyond the supplied
+/// length are zero, matching a short key written into a capability-sized
+/// hardware key register.
+enum NetToeplitz {
+  /// Flattened byte contributions for the largest tuple tvmm hashes (36
+  /// bytes): row `byteIndex`, column `byteValue`. Toeplitz compression is
+  /// linear, so the table is built once from the key's bit windows and the
+  /// packet path is one lookup and xor per input byte.
+  static func byteTable(_ keyBits: [UInt8]) -> [UInt32] {
+    guard keyBits.count >= 320 else { return [] }
+    var windows = [UInt32](repeating: 0, count: 36 * 8)
+    for position in 0..<(36 * 8) {
+      var window: UInt32 = 0
+      for offset in 0..<32 {
+        window = (window << 1) | UInt32(keyBits[position + offset])
+      }
+      windows[position] = window
+    }
+    var table = [UInt32](repeating: 0, count: 36 * 256)
+    for position in 0..<36 {
+      for value in 0..<256 {
+        var contribution: UInt32 = 0
+        for bit in 0..<8 where value & (0x80 >> bit) != 0 {
+          contribution ^= windows[position * 8 + bit]
+        }
+        table[position * 256 + value] = contribution
+      }
+    }
+    return table
+  }
+
+  /// Reference Toeplitz compression. The 32-bit window slides one key bit
+  /// for every input bit; when that input bit is one the window is xored
+  /// into the result. With `hashTable`, the same linear compression is one
+  /// table lookup per byte; the bit loop remains the reference oracle used
+  /// to prove the table.
+  static func hash(_ input: [UInt8], keyBits: [UInt8], hashTable: [UInt32]? = nil) -> UInt32 {
+    if let hashTable, hashTable.count >= 36 * 256, input.count <= 36 {
+      var output: UInt32 = 0
+      for (index, byte) in input.enumerated() {
+        output ^= hashTable[index * 256 + Int(byte)]
+      }
+      return output
+    }
+    guard keyBits.count >= 320 else { return 0 }
+    var window: UInt32 = 0
+    for index in 0..<32 { window = (window << 1) | UInt32(keyBits[index]) }
+    var output: UInt32 = 0
+    var keyAt = 32
+    for byte in input {
+      for bit in 0..<8 {
+        if Int(byte) & (0x80 >> bit) != 0 { output ^= window }
+        window = (window << 1) | UInt32(keyBits[keyAt])
+        keyAt += 1
+      }
+    }
+    return output
+  }
+
+  private static func word(_ frame: [UInt8], _ at: Int) -> UInt16? {
+    guard at >= 0, at + 1 < frame.count else { return nil }
+    return UInt16(frame[at]) << 8 | UInt16(frame[at + 1])
+  }
+
+  private static func hashed(
+    _ input: [UInt8], report: UInt16, keyBits: [UInt8], hashTable: [UInt32]?
+  ) -> NetRssHash {
+    NetRssHash(value: hash(input, keyBits: keyBits, hashTable: hashTable), report: report)
+  }
+
+  /// Locate the IP tuple of one Ethernet frame. VLAN and provider tags move
+  /// the network header. Length-encoded IPv6 extension headers are skipped;
+  /// fragmented or opaque packets can still use the address-only hash but
+  /// never invent transport ports.
+  static func classify(
+    _ frame: [UInt8], enabled: UInt32, keyBits: [UInt8], hashTable: [UInt32]? = nil
+  ) -> NetRssHash? {
+    guard frame.count >= 14, enabled != 0 else { return nil }
+    var network = 14
+    var type = word(frame, 12)
+    while type == 0x8100 || type == 0x88a8 || type == 0x9100 {
+      guard let encapsulated = word(frame, network + 2) else { return nil }
+      type = encapsulated
+      network += 4
+    }
+    guard let ethertype = type else { return nil }
+
+    if ethertype == 0x0800 {
+      guard network + 20 <= frame.count, frame[network] >> 4 == 4 else { return nil }
+      let header = Int(frame[network] & 15) * 4
+      guard header >= 20, network + header <= frame.count else { return nil }
+      let source = Array(frame[(network + 12)..<(network + 16)])
+      let destination = Array(frame[(network + 16)..<(network + 20)])
+      let transport = network + header
+      let protocolNumber = frame[network + 9]
+      let fragment = word(frame, network + 6) ?? 0xffff
+      if fragment & 0x3fff == 0, frame.count >= transport + 4 {
+        if protocolNumber == 6, enabled & 2 != 0 {
+          return hashed(
+            source + destination + Array(frame[transport..<(transport + 4)]),
+            report: 2, keyBits: keyBits, hashTable: hashTable)
+        }
+        if protocolNumber == 17, enabled & 4 != 0 {
+          return hashed(
+            source + destination + Array(frame[transport..<(transport + 4)]),
+            report: 3, keyBits: keyBits, hashTable: hashTable)
+        }
+      }
+      guard enabled & 1 != 0 else { return nil }
+      return hashed(source + destination, report: 1, keyBits: keyBits, hashTable: hashTable)
+    }
+
+    guard ethertype == 0x86dd, network + 40 <= frame.count, frame[network] >> 4 == 6
+    else { return nil }
+    let source = Array(frame[(network + 8)..<(network + 24)])
+    let destination = Array(frame[(network + 24)..<(network + 40)])
+    var next = frame[network + 6]
+    var transport = network + 40
+    var transportKnown = true
+    while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+      || next == 135 || next == 139 || next == 140
+    {
+      if next == 44 { transportKnown = false; break }
+      guard transport + 2 <= frame.count else { transportKnown = false; break }
+      let following = frame[transport]
+      let encoded = frame[transport + 1]
+      let length = next == 51 ? (Int(encoded) + 2) * 4 : (Int(encoded) + 1) * 8
+      guard length >= 8, transport + length <= frame.count else {
+        transportKnown = false
+        break
+      }
+      next = following
+      transport += length
+    }
+    if transportKnown, frame.count >= transport + 4 {
+      if next == 6, enabled & 0x10 != 0 {
+        return hashed(
+          source + destination + Array(frame[transport..<(transport + 4)]),
+          report: 5, keyBits: keyBits, hashTable: hashTable)
+      }
+      if next == 17, enabled & 0x20 != 0 {
+        return hashed(
+          source + destination + Array(frame[transport..<(transport + 4)]),
+          report: 6, keyBits: keyBits, hashTable: hashTable)
+      }
+    }
+    guard enabled & 8 != 0 else { return nil }
+    return hashed(source + destination, report: 4, keyBits: keyBits, hashTable: hashTable)
+  }
+}
+
 /// Modern virtio-net with queue pairs the driver chooses among through the
 /// control virtqueue (VM-049), checksum completion and host TCP-segmentation
 /// offload. The control queue, which follows the last pair, carries the
@@ -250,8 +497,12 @@ struct NetSteering {
 /// whole, preserve ECN marks exactly and spread a packet over several
 /// receive buffers. The control queue also carries exact best-effort VLAN
 /// filtering and the post-migration gratuitous-packet announcement handshake.
-/// UDP fragmentation offload and RSS/hash reporting remain outside tvmm's
-/// profile.
+/// A profile with `rss` also carries configurable receive-side scaling: the
+/// last accepted MQ or RSS control command chooses automatic or Toeplitz
+/// steering, RSS state is exact machine state, and a selected RSS queue that
+/// is reset drops rather than silently reclassifying the packet. UDP
+/// fragmentation offload and hash-report header publication remain outside
+/// tvmm's profile.
 public struct VirtioNet {
   public let function: VirtioPCIFunction
   public let pairCount: Int
@@ -266,6 +517,7 @@ public struct VirtioNet {
   static let guestAnnounceFeature = 21
   static let multiqueueFeature = 22
   static let stationAddressFeature = 23
+  static let rssFeature = 60
   static let receiveChecksumFeature = 1
   static let receiveTso4Feature = 7
   static let mergeableFeature = 15
@@ -279,7 +531,8 @@ public struct VirtioNet {
       (!profile.receiveTso4 || profile.receiveChecksum),
       (!profile.receiveTso6 || profile.receiveChecksum),
       (!profile.receiveEcn || profile.receiveTso4 || profile.receiveTso6),
-      (!profile.hostEcn || profile.tso4 || profile.tso6)
+      (!profile.hostEcn || profile.tso4 || profile.tso6),
+      (!profile.rss || profile.rssHashTypes & ~NetRssState.supportedHashTypes == 0)
     else { return nil }
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
@@ -292,6 +545,7 @@ public struct VirtioNet {
     if profile.tso6 { features |= 1 << 12 }
     if profile.hostEcn { features |= 1 << Self.hostEcnFeature }
     if profile.pairs > 1 { features |= 1 << Self.multiqueueFeature }
+    if profile.rss { features |= 1 << Self.rssFeature }
     if profile.receiveChecksum { features |= 1 << Self.receiveChecksumFeature }
     if profile.receiveTso4 { features |= 1 << Self.receiveTso4Feature }
     if profile.receiveTso6 { features |= 1 << Self.receiveTso6Feature }
@@ -301,7 +555,7 @@ public struct VirtioNet {
       let function = VirtioPCIFunction(
         device: 1, classCode: 0x020000, features: features,
         queues: Array(repeating: queueSize, count: queueCount), vectors: vectors,
-        configLength: 12, backend: backend)
+        configLength: profile.rss ? 24 : 12, backend: backend)
     else { return nil }
     self.backend = backend
     self.function = function
@@ -587,6 +841,11 @@ private final class NetBackend: VirtioPCIBackend {
   var mac: [UInt8]
   var filter = NetReceiveFilter()
   var steering = NetSteering()
+  /// The last accepted steering command chooses the mode. `rss` retains the
+  /// accepted key and table even if a later MQ command returns receive
+  /// steering to automatic mode; only device reset discards it.
+  var steeringUsesRss = false
+  var rss: NetRssState?
   /// VIRTIO_NET_S_ANNOUNCE in the status byte: the device asks the guest
   /// for gratuitous network announcements until the driver's control ACK.
   var announcePending = false
@@ -619,11 +878,19 @@ private final class NetBackend: VirtioPCIBackend {
   }
 
   var configuration: [UInt8] {
-    var bytes = [UInt8](repeating: 0, count: 12)
+    var bytes = [UInt8](repeating: 0, count: profile.rss ? 24 : 12)
     for index in 0..<6 { bytes[index] = mac[index] }
     bytes[6] = (profile.linkUp ? 1 : 0) | (announcePending ? 2 : 0)
     Self.put(&bytes, 8, UInt64(profile.pairs), 2)
     Self.put(&bytes, 10, profile.mtu, 2)
+    if profile.rss {
+      // Virtio's fixed layout leaves bytes 12...15 for duplex and speed;
+      // neither exists in tvmm's exact link model. Byte 16 is speed duplex's
+      // reserved byte in that layout. RSS capabilities begin at byte 17.
+      bytes[17] = UInt8(NetRssState.keyByteLimit)
+      Self.put(&bytes, 18, UInt64(NetRssState.indirectionLimit), 2)
+      Self.put(&bytes, 20, UInt64(profile.rssHashTypes), 4)
+    }
     return bytes
   }
 
@@ -632,7 +899,8 @@ private final class NetBackend: VirtioPCIBackend {
   private func supported(_ queue: Int) -> Bool {
     if queue == controlQueue { return accepted(VirtioNet.controlQueueFeature) }
     return queue / 2 == 0
-      || (accepted(VirtioNet.multiqueueFeature) && accepted(VirtioNet.controlQueueFeature))
+      || ((accepted(VirtioNet.multiqueueFeature) || accepted(VirtioNet.rssFeature))
+        && accepted(VirtioNet.controlQueueFeature))
   }
 
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
@@ -653,6 +921,8 @@ private final class NetBackend: VirtioPCIBackend {
     mac = profile.mac
     filter = NetReceiveFilter()
     steering.clear()
+    steeringUsesRss = false
+    rss = nil
     held = nil
     spill = []
     announcePending = false
@@ -678,7 +948,7 @@ private final class NetBackend: VirtioPCIBackend {
     if has(VirtioNet.hostEcnFeature), !has(11), !has(12) { return false }
     if has(VirtioNet.receiveModeFeature) || has(VirtioNet.vlanFeature)
       || has(VirtioNet.guestAnnounceFeature) || has(VirtioNet.multiqueueFeature)
-      || has(VirtioNet.stationAddressFeature)
+      || has(VirtioNet.stationAddressFeature) || has(VirtioNet.rssFeature)
     {
       guard has(VirtioNet.controlQueueFeature) else { return false }
     }
@@ -779,6 +1049,49 @@ private final class NetBackend: VirtioPCIBackend {
       let pairs = word(data, 0, 2)
       guard (1...profile.pairs).contains(pairs) else { return false }
       activePairs = pairs
+      // Virtio's steering mode is last-command-wins whenever both automatic
+      // steering and configurable RSS are negotiated.
+      steeringUsesRss = false
+      return true
+    case (4, 1):
+      guard accepted(VirtioNet.rssFeature), data.count >= 12 else { return false }
+      let hashTypes = UInt32(word(data, 0, 4))
+      guard hashTypes & ~profile.rssHashTypes == 0 else { return false }
+      let mask = word(data, 4, 2) + 1
+      guard mask <= NetRssState.indirectionLimit, mask & (mask - 1) == 0 else { return false }
+      // `rss_rq_id` carries bits 1...16 of the receive virtqueue index as
+      // the low fifteen bits of the wire word; bit 15 is reserved. Because
+      // receive pair p is virtqueue index 2p, the wire value is p itself —
+      // receiveq4 (virtqueue index 6) is encoded as 3, not shifted left as
+      // the virtqueue index would be.
+      let encodedUnclassified = word(data, 6, 2)
+      guard encodedUnclassified & 0x8000 == 0 else { return false }
+      let unclassified = encodedUnclassified
+      var table: [UInt16] = []
+      for index in 0..<mask {
+        let encoded = word(data, 8 + index * 2, 2)
+        guard encoded & 0x8000 == 0 else { return false }
+        table.append(UInt16(encoded))
+      }
+      let transmitAt = 8 + mask * 2
+      guard data.count >= transmitAt + 3 else { return false }
+      let maximumTransmit = word(data, transmitAt, 2)
+      let keyLength = Int(data[transmitAt + 2])
+      guard keyLength <= NetRssState.keyByteLimit,
+        data.count == transmitAt + 3 + keyLength
+      else { return false }
+      let key = keyLength == 0 ? [] : Array(data[(transmitAt + 3)..<(transmitAt + 3 + keyLength)])
+      func queueExists(_ pair: Int) -> Bool {
+        pair >= 0 && pair < profile.pairs && pumps[pair * 2] != nil
+          && pumps[pair * 2]?.broken == false
+      }
+      guard queueExists(unclassified), table.allSatisfy({ queueExists(Int($0)) }),
+        let accepted = NetRssState(
+          hashTypes: hashTypes, key: key, unclassifiedPair: unclassified,
+          indirection: table, maxTransmitPairs: maximumTransmit, pairLimit: profile.pairs)
+      else { return false }
+      rss = accepted
+      steeringUsesRss = true
       return true
     default:
       return false
@@ -825,6 +1138,15 @@ private final class NetBackend: VirtioPCIBackend {
   /// The pair a frame goes to: the one its flow was sent on, or the first
   /// when that one has no usable queue. Nil when no queue can take it.
   private func target(_ frame: [UInt8]) -> Int? {
+    if steeringUsesRss, let rss {
+      let pair = rss.pair(for: frame)
+      // A queue selected by RSS is authoritative. virtio drops the packet
+      // when that receive queue is reset; silently falling back to queue 0
+      // would reorder and duplicate traffic that the guest explicitly
+      // classified elsewhere.
+      guard let pump = pumps[pair * 2], !pump.broken else { return nil }
+      return pair
+    }
     let pair = steering.pair(for: frame, active: activePairs)
     if let pump = pumps[pair * 2], !pump.broken { return pair }
     if let pump = pumps[0], !pump.broken { return 0 }
@@ -1066,6 +1388,20 @@ private final class NetBackend: VirtioPCIBackend {
     out.put(UInt64(filter.vlans.count), 2)
     for identifier in filter.vlans.sorted() { out.put(UInt64(identifier), 2) }
     out.put(announcePending)
+    // RSS state is an extension present only while configurable steering
+    // selected by the driver's last command. Its absence is byte-for-byte
+    // the pre-RSS stopped form, keeping older automatic-mode snapshots
+    // loadable without version negotiation.
+    if steeringUsesRss, let rss {
+      out.put(true)
+      out.put(UInt64(rss.hashTypes), 4)
+      out.put(UInt64(rss.key.count), 1)
+      for byte in rss.key { out.put(UInt64(byte), 1) }
+      out.put(UInt64(rss.unclassifiedPair), 2)
+      out.put(UInt64(rss.indirection.count), 2)
+      for pair in rss.indirection { out.put(UInt64(pair), 2) }
+      out.put(UInt64(rss.maxTransmitPairs), 2)
+    }
     return out.bytes
   }
 
@@ -1106,6 +1442,25 @@ private final class NetBackend: VirtioPCIBackend {
     }
     guard vlans.count == vlanCount else { return false }
     let pending = input.flag()
+    var rssValues: (
+      hashTypes: UInt32, key: [UInt8], unclassifiedPair: Int, indirection: [UInt16],
+      maxTransmitPairs: Int
+    )?
+    if !input.finished {
+      // One nonzero marker introduces the RSS extension. No marker at all
+      // remains the older automatic-steering stopped form.
+      guard input.flag() else { return false }
+      let hashTypes = UInt32(input.take(4))
+      let keyLength = Int(input.take(1))
+      var key: [UInt8] = []
+      for _ in 0..<keyLength { key.append(UInt8(input.take(1))) }
+      let unclassifiedPair = Int(input.take(2))
+      let tableLength = Int(input.take(2))
+      var indirection: [UInt16] = []
+      for _ in 0..<tableLength { indirection.append(UInt16(input.take(2))) }
+      let maxTransmitPairs = Int(input.take(2))
+      rssValues = (hashTypes, key, unclassifiedPair, indirection, maxTransmitPairs)
+    }
     guard input.finished, (1...profile.pairs).contains(pairs), station[0] & 1 == 0 else {
       return false
     }
@@ -1125,10 +1480,31 @@ private final class NetBackend: VirtioPCIBackend {
       pumps[queue]?.nextUsed = position.nextUsed
       pumps[queue]?.broken = position.broken
     }
+    var restoredRss: NetRssState?
+    if let values = rssValues {
+      func restoredQueueExists(_ pair: Int) -> Bool {
+        pair >= 0 && pair < profile.pairs && state.queues[pair * 2]?.broken == false
+      }
+      guard accepted(VirtioNet.rssFeature),
+        values.hashTypes & ~profile.rssHashTypes == 0,
+        restoredQueueExists(values.unclassifiedPair),
+        values.indirection.allSatisfy({ restoredQueueExists(Int($0)) }),
+        let rssState = NetRssState(
+          hashTypes: values.hashTypes, key: values.key,
+          unclassifiedPair: values.unclassifiedPair, indirection: values.indirection,
+          maxTransmitPairs: values.maxTransmitPairs, pairLimit: profile.pairs)
+      else {
+        _ = reset()
+        return false
+      }
+      restoredRss = rssState
+    }
     activePairs = pairs
     mac = station
     filter = restored
     announcePending = pending
+    rss = restoredRss
+    steeringUsesRss = restoredRss != nil
     return setBusMaster(state.master)
   }
 }

@@ -327,6 +327,37 @@ public func probeSignedImageTrain(
   return (architecture, manifest.train)
 }
 
+/// Locate and parse the complete canonical manifest of one signed probe image
+/// without requiring the caller already to know the target, train or hardening
+/// word. The result is structural evidence extracted from the bytes, never
+/// authority by itself: compile-service audit and kernel attachment may rely on
+/// it only after the exact image byte string has been cryptographically
+/// authenticated, and attachment still compares target, train and hardening
+/// with the running kernel. Nil means the bytes are not the canonical ELF and
+/// manifest pair of any Tarwin probe target.
+///
+/// The returned layout is the same validated container extent used to locate
+/// the manifest, so callers can also compare the embedded text with the compile
+/// result without reparsing or trusting a second copy.
+public func parseSignedProbeImageManifest(
+  length: UInt64, read: (UInt64) -> UInt8
+) -> (layout: ProbeImageLayout, manifest: ProbeManifest)? {
+  guard length >= 64 else { return nil }
+  let architecture: ProbeArchitecture
+  switch probeELF16(read, 18) {
+  case 183: architecture = .aarch64
+  case 62: architecture = .x64
+  case 243: architecture = .rv64
+  default: return nil
+  }
+  guard let layout = parseProbeELFImage(length: length, architecture: architecture, read: read),
+    let manifest = parseSignedProbeManifest(
+      layout.manifestLength, { read(layout.manifestOffset + $0) },
+      architecture: architecture)
+  else { return nil }
+  return (layout, manifest)
+}
+
 /// Validate the ELF container and parse the manifest in one immutable read
 /// path. This is the shape kernel attachment should consume: there is no
 /// separate caller-supplied manifest copy whose bytes can diverge from the

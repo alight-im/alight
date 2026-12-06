@@ -242,63 +242,83 @@ func platformCases(_ arch: String, backend: String?) -> [String] {
 struct Budget {
   let name: String
   let baseline: String
-  let limit: Double
+  /// Exact positive positional decimal threshold sealed in definitions and
+  /// used by scoring. Keeping it as text avoids making the host's binary
+  /// floating-point spelling part of a train-blocking requirement.
+  let limitText: String
   let lower: Bool
   let unit: String
+
+  /// Host convenience form for diagnostics and spec-ledger comparisons. It
+  /// is never the scoring representation.
+  var limit: Double { Double(limitText) ?? .infinity }
+
+  init(name: String, baseline: String, limit: String, lower: Bool, unit: String) {
+    precondition(exactPositiveMeasurement(limit) != nil, "budget limit is not positive decimal")
+    self.name = name
+    self.baseline = baseline
+    self.limitText = limit
+    self.lower = lower
+    self.unit = unit
+  }
 }
 
 func budgets(_ battery: Bool) -> [Budget] {
   var all: [Budget] = []
   for key in ["switch", "wake", "ipc.pipe", "ipc.unix-socket", "ipc.futex"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true, unit: "microseconds"))
+    all.append(Budget(name: key, baseline: "linux", limit: "1", lower: true, unit: "microseconds"))
   }
   for key in ["fault.anon", "fault.file", "launch.main"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 1.05, lower: true, unit: "microseconds"))
+    all.append(Budget(name: key, baseline: "linux", limit: "1.05", lower: true, unit: "microseconds"))
   }
   for key in [
     "fio.read4k.q1", "fio.write4k.q1", "fio.read4k.q32", "fio.write4k.q32",
   ] {
     all.append(
-      Budget(name: key, baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "operations-per-second"))
+      Budget(name: key, baseline: "linux-io_uring", limit: "0.95", lower: false, unit: "operations-per-second"))
   }
   for key in ["fio.read1m.seq", "fio.write1m.seq"] {
     all.append(
-      Budget(name: key, baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "bytes-per-second"))
+      Budget(name: key, baseline: "linux-io_uring", limit: "0.95", lower: false, unit: "bytes-per-second"))
   }
   for key in ["create", "lookup", "rename", "delete"] {
     all.append(
       Budget(
-        name: "metadata." + key, baseline: "best-fs", limit: 0.95, lower: false,
+        name: "metadata." + key, baseline: "best-fs", limit: "0.95", lower: false,
         unit: "operations-per-second"))
   }
-  all.append(Budget(name: "iperf3.tcp", baseline: "linux", limit: 0.95, lower: false, unit: "bits-per-second"))
-  all.append(Budget(name: "netperf.tcp_rr", baseline: "linux", limit: 0.95, lower: false, unit: "transactions-per-second"))
-  all.append(Budget(name: "udp.pps", baseline: "linux", limit: 0.95, lower: false, unit: "packets-per-second"))
+  all.append(Budget(name: "iperf3.tcp", baseline: "linux", limit: "0.95", lower: false, unit: "bits-per-second"))
+  all.append(Budget(name: "netperf.tcp_rr", baseline: "linux", limit: "0.95", lower: false, unit: "transactions-per-second"))
+  all.append(Budget(name: "udp.pps", baseline: "linux", limit: "0.95", lower: false, unit: "packets-per-second"))
   for key in ["spec2017.rate", "spec2017.speed"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 0.99, lower: false, unit: "spec-score"))
+    all.append(Budget(name: key, baseline: "linux", limit: "0.99", lower: false, unit: "spec-score"))
   }
-  all.append(Budget(name: "swiftpm.tarwin-corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
+  all.append(Budget(name: "swiftpm.tarwin-corpus", baseline: "linux", limit: "0.95", lower: false, unit: "builds-per-second"))
   all.append(
     Budget(
-      name: "guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false,
+      name: "guest.kernel-build.rate", baseline: "kvm", limit: "0.95", lower: false,
       unit: "builds-per-second"))
   if battery {
     for key in ["power.idle", "power.video"] {
-      all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true, unit: "watts"))
+      all.append(Budget(name: key, baseline: "linux", limit: "1", lower: true, unit: "watts"))
     }
   }
-  all.append(Budget(name: "ipc.service-call-64b-us", baseline: "absolute", limit: 0.6, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "device.interrupt-wake-us", baseline: "absolute", limit: 5, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "net.loopback-tcp-rr-us", baseline: "absolute", limit: 8, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "net.udp-small-packet-per-core", baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "packets-per-second-per-core"))
-  all.append(Budget(name: "boot.soft-reboot-services-us", baseline: "absolute", limit: 3_000_000, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "deadline.release-p999-us", baseline: "absolute", limit: 20, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "switch.same-process-us", baseline: "absolute", limit: 0.8, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "switch.cross-process-us", baseline: "absolute", limit: 1.2, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "hv.mmio-us", baseline: "absolute", limit: 2, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "hv.hypercall-us", baseline: "absolute", limit: 0.5, lower: true, unit: "microseconds"))
-  all.append(Budget(name: "hv.cpu-bound", baseline: "bare-metal", limit: 0.98, lower: false, unit: "work-per-second"))
-  all.append(Budget(name: "probe.trivial-ns", baseline: "absolute", limit: 50, lower: true, unit: "nanoseconds"))
+  all.append(Budget(name: "ipc.service-call-64b-us", baseline: "absolute", limit: "0.6", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "device.interrupt-wake-us", baseline: "absolute", limit: "5", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "net.loopback-tcp-rr-us", baseline: "absolute", limit: "8", lower: true, unit: "microseconds"))
+  all.append(
+    Budget(
+      name: "net.tcp-one-flow-100gbe-line-rate", baseline: "absolute",
+      limit: "100000000000", lower: false, unit: "bits-per-second"))
+  all.append(Budget(name: "net.udp-small-packet-per-core", baseline: "linux-io_uring", limit: "0.95", lower: false, unit: "packets-per-second-per-core"))
+  all.append(Budget(name: "boot.soft-reboot-services-us", baseline: "absolute", limit: "3000000", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "interactive.wake-p99-us", baseline: "absolute", limit: "50", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "deadline.release-p999-us", baseline: "absolute", limit: "20", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "switch.same-process-us", baseline: "absolute", limit: "0.8", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "switch.cross-process-us", baseline: "absolute", limit: "1.2", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "hv.mmio-us", baseline: "absolute", limit: "2", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "hv.hypercall-us", baseline: "absolute", limit: "0.5", lower: true, unit: "microseconds"))
+  all.append(Budget(name: "hv.cpu-bound", baseline: "bare-metal", limit: "0.98", lower: false, unit: "work-per-second"))
+  all.append(Budget(name: "probe.trivial-ns", baseline: "absolute", limit: "50", lower: true, unit: "nanoseconds"))
   return all
 }

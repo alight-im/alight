@@ -35,10 +35,28 @@ enum TarwinDeepTimerArchitecture {
         UTC queues store wall-clock deadlines in UTC. Only the projected Boot window is published into a lane, so a step, slew or leap smear never rewrites timer objects. Clock transitions republish those projections before comparator repair. CPU-time queues are different: delivery is authoritative in consumed ThreadCpu or ProcessCpu time, while Monotonic is only the architectural retest that accounts for continuous execution. Missing accounting evidence is explicit uncertainty rather than withdrawal of a live deadline.
         """#)
 
+        DocText(#"""
+        On paravirtual machines the accounting sample itself is composed before publication. Scheduler-end charge evidence closes the outgoing thread interval; scheduler-start charge evidence consumes the handoff gap as idle before opening the incoming run. Timer publication consumes total process/thread CPU time and, for a process, reads all active vCPUs against one monotonic instant. A raw per-vCPU cursor is never projected as if it were consumed process time, because lanes can migrate and a process can run concurrently on several vCPUs. Interrupt-safe publication keeps that joined sample, deadline-center mutation and comparator repair inside the same architectural mask.
+        """#)
+
         DocText("Architectural comparator boundary").docHeading(1).tocID("comparator-boundary")
 
         DocText(#"""
         The lane speaks in the machine clock's counter domain and the architecture adapter owns translation. On x64 paravirtual machines that domain is synthetic nanoseconds because the host's scaling record is rational evidence, not necessarily an integral frequency. The adapter consumes the scaling record through its CPU-bound clock lane rather than a loose pointer, proves a stable scale/counter pair for every operation, turns a synthetic compare into the minimum raw counter whose forward conversion cannot fire early, and hands that word to the architectural comparator. The concrete x64 port uses the same LFENCE-bracketed TSC veneer as the direct comparator and an exported LFENCE load barrier for the versioned record copies. Torn or unstable evidence makes the clock unreadable and refuses programming; an already-reached reanchored target is programmed for immediate delivery rather than silently dropped.
+        """#)
+
+        DocText(#"""
+        On aarch64 the physical and virtual timer adapters are not interchangeable evidence. The VHE host composition uses the physical comparator; a virtual-comparator adapter exists only with an `ArmVirtualCounterProof` proving that CPU's offset register is zero. That construction rule is the boundary at which the specification's `CNTVCT_EL0` source becomes correct: below it the port owns privileged register access, above it the lane can treat counter words as one machine epoch.
+        """#)
+
+        DocText("System-sleep evidence").docHeading(1).tocID("system-sleep")
+
+        DocText(#"""
+        Idle wake evidence and system-sleep evidence are different questions. Idle may use every concrete lane deadline because any timer wakes the CPU; system sleep may use only timers individually marked as wake sources. A deep lane therefore exports a separate sleep fold over its private Monotonic and Boot queues rather than making power composition reinterpret the deadline center. Ordinary Monotonic and Boot timers produce no alarm, a Boot wake source contributes its coalesced closing window, and a Monotonic wake source refuses admission because a stopped clock cannot be carried by an independent alarm.
+        """#)
+
+        DocText(#"""
+        The lane fold intentionally excludes external deadline-center registrations. The center stores a projected window, not the wake mark or clock ownership of the object behind that projection. UTC queues, timer-object tables and scheduler sources fold their own evidence into the same `SystemSleepTimers` value, whose generic wake-plan/admission inclusion operation is the single composition point. This keeps unavailability dominant and avoids scanning timer storage: each owner supplies heap-root evidence under its existing serialization.
         """#)
 
         DocText("Mutation, migration and remote repair").docHeading(1).tocID("migration")

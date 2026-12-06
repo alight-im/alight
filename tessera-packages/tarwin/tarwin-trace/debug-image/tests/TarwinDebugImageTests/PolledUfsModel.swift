@@ -25,6 +25,9 @@ final class UfsModel: PolledDeviceAccess {
   var peerMaxGear: UInt32 = 3
   var lanes: UInt32 = 2
   var powerModeFails = false
+  /// The controller's vendor link register must carry its unlock value
+  /// before a power-mode change can succeed.
+  var vendorSetupRequired = false
   /// Reads of fDeviceInit that still find it set.
   var initPolls = 2
   var raisesUnitAttention = true
@@ -56,6 +59,7 @@ final class UfsModel: PolledDeviceAccess {
   var initPollsLeft = 0
   var deviceReady = false
   var unitAttention = false
+  var vendorLinkConfigured = false
 
   // What the test asks afterwards.
   var ioCommands = 0
@@ -122,6 +126,7 @@ final class UfsModel: PolledDeviceAccess {
         listBase = 0
         deviceReady = false
         initPollsLeft = 0
+        vendorLinkConfigured = false
       } else if !neverEnables {
         enabled = true
       }
@@ -137,6 +142,7 @@ final class UfsModel: PolledDeviceAccess {
     case 0x94: arguments[0] = value
     case 0x98: arguments[1] = value
     case 0x9c: arguments[2] = value
+    case 0x100: vendorLinkConfigured = value == 0x755f_6c69
     default: break
     }
   }
@@ -179,7 +185,8 @@ final class UfsModel: PolledDeviceAccess {
     let rxGear = attributes[0x1583] ?? 0
     let series = attributes[0x156a] ?? 0
     let possible =
-      mode == 0x11 && !powerModeFails && txGear >= 1 && txGear <= peerMaxGear && rxGear >= 1
+      mode == 0x11 && !powerModeFails && (!vendorSetupRequired || vendorLinkConfigured)
+      && txGear >= 1 && txGear <= peerMaxGear && rxGear >= 1
       && rxGear <= localMaxGear && (1...lanes).contains(attributes[0x1560] ?? 0)
       && (1...lanes).contains(attributes[0x1580] ?? 0) && attributes[0x1569] == 1
       && attributes[0x1584] == 1 && (series == 1 || series == 2)

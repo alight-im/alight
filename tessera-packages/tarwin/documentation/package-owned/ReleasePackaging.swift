@@ -260,6 +260,7 @@ enum ReleasePackaging {
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack bootimagecheck --package <archive> --image <volume-image> \
+          [--evidence <validation.tvv>] \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -275,9 +276,14 @@ enum ReleasePackaging {
         packing the same release on any host produces the same image bytes.
         `bootimagecheck` authenticates the inputs again, validates the image's whole
         FAT structure with Tarwin's read-only implementation, requires exactly the
-        recovery namespace and compares every object byte for byte. Foreign files,
-        a dirty or malformed volume, a changed object and an existing output path all
-        fail closed.
+        recovery namespace and compares every object byte for byte. It then
+        reproduces the deterministic image implied by those authenticated inputs in a
+        private temporary directory and requires the presented artifact to be exactly
+        those bytes. Foreign files, foreign slack or allocation bytes, a dirty or
+        malformed volume, a changed object, a merely equivalent foreign FAT spelling
+        and an existing output path all fail closed. The exact comparison pass also
+        establishes the image size and whole-object digest used by validation
+        evidence, so evidence never reopens the mutable image after validation.
         """#)
 
         DocText("Partitioned physical recovery disk images").docHeading(1).tocID("partitioned-physical-recovery-disk-images")
@@ -299,6 +305,7 @@ enum ReleasePackaging {
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack bootdiskcheck --package <archive> --image <disk-image> \
+          [--evidence <validation.tvv>] \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
@@ -321,9 +328,13 @@ enum ReleasePackaging {
         `bootdiskcheck` authenticates the inputs again, requires the exact disk size,
         protective MBR, primary and backup headers and entry arrays, rejects nonzero
         padding or foreign partition-table bytes, validates the inner FAT structure
-        and compares every recovery object byte for byte. A valid but non-canonical
-        partition table is therefore not the release artifact, and foreign boot code
-        or an extra partition cannot hide in a passing image.
+        and compares every recovery object byte for byte. It then reproduces the
+        deterministic GPT image implied by the authenticated inputs and requires the
+        presented artifact to be exactly those bytes. A valid but non-canonical
+        partition table or volume spelling is therefore not the release artifact, and
+        foreign boot code, an extra partition or nonzero filesystem slack cannot hide
+        in a passing image. As with the bare volume image, the comparison pass itself
+        establishes the artifact size and digest validation evidence binds.
         """#)
 
         DocText("Complete release layouts").docHeading(1).tocID("complete-release-layouts")
@@ -480,10 +491,14 @@ enum ReleasePackaging {
         foreign MBR partitions, malformed FAT structure, missing/duplicate/foreign
         root entries, or unexpected filesystem state. It extracts the exact root
         namespace into a private temporary directory and validates it exactly as
-        `releasecheck` validates a release layout, then requires that the release
+        `releasecheck` validates a release layout, requires that the release
         inventory imply the same deterministic FAT geometry, partition table and disk
-        length. Finder metadata or any other write cannot therefore be accepted as a
-        Tarwin release image.
+        length, and then reproduces the deterministic UDIF artifact that
+        authenticated layout implies. The presented image must equal that
+        reproduction byte for byte. Finder metadata, foreign filesystem slack,
+        allocation-order variation or any other write cannot therefore be accepted as
+        a Tarwin release image. The exact comparison pass establishes the
+        whole-artifact size and digest validation evidence binds.
         """#)
 
         DocText("Materializing macOS transports").docHeading(1).tocID("materializing-macos-transports")
@@ -513,14 +528,15 @@ enum ReleasePackaging {
 
         Archive materialization enforces the same canonical ZIP64 spelling and entry
         CRCs as `macosarchivecheck` while writing the private tree. Disk-image
-        materialization enforces the same canonical UDIF, MBR, FAT, object-namespace
-        and inventory-implied geometry checks as `macosimagecheck`. In both cases the
-        output path must not already exist; malformed, tampered or unauthentic input
-        leaves no operator-visible release directory and removes its private staging
-        tree. Because the result is the authenticated layout itself, it can be
-        checked again with `releasecheck`, packed into either transport byte-for-byte
-        by the canonical staging operations, or used directly by installation
-        automation without trusting the transport channel or host unpacker.
+        materialization enforces the same canonical UDIF, MBR, FAT, object-namespace,
+        inventory-implied geometry and exact artifact-reproduction checks as
+        `macosimagecheck`. In both cases the output path must not already exist;
+        malformed, tampered or unauthentic input leaves no operator-visible release
+        directory and removes its private staging tree. Because the result is the
+        authenticated layout itself, it can be checked again with `releasecheck`,
+        packed into either transport byte-for-byte by the canonical staging
+        operations, or used directly by installation automation without trusting the
+        transport channel or host unpacker.
         """#)
 
         DocText("Release bundles").docHeading(1).tocID("release-bundles")
@@ -747,6 +763,7 @@ enum ReleasePackaging {
           [--trust certified|standard] [--revocations <revocation member>]
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack mirrorlayoutcheck --package <archive> --mirror <mirror-root> \
+          [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
@@ -756,7 +773,12 @@ enum ReleasePackaging {
         The output root must not exist: staging never merges into a tree that may
         carry stale objects. `mirrorlayoutcheck` authenticates the package again,
         then requires exactly the authenticated publication namespace and compares
-        every object byte for byte in streaming passes. Missing, truncated, overlong
+        every object byte for byte in streaming passes. Extraction hashes one
+        canonical object-tree transcript in the same pass that writes the
+        authenticated objects - every path and declared size framed before its bytes
+        in canonical archive order - and exact comparison carries that digest to the
+        mirror tree, so validation evidence can bind the upload payload itself rather
+        than merely the package container. Missing, truncated, overlong
         or changed objects fail, as do foreign files or directories, links and other
         non-regular entries. The tree is deliberately exact rather than tolerant of
         `.DS_Store` or `._*` spill: it is the machine contract for what will be
@@ -1008,8 +1030,10 @@ enum ReleasePackaging {
         DocMarkdown(#"""
         The validation commands can retain their successful result as one canonical
         TVV1 validation-evidence record by passing `--evidence <path>` to `validate`,
-        `releasecheck`, `macosarchivecheck`, `macosimagecheck` or
-        `releasebundlecheck`. TVV1 is a fixed-width digest-trailered record binding
+        `releasecheck`, `macosarchivecheck`, `macosimagecheck`,
+        `releasebundlecheck`, `bootimagecheck`, `bootdiskcheck`,
+        `mirrorlayoutcheck`, `mediacheck` or `bootmediacheck`. TVV1 is a
+        fixed-width digest-trailered record binding
         the operation, train, kernel architecture, security facts, certificate-validation
         instant, anti-rollback floor, root/driver/revocation population, target root,
         kernel digest, validation subject and two canonical digests: one over the
@@ -1026,17 +1050,32 @@ enum ReleasePackaging {
         media, XML and trailer bytes whose checksums and structure it checks. Their
         evidence constructors therefore consume validation reports carrying the
         artifact digest; no evidence path reopens a mutable transport after
-        validation. For a release layout the subject is the canonical TRL1 inventory
+        validation. Recovery volume and disk images have the same whole-artifact
+        binding: their validators reproduce the deterministic image authenticated
+        inputs imply, hash the presented artifact during the exact comparison pass
+        and return those facts in their validation reports. Carried and bootable
+        recovery-media validators instead hash a canonical framed path, size and byte
+        transcript during the same streaming comparison that proves every media byte
+        equal to its authenticated input; ignored macOS metadata never enters the
+        transcript. For a release layout the subject is the canonical TRL1 inventory
         whose object digests bind the tree, and for a release bundle it is the
-        canonical TRB1 family inventory. This keeps evidence small while still tying
+        canonical TRB1 family inventory. A local mirror object payload has no
+        inventory object, so its subject is the canonical extracted-tree digest whose
+        framed path/size/byte transcript extraction established and byte-for-byte
+        validation carried to the mirror tree; the subject byte count is the aggregate
+        compared object bytes. This keeps evidence small while still tying
         it to the artifact boundary validation actually checked. Evidence output uses
         the same atomic no-overwrite durability contract as every other packaging
         artifact.
 
         `tarwin-package-pack evidencecheck --evidence <tvv>` takes the artifact input
         matching the operation stored in the record (`--package`, `--release`,
-        `--release-archive`, `--release-disk-image` or `--release-bundle`) and the
-        same explicit trust options as validation. It decodes the retained evidence,
+        `--release-archive`, `--release-disk-image`, `--release-bundle`, or `--image`
+        with the recovery image's `--package`, `--recovery-boot-set` and
+        `--recovery-signature` inputs, or `--package` with `--mirror` for mirror-layout
+        evidence), or `--package` with `--media` and, for bootable media,
+        `--recovery-boot-set` and `--recovery-signature`) and the same explicit trust options as
+        validation. It decodes the retained evidence,
         runs the complete validation again, reconstructs the evidence and requires
         bit-for-bit structural equality. The validation instant and security floor
         recorded in the evidence are reused unless the operator explicitly overrides
@@ -1095,9 +1134,13 @@ enum ReleasePackaging {
         carried-media layout, `stageBootableRecoveryMedia` and
         `validateBootableRecoveryMedia` for authenticated bootable recovery media,
         `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage`
-        for the reproducible raw FAT recovery artifact,
+        for the reproducible raw FAT recovery artifact, plus
+        `validateBootableRecoveryVolumeImageArtifact` for the same gate with the
+        image size and digest established by exact validation,
         `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage`
-        for the GPT-partitioned physical recovery artifact,
+        for the GPT-partitioned physical recovery artifact, plus
+        `validateBootableRecoveryDiskImageArtifact` for its evidence-carrying artifact
+        report,
         `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the complete
         self-contained release layout carrying both recovery image forms and its
         canonical inventory codec,
@@ -1114,7 +1157,8 @@ enum ReleasePackaging {
         `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec
         for its canonical TRB1 family inventory,
         the `make*ValidationEvidence` constructors for offline package, layout,
-        transport and bundle evidence, `emitTrainValidationEvidence`,
+        transport, bundle, recovery-image and exact mirror-payload evidence,
+        `emitTrainValidationEvidence`,
         `verifyTrainValidationEvidence`, `checkTrainValidationEvidence` and the
         `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the
         canonical TVV1 audit record,

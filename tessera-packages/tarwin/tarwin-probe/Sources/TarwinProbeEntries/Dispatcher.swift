@@ -55,6 +55,12 @@ public struct ProbeDispatcher: ~Copyable, @unchecked Sendable {
   /// Zicfiss); x64's trampoline finds that out itself.
   public let shadowStack: Bool
 
+  /// The exact CPU population with per-CPU helper-frame and running-image
+  /// slots. Boot integration compares this with the probe policy before any
+  /// hook can attach.
+  @inlinable @inline(__always)
+  public var cpus: UInt64 { frames.cpus }
+
   public static func storageBytes(cpus: UInt64) -> UInt64? {
     guard let frames = ProbeHelperFrames.storageBytes(cpus: cpus) else { return nil }
     return frames + cpus * UInt64(MemoryLayout<UnsafePointer<ProbeLoadedImage>?>.stride)
@@ -108,6 +114,26 @@ public struct ProbeDispatcher: ~Copyable, @unchecked Sendable {
     }
     slot.pointee = interrupted
     return word
+  }
+
+  /// Run one hook hit through this dispatcher. The hook point remains the
+  /// authority on publication, drainage, the signed instruction bound and
+  /// verdict acceptance; the dispatcher supplies only pinned-image entry.
+  /// Centralizing this composition keeps observers from capturing a second
+  /// image-entry closure that could diverge from trap recovery.
+  @inlinable @inline(__always)
+  public func hit(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meter: () -> UInt64,
+    packet: ProbePacket = .none,
+    redirectEndpointValid: (UInt64) -> Bool = { _ in false }
+  ) -> ProbeHitResult {
+    point.pointee.hit(
+      cpu: cpu, context: context, meter: meter,
+      enter: { image, lanes in
+        enter(image: image, cpu: cpu, context: lanes, packet: packet)
+      },
+      redirectEndpointValid: redirectEndpointValid)
   }
 
   /// What the port's `tarwin_probe_current_frame` returns on `cpu`.

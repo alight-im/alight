@@ -29,30 +29,19 @@ private final class SpscRingFixture: @unchecked Sendable {
   }
 }
 
-/// Host pinning box for one multi-producer/multi-consumer ring. Cells are
-/// initialized one at a time because they contain noncopyable atomics.
-private final class MpmcRingFixture: @unchecked Sendable {
+/// Shared allocation owner for the cell rings. Cells are initialized one at a
+/// time because they contain noncopyable atomics.
+private final class CellRingStorage: @unchecked Sendable {
   let cells: UnsafeMutableBufferPointer<KernelMpmcCell>
-  let ring: KernelMpmcWordRing
 
-  init?(capacity: Int) {
+  init(capacity: Int) {
     let cells = UnsafeMutableBufferPointer<KernelMpmcCell>.allocate(capacity: capacity)
-    var initialized = 0
     if let base = cells.baseAddress {
       for index in 0..<capacity {
         base.advanced(by: index).initialize(to: KernelMpmcCell())
-        initialized += 1
       }
-    }
-    guard let ring = KernelMpmcWordRing(cells: cells) else {
-      if let base = cells.baseAddress {
-        for index in 0..<initialized { base.advanced(by: index).deinitialize(count: 1) }
-      }
-      cells.deallocate()
-      return nil
     }
     self.cells = cells
-    self.ring = ring
   }
 
   deinit {
@@ -60,6 +49,32 @@ private final class MpmcRingFixture: @unchecked Sendable {
       for index in cells.indices { base.advanced(by: index).deinitialize(count: 1) }
     }
     cells.deallocate()
+  }
+}
+
+/// Host pinning box for one multi-producer/single-consumer ring.
+private final class MpscRingFixture: @unchecked Sendable {
+  let storage: CellRingStorage
+  let ring: KernelMpscWordRing
+
+  init?(capacity: Int) {
+    let storage = CellRingStorage(capacity: capacity)
+    guard let ring = KernelMpscWordRing(cells: storage.cells) else { return nil }
+    self.storage = storage
+    self.ring = ring
+  }
+}
+
+/// Host pinning box for one multi-producer/multi-consumer ring.
+private final class MpmcRingFixture: @unchecked Sendable {
+  let storage: CellRingStorage
+  let ring: KernelMpmcWordRing
+
+  init?(capacity: Int) {
+    let storage = CellRingStorage(capacity: capacity)
+    guard let ring = KernelMpmcWordRing(cells: storage.cells) else { return nil }
+    self.storage = storage
+    self.ring = ring
   }
 }
 
@@ -105,6 +120,9 @@ final class LockFreeRingTests: XCTestCase {
     XCTAssertNil(SpscRingFixture(capacity: 1))
     XCTAssertNil(SpscRingFixture(capacity: 3))
     XCTAssertNotNil(SpscRingFixture(capacity: 2))
+    XCTAssertNil(MpscRingFixture(capacity: 1))
+    XCTAssertNil(MpscRingFixture(capacity: 6))
+    XCTAssertNotNil(MpscRingFixture(capacity: 4))
     XCTAssertNil(MpmcRingFixture(capacity: 1))
     XCTAssertNil(MpmcRingFixture(capacity: 6))
     XCTAssertNotNil(MpmcRingFixture(capacity: 4))
@@ -159,6 +177,101 @@ final class LockFreeRingTests: XCTestCase {
 
     XCTAssertEqual(recorder.observedCount, operations)
     XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  func testMpscFillDrainIsFifoWhenQuiescentAndFullEmptyAreNonDestructive() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 4))
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+    for value in UInt64(20)..<UInt64(24) {
+      XCTAssertEqual(fixture.ring.enqueue(value), .enqueued)
+    }
+    XCTAssertEqual(fixture.ring.enqueue(99), .full)
+    XCTAssertEqual(fixture.ring.positions().outstanding, 4)
+    for value in UInt64(20)..<UInt64(24) {
+      XCTAssertEqual(fixture.ring.dequeue(), .value(value))
+    }
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+    XCTAssertEqual(fixture.ring.positions().outstanding, 0)
+  }
+
+  func testMpscGenerationReusePreservesQuiescentFifoOrder() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 8))
+    let rounds = 512
+    for round in 0..<rounds {
+      let base = UInt64(round * 8)
+      for offset in UInt64(0)..<UInt64(8) {
+        XCTAssertEqual(fixture.ring.enqueue(base + offset), .enqueued)
+      }
+      XCTAssertEqual(fixture.ring.enqueue(.max), .full)
+      for offset in UInt64(0)..<UInt64(8) {
+        XCTAssertEqual(fixture.ring.dequeue(), .value(base + offset))
+      }
+      XCTAssertEqual(fixture.ring.dequeue(), .empty)
+    }
+    XCTAssertEqual(fixture.ring.positions().producer, UInt64(rounds * 8))
+    XCTAssertEqual(fixture.ring.positions().consumer, UInt64(rounds * 8))
+  }
+
+  /// Many producers race position claims while one consumer drains in position
+  /// order. Producer-thread ordering is deliberately not a contract under
+  /// contention; exactly-once generation ownership is. The test uses distinct
+  /// producer ranges so duplicated consumption, a lost publication or a foreign
+  /// value are all observable in the recorder.
+  func testMpscConcurrentTransferDeliversEveryWordExactlyOnceAtScale() throws {
+    let producers = 4
+    let perProducer = 4_096
+    let operations = producers * perProducer
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 64))
+    let recorder = WordRecorder(expectedValues: operations)
+
+    DispatchQueue.concurrentPerform(iterations: producers + 1) { index in
+      if index < producers {
+        let base = index * perProducer
+        for local in 0..<perProducer {
+          let value = UInt64(base + local)
+          while fixture.ring.enqueue(value) != .enqueued {}
+        }
+      } else {
+        while recorder.observedCount < operations {
+          if case .value(let value) = fixture.ring.dequeue() {
+            recorder.record(value)
+          }
+        }
+      }
+    }
+
+    XCTAssertEqual(recorder.observedCount, operations)
+    XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// An empty edge must not consume or skip the generation that later becomes
+  /// visible at the next position. Fill the ring, drain only part of it and
+  /// then turn the cells over repeatedly so generation reuse exercises this
+  /// edge in the fixed positions rather than only in the initial state.
+  func testMpscEmptyEdgeNeverSkipsAGenerationAcrossWraparound() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 8))
+    var next = UInt64(0)
+    for round in 0..<256 {
+      while fixture.ring.enqueue(next) == .enqueued {
+        next &+= 1
+      }
+      XCTAssertEqual(fixture.ring.positions().outstanding, 8)
+      for _ in 0..<4 {
+        guard case .value = fixture.ring.dequeue() else {
+          XCTFail("a live generation was skipped")
+          return
+        }
+      }
+      XCTAssertEqual(fixture.ring.positions().outstanding, 4)
+    }
+    var drained = UInt64(0)
+    while case .value = fixture.ring.dequeue() {
+      drained &+= 1
+    }
+    XCTAssertEqual(
+      fixture.ring.positions().producer,
+      fixture.ring.positions().consumer,
+      "every published generation must remain consumable exactly once; final drain=\(drained)")
   }
 
   func testMpmcFillDrainIsFifoWhenQuiescentAndFullEmptyAreNonDestructive() throws {
@@ -238,6 +351,53 @@ final class LockFreeRingTests: XCTestCase {
         guard case .value = fixture.ring.dequeue() else {
           XCTFail("single-consumer turnover lost a value")
           return
+        }
+      }
+    }
+  }
+
+  /// The single-consumer form's uncontended path must retain its ownership
+  /// split: the producer still uses one position claim and the consumer has no
+  /// compare-exchange or capacity scan. Measuring uncontended turnover catches
+  /// a regression that quietly copies the multi-consumer claim protocol into
+  /// the hot single-consumer edge.
+  func testMpscUncontendedTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 1024))
+    measure {
+      for value in UInt64(0)..<UInt64(20_000) {
+        while fixture.ring.enqueue(value) != .enqueued {}
+        guard case .value = fixture.ring.dequeue() else {
+          XCTFail("single-consumer ring turnover lost a value")
+          return
+        }
+      }
+    }
+  }
+
+  /// Contended producer claims are the reason this form exists. The singular
+  /// consumer drains the same fixed population after every measurement round,
+  /// so the measured shape remains concurrent position admission plus exact
+  /// generation turnover rather than unbounded accumulation.
+  func testMpscContendedTransferBenchmarkAtFixedScale() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 128))
+    let producers = 8
+    let perProducer = 256
+    let operations = producers * perProducer
+    measure {
+      DispatchQueue.concurrentPerform(iterations: producers + 1) { index in
+        if index < producers {
+          let base = index * perProducer
+          for local in 0..<perProducer {
+            let value = UInt64(base + local)
+            while fixture.ring.enqueue(value) != .enqueued {}
+          }
+        } else {
+          var consumed = 0
+          while consumed < operations {
+            if case .value = fixture.ring.dequeue() {
+              consumed += 1
+            }
+          }
         }
       }
     }

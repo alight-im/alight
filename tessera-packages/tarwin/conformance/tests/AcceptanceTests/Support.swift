@@ -70,6 +70,8 @@ func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws 
   lines.append("end\ttarwin-reference-evidence")
   try Data((lines.joined(separator: "\n") + "\n").utf8).write(
     to: directory.appendingPathComponent("evidence.tsv"))
+  try Data((collection.uuidString + "\n" + ref.row + "\n").utf8).write(
+    to: root.appendingPathComponent("collection.tsv"))
 
   func methodArtifact(_ name: String, rows: [String]) -> String {
     ([
@@ -115,6 +117,8 @@ func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws 
     switch artifact.role {
     case "reference-isa-features":
       contents = requiredReferenceISAFeatureEvidence(ref: ref, collection: collection, logicalCPUs: 8)
+    case "platform-capabilities":
+      contents = requiredPlatformCapabilityEvidence(ref: ref, collection: collection)
     case "workload-versions": contents = workloadVersions
     case "workload-configuration": contents = workloadConfiguration
     case "compiler-options": contents = compilerOptions
@@ -128,11 +132,13 @@ func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws 
 /// health field at a time while keeping the rest of the series well formed.
 func writePerformanceCapture(
   root: URL, ref: Reference, budget: Budget, system: String, trial: Int,
-  value: Int, collection: UUID, workload: String? = nil,
+  value: some LosslessStringConvertible, collection: UUID, workload: String? = nil,
   version: String = "1.0", configuration: String? = nil,
   compiler: String? = nil, statistic: String? = nil, independent: String = "yes",
   interference: String = "isolated", raw: String = "complete", samples: UInt64 = 128,
-  execution: String? = nil, machineProcessors: UInt64 = 8
+  execution: String? = nil, machineProcessors: UInt64 = 8,
+  measurementCores: UInt64? = nil, networkFlows: UInt64? = nil,
+  networkLinkBitsPerSecond: UInt64? = nil, networkFields: Bool = true
 ) throws {
   let compilerBound = performanceCompilerBound(budget.name)
   let compilerName = compiler ?? (compilerBound ? "reference-compiler" : "-")
@@ -142,17 +148,30 @@ func writePerformanceCapture(
     : referenceTestDigest("reference compiler options for " + budget.name)
   let configurationDigest =
     configuration ?? referenceTestDigest("reference configuration for " + budget.name)
+  let lineRate = budget.name == performanceOneFlowLineRateKey
+  let measuredCores =
+    measurementCores ?? (lineRate ? min(machineProcessors, 4) : machineProcessors)
   let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
     .appendingPathComponent("\(system)-\(trial)")
   try FileManager.default.createDirectory(
     at: stem.deletingLastPathComponent(), withIntermediateDirectories: true)
-  let lines = [
-    "tarwin-performance-health\tv3\t26.11.1",
+  var lines = [
+    "tarwin-performance-health\tv4\t26.11.1",
     "collection\t" + collection.uuidString,
     "key\t" + budget.name,
     "arch\t" + ref.arch,
     "serial\t" + ref.serial,
     "machine-processors\t" + String(machineProcessors),
+    "measurement-cores\t" + String(measuredCores),
+  ]
+  if lineRate && networkFields {
+    lines += [
+      "network-flows\t" + String(networkFlows ?? 1),
+      "network-link-bits-per-second\t"
+        + String(networkLinkBitsPerSecond ?? performance100GbELineRateBitsPerSecond),
+    ]
+  }
+  lines += [
     "system\t" + system,
     "build\t" + evidenceBuild(ref, system: system),
     "trial\t" + String(trial),

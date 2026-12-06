@@ -105,6 +105,26 @@ enum TarwinParavirtualTimekeeping {
         Accounting consumes only deltas after the accrual starts and is bound to the lane that supplied its baseline. If a coarse publication covers more stolen time than one scheduler interval, the remainder carries into later intervals. Ran plus stolen time therefore sums exactly to elapsed time, and stolen time is charged to no thread. A torn sample consumes no accrual state and returns explicit unavailability. Because the record is specified as a monotonic lifetime total, a backwards total is host-contract corruption: the accounting epoch terminates fail-closed instead of using wrapping subtraction to invent an enormous theft. Retaining the lane in the accountant makes cross-CPU continuation unrepresentable at the package boundary rather than merely forbidden in a comment.
         """#)
 
+        DocText(#"""
+        CPU-time clocks need a further composition boundary. `ThreadCPUTime` and `ProcessCPUTime` consume per-lane counter samples, but a paravirtual machine must not feed them the raw architectural counter: that counter can advance while the host runs another virtual CPU. The paravirtual charge lane therefore turns each serialized scheduler boundary into a nanosecond charge cursor. The cursor advances by exactly the host-run part of an interval whose whole occupancy was a chargeable thread; it does not advance for the stolen part or for an idle interval. The cursor's nominal frequency is one billion hertz, so existing process and thread accounting can consume it without inventing a conversion error.
+        """#)
+
+        DocText(#"""
+        The scheduler still owns donation identity, process membership and transition serialization. The charge machine owns only the fixed lane table, exact CPU-slot identity and monotonic accounting baseline. A torn steal record consumes no interval, making the later retry cover the whole unconsumed elapsed time rather than guessing a division. Backwards monotonic evidence, a backwards host lifetime total and cursor exhaustion terminate the lane fail-closed. Idle time is not merely charged to a distinguished idle thread at this boundary: it never enters the cursor at all, so a later runnable thread cannot inherit it through a stale counter baseline.
+        """#)
+
+        DocText(#"""
+        Scheduler transition ordering is part of that accounting contract. Ending a thread consumes the finishing interval as thread occupancy and then closes the exact process run token; beginning the next thread first consumes the scheduler or kernel handoff gap as idle and only then starts the incoming run. That means donation validation still belongs to `ProcessCPUTime` while host-time division still belongs to the charge lane. Neither side can be reordered: consuming the incoming run as thread time would charge scheduler work to it, while closing process accounting before consuming the charge boundary would use a cursor value for a different occupancy interval.
+        """#)
+
+        DocText(#"""
+        Live CPU-time samples are coherent by construction. The thread helper supplies process accounting with the total consumed CPU time, not a raw per-lane cursor. The process helper uses one caller-supplied monotonic instant for every active vCPU in the process; otherwise two lanes observed at different host times would be combined as if they were one physical snapshot. Consumed time still travels through the run and lane validation already present in the process clock. A torn sample makes that sample unavailable, while corrupt lane evidence remains fail-closed.
+        """#)
+
+        DocText(#"""
+        The same joined evidence feeds deep ThreadCpu and ProcessCpu timer projections. Deep publication receives the consumed CPU-time value, projects timer deadlines into Monotonic through the existing process/thread composition and repairs the lane comparator in the same lane serialization. Interrupt-safe forms put the charge-machine join inside the caller's mask/restore critical section, so sampling, deadline publication, comparator programming and hardware repair cannot interleave on the publishing CPU. The paravirtual composition does not replace the ordinary process-clock model; it supplies the counter evidence that model expects.
+        """#)
+
         DocText("Directed hints and waiting policy").docHeading(1).tocID("waiting")
 
         DocText(#"""

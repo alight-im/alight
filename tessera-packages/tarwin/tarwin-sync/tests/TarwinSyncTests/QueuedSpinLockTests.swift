@@ -1,0 +1,390 @@
+import Dispatch
+import Foundation
+import Synchronization
+import XCTest
+
+@testable import TarwinSync
+
+/// Host pinning box for one fixed-node MCS lock. Production storage remains
+/// caller-pinned and noncopyable; the object only keeps the test allocation
+/// alive and shareable between host worker threads.
+private final class McsLockFixture: @unchecked Sendable {
+  let nodes: UnsafeMutableBufferPointer<KernelMcsNode>
+  let lock: KernelMcsSpinLock
+
+  init?(count: Int) {
+    let nodes = UnsafeMutableBufferPointer<KernelMcsNode>.allocate(capacity: count)
+    var initialized = 0
+    if let base = nodes.baseAddress {
+      for index in 0..<count {
+        base.advanced(by: index).initialize(to: KernelMcsNode())
+        initialized += 1
+      }
+    }
+    guard let lock = KernelMcsSpinLock(nodes: nodes) else {
+      if let base = nodes.baseAddress {
+        for index in 0..<initialized { base.advanced(by: index).deinitialize(count: 1) }
+      }
+      nodes.deallocate()
+      return nil
+    }
+    self.nodes = nodes
+    self.lock = lock
+  }
+
+  deinit {
+    if let base = nodes.baseAddress {
+      for index in nodes.indices { base.advanced(by: index).deinitialize(count: 1) }
+    }
+    nodes.deallocate()
+  }
+}
+
+private final class OrderRecorder: @unchecked Sendable {
+  private let gate = NSLock()
+  private var values: [Int] = []
+
+  func append(_ value: Int) {
+    gate.lock()
+    values.append(value)
+    gate.unlock()
+  }
+
+  var snapshot: [Int] {
+    gate.lock()
+    defer { gate.unlock() }
+    return values
+  }
+}
+
+/// Host instrumentation for mutual-exclusion behavior. The atomic depth is
+/// outside the lock under test, so overlapping critical sections are visible
+/// even if the implementation regresses; the protected count is mutated only
+/// inside the critical section and read after every worker has finished.
+private final class CriticalSectionProbe: @unchecked Sendable {
+  private let depth = Atomic<Int>(0)
+  private let maximumDepth = Atomic<Int>(0)
+  private(set) var protectedCount = 0
+
+  func enter() {
+    depth.wrappingAdd(1, ordering: .sequentiallyConsistent)
+    let current = depth.load(ordering: .sequentiallyConsistent)
+    while true {
+      let maximum = maximumDepth.load(ordering: .sequentiallyConsistent)
+      guard current > maximum else { break }
+      if maximumDepth.compareExchange(
+        expected: maximum, desired: current, ordering: .sequentiallyConsistent
+      ).exchanged { break }
+    }
+  }
+
+  func mutate() {
+    protectedCount += 1
+  }
+
+  func exit() {
+    depth.wrappingSubtract(1, ordering: .sequentiallyConsistent)
+  }
+
+  var maximumObservedDepth: Int {
+    maximumDepth.load(ordering: .sequentiallyConsistent)
+  }
+}
+
+final class QueuedSpinLockTests: XCTestCase {
+  private func acquire(
+    _ result: KernelMcsAcquireResult,
+    file: StaticString = #filePath,
+    line: UInt = #line
+  ) throws -> KernelMcsTicket {
+    guard case .acquired(let ticket) = result else {
+      XCTFail("expected MCS acquisition, got \(result)", file: file, line: line)
+      throw XCTSkip("acquisition precondition failed")
+    }
+    return ticket
+  }
+
+  private func acquire(
+    _ result: KernelMcsTryAcquireResult,
+    file: StaticString = #filePath,
+    line: UInt = #line
+  ) throws -> KernelMcsTicket {
+    guard case .acquired(let ticket) = result else {
+      XCTFail("expected MCS try acquisition, got \(result)", file: file, line: line)
+      throw XCTSkip("try acquisition precondition failed")
+    }
+    return ticket
+  }
+
+  func testEmptyStorageAndInvalidNodeAreRefused() throws {
+    XCTAssertNil(McsLockFixture(count: 0))
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    XCTAssertEqual(fixture.lock.capacity(), 2)
+    XCTAssertEqual(fixture.lock.lock(node: -1), .invalid)
+    XCTAssertEqual(fixture.lock.lock(node: 2), .invalid)
+    XCTAssertEqual(fixture.lock.tryLock(node: 2), .invalid)
+    XCTAssertEqual(
+      fixture.lock.unlock(KernelMcsTicket(node: 2, serial: 1)),
+      .invalid)
+  }
+
+  func testUncontendedAcquisitionReleaseAndNodeReuse() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    for _ in 0..<1_000 {
+      let ticket = try acquire(fixture.lock.lock(node: 0))
+      XCTAssertEqual(fixture.lock.unlock(ticket), .released)
+    }
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  func testOverlappingUseOfOneNodeIsRefusedWithoutQueueingIt() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let owner = try acquire(fixture.lock.lock(node: 0))
+    XCTAssertEqual(fixture.lock.lock(node: 0), .contextBusy)
+    XCTAssertEqual(fixture.lock.tryLock(node: 0), .contextBusy)
+    XCTAssertEqual(fixture.lock.unlock(owner), .released)
+
+    let reused = try acquire(fixture.lock.lock(node: 0))
+    XCTAssertEqual(fixture.lock.unlock(reused), .released)
+  }
+
+  func testTryLockIsNonDestructiveWhenContendedAndExactWhenFree() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let owner = try acquire(fixture.lock.lock(node: 0))
+    XCTAssertEqual(fixture.lock.tryLock(node: 1), .contended)
+    XCTAssertEqual(fixture.lock.unlock(owner), .released)
+
+    let winner = try acquire(fixture.lock.tryLock(node: 1))
+    XCTAssertEqual(fixture.lock.unlock(winner), .released)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  func testStaleTicketCannotReleaseReusedNodeOrOpenOwnedLock() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let first = try acquire(fixture.lock.lock(node: 0))
+    XCTAssertEqual(fixture.lock.unlock(first), .released)
+    let second = try acquire(fixture.lock.lock(node: 0))
+
+    XCTAssertEqual(fixture.lock.unlock(first), .stale)
+    XCTAssertEqual(fixture.lock.tryLock(node: 1), .contended)
+    XCTAssertEqual(fixture.lock.unlock(second), .released)
+    XCTAssertEqual(fixture.lock.unlock(second), .stale)
+  }
+
+  /// A ticket is a copyable value at the language level, so release authority
+  /// itself must be atomic. Racing copies must not both pass liveness
+  /// validation and perform two queue mutations: exactly one copy is the
+  /// release edge and every other copy is stale evidence.
+  func testConcurrentDuplicateReleaseHasExactlyOneWinner() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let ticket = try acquire(fixture.lock.lock(node: 0))
+    let released = Atomic<Int>(0)
+    let stale = Atomic<Int>(0)
+
+    DispatchQueue.concurrentPerform(iterations: 8) { _ in
+      switch fixture.lock.unlock(ticket) {
+      case .released:
+        released.wrappingAdd(1, ordering: .sequentiallyConsistent)
+      case .stale:
+        stale.wrappingAdd(1, ordering: .sequentiallyConsistent)
+      case .invalid:
+        XCTFail("a valid node was reported invalid")
+      }
+    }
+
+    XCTAssertEqual(released.load(ordering: .sequentiallyConsistent), 1)
+    XCTAssertEqual(stale.load(ordering: .sequentiallyConsistent), 7)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+    let next = try acquire(fixture.lock.tryLock(node: 0))
+    XCTAssertEqual(fixture.lock.unlock(next), .released)
+  }
+
+  /// Queue formation is made deterministic by waiting for each successor's
+  /// tail exchange before starting the next waiter. Release then has only one
+  /// correct behavioral order: the exact tail-insertion order.
+  func testQueuedWaitersReceiveOwnershipInFifoOrder() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 4))
+    let owner = try acquire(fixture.lock.lock(node: 0))
+    let recorder = OrderRecorder()
+    let group = DispatchGroup()
+
+    for node in 1...3 {
+      group.enter()
+      DispatchQueue.global().async {
+        defer { group.leave() }
+        guard case .acquired(let ticket) = fixture.lock.lock(node: node) else { return }
+        recorder.append(node)
+        XCTAssertEqual(fixture.lock.unlock(ticket), .released)
+      }
+      let deadline = Date().addingTimeInterval(2)
+      while fixture.lock.diagnosticTail != UInt64(node + 1), Date() < deadline {}
+      XCTAssertEqual(fixture.lock.diagnosticTail, UInt64(node + 1))
+    }
+
+    XCTAssertEqual(fixture.lock.unlock(owner), .released)
+    XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+    XCTAssertEqual(recorder.snapshot, [1, 2, 3])
+  }
+
+  /// The contended path must be a mutual-exclusion primitive, not merely a
+  /// queue that eventually returns. Workers use distinct fixed nodes and the
+  /// atomic depth instrumentation detects overlap independently of the lock.
+  func testConcurrentCriticalSectionsNeverOverlapAtScale() throws {
+    let workers = 8
+    let iterations = 1_000
+    let fixture = try XCTUnwrap(McsLockFixture(count: workers))
+    let probe = CriticalSectionProbe()
+
+    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+      for _ in 0..<iterations {
+        guard case .acquired(let ticket) = fixture.lock.lock(node: worker) else {
+          XCTFail("worker \(worker) could not acquire its distinct node")
+          return
+        }
+        probe.enter()
+        probe.mutate()
+        probe.exit()
+        XCTAssertEqual(fixture.lock.unlock(ticket), .released)
+      }
+    }
+
+    XCTAssertEqual(probe.protectedCount, workers * iterations)
+    XCTAssertEqual(probe.maximumObservedDepth, 1)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  /// Failed try acquisition retires the node completely. This repeated race
+  /// shape catches the edge in which a failed tail compare-exchange leaves
+  /// the node occupied or linked without an owner.
+  func testTryContentionAndNodeRetirementTurnoverAtScale() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    for _ in 0..<5_000 {
+      let owner = try acquire(fixture.lock.lock(node: 0))
+      XCTAssertEqual(fixture.lock.tryLock(node: 1), .contended)
+      XCTAssertEqual(fixture.lock.unlock(owner), .released)
+      let retry = try acquire(fixture.lock.tryLock(node: 1))
+      XCTAssertEqual(fixture.lock.unlock(retry), .released)
+    }
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  func testInterruptFormsCarryExactTokenAndRestoreFailedAdmission() throws {
+    enum Event: Equatable {
+      case mask(UInt64)
+      case restore(UInt64)
+      case critical
+    }
+
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    var events: [Event] = []
+    let token = UInt64(0xA5A5)
+    let restore: (UInt64) -> Void = { events.append(.restore($0)) }
+
+    switch fixture.lock.lockInterrupts(
+      node: 0,
+      mask: {
+        events.append(.mask(token))
+        return token
+      },
+      restore: restore
+    ) {
+    case .acquired(let interruptTicket):
+      events.append(.critical)
+      XCTAssertEqual(fixture.lock.unlockInterrupts(interruptTicket, restore: restore), .released)
+    case .contextBusy, .invalid:
+      XCTFail("uncontended interrupt acquisition failed")
+    }
+    XCTAssertEqual(events, [.mask(token), .critical, .restore(token)])
+
+    events.removeAll()
+    XCTAssertEqual(
+      fixture.lock.lockInterrupts(
+        node: 9,
+        mask: {
+          events.append(.mask(token))
+          return token
+        },
+        restore: restore),
+      .invalid)
+    XCTAssertEqual(events, [.mask(token), .restore(token)])
+  }
+
+  func testInterruptTryFailureRestoresAndSuccessTransfersExactTicket() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let owner = try acquire(fixture.lock.lock(node: 0))
+    var restored: UInt64?
+    let token = UInt64(0x5A)
+    let restore: (UInt64) -> Void = { restored = $0 }
+
+    XCTAssertEqual(
+      fixture.lock.tryLockInterrupts(
+        node: 1,
+        mask: { token },
+        restore: restore),
+      .contended)
+    XCTAssertEqual(restored, token)
+    XCTAssertEqual(fixture.lock.unlock(owner), .released)
+
+    restored = nil
+    guard case .acquired(let interruptTicket) = fixture.lock.tryLockInterrupts(
+      node: 1,
+      mask: { token },
+      restore: restore
+    ) else {
+      XCTFail("free interrupt try acquisition did not acquire")
+      return
+    }
+    XCTAssertNil(restored)
+    XCTAssertEqual(fixture.lock.unlockInterrupts(interruptTicket, restore: restore), .released)
+    XCTAssertEqual(restored, token)
+  }
+
+  /// The uncontended hot path is one tail exchange plus one tail retirement;
+  /// it must not scan capacity or take another gate. This benchmark exists to
+  /// catch a regression toward capacity-shaped or allocation-shaped work.
+  func testUncontendedTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    measure {
+      for _ in 0..<20_000 {
+        guard case .acquired(let ticket) = fixture.lock.lock(node: 0) else {
+          XCTFail("uncontended benchmark acquisition failed")
+          return
+        }
+        guard fixture.lock.unlock(ticket) == .released else {
+          XCTFail("uncontended benchmark release failed")
+          return
+        }
+      }
+    }
+  }
+
+  /// Fixed-node contended turnover at machine scale exercises the successor
+  /// publication edge rather than a no-queue fast path. The test measures
+  /// behavior but asserts only correctness: every iteration is protected,
+  /// never overlapping, and every owner releases exactly once.
+  func testContendedTurnoverBenchmarkAtFixedNodeScale() throws {
+    let workers = 8
+    let iterations = 300
+    let fixture = try XCTUnwrap(McsLockFixture(count: workers))
+    let probe = CriticalSectionProbe()
+
+    measure {
+      DispatchQueue.concurrentPerform(iterations: workers) { worker in
+        for _ in 0..<iterations {
+          guard case .acquired(let ticket) = fixture.lock.lock(node: worker) else {
+            XCTFail("contended benchmark acquisition failed")
+            return
+          }
+          probe.enter()
+          probe.mutate()
+          probe.exit()
+          guard fixture.lock.unlock(ticket) == .released else {
+            XCTFail("contended benchmark release failed")
+            return
+          }
+        }
+      }
+    }
+    XCTAssertEqual(probe.maximumObservedDepth, 1)
+  }
+}

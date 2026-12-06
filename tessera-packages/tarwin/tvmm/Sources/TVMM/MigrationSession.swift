@@ -181,6 +181,18 @@ public struct MigrationDestinationSession: Sendable {
     transfer.acceptStateFrame(frame, apply: apply)
   }
 
+  /// Accept one canonical storage frame. Like memory and stopped state this
+  /// is data-plane intake only: it cannot move ownership by itself, but its
+  /// finish is part of the transfer's own prepared evidence when a storage
+  /// plan exists.
+  public mutating func acceptStorageFrame(
+    _ frame: MigrationStorageFrame,
+    write: (MigrationStorageObject, UInt64, [UInt8]) -> Bool,
+    zero: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
+  ) -> Bool {
+    transfer.acceptStorageFrame(frame, write: write, zero: zero)
+  }
+
   public mutating func acceptMemoryEnvelope(
     key: MigrationAuthenticationKey,
     bytes: [UInt8],
@@ -197,6 +209,19 @@ public struct MigrationDestinationSession: Sendable {
     transfer.acceptStateEnvelope(key: key, bytes: bytes, apply: apply)
   }
 
+  /// Accept one authenticated storage envelope through the transfer's own
+  /// receiver. The backing closures remain machine-installation operations;
+  /// authentication and stream ordering have already completed before either
+  /// can run.
+  public mutating func acceptStorageEnvelope(
+    key: MigrationAuthenticationKey,
+    bytes: [UInt8],
+    write: (MigrationStorageObject, UInt64, [UInt8]) -> Bool,
+    zero: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
+  ) -> Result<Int, MigrationAuthenticatedTransportError> {
+    transfer.acceptStorageEnvelope(key: key, bytes: bytes, write: write, zero: zero)
+  }
+
   /// Emit the positions record advertising this installation's exact
   /// retransmission frontier on every stream. The frontier is read where it
   /// is true — the transfer's own receivers — so a reconnected source resumes
@@ -206,7 +231,8 @@ public struct MigrationDestinationSession: Sendable {
     control.makePositions(
       memoryNextSequence: transfer.memoryNextSequence,
       stateNextSequence: transfer.stateNextSequence,
-      stateObjectCount: UInt64(transfer.stateObjectCount))
+      stateObjectCount: UInt64(transfer.stateObjectCount),
+      storagePosition: transfer.storagePosition)
   }
 
   /// Emit prepared. The streams-finished and machine-installed evidence is

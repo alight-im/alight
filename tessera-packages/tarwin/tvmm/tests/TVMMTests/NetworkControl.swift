@@ -36,6 +36,7 @@ final class NetDriver {
   static let guestAnnounce: UInt64 = 1 << 21
   static let multiqueue: UInt64 = 1 << 22
   static let stationAddress: UInt64 = 1 << 23
+  static let rss: UInt64 = 1 << 60
   static let everything =
     plain | control | receiveModes | vlan | guestAnnounce | multiqueue | stationAddress
 
@@ -62,10 +63,10 @@ final class NetDriver {
     // A device of one pair does not offer multi-queue.
     let features = device.pairCount > 1 ? wanted : wanted & ~Self.multiqueue
     try #require(register(20, 1, 1) && register(20, 1, 3))
-    try #require(register(8, 4, 0) && register(12, 4, features))
-    try #require(register(8, 4, 1) && register(12, 4, 1))
+    try #require(register(8, 4, 0) && register(12, 4, features & 0xffff_ffff))
+    try #require(register(8, 4, 1) && register(12, 4, (features >> 32) | 1))
     try #require(register(20, 1, 11))
-    var queues = features & Self.multiqueue != 0 ? Array(0..<controlQueue) : [0, 1]
+    var queues = features & (Self.multiqueue | Self.rss) != 0 ? Array(0..<controlQueue) : [0, 1]
     if features & Self.control != 0 { queues.append(controlQueue) }
     for queue in queues {
       let at = queueBase(queue)

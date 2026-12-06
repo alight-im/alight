@@ -178,15 +178,48 @@ private func packageFolder(filePath: String = #filePath) -> URL {
   #expect(classicalValid)
   #expect(postQuantumValid)
 
-  let selfCheck = edPublic.withUnsafeBytes { edKey in
-    mlPublic.withUnsafeBytes { mlKey in
-      signWork.withUnsafeMutableBufferPointer { work in
-        verifyProbeSignedBuild(
-          signed, ed25519PublicKey: edKey, mldsa65PublicKey: mlKey, work: work)
+  func audit(_ candidate: ProbeSignedBuild) -> Bool {
+    var auditWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    return edPublic.withUnsafeBytes { edKey in
+      mlPublic.withUnsafeBytes { mlKey in
+        auditWork.withUnsafeMutableBufferPointer { work in
+          verifyProbeSignedBuild(
+            candidate, ed25519PublicKey: edKey, mldsa65PublicKey: mlKey, work: work)
+        }
       }
     }
   }
-  #expect(selfCheck)
+  #expect(audit(signed))
+
+  // Verification is of the complete compile result, not of the signature
+  // alone. Evidence bytes are outside the image signature precisely because
+  // they are bound by SHA-256; changing one binding byte, the convenience
+  // text copy or the claimed cost must therefore falsify the whole tuple even
+  // though the detached image signature still verifies.
+  var corruptedArtifact = signed.artifact
+  corruptedArtifact[corruptedArtifact.count - 1] ^= 1
+  #expect(
+    !audit(
+      ProbeSignedBuild(
+        artifact: corruptedArtifact, image: signed.image, signature: signed.signature,
+        text: signed.text, entryOffset: signed.entryOffset,
+        worstCaseCost: signed.worstCaseCost, stackBytes: signed.stackBytes)))
+
+  var corruptedText = signed.text
+  corruptedText[0] ^= 1
+  #expect(
+    !audit(
+      ProbeSignedBuild(
+        artifact: signed.artifact, image: signed.image, signature: signed.signature,
+        text: corruptedText, entryOffset: signed.entryOffset,
+        worstCaseCost: signed.worstCaseCost, stackBytes: signed.stackBytes)))
+
+  #expect(
+    !audit(
+      ProbeSignedBuild(
+        artifact: signed.artifact, image: signed.image, signature: signed.signature,
+        text: signed.text, entryOffset: signed.entryOffset,
+        worstCaseCost: signed.worstCaseCost + 1, stackBytes: signed.stackBytes)))
   var wrongEdPublic = edPublic
   wrongEdPublic[0] ^= 1
   let wrongKeyAccepted = wrongEdPublic.withUnsafeBytes { edKey in
@@ -198,4 +231,74 @@ private func packageFolder(filePath: String = #filePath) -> URL {
     }
   }
   #expect(!wrongKeyAccepted)
+}
+
+@Test func publicKeyVerifiedSigningRejectsMalformedIdentityBeforeCompiling() {
+  var edInvoked = false
+  var work = [Int32](repeating: 0, count: 2048)
+  let shortEd = [UInt8](repeating: 1, count: 31)
+  let mlPublic = [UInt8](repeating: 2, count: 1952)
+  let result = shortEd.withUnsafeBytes { edKey in
+    mlPublic.withUnsafeBytes { mlKey in
+      work.withUnsafeMutableBufferPointer { work in
+        buildAndSignProbeWithPublicKeyVerification(
+          source: "missing.swift", kit: "missing-kit.swift", architecture: .x64,
+          hook: .packet, hookIdentifier: 1,
+          train: ProbeTrainVersion(year: 26, month: 11, week: 1),
+          hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
+          ed25519Sign: { _ in
+            edInvoked = true
+            return nil
+          },
+          mldsa65Sign: { _ in nil },
+          ed25519PublicKey: edKey, mldsa65PublicKey: mlKey,
+          verificationWork: work)
+      }
+    }
+  }
+  guard case .failure(.signing(.signingFailed)) = result else {
+    Issue.record("malformed public identity reached compilation: \(result)")
+    return
+  }
+  #expect(!edInvoked)
+}
+
+@Test func keyringSigningRequiresOneCanonicalDeviceKeyPairBeforeCompiling() {
+  let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 6)
+  defer { storage.deallocate() }
+  guard var keyring = KernelKeyring(storage: storage) else {
+    Issue.record("keyring storage refused")
+    return
+  }
+  var seed = [UInt8](repeating: 3, count: 32)
+  guard let signing = seed.withUnsafeMutableBytes({
+    keyring.install(material: $0, as: .signing)
+  }) else {
+    Issue.record("signing key not installed")
+    return
+  }
+  var authenticationSeed = [UInt8](repeating: 4, count: 32)
+  guard let authentication = authenticationSeed.withUnsafeMutableBytes({
+    keyring.install(material: $0, as: .authentication)
+  }) else {
+    Issue.record("authentication key not installed")
+    return
+  }
+  let random = [UInt8](repeating: 0, count: 32)
+  var work = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+  let result = random.withUnsafeBytes { randomBytes in
+    work.withUnsafeMutableBufferPointer { work in
+      buildAndSignProbeWithKeyring(
+        source: "missing.swift", kit: "missing-kit.swift", architecture: .x64,
+        hook: .packet, hookIdentifier: 1,
+        train: ProbeTrainVersion(year: 26, month: 11, week: 1),
+        hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
+        keyring: keyring, classicalKey: signing, postQuantumKey: authentication,
+        random: randomBytes, work: work)
+    }
+  }
+  guard case .failure(.signing(.signingFailed)) = result else {
+    Issue.record("a non-pair reached compilation: \(result)")
+    return
+  }
 }

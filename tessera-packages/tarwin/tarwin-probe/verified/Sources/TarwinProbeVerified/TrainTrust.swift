@@ -77,7 +77,7 @@ private func probeTrainReaders(_ state: borrowing Atomic<UInt64>) -> UInt64 {
 }
 
 @inline(__always)
-private func probeTrainRangesOverlap(
+func probeTrainRangesOverlap(
   _ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer
 ) -> Bool {
   guard let firstBase = first.baseAddress, let secondBase = second.baseAddress,
@@ -137,9 +137,15 @@ public struct ProbeTrainRevocationDirectory: ~Copyable, @unchecked Sendable {
   ) {
     guard first.count != 0, first.count == second.count,
       let firstBase = first.baseAddress, let secondBase = second.baseAddress,
-      listStorage.count == 2, let listBase = listStorage.baseAddress,
-      unsafe !probeTrainRangesOverlap(
-        UnsafeRawBufferPointer(first), UnsafeRawBufferPointer(second))
+      listStorage.count == 2, let listBase = listStorage.baseAddress
+    else { return nil }
+    let listBytes = MemoryLayout<ProbeTrainRevocationListSlot>.stride * 2
+    let listsAsBytes = unsafe UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(listBase), count: listBytes)
+    guard unsafe !probeTrainRangesOverlap(
+        UnsafeRawBufferPointer(first), UnsafeRawBufferPointer(second)),
+      unsafe !probeTrainRangesOverlap(UnsafeRawBufferPointer(first), listsAsBytes),
+      unsafe !probeTrainRangesOverlap(UnsafeRawBufferPointer(second), listsAsBytes)
     else { return nil }
     capacity = first.count
     unsafe firstBytes = UnsafeMutableRawBufferPointer(start: firstBase, count: first.count)
