@@ -113,6 +113,12 @@ private func iort(_ nodes: [[UInt8]]) -> Table {
   #expect(iortCoversAllDevices(
     iort: iort([its, smmu, root([(0, 0xff, 72, false), (0x100, 0xfeff, 72, false)]),
       iortNode(type: 1, body: 44, maps: [(0, 0, 72, true)])])))
+  // An SMMUv1/v2 node is not the mandatory SMMUv3 even when its mappings
+  // cover the whole requester space. Move the root mapping to node type 3 at
+  // the same offset: coverage must fail as a generation shortfall, not pass
+  // as translation evidence.
+  let oldSMMU = iortNode(type: 3, body: 52, maps: [])
+  #expect(!iortCoversAllDevices(iort: iort([its, oldSMMU, whole])))
   // A hole in the requester IDs, a device wired straight to the ITS, a
   // device with no mapping, and a table with no devices are all refused.
   #expect(!iortCoversAllDevices(
@@ -207,6 +213,27 @@ private func rimt(_ nodes: [[UInt8]]) -> Table {
   #expect(!rimtCoversAllDevices(rimt: long, mcfg: mcfg([0])))
 }
 
+@Test func iortCoverageBenchmark() {
+  // 64 PCI root complexes, each split into sixteen contiguous requester
+  // ranges behind one SMMUv3. Unlike VT-d or RIMT this table evaluates no
+  // per-segment remapping-unit search, so the pass should stay linear in the
+  // evidence firmware publishes.
+  let smmu = iortNode(type: 4, body: 52, maps: [])
+  let roots = (0..<64).map { _ in
+    iortNode(
+      type: 2, body: 20,
+      maps: (0..<16).map { (UInt32($0) * 0x1000, 0xfff, 48, false) })
+  }
+  let large = iort([smmu] + roots)
+  let clock = ContinuousClock()
+  var covered = false
+  let elapsed = clock.measure {
+    for _ in 0..<100 { covered = iortCoversAllDevices(iort: large) }
+  }
+  #expect(covered)
+  print("IORT coverage, 64 roots x 16 mappings, 100 passes: \(elapsed)")
+}
+
 @Test func rimtCoverageBenchmark() {
   // 64 segments, each with its own IOMMU and a root complex of 16 mappings.
   let segments = (0..<64).map { UInt16($0) }
@@ -270,6 +297,8 @@ private func withFirmwareTables(
   let its = iortNode(type: 0, body: 8, maps: [])
   let smmu = iortNode(type: 4, body: 52, maps: [])
   let arm = iort([its, smmu, iortNode(type: 2, body: 20, maps: [(0, 0xffff, 72, false)])])
+  let oldArm = iort([its, iortNode(type: 3, body: 52, maps: []),
+    iortNode(type: 2, body: 20, maps: [(0, 0xffff, 72, false)])])
   let intel = dmar([drhd(all: true, segment: 0)])
   let other = table("TEST", [1, 2, 3, 4])
   func covered(_ tables: [Table]) -> Bool {
@@ -278,6 +307,7 @@ private func withFirmwareTables(
     return verdict
   }
   #expect(covered([other, arm]))
+  #expect(!covered([other, oldArm]))
   #expect(covered([intel, other, mcfg([0])]))
   let riscv = rimt([rimtIOMMU(id: 0), rimtRoot(id: 1, segment: 0, maps: [(0, 0x1_0000, 48)])])
   #expect(covered([riscv, mcfg([0])]))

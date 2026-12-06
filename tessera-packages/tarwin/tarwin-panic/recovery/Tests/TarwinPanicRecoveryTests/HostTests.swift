@@ -256,6 +256,7 @@ private func bit(_ artifact: DiagnosticArtifact) -> UInt8 { 1 << artifact.rawVal
 @Suite struct RecoveryHostTests {
   @Test func statusOverTheCableIsWhatTheDeviceHolds() throws {
     let device = WiredDevice(image: .debug)
+    device.program.machine.watchdogResetIndication = true
     let before = device.recovery.contents
     var host = RecoveryHost(stream: device.start())
     let status = try host.readStatus()
@@ -264,10 +265,36 @@ private func bit(_ artifact: DiagnosticArtifact) -> UInt8 { 1 << artifact.rawVal
     #expect(status.slotState.slots == slots.read())
     #expect(status.slotState.securityFloor == device.program.machine.authority.securityFloor())
     #expect(status.slotState.versionA != nil && status.slotState.versionB != nil)
+    #expect(status.slotState.watchdogReset == true)
     #expect(status.debugImage)
     #expect(status.pendingEraseStep == nil && !status.recoveryWaiting)
     #expect(device.recovery.contentsUnchanged(since: before))
     #expect(device.served == [.answered(.status)])
+  }
+
+  @Test func aRevisionOneStatusAnswerRemainsReadableWithoutWatchdogEvidence() throws {
+    let device = WiredDevice(image: .debug)
+    var artifact = [UInt8](repeating: 0, count: slotStateArtifactBytes)
+    var bootSets = device.program.machine.bootSets
+    var slots = device.program.machine.slots
+    let wrote = artifact.withUnsafeMutableBytes {
+      writeSlotStateArtifact(
+        authority: device.program.machine.authority, bootSets: &bootSets, slots: &slots, into: $0)
+    }
+    #expect(wrote)
+    var legacyArtifact = Array(artifact.prefix(48))
+    legacyArtifact[4] = 1
+    var bytes = [UInt8](repeating: 0, count: 8 + legacyArtifact.count)
+    bytes[0] = 1
+    bytes[1] = 1
+    bytes[2] = 0xff
+    bytes[4] = 0x00
+    bytes[5] = 0x04
+    bytes.replaceSubrange(8..<bytes.count, with: legacyArtifact)
+    let status = bytes.withUnsafeBytes { RecoveryDeviceStatus($0) }
+    #expect(status != nil)
+    #expect(status?.payloadLimit == 1024)
+    #expect(status?.slotState.watchdogReset == nil)
   }
 
   @Test func aDamagedSlotIsRestoredFromItsTrainDirectoryAndTheIntactSlotsTrainIsNotRead()

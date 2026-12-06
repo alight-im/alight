@@ -50,6 +50,10 @@ enum RecoveryOperations {
         DocText("Evidence reading rules").docHeading(1).tocID("evidence-rules")
 
         DocText(#"""
+        Slot-state evidence is versioned and tri-state where the hardware is uncertain. Revision-2 slot-state artifacts can carry whether the previous boot ended in a hardware watchdog reset, but only when the boot composition preserved a dependable indication. Absence of the flag means unknown; it never means that no watchdog reset happened. Revision-1 artifacts remain readable as older evidence and simply lack the fact. A malformed indication byte or nonzero reserved field invalidates the artifact rather than letting an operator infer a convenient answer.
+        """#)
+
+        DocText(#"""
         A passing host test proves protocol and state-machine behavior. A passing boot-set probe proves the kernel entered and served on the named machine. A negative boot-as-slot-A probe proves recovery authority separation only if the machine truly booted the recovery kernel as slot A. A panic export row proves diagnostics only if the exported bytes validate, not if the host merely receives bytes. Boundary rows remain evidence of the boundary: they must disappear from the conformance ledger in the same change that implements the capability.
         """#)
 

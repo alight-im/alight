@@ -4,11 +4,21 @@ import XCTest
 
 @testable import TarwinPanic
 @testable import TarwinPanicEntry
+import TarwinEntryTestPlatform
 
 final class PanicEntryTests: XCTestCase {
+  override func setUp() {
+    super.setUp()
+    panicInstallation = nil
+    earlyPanic.storeRelease(0)
+  }
+
   override func tearDown() {
     world?.finish()
     world = nil
+    panicInstallation = nil
+    earlyPanic.storeRelease(0)
+    super.tearDown()
   }
 
   private func decode(_ bytes: [UInt8]?) -> PanicCause? {

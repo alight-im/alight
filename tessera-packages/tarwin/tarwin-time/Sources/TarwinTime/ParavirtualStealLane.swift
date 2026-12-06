@@ -22,16 +22,20 @@ public enum ParavirtualStealPreemption: Equatable, Sendable {
   case unknown
 }
 
-/// One consistent steal-time sample together with the meaning its format can
-/// assign to the preemption payload. Keeping the two together prevents an Arm
-/// sample's zero-filled payload position from being read as proof that the
-/// virtual CPU is running.
+/// One consistent steal-time sample together with the CPU whose lane produced
+/// it and the meaning its format can assign to the preemption payload. Keeping
+/// all three together prevents two different misreadings: an Arm sample's
+/// zero-filled payload position becoming false proof that the virtual CPU is
+/// running, and one lane's evidence being applied to another CPU's lock owner.
 public struct ParavirtualStealEvidence: Equatable, Sendable {
+  /// Scheduler identity of the virtual CPU whose record supplied `sample`.
+  public let cpu: UInt64
   public let sample: ParavirtualStealSample
   public let preemption: ParavirtualStealPreemption
 
   @_semantics("tarwin.context.any")
-  public init(sample: ParavirtualStealSample, preemption: ParavirtualStealPreemption) {
+  public init(cpu: UInt64, sample: ParavirtualStealSample, preemption: ParavirtualStealPreemption) {
+    self.cpu = cpu
     self.sample = sample
     self.preemption = preemption
   }
@@ -107,7 +111,7 @@ public struct ParavirtualStealLane: Equatable, @unchecked Sendable {
     case .x64, .sbi:
       preemption = sample.preempted ? .preempted : .running
     }
-    return ParavirtualStealEvidence(sample: sample, preemption: preemption)
+    return ParavirtualStealEvidence(cpu: cpu, sample: sample, preemption: preemption)
   }
 }
 
@@ -328,6 +332,7 @@ public enum ParavirtualStealAccountingOutcome: Equatable, Sendable {
 /// backwards total terminates the accounting epoch rather than wrapping into
 /// an enormous false theft.
 public struct ParavirtualStealAccountant: Sendable {
+  private let lane: ParavirtualStealLane
   private var accrual: StealTimeAccrual
   private var newest: UInt64
   private var corrupted = false
@@ -338,19 +343,23 @@ public struct ParavirtualStealAccountant: Sendable {
   @_semantics("tarwin.context.any")
   public init?(lane: ParavirtualStealLane, barrier: () -> Void) {
     guard let evidence = lane.evidence(barrier: barrier) else { return nil }
+    self.lane = lane
     accrual = StealTimeAccrual(stolen: evidence.sample.stolen)
     newest = evidence.sample.stolen
   }
 
   /// Account `elapsed` nanoseconds since the previous successful accounting
-  /// boundary against one fresh sample from the same lane. `ran` is the part
-  /// the running thread may be charged; `stolen` is the part no thread may be
-  /// charged. A missing sample consumes nothing and returns `.unavailable`,
-  /// making boundary uncertainty explicit instead of guessing how much of the
-  /// interval belonged to which thread.
+  /// boundary against one fresh sample from the lane this accountant was
+  /// constructed with. The lane is retained precisely so a caller cannot
+  /// accidentally continue one CPU's accounting epoch with another CPU's
+  /// lifetime stolen total. `ran` is the part the running thread may be
+  /// charged; `stolen` is the part no thread may be charged. A missing sample
+  /// consumes nothing and returns `.unavailable`, making boundary uncertainty
+  /// explicit instead of guessing how much of the interval belonged to which
+  /// thread.
   @_semantics("tarwin.context.any")
   public mutating func account(
-    elapsed: UInt64, lane: ParavirtualStealLane, barrier: () -> Void
+    elapsed: UInt64, barrier: () -> Void
   ) -> ParavirtualStealAccountingOutcome {
     guard !corrupted else { return .corrupted }
     guard let evidence = lane.evidence(barrier: barrier) else { return .unavailable }

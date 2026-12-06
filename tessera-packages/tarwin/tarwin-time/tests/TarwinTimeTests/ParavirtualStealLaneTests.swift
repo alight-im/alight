@@ -107,7 +107,7 @@ private final class LaneMSREndpoint {
     #expect(
       lane.evidence(barrier: {})
         == ParavirtualStealEvidence(
-          sample: ParavirtualStealSample(stolen: 1_234, preempted: true),
+          cpu: 3, sample: ParavirtualStealSample(stolen: 1_234, preempted: true),
           preemption: .preempted))
   }
 
@@ -185,7 +185,7 @@ private final class LaneMSREndpoint {
     #expect(
       lane.evidence(barrier: {})
         == ParavirtualStealEvidence(
-          sample: ParavirtualStealSample(stolen: 777, preempted: false),
+          cpu: 5, sample: ParavirtualStealSample(stolen: 777, preempted: false),
           preemption: .running))
   }
 
@@ -356,18 +356,18 @@ private final class LaneMSREndpoint {
 
     memory.finishUpdate(stolen: 130, preempted: false, format: .x64)
     #expect(
-      accountant.account(elapsed: 100, lane: lane, barrier: {})
+      accountant.account(elapsed: 100, barrier: {})
         == .accounted(ran: 70, stolen: 30))
 
     memory.finishUpdate(stolen: 380, preempted: false, format: .x64)
     #expect(
-      accountant.account(elapsed: 100, lane: lane, barrier: {})
+      accountant.account(elapsed: 100, barrier: {})
         == .accounted(ran: 0, stolen: 100))
     #expect(
-      accountant.account(elapsed: 100, lane: lane, barrier: {})
+      accountant.account(elapsed: 100, barrier: {})
         == .accounted(ran: 0, stolen: 100))
     #expect(
-      accountant.account(elapsed: 100, lane: lane, barrier: {})
+      accountant.account(elapsed: 100, barrier: {})
         == .accounted(ran: 50, stolen: 50))
   }
 
@@ -381,18 +381,18 @@ private final class LaneMSREndpoint {
 
     memory.beginUpdate(format: .x64)
     #expect(
-      accountant.account(elapsed: 40, lane: lane, barrier: {}) == .unavailable)
+      accountant.account(elapsed: 40, barrier: {}) == .unavailable)
     memory.finishUpdate(stolen: 1_010, preempted: false, format: .x64)
     #expect(
-      accountant.account(elapsed: 40, lane: lane, barrier: {})
+      accountant.account(elapsed: 40, barrier: {})
         == .accounted(ran: 30, stolen: 10))
 
     memory.finishUpdate(stolen: 900, preempted: false, format: .x64)
     #expect(
-      accountant.account(elapsed: 40, lane: lane, barrier: {})
+      accountant.account(elapsed: 40, barrier: {})
         == .regressed(previous: 1_010, current: 900))
     memory.finishUpdate(stolen: 2_000, preempted: false, format: .x64)
     #expect(
-      accountant.account(elapsed: 40, lane: lane, barrier: {}) == .corrupted)
+      accountant.account(elapsed: 40, barrier: {}) == .corrupted)
   }
 }

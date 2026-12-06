@@ -111,7 +111,11 @@ func check() throws {
   let rngEnabled = ProcessInfo.processInfo.environment["TARBOOT_TEST_RNG"] == "1"
   let endpoint = isolatedPCI ? ",iommu_platform=on,disable-legacy=on" : ""
   let rngArgs = rngEnabled ? ["-object", "rng-random,filename=/dev/urandom,id=entropy", "-device", "virtio-rng-pci,rng=entropy" + endpoint + (isolatedPCI ? ",addr=2" : "")] : []
-  let tpmEnabled = ProcessInfo.processInfo.environment["TARBOOT_TEST_TPM"] == "1"
+  let tpmDiagnostic = ProcessInfo.processInfo.environment["TARBOOT_TEST_TPM"] == "1"
+  // Boot entropy is TPM evidence even when the probe does not enable the TPM
+  // measurement diagnostic. Keep the unproven virtio RNG attached as an
+  // adversarial non-authority, but always give an entropy run a real TPM.
+  let tpmEnabled = tpmDiagnostic || rngEnabled
   let state = URL(fileURLWithPath: "/tmp/tarwin-tpm-" + UUID().uuidString)
   let socket = state.appendingPathComponent("ctrl").path
   let emulator = Process()
@@ -169,7 +173,7 @@ func check() throws {
   var fixedArgs: [String] = []
   if fixed {
     guard a == "aarch64", !restore, (!cold || fixedRNG), !ro, !multiple, !secure, !displayEnabled,
-      tpmEnabled == fixedRNG, rngEnabled, gen == "0", generationArgs.isEmpty,
+      rngEnabled, gen == "0", generationArgs.isEmpty,
       let binary = ProcessInfo.processInfo.environment["TARBOOT_FIXED_BINARY"], binary.hasPrefix("/") else {
       throw Failure("fixed ID requires an isolated cold debug machine")
     }
@@ -392,7 +396,7 @@ func check() throws {
         }
       }
     }
-    if tpmEnabled, let log = try? Data(contentsOf:URL(fileURLWithPath:serial)),
+    if tpmDiagnostic, let log = try? Data(contentsOf:URL(fileURLWithPath:serial)),
       log.range(of:Data("TARWIN-LOG-CAPTURE-FAILED".utf8)) != nil {
       throw Failure("\(a): failed to capture primary firmware log")
     }
@@ -429,7 +433,7 @@ func check() throws {
         captured = true
       }
     }
-    if tpmEnabled, let log = try? Data(contentsOf: URL(fileURLWithPath: serial)),
+    if tpmDiagnostic, let log = try? Data(contentsOf: URL(fileURLWithPath: serial)),
       log.range(of: Data("TARWIN-TCG2-NOT-FOUND".utf8)) != nil
     {
       throw Failure("\(a): UEFI reports EFI_NOT_FOUND for the TCG2 protocol")
@@ -535,7 +539,7 @@ func check() throws {
   }
   guard bootKernel ? captured : guestShutdown(try Data(contentsOf: URL(fileURLWithPath: monitor)))
     else { throw Failure("\(a): missing guest-initiated shutdown event") }
-  if rngEnabled { print("\(a): physical TBIB, EFI RNG seed, randomized reservation and typed archive/map extents passed readback") }
+  if rngEnabled { print("\(a): physical TBIB, TPM seed, randomized reservation and typed archive/map extents passed readback") }
   if multiple { print("\(a): enumerated four distinct enabled CPU hardware IDs from firmware; boot CPU only") }
   if ProcessInfo.processInfo.environment["TARBOOT_TEST_BOOT_HART"] == "1" {
     guard a == "riscv64", multiple, uart.range(of: Data("TARWIN-RV64-BOOT-HART-PROTOCOL".utf8)) != nil
@@ -566,7 +570,7 @@ func check() throws {
     }
     print("\(a): post-exit debug text matches QMP scanout")
   }
-  if tpmEnabled {
+  if tpmDiagnostic {
     let console = String(decoding: uart, as: UTF8.self)
     func pcr(_ label: String) throws -> Data {
       let matches = console.components(separatedBy: label)

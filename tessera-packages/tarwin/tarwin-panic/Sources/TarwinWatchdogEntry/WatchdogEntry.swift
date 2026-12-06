@@ -38,6 +38,13 @@ func platformService() -> Bool
 @_extern(c, "tarwin_watchdog_platform_stop")
 @_semantics("tarwin.context.any")
 func platformStop() -> Bool
+/// Take the hardware's indication of whether the previous boot ended in a
+/// watchdog reset: 1 yes, 0 no, 2 when the hardware has no dependable
+/// indication. Taking a present indication clears it, so it describes one
+/// boot only. This is never called when the platform reports no watchdog.
+@_extern(c, "tarwin_watchdog_platform_take_reset_indication")
+@_semantics("tarwin.context.any")
+func platformTakeResetIndication() -> UInt8
 /// Report a lockup on a debug image. `kind` is 1 for a soft lockup and 2
 /// for a hard one. Release images panic instead of calling this.
 @_extern(c, "tarwin_watchdog_platform_lockup_report")
@@ -47,8 +54,12 @@ func platformLockupReport(
 
 /// The composition's hardware watchdog behind `PlatformWatchdog`.
 struct LinkedWatchdogHardware: PlatformWatchdog {
+  let maximumTimeoutNanoseconds: UInt64
+
   @_semantics("tarwin.context.any")
-  var maximumTimeoutNanoseconds: UInt64 { platformMaximumTimeout() }
+  init(maximumTimeoutNanoseconds: UInt64) {
+    self.maximumTimeoutNanoseconds = maximumTimeoutNanoseconds
+  }
   @_semantics("tarwin.context.any")
   mutating func start(timeoutNanoseconds: UInt64) -> Bool {
     platformStart(timeoutNanoseconds)
@@ -73,6 +84,11 @@ struct LinkedWatchdogHardware: PlatformWatchdog {
   /// A noncopyable servicer cannot sit in the installation behind an
   /// Optional, so the storage keeps it beside the header instead (PN-065).
   let servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?
+  /// The platform has watchdog hardware, even when it cannot count the
+  /// policy timeout. Its reset indication can still be boot evidence. This
+  /// is broader than `tarwin_watchdog_hardware_present`, which means usable
+  /// hardware with an installed servicer.
+  let hardwareExists: Bool
 
   // Invariant: the servicer pointer is the region of the installation's own
   // pinned storage `installWatchdogEntry` initialized, or nil; it is never
@@ -80,10 +96,12 @@ struct LinkedWatchdogHardware: PlatformWatchdog {
   @_semantics("tarwin.context.any")
   init(
     detector: consuming LockupDetector,
-    servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?
+    servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?,
+    hardwareExists: Bool
   ) {
     self.detector = detector
     unsafe self.servicer = servicer
+    self.hardwareExists = hardwareExists
   }
 }
 
@@ -168,11 +186,17 @@ public func watchdogEntryBytesRequired(cpuCount: UInt32) -> Int? {
   let servicerBase = unsafe (base + layout.servicer).bindMemory(
     to: WatchdogServicer<LinkedWatchdogHardware>.self, capacity: 1)
   var servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?
-  if let built = WatchdogServicer(hardware: LinkedWatchdogHardware(), policy: watchdogPolicy) {
+  let maximumTimeout = platformMaximumTimeout()
+  if maximumTimeout != 0,
+    let built = WatchdogServicer(
+      hardware: LinkedWatchdogHardware(maximumTimeoutNanoseconds: maximumTimeout),
+      policy: watchdogPolicy)
+  {
     unsafe servicerBase.initialize(to: built)
     unsafe servicer = servicerBase
   }
-  let installation = unsafe WatchdogInstallation(detector: detector, servicer: servicer)
+  let installation = unsafe WatchdogInstallation(
+    detector: detector, servicer: servicer, hardwareExists: maximumTimeout != 0)
   let installed = unsafe base.bindMemory(to: WatchdogInstallation.self, capacity: 1)
   unsafe installed.initialize(to: installation)
   unsafe watchdogInstallation = installed
@@ -401,4 +425,18 @@ public func tarwinWatchdogExtend() -> Bool {
     unsafe servicer.pointee.isArmed
   else { return false }
   return platformService()
+}
+
+/// Take the hardware's once-per-boot indication of whether the previous boot
+/// ended in a watchdog reset: 1 yes, 0 no, 2 unknown or unavailable. Calling
+/// it consumes the hardware indication. The boot composition that takes it
+/// must preserve the answer for diagnostics and recovery.
+@_cdecl("tarwin_watchdog_take_reset_indication")
+@_semantics("tarwin.context.any")
+// Invariant: the installation, once published, is never moved or freed.
+public func tarwinWatchdogTakeResetIndication() -> UInt8 {
+  guard let installation = unsafe watchdogInstallation, installation.pointee.hardwareExists
+  else { return 2 }
+  let answer = platformTakeResetIndication()
+  return answer <= 1 ? answer : 2
 }

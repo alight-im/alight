@@ -52,7 +52,7 @@ enum TarbootMeasuredBootHandoffGuide {
         DocText("Boot information block").docHeading(1).tocID("tbib")
 
         DocText(#"""
-        The boot information block is the single ownership transfer contract. It names train time, memory inventory, framebuffer and panic-record information when applicable, the copied device tree, measurement log and the other immutable handoff objects required by Tarwin. Fields are complete before kernel entry; there is no lazy handoff and no callback into tarboot.
+        The boot information block is the single ownership transfer contract. It names train time, memory inventory, framebuffer and panic-record information when applicable, the copied device tree, measurement log, fresh boot entropy and the other immutable handoff objects required by Tarwin. On UEFI that entropy is two independent TPM2_GetRandom samples, separate from the placement sample; the kernel never receives bytes merely asserted by a firmware RNG protocol. Fields are complete before kernel entry; there is no lazy handoff and no callback into tarboot.
         """#)
 
         DocText(#"""

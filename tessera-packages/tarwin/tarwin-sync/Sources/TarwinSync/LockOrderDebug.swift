@@ -42,6 +42,11 @@ public struct LockClass: Equatable, Sendable {
   public static var translationShootdown: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(7) }
   }
+  /// The counting state of a `KernelSemaphore` composition. It is outside
+  /// the embedded wait queue's leaf state so exact nesting is visible.
+  public static var semaphoreState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(8) }
+  }
 }
 
 /// The debug image's lock-order validation (Tarwin §15.1). An image compiled

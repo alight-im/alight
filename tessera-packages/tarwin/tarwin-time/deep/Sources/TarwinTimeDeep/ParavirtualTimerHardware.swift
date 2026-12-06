@@ -2,17 +2,17 @@ import TarwinTime
 
 /// The architecture-supplied access one x64 virtual CPU has to its raw
 /// counter and host-published scaling record. Implementations are CPU-local
-/// evidence sources: `clockRecord` is the registered pvclock record for the
-/// CPU on which the adapter runs, `readRawCounter` reads that CPU's
-/// architectural counter, and `memoryBarrier` is the architecture's load
-/// barrier. The port stores no Swift closure context, so embedded
-/// compositions can implement it with direct veneer calls and pinned record
-/// memory.
+/// evidence sources: `clockLane` is the registered pvclock lane of the CPU on
+/// which the adapter runs, `readRawCounter` reads that CPU's architectural
+/// counter, and `memoryBarrier` is the architecture's load barrier. The port
+/// stores no Swift closure context, so embedded compositions can implement it
+/// with direct veneer calls and a pinned lane.
 public protocol DeepParavirtualX64Port {
-  /// The 32-byte host-published scaling record. Its memory must remain
-  /// pinned, readable and registered with the host for the adapter's life.
+  /// The lane binding the 32-byte host-published scaling record to its owning
+  /// virtual CPU. Its memory must remain pinned, readable and registered with
+  /// the host for the adapter's life.
   @_semantics("tarwin.context.any")
-  var clockRecord: UnsafeRawPointer { get }
+  var clockLane: X64ParavirtualClockLane { get }
   /// The already-detected hypervisor feature evidence. Clock presence and
   /// machine stability are required before any record is consumed.
   @_semantics("tarwin.context.any")
@@ -57,9 +57,9 @@ public struct DeepParavirtualX64TimerHardware<
   public private(set) var architectural: Architectural
 
   /// Construct the conversion boundary. The caller of this unsafe initializer
-  /// vouches that `port.clockRecord` remains pinned, readable and registered
+  /// vouches that `port.clockLane` remains pinned, readable and registered
   /// with the host for the adapter's whole lifetime, and that the adapter is
-  /// used only on the virtual CPU owning both the record and comparator.
+  /// used only on the virtual CPU owning both the lane and comparator.
   /// Positive clock and stable-clock hypervisor evidence is required before
   /// construction; the per-read stable record flag is checked on every use.
   @_semantics("tarwin.context.any")
@@ -75,8 +75,7 @@ public struct DeepParavirtualX64TimerHardware<
   /// CPU-private or drifting scale cannot define one comparator epoch.
   @_semantics("tarwin.context.any")
   private func stableSnapshot() -> ParavirtualCounterSnapshot? {
-    guard let snapshot = unsafe ParavirtualCounterSnapshot.read(
-      clockRecord: port.clockRecord,
+    guard let snapshot = port.clockLane.snapshot(
       hypervisor: port.hypervisor,
       counter: { port.readRawCounter() },
       barrier: { port.memoryBarrier() }),
@@ -131,20 +130,19 @@ public struct DeepParavirtualX64TimerHardware<
   /// The concrete CPU-local x64 port beneath the paravirtual timer adapter.
   /// It reads the same LFENCE-bracketed TSC used by the direct TSC-deadline
   /// adapter and uses the exported LFENCE load barrier for pvclock's
-  /// versioned-copy protocol. The scaling record pointer is borrowed pinned
-  /// host-shared memory; ownership and registration are established before
-  /// construction exactly as for the registration plan itself.
+  /// versioned-copy protocol. The lane carries the scaling record's CPU and
+  /// memory ownership rather than reducing that evidence to a loose pointer.
   public struct DeepX64ParavirtualPort: DeepParavirtualX64Port {
-    public let clockRecord: UnsafeRawPointer
+    public let clockLane: X64ParavirtualClockLane
     public let hypervisor: ParavirtualHypervisor
 
-    /// The caller of this unsafe initializer vouches that `clockRecord` is
+    /// The caller of this unsafe initializer vouches that `clockLane` is
     /// pinned, readable, registered with the host and used only on the virtual
     /// CPU owning it for as long as the port or any adapter containing it is
     /// alive. Feature validation happens when the timer adapter is built.
     @_semantics("tarwin.context.any")
-    @unsafe public init(clockRecord: UnsafeRawPointer, hypervisor: ParavirtualHypervisor) {
-      self.clockRecord = clockRecord
+    @unsafe public init(clockLane: X64ParavirtualClockLane, hypervisor: ParavirtualHypervisor) {
+      self.clockLane = clockLane
       self.hypervisor = hypervisor
     }
 
@@ -164,9 +162,9 @@ public struct DeepParavirtualX64TimerHardware<
     /// paravirtual feature detection and registration ordering all remain
     /// preconditions established by platform composition.
     @_semantics("tarwin.context.any")
-    @unsafe public init?(clockRecord: UnsafeRawPointer, hypervisor: ParavirtualHypervisor) {
+    @unsafe public init?(clockLane: X64ParavirtualClockLane, hypervisor: ParavirtualHypervisor) {
       let port = unsafe DeepX64ParavirtualPort(
-        clockRecord: clockRecord, hypervisor: hypervisor)
+        clockLane: clockLane, hypervisor: hypervisor)
       self.init(port: port, architectural: DeepX64TscDeadlineHardware())
     }
   }

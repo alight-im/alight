@@ -1,15 +1,24 @@
 import TarwinTrace
 
-// The trace service's one fan-in of live kernel and user evidence. Kernel
-// rings keep OB-114's fair composition as one source; every attached user
-// ring is another source. One allocator lives for the whole export stream, so
-// kernel tracks, user-thread tracks and interned user counters can never
-// collide even as user rings come and go.
+// The trace service's one fan-in of live kernel, user and performance-sample
+// evidence. Kernel rings keep OB-114's fair composition as one source; every
+// attached user ring or performance-sample ring is another source. One
+// allocator lives for the whole export stream, so kernel tracks, user-thread
+// tracks, sample-session tracks and interned user counters can never collide
+// even as rings come and go.
 
 /// The service's token for one attached user trace ring. A token names both
 /// the fixed slot and that slot's generation, so detaching one ring can never
 /// make an older token detach a later occupant of the same slot.
 public struct PerfettoTraceEvidenceUserToken: Equatable, Sendable {
+  public let slot: Int
+  public let generation: UInt64
+}
+
+/// The service's token for one attached performance-sample ring. As with a
+/// user-ring token, the generation makes a stale handle incapable of detaching
+/// or inspecting a replacement ring in the same fixed slot.
+public struct PerfettoTraceEvidenceSampleToken: Equatable, Sendable {
   public let slot: Int
   public let generation: UInt64
 }
@@ -34,46 +43,85 @@ private final class PerfettoTraceEvidenceUserRing {
   }
 }
 
+private final class PerfettoTraceEvidenceSampleRing {
+  let mappingBase: UInt
+  var ring: PerfettoPerformanceSampleRing
+
+  init(mappingBase: UInt, ring: consuming PerfettoPerformanceSampleRing) {
+    self.mappingBase = mappingBase
+    self.ring = ring
+  }
+
+  var track: UInt64 { ring.track }
+  var consumed: UInt64 { ring.consumed }
+  var lost: UInt64 { ring.lost }
+
+  func step(sink: ([UInt8]) -> Bool) -> DrainResult {
+    ring.step(sink: sink)
+  }
+}
+
 /// One bounded, fair export pump over the kernel evidence of a boot image and
-/// a changing population of per-thread user trace rings.
+/// changing populations of per-thread user trace rings and per-session
+/// performance-sample rings.
 ///
 /// The kernel log and every CPU ring are OB-114's nested fair source. Each
-/// active user ring is one peer of that source: no continually busy user ring
-/// can starve the kernel evidence, and no busy kernel can starve a user ring.
-/// User slots are fixed at construction, while attachment, detachment and
-/// empty-slot skipping are indexed operations rather than scans of the fixed
-/// table. Detaching a ring ends its consumption without replaying or
-/// reallocating its track UUID. Track UUIDs are deliberately never reused
-/// within one output stream.
+/// active user or sample ring is one peer of that source: no continually busy
+/// ring can starve the kernel evidence, and no busy kernel can starve a user
+/// or sampling session. Slots are fixed at construction, while attachment,
+/// detachment and empty-slot skipping are indexed operations rather than scans
+/// of the fixed tables. Detaching a ring ends its consumption without
+/// replaying or reallocating its track UUID. Track UUIDs are deliberately
+/// never reused within one output stream.
+///
+/// Sample rings are kernel-backed transport memory. The composition that
+/// attaches one must therefore enforce the ring's ownership boundary; corrupt
+/// or timestamp-regressing sample bytes are fail-closed input evidence, not a
+/// producer-misbehavior class the exporter may silently isolate. Writable user
+/// trace rings receive OB-134's loss-marker and detachment behavior instead.
 public struct PerfettoTraceEvidence: ~Copyable {
   private var allocator: PerfettoTrackAllocator
   private var kernel: PerfettoKernelEvidence
   private var users: [PerfettoTraceEvidenceUserRing?]
+  private var samples: [PerfettoTraceEvidenceSampleRing?]
+  private let userCapacity: Int
+  private let sampleCapacity: Int
+  /// Generations indexed by fair-source slot: user slot `n` is `n`; sample
+  /// slot `n` is `userCapacity + n`. Zero is the retired generation.
   private var generations: [UInt64]
+  /// Mapping base to fair-source slot. One table prevents the same bytes from
+  /// becoming both a user ring and a sample ring in one output stream.
   private var activeByBase: [UInt: Int] = [:]
-  private var freeSlots: [Int] = []
+  private var freeUserSlots: [Int] = []
+  private var freeSampleSlots: [Int] = []
+  private var activeUsers = 0
+  private var activeSamples = 0
   private var previousActive: [Int]
   private var nextActive: [Int]
   private var firstActive = -1
   private var lastActive = -1
-  /// -1 is the nested kernel source; any other value is one active user slot.
+  /// -1 is the nested kernel source; any other value is one active user or
+  /// sample fair-source slot.
   private var nextSource = -1
   /// User rings detached after malformed evidence. Monotonic service evidence,
   /// never a resettable debugging convenience.
   private var malformedDetachments: UInt64 = 0
 
-  /// Bind the kernel rings and allocate `userCapacity` empty user slots.
-  /// `counterCapacity` is the service-wide bound of interned user counters.
-  /// Nil when the kernel evidence or allocator is invalid. The caller keeps
-  /// every ring mapping alive while the corresponding ring is attached.
+  /// Bind the kernel rings and allocate `userCapacity` empty user slots and
+  /// `sampleCapacity` empty performance-sample slots. `counterCapacity` is the
+  /// service-wide bound of interned user counters. Nil when the kernel evidence
+  /// or allocator is invalid. The caller keeps every ring mapping alive while
+  /// the corresponding ring is attached.
   public init?(
     logMapping: UnsafeMutableRawBufferPointer,
     traceMappings: [UnsafeMutableRawBufferPointer],
     userCapacity: Int,
     counterCapacity: Int,
+    sampleCapacity: Int = 0,
     firstTrack: UInt64 = 1
   ) {
-    guard userCapacity >= 0,
+    guard userCapacity >= 0, sampleCapacity >= 0,
+      userCapacity <= Int.max - sampleCapacity,
       var allocator = PerfettoTrackAllocator(
         firstTrack: firstTrack, counterCapacity: counterCapacity),
       let kernel = PerfettoKernelEvidence(
@@ -82,14 +130,23 @@ public struct PerfettoTraceEvidence: ~Copyable {
     var users: [PerfettoTraceEvidenceUserRing?] = []
     users.reserveCapacity(userCapacity)
     for _ in 0..<userCapacity { users.append(nil) }
+    var samples: [PerfettoTraceEvidenceSampleRing?] = []
+    samples.reserveCapacity(sampleCapacity)
+    for _ in 0..<sampleCapacity { samples.append(nil) }
     self.allocator = allocator
     self.kernel = kernel
     self.users = users
-    generations = [UInt64](repeating: 1, count: userCapacity)
-    freeSlots = userCapacity == 0
+    self.samples = samples
+    self.userCapacity = userCapacity
+    self.sampleCapacity = sampleCapacity
+    let slots = userCapacity + sampleCapacity
+    generations = [UInt64](repeating: 1, count: slots)
+    freeUserSlots = userCapacity == 0
       ? [] : [Int](stride(from: userCapacity - 1, through: 0, by: -1))
-    previousActive = [Int](repeating: -1, count: userCapacity)
-    nextActive = [Int](repeating: -1, count: userCapacity)
+    freeSampleSlots = sampleCapacity == 0
+      ? [] : [Int](stride(from: sampleCapacity - 1, through: 0, by: -1))
+    previousActive = [Int](repeating: -1, count: slots)
+    nextActive = [Int](repeating: -1, count: slots)
   }
 
   /// The Perfetto track of the kernel log.
@@ -102,7 +159,9 @@ public struct PerfettoTraceEvidence: ~Copyable {
   public func track(cpu: UInt64) -> UInt64? { kernel.track(cpu: cpu) }
 
   /// The number of user rings currently attached.
-  public var activeUserCount: Int { activeByBase.count }
+  public var activeUserCount: Int { activeUsers }
+  /// The number of performance-sample rings currently attached.
+  public var activeSampleCount: Int { activeSamples }
 
   /// Records accepted from the kernel log.
   public var logConsumed: UInt64 { kernel.logConsumed }
@@ -125,6 +184,17 @@ public struct PerfettoTraceEvidence: ~Copyable {
     return users[token.slot]
   }
 
+  private func sampleSource(_ slot: Int) -> Int { userCapacity + slot }
+
+  private func sampleRing(
+    _ token: PerfettoTraceEvidenceSampleToken
+  ) -> PerfettoTraceEvidenceSampleRing? {
+    guard samples.indices.contains(token.slot) else { return nil }
+    let source = sampleSource(token.slot)
+    guard generations[source] == token.generation else { return nil }
+    return samples[token.slot]
+  }
+
   /// The track of an attached user ring, or nil when `token` is stale or not
   /// part of this composition.
   public func userTrack(_ token: PerfettoTraceEvidenceUserToken) -> UInt64? {
@@ -143,6 +213,68 @@ public struct PerfettoTraceEvidence: ~Copyable {
     userRing(token)?.dropped
   }
 
+  /// The track of an attached performance-sample ring, or nil when `token` is
+  /// stale or not part of this composition.
+  public func sampleTrack(_ token: PerfettoTraceEvidenceSampleToken) -> UInt64? {
+    sampleRing(token)?.track
+  }
+
+  /// The attached sample ring's absolute consumer byte cursor.
+  public func sampleConsumed(_ token: PerfettoTraceEvidenceSampleToken) -> UInt64? {
+    sampleRing(token)?.consumed
+  }
+
+  /// Samples the attached ring's shared producer counted as lost.
+  public func sampleLost(_ token: PerfettoTraceEvidenceSampleToken) -> UInt64? {
+    sampleRing(token)?.lost
+  }
+
+  /// Put `source` at the end of the dense active-source list. The list links
+  /// only occupied slots, so an export step never scans empty fixed capacity.
+  private mutating func linkActive(_ source: Int) {
+    previousActive[source] = lastActive
+    nextActive[source] = -1
+    if lastActive == -1 {
+      firstActive = source
+    } else {
+      nextActive[lastActive] = source
+    }
+    lastActive = source
+  }
+
+  /// Remove `source` from the active-source list and answer the source that
+  /// followed it, using the kernel sentinel when the list wrapped there.
+  private mutating func unlinkActive(_ source: Int) -> Int {
+    let previous = previousActive[source]
+    let next = nextActive[source]
+    if previous == -1 {
+      firstActive = next
+    } else {
+      nextActive[previous] = next
+    }
+    if next == -1 {
+      lastActive = previous
+    } else {
+      previousActive[next] = previous
+    }
+    previousActive[source] = -1
+    nextActive[source] = -1
+    if nextSource == source { nextSource = next }
+    return next
+  }
+
+  /// Retire one occupied slot generation. Generation zero is the reserved
+  /// retired state: after 2^64-1 replacements the slot leaves service rather
+  /// than making a token from 2^64 attachments ago valid again.
+  private mutating func retireGeneration(_ source: Int) -> Bool {
+    if generations[source] == UInt64.max {
+      generations[source] = 0
+      return false
+    }
+    generations[source] += 1
+    return true
+  }
+
   /// Attach one canonical user trace ring. Nil when there is no free fixed
   /// slot, the mapping is not canonical, the same mapping is already attached,
   /// or the service allocator cannot allocate its thread track. Attachment
@@ -153,23 +285,17 @@ public struct PerfettoTraceEvidence: ~Copyable {
   ) -> PerfettoTraceEvidenceUserToken? {
     guard let base = mapping.baseAddress else { return nil }
     let mappingBase = UInt(bitPattern: base)
-    guard activeByBase[mappingBase] == nil, let slot = freeSlots.popLast() else { return nil }
+    guard activeByBase[mappingBase] == nil, let slot = freeUserSlots.popLast() else { return nil }
     guard let ring = PerfettoUserTraceRing(
       mapping: mapping, allocator: &allocator, label: label)
     else {
-      freeSlots.append(slot)
+      freeUserSlots.append(slot)
       return nil
     }
     users[slot] = PerfettoTraceEvidenceUserRing(mappingBase: mappingBase, ring: ring)
     activeByBase[mappingBase] = slot
-    previousActive[slot] = lastActive
-    nextActive[slot] = -1
-    if lastActive == -1 {
-      firstActive = slot
-    } else {
-      nextActive[lastActive] = slot
-    }
-    lastActive = slot
+    linkActive(slot)
+    activeUsers += 1
     return PerfettoTraceEvidenceUserToken(slot: slot, generation: generations[slot])
   }
 
@@ -184,37 +310,64 @@ public struct PerfettoTraceEvidence: ~Copyable {
     else { return false }
     users[token.slot] = nil
     activeByBase[detached.mappingBase] = nil
-    // The generation domain never wraps. A slot whose last generation is
-    // detached is retired rather than making a token from 2^64 attachments ago
-    // valid again; generation zero is the reserved retired state.
-    if generations[token.slot] == UInt64.max {
-      generations[token.slot] = 0
-    } else {
-      generations[token.slot] += 1
-    }
+    let reusable = retireGeneration(token.slot)
+    _ = unlinkActive(token.slot)
+    if reusable { freeUserSlots.append(token.slot) }
+    activeUsers -= 1
+    return true
+  }
 
-    let slot = token.slot
-    let previous = previousActive[slot]
-    let next = nextActive[slot]
-    if previous == -1 {
-      firstActive = next
-    } else {
-      nextActive[previous] = next
+  /// Attach one canonical performance-sample ring. Nil when there is no free
+  /// fixed sample slot, the mapping is not canonical, the same mapping is
+  /// already attached as either evidence kind, or the service allocator cannot
+  /// allocate its session track. Attachment resumes at the ring's published
+  /// byte tail through OB-136's service transport.
+  public mutating func attachPerformanceSample(
+    mapping: UnsafeMutableRawBufferPointer,
+    label: String
+  ) -> PerfettoTraceEvidenceSampleToken? {
+    guard let base = mapping.baseAddress else { return nil }
+    let mappingBase = UInt(bitPattern: base)
+    guard activeByBase[mappingBase] == nil, let slot = freeSampleSlots.popLast() else { return nil }
+    guard let ring = PerfettoPerformanceSampleRing(
+      mapping: mapping, allocator: &allocator, label: label)
+    else {
+      freeSampleSlots.append(slot)
+      return nil
     }
-    if next == -1 {
-      lastActive = previous
-    } else {
-      previousActive[next] = previous
-    }
-    previousActive[slot] = -1
-    nextActive[slot] = -1
-    if generations[slot] != 0 { freeSlots.append(slot) }
-    if nextSource == slot { nextSource = next }
+    samples[slot] = PerfettoTraceEvidenceSampleRing(mappingBase: mappingBase, ring: ring)
+    let source = sampleSource(slot)
+    activeByBase[mappingBase] = source
+    linkActive(source)
+    activeSamples += 1
+    return PerfettoTraceEvidenceSampleToken(slot: slot, generation: generations[source])
+  }
+
+  /// Detach one attached performance-sample ring. False when the token is
+  /// stale or names no active ring. As with user rings, detachment is not a
+  /// drain and retires the track UUID permanently within this output stream.
+  @discardableResult
+  public mutating func detachPerformanceSample(
+    _ token: PerfettoTraceEvidenceSampleToken
+  ) -> Bool {
+    guard samples.indices.contains(token.slot) else { return false }
+    let source = sampleSource(token.slot)
+    guard generations[source] == token.generation,
+      let detached = samples[token.slot]
+    else { return false }
+    samples[token.slot] = nil
+    activeByBase[detached.mappingBase] = nil
+    let reusable = retireGeneration(source)
+    _ = unlinkActive(source)
+    if reusable { freeSampleSlots.append(token.slot) }
+    activeSamples -= 1
     return true
   }
 
   /// The source after `source` in the repeating fair order. The nested kernel
-  /// source is first; active user rings follow in attachment order.
+  /// source is first; active user and sample rings follow in attachment order.
+  /// The kernel sentinel is also the end-of-list sentinel, so the order wraps
+  /// without a branch or scan.
   private func sourceAfter(_ source: Int) -> Int {
     if source == -1 { return firstActive == -1 ? -1 : firstActive }
     return nextActive[source]
@@ -223,26 +376,38 @@ public struct PerfettoTraceEvidence: ~Copyable {
   /// Export at most one record from the next fair source. `.progress` means
   /// one shared ring accepted one complete event packet or the export accepted
   /// one data-loss marker; `.empty` means the kernel composition and every
-  /// active user ring were empty. Backpressure leaves the fair cursor at that
-  /// source. Malformed kernel evidence remains fail-closed because kernel ring
-  /// memory is kernel-owned and its corruption indicts the exporter's input
-  /// composition. Malformed user evidence is different: user memory is writable
-  /// by its producer, so one thread must not poison every other thread and the
-  /// kernel. The export emits a sequence-level Perfetto loss marker; only after
-  /// the sink accepts that marker does it detach the offending ring and move
-  /// the fair cursor on. If the marker is backpressured the ring stays attached
-  /// and the same loss is retried rather than silently dropped.
+  /// active user and sample ring were empty. Backpressure leaves the fair
+  /// cursor at that source. Malformed kernel evidence remains fail-closed
+  /// because kernel ring memory is kernel-owned and its corruption indicts the
+  /// exporter's input composition. Malformed sample evidence is fail-closed
+  /// for the same transport-ownership reason. Malformed user evidence is
+  /// different: user memory is writable by its producer, so one thread must
+  /// not poison every other thread and the kernel. The export emits a
+  /// sequence-level Perfetto loss marker; only after the sink accepts that
+  /// marker does it detach the offending ring and move the fair cursor on. If
+  /// the marker is backpressured the ring stays attached and the same loss is
+  /// retried rather than silently dropped.
   public mutating func step(sink: ([UInt8]) -> Bool) -> DrainResult {
     let sources = activeByBase.count + 1
     var source = nextSource
     var empty = 0
     while empty < sources {
       let result: DrainResult
+      let userSource: Bool
       if source == -1 {
         result = kernel.step(sink: sink)
-      } else {
+        userSource = false
+      } else if source >= 0 && source < userCapacity {
         guard users.indices.contains(source), let box = users[source] else { return .invalid }
         result = box.step(allocator: &allocator, sink: sink)
+        userSource = true
+      } else {
+        let sampleSlot = source - userCapacity
+        guard source >= userCapacity, samples.indices.contains(sampleSlot),
+          let box = samples[sampleSlot]
+        else { return .invalid }
+        result = box.step(sink: sink)
+        userSource = false
       }
       switch result {
       case .empty:
@@ -255,7 +420,7 @@ public struct PerfettoTraceEvidence: ~Copyable {
         nextSource = source
         return .backpressure
       case .invalid:
-        guard source != -1 else {
+        guard userSource else {
           nextSource = source
           return .invalid
         }

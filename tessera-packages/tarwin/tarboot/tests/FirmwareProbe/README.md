@@ -60,18 +60,20 @@ screendump. To keep full-size evidence, set `TARBOOT_TEST_SCANOUT_DIR` to an
 existing empty directory. This exercises emulated scanout, not kernel entry
 or a hardware display driver.
 
-`TARBOOT_TEST_RNG=1 bash run.sh` attaches a host-backed virtio entropy device
-and requests a 64-byte seed with EFI RNG's RAW algorithm. Placement uses a
-separate RAW sample conditioned by tarboot's domain-separated BLAKE3/ChaCha
-stream; raw output is never a placement word. Provider discovery uses caller-owned
-scratch and fails if it cannot hold the firmware's complete handle list.
+`TARBOOT_TEST_RNG=1 bash run.sh` attaches both a host-backed virtio entropy
+device and a disposable TPM emulator. The virtio device is deliberately not
+authority: the probe proves boot seeds come instead from two independent
+TPM2_GetRandom samples through EFI TCG2, even though firmware also exposes
+UEFI RNG. Placement uses a separate TPM sample conditioned by tarboot's
+domain-separated BLAKE3/ChaCha stream; raw output is never a placement word.
+Failed or partial TPM entropy leaves no partial seed.
 The virtual window must fit all 2^18 aligned starts;
 the physical draw weights validated writable, write-back conventional descriptors
 by the number of fitting starts, rejecting modulo bias and unavailable candidates.
 Only successful EFI AllocateAddress acquires the exact physical extent. The
 probe rechecks it in the final map and exercises it after exit; no seed or
-address is logged. This does not map a kernel at the chosen VA or establish the
-entropy quality of any physical source.
+address is logged. This does not map a kernel at the chosen VA; the TPM is the
+physical entropy evidence while the virtio RNG remains unused firmware input.
 
 The probe snapshots ACPI 2.0 and FDT directory entries before exit. After exit
 it checks the RSDP and XSDT lengths and checksums, and walks the supplied FDT

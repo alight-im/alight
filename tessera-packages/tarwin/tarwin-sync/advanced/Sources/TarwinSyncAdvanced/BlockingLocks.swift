@@ -1110,3 +1110,114 @@ extension KernelEdgeWaitQueue {
       ready: { wake in machine.wakeEdgeWait(wake) })
   }
 }
+
+extension KernelSemaphore {
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
+    _ result: SemaphoreWaitResult,
+    deadline: UInt64,
+    machine: inout M
+  ) -> BlockingAcquireEnd {
+    switch result {
+    case .acquired: return .acquired
+    case .full: return .full
+    case .invalid: return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        // A correctly matched semaphore wake means the permit transfer had
+        // already removed this ticket before the scheduler made it runnable.
+        return .acquired
+      case .timeout:
+        return cancel(ticket) ? .timeout : .acquired
+      case .cancelled:
+        return cancel(ticket) ? .cancelled : .acquired
+      }
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmissionInterrupts<M: WaitQueueBlockingMachine>(
+    _ result: SemaphoreWaitResult,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingAcquireEnd {
+    switch result {
+    case .acquired: return .acquired
+    case .full: return .full
+    case .invalid: return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        return .acquired
+      case .timeout:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .acquired
+      case .cancelled:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .acquired
+      }
+    }
+  }
+
+  /// Sleep until one semaphore permit is acquired, fixed waiter storage is
+  /// full, the monotonic deadline fires or the scheduler cancels the wait.
+  /// As with sleeping-lock ownership, a direct permit grant that precedes a
+  /// timeout resume is reported as `.acquired`; cancellation cannot revoke a
+  /// permit after its FIFO transfer edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M
+  ) -> BlockingAcquireEnd {
+    let result = wait(thread: thread, context: context)
+    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+  }
+
+  /// Interrupt-safe form of `waitBlocking`. Admission and cancellation are
+  /// masked primitive edges; the scheduler park itself remains unmasked.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingAcquireEnd {
+    let result = waitInterrupts(
+      thread: thread, context: context, mask: mask, restore: restore)
+    return finishBlockingAdmissionInterrupts(
+      result, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+  }
+
+  /// Publish permits and forward exact FIFO transfer evidence to the
+  /// scheduler. The primitive validates the complete batch before mutation,
+  /// so `.atMaximum` reaches no machine callback and grants no partial waiter.
+  @_semantics("tarwin.context.any")
+  public borrowing func signalBlocking<M: WaitQueueBlockingMachine>(
+    count: UInt32 = 1,
+    machine: inout M
+  ) -> SemaphoreSignalResult {
+    signal(count: count) { wake in machine.wakeWait(wake) }
+  }
+
+  /// Interrupt-safe permit publication and scheduler forwarding. Callback
+  /// work remains bounded fixed publication inside the masked primitive edge,
+  /// exactly as `KernelWaitQueue.wakeBlockingInterrupts` specifies.
+  @_semantics("tarwin.context.any")
+  public borrowing func signalBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    count: UInt32 = 1,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> SemaphoreSignalResult {
+    signalInterrupts(
+      count: count,
+      wake: { wake in machine.wakeWait(wake) },
+      mask: mask, restore: restore)
+  }
+}

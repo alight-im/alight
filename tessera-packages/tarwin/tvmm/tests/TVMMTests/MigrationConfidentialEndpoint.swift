@@ -2,7 +2,7 @@ import Testing
 
 @testable import TVMM
 
-private final class ConfidentialEndpointRig {
+final class ConfidentialEndpointRig {
   var source = (0..<UInt64(4)).flatMap { page in
     [UInt8](repeating: UInt8(truncatingIfNeeded: page + 1), count: 4096)
   }
@@ -28,11 +28,11 @@ private final class ConfidentialEndpointRig {
   }
 }
 
-private func confidentialEndpointBytes32(seed: UInt8) -> [UInt8] {
+func confidentialEndpointBytes32(seed: UInt8) -> [UInt8] {
   (0..<32).map { seed &+ UInt8(truncatingIfNeeded: $0 * 13) }
 }
 
-private func confidentialEndpointKeys(epoch: UInt64 = 117) throws -> MigrationProvisionedKeys {
+func confidentialEndpointKeys(epoch: UInt64 = 117) throws -> MigrationProvisionedKeys {
   let exporter = try #require(
     MigrationChannelExporter(confidentialEndpointBytes32(seed: 4)))
   let context = try #require(
@@ -45,7 +45,7 @@ private func confidentialEndpointKeys(epoch: UInt64 = 117) throws -> MigrationPr
   return try #require(provisionMigrationKeys(exporter: exporter, context: context))
 }
 
-private func makeConfidentialEndpoints(
+func makeConfidentialEndpoints(
   keys: MigrationProvisionedKeys, epoch: UInt64 = 117
 ) throws -> (
   source: MigrationConfidentialSourceEndpoint,
@@ -63,19 +63,19 @@ private func makeConfidentialEndpoints(
   )
 }
 
-private func confidentialSuccess(_ result: Result<Int, MigrationConfidentialEndpointError>) -> Bool {
+func confidentialSuccess(_ result: Result<Int, MigrationConfidentialEndpointError>) -> Bool {
   if case .success = result { return true }
   return false
 }
 
-private func confidentialCleanEnd(
+func confidentialCleanEnd(
   _ result: Result<Void, MigrationConfidentialEndpointError>
 ) -> Bool {
   if case .success = result { return true }
   return false
 }
 
-private func feedConfidentialDestination(
+func feedConfidentialDestination(
   _ bytes: [UInt8], chunk: Int,
   destination: inout MigrationConfidentialDestinationEndpoint,
   rig: ConfidentialEndpointRig
@@ -97,7 +97,7 @@ private func feedConfidentialDestination(
   return .success(accepted)
 }
 
-private func feedConfidentialSource(
+func feedConfidentialSource(
   _ bytes: [UInt8], chunk: Int,
   source: inout MigrationConfidentialSourceEndpoint
 ) -> Result<Int, MigrationConfidentialEndpointError> {
@@ -114,7 +114,7 @@ private func feedConfidentialSource(
   return .success(accepted)
 }
 
-private func emitConfidentialDataPlane(
+func emitConfidentialDataPlane(
   rig: ConfidentialEndpointRig, source: inout MigrationConfidentialSourceEndpoint
 ) -> [UInt8]? {
   var stream: [UInt8] = []
@@ -287,4 +287,127 @@ private func emitConfidentialDataPlane(
   #expect(
     MigrationConfidentialDestinationEndpoint(endpoint: destinationEndpoint, transport: destinationPeer)
       != nil)
+}
+
+@Test func endpointFailurePoisonsOnlyTheConnectionWhoseInputWasAmbiguous() throws {
+  let keys = try confidentialEndpointKeys()
+  let rig = ConfidentialEndpointRig()
+  var (source, destination) = try makeConfidentialEndpoints(keys: keys)
+  var rawSource = try #require(
+    MigrationConfidentialPeer(role: .source, transport: keys.transport, epoch: keys.epoch))
+  let badResult = rawSource.protect(Array("not a migration envelope".utf8))
+  let bad = try badResult.get()
+
+  let result = destination.acceptSourceBytes(
+    bad, write: { rig.writeMemory($0, $1) }, apply: { rig.applyState($0) })
+  if case .failure(.endpoint(.framing(_))) = result {
+    // Expected.
+  } else {
+    Issue.record("authentic non-migration plaintext did not fail at the migration endpoint")
+  }
+  #expect(destination.inputIsFailed)
+  let poisoned = destination.acceptSourceBytes(
+    bad, write: { rig.writeMemory($0, $1) }, apply: { rig.applyState($0) })
+  if case .failure(.inputPoisoned) = poisoned {
+    // Expected.
+  } else {
+    Issue.record("the failed migration endpoint interpreted later input on the same connection")
+  }
+
+  var nextSource = try #require(source.replacementConnection(transport: keys.transport))
+  var nextDestination = try #require(destination.replacementConnection(transport: keys.transport))
+  #expect(!nextDestination.inputIsFailed)
+  let data = try #require(emitConfidentialDataPlane(rig: rig, source: &nextSource))
+  #expect(confidentialSuccess(feedConfidentialDestination(
+    data, chunk: 19, destination: &nextDestination, rig: rig)))
+  #expect(rig.destination == rig.source)
+}
+
+@Test func refusedDataEmissionConsumesNoConfidentialSequence() throws {
+  let keys = try confidentialEndpointKeys()
+  let rig = ConfidentialEndpointRig()
+  var (source, destination) = try makeConfidentialEndpoints(keys: keys)
+  var initialWire: [UInt8] = []
+  let initialCopied = source.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
+    initialWire.append(contentsOf: bytes)
+    return true
+  })
+  #expect(initialCopied)
+  #expect(confidentialSuccess(feedConfidentialDestination(
+    initialWire, chunk: 29, destination: &destination, rig: rig)))
+  #expect(rig.destination == rig.source)
+
+  // Dirty two non-contiguous pages so the pass has two memory frames. Accept
+  // the first and refuse the second before ciphertext publication. The
+  // refused offer must consume neither migration nor confidential ordering
+  // evidence; the retried cumulative bitmap therefore arrives without a gap.
+  rig.source[0] = 0xa5
+  rig.source[2 * 4096] = 0x5a
+  var wire: [UInt8] = []
+  var acceptedFrames = 0
+  let interrupted = source.precopyPass(words: [0b101], read: { rig.readMemory($0) }) { _, bytes in
+    guard acceptedFrames == 0 else { return false }
+    acceptedFrames += 1
+    wire.append(contentsOf: bytes)
+    return true
+  }
+  #expect(!interrupted)
+  #expect(acceptedFrames == 1)
+
+  let resumed = source.precopyPass(words: [0b101], read: { rig.readMemory($0) }) { _, bytes in
+    wire.append(contentsOf: bytes)
+    return true
+  }
+  #expect(resumed)
+  #expect(confidentialSuccess(feedConfidentialDestination(
+    wire, chunk: 31, destination: &destination, rig: rig)))
+  #expect(rig.destination == rig.source)
+}
+
+private func exactBoundaryMemoryEnvelope(keys: MigrationProvisionedKeys) throws -> [UInt8] {
+  let run = try #require(MigrationMemoryRun(firstPage: 0, pageCount: 1))
+  let frame = MigrationFrame(
+    epoch: keys.epoch, sequence: 0, pageShift: 12,
+    content: .memory(run, [UInt8](repeating: 0x6d, count: 4096)))
+  return try #require(sealAuthenticatedMigrationMemoryFrame(key: keys.authentication, frame: frame))
+}
+
+@Test func concatenatedMigrationEnvelopesAreNotOneConfidentialRecord() throws {
+  let keys = try confidentialEndpointKeys()
+  let rig = ConfidentialEndpointRig()
+  var (_, destination) = try makeConfidentialEndpoints(keys: keys)
+  var rawSource = try #require(
+    MigrationConfidentialPeer(role: .source, transport: keys.transport, epoch: keys.epoch))
+  let envelope = try exactBoundaryMemoryEnvelope(keys: keys)
+  let protected = try rawSource.protect(envelope + envelope).get()
+  let result = destination.acceptSourceBytes(
+    protected, write: { rig.writeMemory($0, $1) }, apply: { rig.applyState($0) })
+  if case .failure(.endpoint(.framing(_))) = result {
+    // Expected: one confidential record must be exactly one migration envelope.
+  } else {
+    Issue.record("two migration envelopes in one confidential record were interpreted")
+  }
+  #expect(destination.endpoint.session.transfer.memoryNextSequence == 0)
+  #expect(rig.destination == [UInt8](repeating: 0, count: rig.destination.count))
+}
+
+@Test func splitMigrationEnvelopeIsNotReassembledAcrossConfidentialRecords() throws {
+  let keys = try confidentialEndpointKeys()
+  let rig = ConfidentialEndpointRig()
+  var (_, destination) = try makeConfidentialEndpoints(keys: keys)
+  var rawSource = try #require(
+    MigrationConfidentialPeer(role: .source, transport: keys.transport, epoch: keys.epoch))
+  let envelope = try exactBoundaryMemoryEnvelope(keys: keys)
+  let firstHalf = Array(envelope.dropLast())
+  let protected = try rawSource.protect(firstHalf).get()
+  let result = destination.acceptSourceBytes(
+    protected, write: { rig.writeMemory($0, $1) }, apply: { rig.applyState($0) })
+  if case .failure(.endpoint(.framing(_))) = result {
+    // Expected: TVMS record boundaries are migration envelope boundaries.
+  } else {
+    Issue.record("a migration envelope fragment was buffered for a later confidential record")
+  }
+  #expect(destination.inputIsFailed)
+  #expect(destination.endpoint.session.transfer.memoryNextSequence == 0)
+  #expect(rig.destination == [UInt8](repeating: 0, count: rig.destination.count))
 }

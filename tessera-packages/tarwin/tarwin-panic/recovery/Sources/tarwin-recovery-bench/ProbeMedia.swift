@@ -23,6 +23,7 @@ private enum ProbeLayout {
   static let userDataBytes = 4096
   static let map = 0x2_0000
   static let keys = 144
+  static let watchdogResetIndication = 176
   static let credential = "correct horse battery staple"
 }
 
@@ -92,6 +93,9 @@ func writeProbeMedia(directory path: String, ramBase: UInt64) {
   put(UInt64(ProbeLayout.userData), into: &device, at: 128)
   put(UInt64(ProbeLayout.userDataBytes), into: &device, at: 136)
   for index in 0..<32 { device[ProbeLayout.keys + index] = UInt8(0xa0 + index) }
+  // The boot-composition stand-in preserved a positive watchdog-reset
+  // indication for this boot; the export must carry exactly that evidence.
+  device[ProbeLayout.watchdogResetIndication] = 1
   for index in 0..<ProbeLayout.userDataBytes {
     device[ProbeLayout.userData + index] = UInt8(truncatingIfNeeded: index &* 5 &+ 1)
   }

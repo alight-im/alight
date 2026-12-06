@@ -136,6 +136,11 @@ func watchdogPlatformStop() -> Bool {
   guard var hardware = makeWatchdog() else { return false }
   return hardware.stop()
 }
+@_cdecl("tarwin_watchdog_platform_take_reset_indication")
+func watchdogPlatformTakeResetIndication() -> UInt8 {
+  guard var hardware = makeWatchdog() else { return 2 }
+  return hardware.takeWatchdogResetIndication() ? 1 : 0
+}
 
 // MARK: Interrupts
 

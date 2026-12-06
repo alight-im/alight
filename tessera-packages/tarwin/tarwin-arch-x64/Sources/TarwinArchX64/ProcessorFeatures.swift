@@ -12,6 +12,9 @@ public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
   public static let supervisorProtectionKeys = Self(rawValue: 1 << 1)
   public static let indirectBranchPredictionBarrier = Self(rawValue: 1 << 2)
   public static let userProtectionKeys = Self(rawValue: 1 << 3)
+  /// Exact CLFLUSH/optimized cache-line maintenance evidence, including the
+  /// CPU-reported line width held beside this bit in `cacheLineMaintenance`.
+  public static let cacheLineMaintenance = Self(rawValue: 1 << 4)
 }
 
 /// Decomposed virtualization evidence for Tarwin §5.1. CPUID proves only the
@@ -93,6 +96,10 @@ public struct X64TargetFeatures: Sendable {
   public let userProtectionKeyState: Bool
   /// CPUID.7.0:ECX[16], the optional five-level paging mode.
   public let la57: Bool
+  /// Paired CLFLUSH line-width and optimized cache-maintenance instruction
+  /// evidence. CPUID leaf bits alone are insufficient without the width, so
+  /// the exact evidence stays as one value rather than as independent bits.
+  public let cacheLineMaintenance: X64CacheMaintenanceFeatures?
   /// Optional snapshot facts whose use requires machine-wide intersection.
   public let optionalFeatures: X64OptionalProcessorFeatures
 
@@ -141,11 +148,15 @@ public struct X64TargetFeatures: Sendable {
     userProtectionKeys = has(14, UInt64(1) << 3)
     userProtectionKeyState = userProtectionKeys && has(24, UInt64(1) << 9)
     la57 = has(14, UInt64(1) << 16)
+    cacheLineMaintenance = X64CacheMaintenanceFeatures(
+      cpuid1EBX: unsafe v[9], cpuid1EDX: unsafe v[11],
+      cpuid7EBX: unsafe v[13], cpuid7ECX: unsafe v[14])
     var optional = X64OptionalProcessorFeatures()
     if la57 { optional.insert(.la57) }
     if supervisorProtectionKeys { optional.insert(.supervisorProtectionKeys) }
     if indirectBranchPredictionBarrier { optional.insert(.indirectBranchPredictionBarrier) }
     if userProtectionKeyState { optional.insert(.userProtectionKeys) }
+    if cacheLineMaintenance != nil { optional.insert(.cacheLineMaintenance) }
     optionalFeatures = optional
     // CPUID.1:ECX (SSE3,PCLMUL,SSSE3,FMA,CX16,SSE4.1/2,MOVBE,POPCNT,
     // AES,XSAVE,AVX,F16C,RDRAND). 7:EBX (BMI1/2,AVX2,ERMS,RDSEED).
@@ -232,6 +243,10 @@ public struct X64ProcessorSetFeatures: Sendable {
   public private(set) var vmxMandatoryOnEveryCPU = true
   public private(set) var svmMandatoryOnEveryCPU = true
   public private(set) var commonOptionalFeatures = X64OptionalProcessorFeatures()
+  /// Exact cache-maintenance evidence usable on every inserted CPU, with the
+  /// conservative common line interval. Nil means at least one CPU lacks the
+  /// architectural baseline or no CPU has been inserted.
+  public private(set) var commonCacheLineMaintenance: X64CacheMaintenanceFeatures?
 
   @_semantics("tarwin.context.any")
   public init() {}
@@ -257,8 +272,14 @@ public struct X64ProcessorSetFeatures: Sendable {
 
     if first {
       commonOptionalFeatures = cpu.target.optionalFeatures
+      commonCacheLineMaintenance = cpu.target.cacheLineMaintenance
     } else {
       commonOptionalFeatures.formIntersection(cpu.target.optionalFeatures)
+      if let current = commonCacheLineMaintenance, let next = cpu.target.cacheLineMaintenance {
+        commonCacheLineMaintenance = current.intersected(with: next)
+      } else {
+        commonCacheLineMaintenance = nil
+      }
     }
   }
 

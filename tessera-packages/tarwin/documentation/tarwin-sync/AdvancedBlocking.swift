@@ -7,7 +7,7 @@ import DocKit
 enum AdvancedBlocking {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
+        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, fixed-storage counting semaphores, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
         """#)
 
         DocText("Parking is evidence, not a hint").docHeading(1).tocID("parking-evidence")
@@ -64,6 +64,16 @@ enum AdvancedBlocking {
         `downgradeWriteBlocking` is deliberately not a parking operation. The converting owner remains continuously owned while `KernelRwLock` changes exclusive ownership into shared ownership inside one gate; the adapter only forwards recomputed inheritance publications and same-edge reader wake evidence. A queued writer keeps writer preference across that conversion, so readers behind it do not receive an unfair early batch merely because the converting owner became shared.
         """#)
 
+        DocText("Counting semaphore edges").docHeading(1).tocID("counting-semaphores")
+
+        DocText(#"""
+        `KernelSemaphore` uses one private wait queue beneath its counting gate rather than exposing two independently serialized objects. That nesting is what makes the count and FIFO admission one edge: a waiter cannot queue behind a permit that a concurrent signal has already published, and a signal cannot pass a committed waiter without transferring a permit to it. Signal overflow is validated for the complete batch before mutation, so `.atMaximum` is non-destructive rather than a half-applied producer operation.
+        """#)
+
+        DocText(#"""
+        Semaphores deliberately carry no donation or inheritance interface. A thread that signals is not the owner of permits held by others, so there is no exact dependency owner to boost. Scheduler blocking uses the same exactly-once ticket rule as the sleeping locks: timeout or cancellation first resumes the machine, the adapter retracts the ticket inside the primitive, and failure to retract a live ticket means the permit grant had already won.
+        """#)
+
         DocText("Frozen wake snapshots").docHeading(1).tocID("frozen-wake-snapshots")
 
         DocText(#"""
@@ -89,7 +99,7 @@ enum AdvancedBlocking {
         DocText("Validation evidence").docHeading(1).tocID("validation-evidence")
 
         DocText(#"""
-        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
+        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence, semaphore overflow/FIFO grant accounting and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
         """#)
 
         DocText(#"""

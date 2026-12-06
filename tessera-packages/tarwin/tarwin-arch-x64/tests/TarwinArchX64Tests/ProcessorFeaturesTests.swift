@@ -231,3 +231,39 @@ import TarwinArchX64
   #expect(!noVirtualization.supportsTarwin)
   #expect(X64ProcessorSetFeatures().supportsTarwin == false)
 }
+
+@Test func cacheMaintenanceEvidenceIsPartOfProcessorSnapshotAndMachineIntersection() {
+  func target(lineUnits: UInt64?, clflushopt: Bool = false, clwb: Bool = false) -> X64TargetFeatures {
+    var snapshot = [UInt64](repeating: 0, count: 32)
+    snapshot[0] = 13
+    snapshot[4] = 0x80000007
+    if let lineUnits {
+      snapshot[9] = lineUnits << 8
+      snapshot[11] = UInt64(1) << 19
+    }
+    if clflushopt { snapshot[13] |= UInt64(1) << 23 }
+    if clwb { snapshot[13] |= UInt64(1) << 24 }
+    return snapshot.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+  let noHypervisor = X64HypervisorEvidence(
+    vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
+    eptVpidCapability: 0, svmCPUID: false, svmFeaturesEDX: 0)
+
+  let narrow = target(lineUnits: 8, clflushopt: true, clwb: true)
+  #expect(narrow.cacheLineMaintenance != nil)
+  #expect(narrow.optionalFeatures.contains(.cacheLineMaintenance))
+  #expect(target(lineUnits: nil).cacheLineMaintenance == nil)
+
+  var machine = X64ProcessorSetFeatures()
+  machine.insert(X64CPUFeatureEvidence(target: narrow, hypervisor: noHypervisor))
+  machine.insert(X64CPUFeatureEvidence(
+    target: target(lineUnits: 16, clflushopt: true), hypervisor: noHypervisor))
+  #expect(machine.commonCacheLineMaintenance?.lineBytes == 64)
+  #expect(
+    machine.commonCacheLineMaintenance.map {
+      x64CacheMaintenanceInstruction(for: .writeBack, features: $0)
+    } == .clflushopt)
+
+  machine.insert(X64CPUFeatureEvidence(target: target(lineUnits: nil), hypervisor: noHypervisor))
+  #expect(machine.commonCacheLineMaintenance == nil)
+}

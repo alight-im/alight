@@ -13,6 +13,10 @@ public enum FirmwareExit {
 /// the SysV x64 ABI: the x64 loader must itself be built for the Microsoft x64 ABI.
 #if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
 
+  typealias LocateHandles = @convention(c) (
+    UInt32, UnsafeRawPointer, UnsafeRawPointer?, UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer
+  ) -> UInt
+
   private struct MappedBytes: ByteSource {
     var base: UnsafeRawPointer
     var size: UInt64
@@ -198,10 +202,11 @@ public enum FirmwareExit {
       return bootMode(revision:system.load(fromByteOffset:8,as:UInt32.self), get:get)
     }
 
-    /// Fill the dedicated 64-byte TBIB field using exclusive, 8-byte-aligned
-    /// handle scratch. The buffers must be disjoint from each other and from
-    /// captured log storage. Firmware/source provenance is checked separately;
-    /// firmware failures clear output.
+    /// Fill the dedicated 64-byte TBIB field from the machine's TPM. The
+    /// output and `scratch` must be disjoint from captured log storage;
+    /// `scratch` remains part of this compatibility interface but the TPM
+    /// transport uses fixed internal command storage, not firmware RNG
+    /// handle discovery. Firmware failures clear output.
     @unsafe public func readBootSeed(
       into bytes: UnsafeMutableRawBufferPointer, scratch: UnsafeMutableRawBufferPointer
     ) -> Bool {
@@ -209,8 +214,12 @@ public enum FirmwareExit {
         || (disjointFirmwareStorage(capturedLogBase, capturedLogLength, UnsafeRawPointer(bytes.baseAddress), bytes.count)
           && disjointFirmwareStorage(capturedLogBase, capturedLogLength,
             UnsafeRawPointer(scratch.baseAddress), scratch.count)) else { return false }
-      return FirmwareRNG.readSeed(
-        locate, handles: handles, protocolFor: protocolFor, scratch: scratch, into: bytes)
+      guard let locate, let tcg = FirmwareTCG.open(locate)
+      else {
+        bytes.initializeMemory(as: UInt8.self, repeating: 0)
+        return false
+      }
+      return tcg.readEntropy64(into: bytes)
     }
 
     /// Index and SHA-256 Name digest are trusted installation policy, never
@@ -277,12 +286,12 @@ public enum FirmwareExit {
     }
 
     /// Choose separate virtual/physical positions with fresh conditioned
-    /// platform-entropy words. The entropy sample is separate from the TBIB
-    /// boot seed and raw output is never used directly as a placement word.
-    /// Platform admission must independently establish that every firmware
-    /// RNG provider this discovery can select is trustworthy and seeded from
-    /// a hardware entropy source. RAW support alone does not prove that fact.
-    /// This acquires only uninitialized data pages. It neither establishes a
+    /// TPM-entropy words. The entropy sample is separate from the TBIB boot
+    /// seed and raw output is never used directly as a placement word. The
+    /// TPM is section 5.2's accepted entropy evidence here; firmware RNG
+    /// protocol output is not accepted because the protocol does not prove
+    /// the provenance of its source. This acquires only uninitialized data
+    /// pages. It neither establishes a
     /// page-table mapping nor grants authority to relocate or execute an image.
     @unsafe public func reserveImage(count: UInt, alignment: UInt64, positions: KernelPositions,
       map: UnsafeMutableRawBufferPointer, into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
@@ -292,8 +301,10 @@ public enum FirmwareExit {
       else { return nil }
       var entropy = InlineArray<64, UInt8>(repeating: 0)
       let seeded = withUnsafeMutableBytes(of: &entropy) {
-        FirmwareRNG.readSeed(
-          locate, handles: handles, protocolFor: protocolFor, scratch: map, into: $0)
+        if let locate, let tcg = FirmwareTCG.open(locate) {
+          return tcg.readEntropy64(into: $0)
+        }
+        return false
       }
       guard seeded else {
         for i in 0..<64 { entropy[i] = 0 }

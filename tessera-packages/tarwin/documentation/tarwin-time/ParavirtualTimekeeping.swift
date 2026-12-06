@@ -33,6 +33,14 @@ enum TarwinParavirtualTimekeeping {
         The wall-clock record is read with the same consistent-copy discipline as the scaling record. A UTC seed is composed only when two consecutive scaling-record copies are unchanged around the architectural counter sample, proving that the host did not replace the conversion across that sample. The seed names the exact counter instant it used; later clock publication must use that instant rather than pairing the computed UTC with a casually reread counter.
         """#)
 
+        DocText(#"""
+        Clock registration is not complete when its MSR readback succeeds: the guest still has to know which virtual CPU owns which scaling record and how long that memory remains host-writeable. x64 clock lanes make that ownership explicit. The boot CPU's complete setup validates CPU identity, positive clock evidence, physical placement and both virtual record shapes before either MSR write, then returns the global wall-clock binding and boot lane only after exact enabled readback. Secondary CPUs use the system-time-only operation, so registering another lane never republishes global UTC evidence. Lane equality includes both CPU identity and exact record memory, and system-time teardown requires exact disabled readback before memory may be unpinned.
+        """#)
+
+        DocText(#"""
+        The lane is also the preferred bootstrap and comparator input. A synthetic machine clock is sampled from a bound lane, and the UTC-bearing form reads the bound wall-clock record at exactly the same proven scale/counter snapshot. The deep x64 timer port carries that lane into inverse comparator conversion, so reading time and programming hardware cannot drift apart into separately owned raw record pointers. This keeps record ownership, CPU identity and UTC/counter pairing in one composition rather than letting a caller assemble them from unrelated pointers. Per-vCPU instability remains explicit: without both stability bits a lane sample is evidence only for its own virtual CPU and cannot become the machine clock.
+        """#)
+
         DocText("Forward and inverse conversion").docHeading(1).tocID("conversion")
 
         DocText(#"""
@@ -76,11 +84,11 @@ enum TarwinParavirtualTimekeeping {
         """#)
 
         DocText(#"""
-        Lane teardown is also lifetime evidence. x64 teardown writes the disabled steal-time MSR encoding on the current CPU and requires exact zero readback before the caller may unpin record memory; write refusal, readback uncertainty or a nonzero mismatch means the host-write lifetime is continuing or unknown. rv64 teardown emits the wide all-ones STA encoding once and preserves refusal. Arm memory is host-owned, so there is no guest unregister operation to imitate.
+        Lane teardown is also lifetime evidence. x64 teardown writes the disabled steal-time MSR encoding on the current CPU and requires exact zero readback before the caller may unpin record memory; write refusal, readback uncertainty or a nonzero mismatch means the host-write lifetime is continuing or unknown. rv64 teardown emits the wide all-ones STA encoding once and preserves refusal. Arm memory is host-owned, so there is no guest unregister operation to imitate. Lane evidence itself carries the owning CPU together with tri-state preemption, so a waiter never has to reunite a Boolean payload with a separately stated CPU number.
         """#)
 
         DocText(#"""
-        Accounting consumes only deltas after the accrual starts. If a coarse publication covers more stolen time than one scheduler interval, the remainder carries into later intervals. Ran plus stolen time therefore sums exactly to elapsed time, and stolen time is charged to no thread. A torn sample consumes no accrual state and returns explicit unavailability. Because the record is specified as a monotonic lifetime total, a backwards total is host-contract corruption: the accounting epoch terminates fail-closed instead of using wrapping subtraction to invent an enormous theft.
+        Accounting consumes only deltas after the accrual starts and is bound to the lane that supplied its baseline. If a coarse publication covers more stolen time than one scheduler interval, the remainder carries into later intervals. Ran plus stolen time therefore sums exactly to elapsed time, and stolen time is charged to no thread. A torn sample consumes no accrual state and returns explicit unavailability. Because the record is specified as a monotonic lifetime total, a backwards total is host-contract corruption: the accounting epoch terminates fail-closed instead of using wrapping subtraction to invent an enormous theft. Retaining the lane in the accountant makes cross-CPU continuation unrepresentable at the package boundary rather than merely forbidden in a comment.
         """#)
 
         DocText("Directed hints and waiting policy").docHeading(1).tocID("waiting")
@@ -90,7 +98,7 @@ enum TarwinParavirtualTimekeeping {
         """#)
 
         DocText(#"""
-        The spin policy is deliberately small. Machine-shape corruption is explicit. If the holder is preempted and yield exists, spinning is pointless and the policy yields to that holder immediately. If the ordinary spin budget is exhausted and kick exists, the waiter may enter the paravirtual halt path because the matching wake facility exists. Otherwise it remains on the caller's architectural fallback. The policy does not own the lock, halt the CPU itself or retry failed hypercalls.
+        The spin policy is deliberately small. Machine-shape corruption is explicit. Lock-owner evidence binds the owner CPU to that same CPU's steal sample or records that no fresh sample existed; cross-CPU evidence cannot be represented. Only positive preemption yields to the holder immediately when yield exists — Arm's unknown preemption remains unknown. If the ordinary spin budget is exhausted and kick exists, the waiter may enter the paravirtual halt path because the matching wake facility exists. Otherwise it remains on the caller's architectural fallback. The policy does not own the lock, halt the CPU itself or retry failed hypercalls.
         """#)
     }
 }

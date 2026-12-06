@@ -19,6 +19,10 @@ enum RecoveryCable {
         CRC-32C is accidental-damage evidence, not authentication. A recovery train is still authenticated by the device before anything it describes is installed. Conversely, a checksum failure means the frame is not acted on even when its kind and payload look plausible; this is particularly important for erase credentials and recovery commands.
         """#)
 
+        DocText(#"""
+        Frame revision 1 and answer revisioning are different layers. The frame format is unchanged; a revision-2 `status` answer is a larger payload whose slot-state artifact carries watchdog-reset evidence. Current hosts read both revision-1 and revision-2 status answers. Older evidence remains useful, but absence of watchdog evidence in it is unknown rather than proof that no watchdog reset occurred.
+        """#)
+
         DocText("Host streams").docHeading(1).tocID("host-streams")
 
         DocText(#"""

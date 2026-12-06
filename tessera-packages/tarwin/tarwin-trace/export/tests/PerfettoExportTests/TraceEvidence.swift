@@ -59,7 +59,10 @@ private final class TraceEvidenceBox {
   var evidence: PerfettoTraceEvidence
   let userToken: PerfettoTraceEvidenceUserToken
 
-  init?(cpus: UInt64 = 2, capacity: UInt64 = 64, userCapacity: Int = 4, counterCapacity: Int = 8) {
+  init?(
+    cpus: UInt64 = 2, capacity: UInt64 = 64, userCapacity: Int = 4, counterCapacity: Int = 8,
+    sampleCapacity: Int = 0
+  ) {
     guard let traceBytes = KernelTraceRings.storageBytes(cpus: cpus, capacity: capacity),
       let logBytes = KernelLog.storageBytes(capacity: capacity)
     else { return nil }
@@ -89,7 +92,7 @@ private final class TraceEvidenceBox {
     }
     guard var evidence = PerfettoTraceEvidence(
       logMapping: log.ringRegion, traceMappings: traceRegions,
-      userCapacity: userCapacity, counterCapacity: counterCapacity),
+      userCapacity: userCapacity, counterCapacity: counterCapacity, sampleCapacity: sampleCapacity),
       let userToken = evidence.attachUserTrace(mapping: user.storage, label: "thread 44")
     else {
       traceStorage.deallocate()
@@ -133,9 +136,18 @@ private final class TraceEvidenceBox {
   func detachUserTrace(_ token: PerfettoTraceEvidenceUserToken) -> Bool {
     evidence.detachUserTrace(token)
   }
+  func attachPerformanceSample(
+    mapping: UnsafeMutableRawBufferPointer, label: String
+  ) -> PerfettoTraceEvidenceSampleToken? {
+    evidence.attachPerformanceSample(mapping: mapping, label: label)
+  }
+  func detachPerformanceSample(_ token: PerfettoTraceEvidenceSampleToken) -> Bool {
+    evidence.detachPerformanceSample(token)
+  }
   var logTrack: UInt64 { evidence.logTrack }
   var activeUserCount: Int { evidence.activeUserCount }
   var malformedUserDetachments: UInt64 { evidence.malformedUserDetachments }
+  var activeSampleCount: Int { evidence.activeSampleCount }
   var logConsumed: UInt64 { evidence.logConsumed }
   var kernelTraceConsumed: UInt64 { evidence.kernelTraceConsumed }
   func track(cpu: UInt64) -> UInt64? { evidence.track(cpu: cpu) }
@@ -144,6 +156,15 @@ private final class TraceEvidenceBox {
   }
   func userConsumed(_ token: PerfettoTraceEvidenceUserToken) -> UInt64? {
     evidence.userConsumed(token)
+  }
+  func sampleTrack(_ token: PerfettoTraceEvidenceSampleToken) -> UInt64? {
+    evidence.sampleTrack(token)
+  }
+  func sampleConsumed(_ token: PerfettoTraceEvidenceSampleToken) -> UInt64? {
+    evidence.sampleConsumed(token)
+  }
+  func sampleLost(_ token: PerfettoTraceEvidenceSampleToken) -> UInt64? {
+    evidence.sampleLost(token)
   }
 }
 
@@ -395,6 +416,295 @@ private final class TraceEvidenceBox {
   // ring remain behind it for ordinary ordered export.
   #expect(box.drainOne() == .progress)
   #expect(box.userConsumed(box.userToken) == 1)
+}
+
+/// One canonical performance-sample record for fan-in tests. The chain has
+/// one frame so every record has the same small tightly packed length.
+private func traceEvidenceSample(
+  time: UInt64, target: UInt64 = 44, frame: UInt64 = 0x1000
+) -> (bytes: [UInt8], length: UInt64)? {
+  var bytes = [UInt8](repeating: 0, count: Int(PerformanceSampleLayout.recordBytes))
+  var stepped = false
+  let length = writePerformanceSample(
+    time, target, backend: .intelPEBS, firstFrame: 1,
+    frameStep: { _ in
+      guard !stepped else { return nil }
+      stepped = true
+      return (next: 0, pc: frame)
+    },
+    shadowPC: { _ in nil },
+    capacity: UInt64(bytes.count),
+    write: {
+      bytes[Int($0)] = $1
+      return true
+    })
+  guard length != 0 else { return nil }
+  return (bytes, length)
+}
+
+/// Canonical sample-ring storage plus its producer, hidden behind class
+/// forwarding methods because test macros cannot capture a noncopyable value.
+private final class TraceEvidenceSampleRing {
+  let storage: UnsafeMutableRawBufferPointer
+  private var producer: PerformanceSampleRingProducer
+
+  init?(capacity: UInt64 = 4096) {
+    guard let bytes = PerformanceSampleRingLayout.regionBytes(capacity: capacity) else {
+      return nil
+    }
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(bytes), alignment: 4096)
+    guard let memory = PerformanceSampleRingMemory(region: storage, capacity: capacity)
+    else {
+      storage.deallocate()
+      return nil
+    }
+    self.storage = storage
+    producer = PerformanceSampleRingProducer(memory: memory)
+  }
+
+  deinit { storage.deallocate() }
+
+  func publish(_ sample: (bytes: [UInt8], length: UInt64)) -> PerformanceSampleRingWriteResult {
+    producer.publishRecord(cpu: 0, length: sample.length) { sample.bytes[Int($0)] }
+  }
+}
+
+@Test func traceEvidenceExportsPerformanceSamplesAsFairPeersInOneTrackNamespace() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: 2))
+  let sampleRing = try #require(TraceEvidenceSampleRing())
+  let sampleToken = try #require(
+    box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+  #expect(box.activeSampleCount == 1)
+
+  let sample = try #require(traceEvidenceSample(time: 90))
+  #expect(sampleRing.publish(sample) == .stored)
+  #expect(box.user.produce(monotonic: 80) == .stored)
+
+  var steps: [(result: DrainResult, packets: [[UInt8]])] = []
+  for _ in 0..<2 {
+    var packets: [[UInt8]] = []
+    let result = box.step { packet in
+      packets.append(packet)
+      return true
+    }
+    steps.append((result, packets))
+  }
+  #expect(steps.map(\.result) == [.progress, .progress])
+  #expect(steps.map { $0.packets.count } == [2, 2])
+
+  let userTrack = try #require(box.userTrack(box.userToken))
+  let sampleTrack = try #require(box.sampleTrack(sampleToken))
+  #expect(sampleTrack != userTrack)
+  #expect(sampleTrack != box.logTrack)
+  #expect(sampleTrack != box.track(cpu: 0))
+  #expect(steps[0].packets[0] == perfettoTrack(userTrack, "thread 44", false))
+  #expect(steps[1].packets[0] == perfettoTrack(sampleTrack, "session 44", false))
+  #expect(
+    steps[1].packets[1]
+      == perfettoPerformanceSamplePacket(
+        track: sampleTrack, length: sample.length, byte: { sample.bytes[Int($0)] })?.packet)
+  #expect(box.sampleConsumed(sampleToken) == sample.length)
+  #expect(box.drainOne() == .empty)
+}
+
+@Test func traceEvidenceSampleDetachmentRevokesTokensAndReattachmentResumesAtByteTail() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: 1))
+  let sampleRing = try #require(TraceEvidenceSampleRing())
+  let firstToken = try #require(
+    box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+  // One fixed slot is occupied, and the same bytes cannot enter the fan-in as
+  // a second sample or as a user ring.
+  let otherRing = try #require(TraceEvidenceSampleRing())
+  #expect(box.attachPerformanceSample(mapping: otherRing.storage, label: "full") == nil)
+  #expect(box.attachUserTrace(mapping: sampleRing.storage, label: "not user") == nil)
+
+  let first = try #require(traceEvidenceSample(time: 100))
+  #expect(sampleRing.publish(first) == .stored)
+  #expect(box.drainOne() == .progress)
+  #expect(box.sampleConsumed(firstToken) == first.length)
+  #expect(box.detachPerformanceSample(firstToken))
+  #expect(!box.detachPerformanceSample(firstToken))
+  #expect(box.sampleTrack(firstToken) == nil)
+  #expect(box.activeSampleCount == 0)
+
+  let secondToken = try #require(
+    box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44 replacement"))
+  #expect(secondToken != firstToken)
+  #expect(box.activeSampleCount == 1)
+  // Reattachment is a replacement consumer of the canonical ring and resumes
+  // at its published byte tail rather than replaying accepted evidence.
+  #expect(box.drainOne() == .empty)
+  let second = try #require(traceEvidenceSample(time: 101, frame: 0x2000))
+  #expect(sampleRing.publish(second) == .stored)
+  #expect(box.drainOne() == .progress)
+  #expect(box.sampleConsumed(secondToken) == first.length + second.length)
+  #expect(box.sampleConsumed(firstToken) == nil)
+}
+
+@Test func traceEvidenceSampleBackpressureKeepsTheFairCursorAndByteEvidence() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: 1))
+  let sampleRing = try #require(TraceEvidenceSampleRing())
+  let sampleToken = try #require(
+    box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+  let sample = try #require(traceEvidenceSample(time: 120))
+  #expect(sampleRing.publish(sample) == .stored)
+
+  #expect(box.step { _ in false } == .backpressure)
+  #expect(box.sampleConsumed(sampleToken) == 0)
+
+  // While the sample is stalled, later user evidence must not overtake it:
+  // the same sample source is retried first, with no duplicate declaration.
+  #expect(box.user.produce(monotonic: 110) == .stored)
+  var declarationOnly: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      guard declarationOnly.isEmpty else { return false }
+      declarationOnly.append(packet)
+      return true
+    } == .backpressure)
+  let sampleTrack = try #require(box.sampleTrack(sampleToken))
+  #expect(declarationOnly == [perfettoTrack(sampleTrack, "session 44", false)])
+  #expect(box.sampleConsumed(sampleToken) == 0)
+
+  var output: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      output.append(packet)
+      return true
+    } == .progress)
+  #expect(output.count == 1)
+  #expect(
+    output[0]
+      == perfettoPerformanceSamplePacket(
+        track: sampleTrack, length: sample.length, byte: { sample.bytes[Int($0)] })?.packet)
+  #expect(box.sampleConsumed(sampleToken) == sample.length)
+}
+
+@Test func traceEvidenceMalformedSampleEvidenceFailsClosedWithoutDetachment() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: 1))
+  let sampleRing = try #require(TraceEvidenceSampleRing())
+  let sampleToken = try #require(
+    box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+  let sample = try #require(traceEvidenceSample(time: 130))
+  #expect(sampleRing.publish(sample) == .stored)
+  // Damage the frame PC in shared memory after publication. Unlike a writable
+  // user trace ring, this kernel-backed transport is fail-closed input.
+  sampleRing.storage[Int(PerformanceSampleRingLayout.recordsOffset + 24)] = 0
+  sampleRing.storage[Int(PerformanceSampleRingLayout.recordsOffset + 25)] = 0
+
+  var output: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      output.append(packet)
+      return true
+    } == .invalid)
+  #expect(output.isEmpty)
+  #expect(box.activeSampleCount == 1)
+  #expect(box.sampleConsumed(sampleToken) == 0)
+
+  // The failure neither detaches the ring nor lets later user evidence pass
+  // it in the unified output stream.
+  #expect(box.user.produce(monotonic: 125) == .stored)
+  #expect(box.step { _ in true } == .invalid)
+  #expect(box.activeSampleCount == 1)
+}
+
+@Test func traceEvidenceExportsSampleRingLossBeforeQueuedSampleEvidence() throws {
+  let box = try #require(TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: 1))
+  let sampleRing = try #require(TraceEvidenceSampleRing())
+  let sampleToken = try #require(
+    box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+  let frames = (0..<128).map { UInt64(0x1000 + $0 * 0x10) }
+  let shadows = (0..<128).map { UInt64(0x8200 + $0 * 0x10) }
+  var frameIndex = 0
+  var bytes = [UInt8](repeating: 0, count: Int(PerformanceSampleLayout.recordBytes))
+  let length = writePerformanceSample(
+    140, 44, backend: .intelPEBS, firstFrame: 1,
+    frameStep: { _ in
+      guard frameIndex < frames.count else { return nil }
+      let pc = frames[frameIndex]
+      frameIndex += 1
+      return (next: frameIndex < frames.count ? 1 : 0, pc: pc)
+    },
+    shadowPC: { index in
+      index < shadows.count ? shadows[Int(index)] : nil
+    },
+    capacity: UInt64(bytes.count),
+    write: {
+      bytes[Int($0)] = $1
+      return true
+    })
+  #expect(length == PerformanceSampleLayout.recordBytes)
+  let sample = (bytes: bytes, length: length)
+  #expect(sampleRing.publish(sample) == .stored)
+  #expect(sampleRing.publish(sample) == .full)
+
+  #expect(box.step { _ in false } == .backpressure)
+  #expect(box.sampleConsumed(sampleToken) == 0)
+  var markers: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      markers.append(packet)
+      return true
+    } == .progress)
+  #expect(markers == [perfettoLossMarker()])
+  #expect(box.sampleConsumed(sampleToken) == 0)
+  #expect(box.sampleLost(sampleToken) == 1)
+
+  // Loss acceptance does not consume or reorder the stored sample behind it.
+  #expect(box.drainOne() == .progress)
+  #expect(box.sampleConsumed(sampleToken) == sample.length)
+}
+
+/// Scale benchmark for sample rings inside the unified fan-in: empty fixed
+/// sample slots must cost nothing, and export must remain flat in the number
+/// of samples already exported through the same stream.
+@Test func traceEvidenceSampleStepCostDoesNotGrowWithSlotCapacityOrHistory() throws {
+  func cost(sampleCapacity: Int, history: Int) throws -> Double {
+    let box = try #require(
+      TraceEvidenceBox(cpus: 1, capacity: 64, sampleCapacity: sampleCapacity))
+    let sampleRing = try #require(TraceEvidenceSampleRing())
+    let token = try #require(
+      box.attachPerformanceSample(mapping: sampleRing.storage, label: "session 44"))
+    var monotonic: UInt64 = 1
+    for _ in 0..<history {
+      let sample = try #require(traceEvidenceSample(time: monotonic))
+      #expect(sampleRing.publish(sample) == .stored)
+      #expect(box.drainOne() == .progress)
+      monotonic += 1
+    }
+
+    let batch = 64
+    var best = UInt64.max
+    for _ in 0..<5 {
+      var batchBytes: UInt64 = 0
+      for _ in 0..<batch {
+        let sample = try #require(traceEvidenceSample(time: monotonic))
+        batchBytes += sample.length
+        #expect(sampleRing.publish(sample) == .stored)
+        monotonic += 1
+      }
+      let firstConsumed = try #require(box.sampleConsumed(token))
+      var calls = 0
+      let start = traceEvidenceNanoseconds()
+      while box.sampleConsumed(token) != firstConsumed + batchBytes {
+        #expect(box.step { _ in true } == .progress)
+        calls += 1
+      }
+      best = min(best, traceEvidenceNanoseconds() - start)
+      #expect(calls == batch)
+    }
+    return Double(best) / Double(batch)
+  }
+
+  let small = try cost(sampleCapacity: 1, history: 0)
+  let large = try cost(sampleCapacity: 4096, history: 5_000)
+  print(
+    "trace evidence sample step: one slot \(small) ns; 4096 slots after 5,000 samples \(large) ns")
+  // The attached ring's packet emission allocates in this host test, so the
+  // absolute noise allowance is generous; scanning empty slots or exported
+  // history would diverge by orders of magnitude at these dimensions.
+  #expect(large <= small * 8 + 4_000)
 }
 
 /// Scale benchmark for the unified fan-in. Empty fixed slots must cost nothing:

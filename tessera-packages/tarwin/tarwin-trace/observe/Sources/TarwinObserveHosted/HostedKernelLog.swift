@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinTrace
 
 /// The hosted machine's fixed-boot kernel log composition (Tarwin.md
@@ -12,6 +13,8 @@ import TarwinTrace
 public final class HostedKernelLog: @unchecked Sendable {
   public let capacity: UInt64
   private let storage: UnsafeMutableRawBufferPointer
+  private let wireCopy: UnsafeMutableRawBufferPointer
+  private let wireCopyLock = Mutex(())
 
   /// The kernel log. Keep access as a property of this composition rather
   /// than copying it: `KernelLog` is noncopyable and borrows the pinned ring
@@ -21,20 +24,27 @@ public final class HostedKernelLog: @unchecked Sendable {
   /// Build the composition. `filter` is the boot log list. Nil when the
   /// ring geometry or storage extent cannot be represented.
   public init?(capacity: UInt64, filter: KernelLogFilter) {
-    guard let bytes = KernelLog.storageBytes(capacity: capacity), bytes <= UInt64(Int.max)
+    guard let bytes = KernelLog.storageBytes(capacity: capacity), bytes <= UInt64(Int.max),
+      let wireBytes = KernelLogListWireLayout.byteCount(entries: KernelLogListLimits.maximumEntries),
+      wireBytes <= UInt64(Int.max)
     else { return nil }
     let storage = UnsafeMutableRawBufferPointer.allocate(
       byteCount: Int(bytes), alignment: Int(KernelLogRingLayout.pageBytes))
+    let wireCopy = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Int(wireBytes), alignment: 16)
     guard let log = KernelLog(storage: storage, capacity: capacity, filter: filter) else {
+      wireCopy.deallocate()
       storage.deallocate()
       return nil
     }
     self.capacity = capacity
     self.storage = storage
+    self.wireCopy = wireCopy
     self.log = log
   }
 
   deinit {
+    wireCopy.deallocate()
     storage.deallocate()
   }
 
@@ -46,12 +56,26 @@ public final class HostedKernelLog: @unchecked Sendable {
     log.setUnattended(unattended, cpu: cpu)
   }
 
-  /// Install the canonical wire form of a log list (OB-090). A malformed
-  /// list is refused whole and the previous list stays in force.
+  /// Install the canonical wire form of a log list (OB-090 and OB-138).
+  /// The input may be sender-writable memory, so it is first copied into the
+  /// composition's fixed immutable-for-validation buffer under one lock. The
+  /// copy is bounded by the canonical wire format and installation itself
+  /// allocates nothing. Malformed input and bounded busy refusal both leave
+  /// the previous list in force and answer false to this hosted convenience.
   public func installListWire(_ bytes: UnsafeRawBufferPointer, cpu: UInt64) -> Bool {
     guard bytes.baseAddress != nil,
-      let filter = parseKernelLogListWire(length: UInt64(bytes.count), byte: { bytes[Int($0)] })
+      let maximumWireBytes = KernelLogListWireLayout.byteCount(
+        entries: KernelLogListLimits.maximumEntries),
+      UInt64(bytes.count) <= maximumWireBytes
     else { return false }
-    return log.install(filter, cpu: cpu)
+    return wireCopyLock.withLock { _ in
+      var index = 0
+      while index < bytes.count {
+        wireCopy[index] = bytes[index]
+        index += 1
+      }
+      return log.installListWire(length: UInt64(bytes.count), byte: { wireCopy[Int($0)] }, cpu: cpu)
+        == .installed
+    }
   }
 }

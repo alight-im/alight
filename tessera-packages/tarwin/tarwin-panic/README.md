@@ -53,14 +53,18 @@ memory (`watchdogEntryBytesRequired` says how much). The composition forwards
 its CPU hotplug, idle, scheduler, timer, hard-interrupt and clock-service call
 sites to the `tarwin_watchdog_*` symbols and supplies the machine through
 `tarwin_watchdog_platform_*`: maximum timeout (zero when the machine has no
-watchdog hardware), start, service, stop and the debug-image lockup report.
+watchdog hardware), start, service, stop, the once-per-boot reset indication
+and the debug-image lockup report.
 The timer and hard-interrupt entries take the
 interrupted frame and hand it untouched to the panic capture. A release-image
 lockup panic goes directly into `tarwinPanic`; `tarwin_watchdog_extend` gives
 the panic sequence one last hardware service only when the watchdog had been
 armed. Lockup detection installs whether or not the machine has usable
 watchdog hardware — the two defences of §30.2 stand on their own — and
-`tarwin_watchdog_hardware_present` says which it is (PN-065). `check-embedded.sh`
+`tarwin_watchdog_hardware_present` says whether a usable servicer exists
+(PN-065), while `tarwin_watchdog_take_reset_indication` takes the hardware's
+once-per-boot evidence that the previous boot ended in a watchdog reset, when
+it has a dependable indication (PN-079). `check-embedded.sh`
 keeps every one of those entries as a link root and fails if anything besides
 the watchdog and panic platform boundaries, the freestanding memory routines
 and the stack protector's symbols remains undefined.
@@ -258,7 +262,9 @@ that fails stops the erase where it is; `continueErase` resumes it (PN-047).
 
 **Export** (`exportDiagnostics`) streams each artifact the session permits
 from a `DiagnosticSource` to a `DiagnosticSink` with its SHA-256, and
-writes the slot-state artifact itself (layout at `writeSlotStateArtifact`).
+writes the slot-state artifact itself (layout at `writeSlotStateArtifact`),
+including the preserved watchdog-reset indication as explicit tri-state
+evidence rather than a false negative (PN-079).
 Artifacts are independent; nothing on the device changes (PN-048).
 `BootDiagnosticSource` is the source on a device `tarboot` started: the
 previous kernel's panic record at the boot information block's address,
@@ -364,8 +370,10 @@ The same runs then go through `RecoveryHost` and `FileDescriptorStream`,
 the program on its own thread at the other end of a socket pair. On
 2026-12-03: restoring slot B of the same two devices, the host read 12,964,553
 and 118,571,721 train bytes, each once, for 12,974,437 and 118,658,981
-bytes on the cable (1.001 per train byte); `status` cost 88 bytes and 52
-to 67 microseconds a round trip on both; exports of 1, 16 and 128 MiB cost
+bytes on the cable (1.001 per train byte); the revision-1 `status` answer
+then cost 88 bytes while the current watchdog-evidence answer costs 96 by
+construction, and the round trip cost 52 to 67 microseconds on both;
+exports of 1, 16 and 128 MiB cost
 1.0006, 1.0003 and 1.0002 cable bytes per byte stored, at about 100 MiB/s
 with both ends hashing. It fails on the same conditions, and if the host
 reads more of a train than the train holds.
@@ -385,7 +393,9 @@ q35 machine (x64 over a 16550, PN-066); `run.sh` loads two slots (B
 with a damaged file), a device block and a preserved panic record into the
 machine's RAM, and drives the program with `tarwin-recover` through the
 machine's serial port: `status`; `export`, whose panic record must equal
-the one loaded; `recover` with no train, which repairs A and must leave B
+the one loaded and whose revision-2 slot-state artifact must carry the
+harness-seeded positive watchdog-reset indication exactly; `recover` with
+no train, which repairs A and must leave B
 refused; `recover --train-b`, which restores B; `erase` with a wrong
 credential and then the right one; `recover` with both trains, which
 reinstalls the erased device; `restart`, after which the machine must

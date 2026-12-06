@@ -31,19 +31,31 @@ let package = Package(
       name: "TarwinCriticalEntry",
       dependencies: ["TarwinPanic", "TarwinPanicEntry", .product(name: "KCore", package: "kcore")],
       swiftSettings: [.enableExperimentalFeature("Extern")]),
+    // SwiftPM links every test target in this package into one test bundle,
+    // so the composition's panic platform symbols must have exactly one home.
+    // This support target is that home; entry tests share its machine rather
+    // than each defining another copy of the same C symbols.
+    .target(
+      name: "TarwinEntryTestPlatform",
+      dependencies: ["TarwinPanicEntry", "TarwinPanic", .product(name: "KCore", package: "kcore")],
+      path: "tests/TarwinEntryTestPlatform",
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
     .testTarget(
       name: "TarwinPanicTests",
       dependencies: ["TarwinPanic", .product(name: "KCore", package: "kcore")],
       path: "tests/TarwinPanicTests"),
     .testTarget(
       name: "TarwinPanicEntryTests",
-      dependencies: ["TarwinPanicEntry", "TarwinPanic", .product(name: "KCore", package: "kcore")],
+      dependencies: [
+        "TarwinEntryTestPlatform", "TarwinPanicEntry", "TarwinPanic",
+        .product(name: "KCore", package: "kcore"),
+      ],
       path: "tests/TarwinPanicEntryTests",
       swiftSettings: [.enableExperimentalFeature("Extern")]),
     .testTarget(
       name: "TarwinWatchdogEntryTests",
       dependencies: [
-        "TarwinWatchdogEntry", "TarwinPanicEntry", "TarwinPanic",
+        "TarwinEntryTestPlatform", "TarwinWatchdogEntry", "TarwinPanicEntry", "TarwinPanic",
         .product(name: "KCore", package: "kcore"),
       ],
       path: "tests/TarwinWatchdogEntryTests",
@@ -51,7 +63,7 @@ let package = Package(
     .testTarget(
       name: "TarwinCriticalEntryTests",
       dependencies: [
-        "TarwinCriticalEntry", "TarwinPanicEntry", "TarwinPanic",
+        "TarwinCriticalEntry", "TarwinEntryTestPlatform", "TarwinPanicEntry", "TarwinPanic",
         .product(name: "KCore", package: "kcore"),
       ],
       path: "tests/TarwinCriticalEntryTests",

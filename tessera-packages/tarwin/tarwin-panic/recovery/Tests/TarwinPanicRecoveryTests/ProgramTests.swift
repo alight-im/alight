@@ -17,6 +17,7 @@ struct TestMachine: RecoveryMachine {
   var slots: ModelSlots
   var element = ModelEraseDevice()
   var diagnostics = ModelDiagnostics()
+  var watchdogResetIndication: Bool? = nil
   var carried = ModelSlotTrains()
 }
 
@@ -211,17 +212,21 @@ private func offset(_ answer: [UInt8]) -> UInt64 {
 
   @Test func statusReportsTheSlotStateTheExportWouldAndChangesNothing() {
     let device = LinkedDevice()
+    device.program.machine.watchdogResetIndication = true
     let before = device.recovery.contents
     let (served, answer) = device.request(.status)
     #expect(served == .answered(.status))
     #expect(device.host.answers.last?.kind == .statusAnswer)
+    #expect(answer.count == recoveryStatusAnswerBytes)
+    #expect(answer[0] == 2)
 
     var expected = [UInt8](repeating: 0, count: slotStateArtifactBytes)
     var bootSets = device.program.machine.bootSets
     var slots = device.program.machine.slots
     let wrote = expected.withUnsafeMutableBytes {
       writeSlotStateArtifact(
-        authority: device.program.machine.authority, bootSets: &bootSets, slots: &slots, into: $0)
+        authority: device.program.machine.authority, bootSets: &bootSets, slots: &slots,
+        watchdogResetIndication: true, into: $0)
     }
     #expect(wrote)
     #expect(Array(answer.suffix(slotStateArtifactBytes)) == expected)

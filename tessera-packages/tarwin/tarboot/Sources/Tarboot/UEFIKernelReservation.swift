@@ -34,7 +34,7 @@
   /// already been derived from the authenticated and measured kernel member.
   /// The byte count must be a nonzero whole number of UEFI 4 KiB pages and the
   /// strictest image alignment must be a power of two no smaller than 4 KiB.
-  /// `reserveImage` then makes independent fresh-RNG virtual and physical
+  /// `reserveImage` then makes independent fresh-TPM-entropy virtual and physical
   /// choices; accepting or substituting a caller-provided address here would
   /// violate §7.6.
   @unsafe public func reserveUEFIKernel(

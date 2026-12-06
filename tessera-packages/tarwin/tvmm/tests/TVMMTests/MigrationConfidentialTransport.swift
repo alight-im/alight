@@ -266,3 +266,26 @@ private func expectTransportFailure(
   case .failure(let error): #expect(error == .plaintextTooLarge)
   }
 }
+
+@Test func refusedProtectionOfferPublishesNoSequence() throws {
+  var (_, source, destination) = try confidentialPeers()
+  let plaintext = Array("retry after output backpressure".utf8)
+  var refusedCiphertext: [UInt8] = []
+  let refused = source.protectWhenAccepted(plaintext) { ciphertext in
+    refusedCiphertext = ciphertext
+    return false
+  }
+  #expect((try? refused.get()) == false)
+  #expect(!refusedCiphertext.isEmpty)
+
+  var publishedCiphertext: [UInt8] = []
+  let accepted = source.protectWhenAccepted(plaintext) { ciphertext in
+    publishedCiphertext = ciphertext
+    return true
+  }
+  #expect((try? accepted.get()) == true)
+  let messages = try destination.acceptInput(publishedCiphertext).get()
+  #expect(messages.count == 1)
+  #expect(messages[0].sequence == 1)
+  #expect(messages[0].plaintext == plaintext)
+}
