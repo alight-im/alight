@@ -100,11 +100,12 @@ public struct HostedRuntimeServiceSet: OptionSet, Hashable, Sendable {
   public static var setVariable: Self { Self(rawValue: 0x0040) }
   public static var setVirtualAddressMap: Self { Self(rawValue: 0x0080) }
   public static var convertPointer: Self { Self(rawValue: 0x0100) }
+  public static var getNextHighMonotonicCount: Self { Self(rawValue: 0x0200) }
   public static var resetSystem: Self { Self(rawValue: 0x0400) }
   public static var updateCapsule: Self { Self(rawValue: 0x0800) }
   public static var queryCapsuleCapabilities: Self { Self(rawValue: 0x1000) }
   public static var queryVariableInfo: Self { Self(rawValue: 0x2000) }
-  public static var all: Self { Self(rawValue: 0x3DFF) }
+  public static var all: Self { Self(rawValue: 0x3FFF) }
 }
 
 /// A range of the firmware's memory map that stays the firmware's at run
@@ -402,6 +403,11 @@ public final class HostedRuntimeServices: @unchecked Sendable {
   private var capsuleCheck: (@Sendable (HostedCapsule) -> HostedFirmwareStatus)?
   private var request: (reset: HostedFirmwareReset, status: HostedFirmwareStatus, data: [UInt8])?
   private var tally = HostedRuntimeServiceCounts()
+  /// The platform's monotonic counter's high word. It is non-volatile
+  /// firmware state: a reset must never decrease or restart it, so
+  /// `platformReset` leaves it alone, and every read answers a value the
+  /// platform never answered before.
+  private var monotonicHigh: UInt32 = 0
   /// Run while a call is in the firmware, for a test to call again from.
   var duringCall: (@Sendable () -> Void)?
 
@@ -825,6 +831,16 @@ public final class HostedRuntimeServices: @unchecked Sendable {
 
   // MARK: The other services, with the lock held
 
+  /// `GetNextHighMonotonicCount`. The firmware's high word advances on
+  /// every read: it is never repeated within or across boots, which is the
+  /// whole of what the interface's callers may rely on. The low word and
+  /// its hardware oscillator are not modelled; a platform whose high word
+  /// moves at least this fast is a legal reading of the interface.
+  fileprivate func nextMonotonicHigh() -> UInt32 {
+    monotonicHigh &+= 1
+    return monotonicHigh
+  }
+
   fileprivate func setMap(_ entries: [HostedVirtualMapEntry]) -> HostedFirmwareStatus {
     // Only once, and only once boot services have ended.
     guard runtime, map == nil else { return .unsupported }
@@ -1088,6 +1104,15 @@ public struct HostedRuntimeServicesAccess: Sendable {
   public func queryVariableInfo(_ attributes: HostedVariableAttributes) -> HostedVariableInfo {
     call(.queryVariableInfo, failure: { HostedVariableInfo(status: $0) }) {
       services.state($0) { $0.variableInfo(attributes) }
+    }
+  }
+
+  /// `GetNextHighMonotonicCount`: a high word the platform never answered
+  /// before. The counter is non-volatile, so warm and cold resets neither
+  /// restart nor decrease it.
+  public func getNextHighMonotonicCount() -> (status: HostedFirmwareStatus, count: UInt32) {
+    call(.getNextHighMonotonicCount, failure: { ($0, 0) }) { entered in
+      services.state(entered) { $0.nextMonotonicHigh() }.map { (status: .success, count: $0) }
     }
   }
 

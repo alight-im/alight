@@ -59,10 +59,20 @@ enum IPCServices {
         Death attribution is part of the wiring, not an afterthought: the death of a kernel-started service is attributed through the registry's process koid chain, so init learns which service died from the peer close of the exact channel it held to it, and a restarted service registers again under its name once the dead registration is withdrawn. The wiring's service-peer entries are what give init the complete watch list section 30.2 rule 3 requires before any broker or directory service exists.
         """#)
 
+        DocText("Serving synchronously").docHeading(1).tocID("serving")
+
+        DocText(#"""
+        The same package owns the production service loop used once a service process has its endpoint. `ServiceLoop` is deliberately transport-independent only at the syscall boundary: in a user process the `ServiceLoopChannel` conformance is the direct adapter over LibTessera's blocking `Service.receive` and waiting `Service.reply`, while kernel-context tests use the same ordering without a second service protocol. The loop validates the Tessera wire header, dispatches only the body and handles to the service implementation, writes the response header itself and makes the reply and the wait for the next request one operation whenever the transport supports IP-082. A transport that cannot fuse the two still runs the same service correctly through a fallback receive.
+        """#)
+
+        DocText(#"""
+        Header validation is a security boundary rather than a convenience. A message too short to contain a header, a zero transaction, or a message already carrying RESPONSE, ERROR or EVENT is never dispatched as a method and is never trusted for a response identity. Handles it carried have nevertheless moved into the server, so the loop closes them through the transport instead of leaking capabilities in the service's table. Generated RIDL servers implement `ServiceLoopHandler` and own method decoding, request-handle ownership and response-handle production; the loop adds no allocation, ordinal table or second encoding layer to that generated dispatch.
+        """#)
+
         DocText("Validation").docHeading(1).tocID("validation")
 
         DocText(#"""
-        The boot chain, death attribution, wiring validation, startup-object and startup-write suites pin the machinery's behavior, including the exact rollback of each failure edge in `EarlyBootTests`. `BootServiceBenchmarkTests` measures registry operations at small and large scale, and the name and table parity suites prove the composition-facing names and the wire names cannot drift apart. `services/check-embedded.sh` compiles the package as freestanding Embedded Swift with allocation disabled for the three targets:
+        The boot chain, death attribution, wiring validation, startup-object and startup-write suites pin the machinery's behavior, including the exact rollback of each failure edge in `EarlyBootTests`. `ServiceLoopTests` pins fused and fallback reply ordering, malformed-input containment, structured error encoding and reply-failure accounting. `BootServiceBenchmarkTests` measures registry operations at small and large scale, and the name and table parity suites prove the composition-facing names and the wire names cannot drift apart. `services/check-embedded.sh` compiles the package as freestanding Embedded Swift with allocation disabled for the three targets:
         """#)
 
         DocCode(#"""

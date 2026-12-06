@@ -36,7 +36,7 @@ enum PanicRecoveryOperatorContract {
         | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts with panic records gated by `validatePanicRecordEvidence`, `MemoryRecoveryLog` is the bounded canonical recovery-operation audit exported as the recovery-log artifact, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
         | Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64, x64 and rv64 machines against `tarwin-recover` (PN-057, PN-066). |
         | Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64, x64 and rv64, the boot information decoded and the recovery slot required, the runs that have `tarboot` verify the set and enter it on emulated aarch64 and rv64 machines (PN-059, PN-060), the x64 kernel-image build and entry (PN-067) and the q35 UEFI recovery-chain harness (PN-076). |
-        | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
+        | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool; `TarwinRecoveryInspect` and `tarwin-recovery-inspect` validate and render exported recovery-log, slot-state and measurement-log evidence |
         """#)
 
         DocText("Boundaries").docHeading(1).tocID("boundaries")
@@ -352,6 +352,18 @@ enum PanicRecoveryOperatorContract {
         It exits 0 when the device did everything asked, 1 when it did not, 2 when
         the command line is wrong or the device cannot be reached.
 
+        `tarwin-recovery-inspect <artifact> <file>` (PN-081) is the exact-evidence
+        renderer for the recovery export's small canonical artifacts. `recovery-log`
+        validates the bounded operation audit and renders every retained event in
+        sequence order with its raw fields plus decoded operation meaning;
+        `slot-state` renders both revision-1 and revision-2 slot evidence without
+        ever turning an unknown watchdog indication into false; `measurement-log`
+        walks the TCG crypto-agile log exactly to its end and renders each event's
+        PCR, type, SHA-256 and payload bytes, adding printable ASCII only beside the
+        unchanged hexadecimal evidence. Damaged or trailing bytes produce no partial
+        report. Panic records and kernel dumps remain the work of
+        `tarwin-panic-inspect` and `tarwin-dump-inspect`, beside their format owners.
+
         `swift run -c release tarwin-recovery-bench` in `recovery/` scrubs images of
         growing size on media that counts its reads. On 2026-12-03: 512 file pages
         (136 entries) took 2,853 sector reads, 4,096 pages (1,088 entries) 32,140
@@ -377,7 +389,11 @@ enum PanicRecoveryOperatorContract {
         674 reads, one of 929,975 bytes 3,150,135 in 20,645: 4.12 and 3.25 bytes
         read per record byte (fixed-format and exact tail validation, then export),
         the map read once. It fails if the map is read more than once or the cost
-        per record byte grows by more than half.
+        per record byte grows by more than half. It then renders recovery logs and
+        measurement logs of 4,096 and 65,536 entries through `TarwinRecoveryInspect`,
+        printing artifact size, report size and time per artifact byte; it fails if
+        that time grows by more than 2.5 times over the sixteen-fold evidence-size
+        step, the shape quadratic validation or per-entry history scans would take.
         Last it runs the program against a host that counts the bytes on the link,
         with payloads of 64 KiB. On 2026-12-03: restoring slot B of devices of 6,328 and
         57,894 sectors moved 12,964,553 and 118,571,721 train bytes for 12,974,349
@@ -551,6 +567,7 @@ enum PanicRecoveryOperatorContract {
         `swift test --filter TarwinPanicFaultsTests`, `check-embedded.sh` and
         `check-kernel-profile.sh` in `faults/` for the kernel-fault module.
         `swift test --filter TarwinPanicRecoveryTests` (including
+        `RecoveryInspectTests` for exact diagnostic rendering and
         `RecoveryMemoryDeviceTests` for the memory-map device acceptance rule) and
         `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
         operations; `recovery/check-kernel-profile.sh` runs the §8.1 kernel-profile

@@ -124,7 +124,12 @@ let package = Package(
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
-    .testTarget(name: "TarwinArchHostedBootTests", dependencies: ["TarwinArchHostedBoot"]),
+    .testTarget(
+      name: "TarwinArchHostedBootTests",
+      dependencies: [
+        "TarwinArchHostedBoot",
+        .product(name: "KCore", package: "kcore"),
+      ]),
     .target(
       name: "TarwinArchHostedPanic",
       dependencies: [

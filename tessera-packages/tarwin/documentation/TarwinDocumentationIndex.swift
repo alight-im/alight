@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 335 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 357 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -664,6 +664,10 @@ enum TarwinDocumentationIndex {
         tarboot native-image admission evidence (`tarwin/tarboot/image-admission-evidence`) — `tarboot/BootImageAdmissionEvidence.swift`.
         """#)
 
+        DocText(#"""
+        tarboot kernel command options (`tarwin/tarboot/kernel-command-options`) — `tarboot/BootCommandOptions.swift`.
+        """#)
+
         DocText("Driver contracts").docHeading(2).tocID("catalogue-drivers")
 
         DocText(#"""
@@ -1112,6 +1116,10 @@ enum TarwinDocumentationIndex {
         Advanced Tarwin synchronization edges (`tarwin/sync/advanced`) — `tarwin-sync/AdvancedBlocking.swift`.
         """#)
 
+        DocText(#"""
+        Tarwin lock-free word rings (`tarwin/sync/lock-free-rings`) — `tarwin-sync/LockFreeRings.swift`.
+        """#)
+
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
 
         DocText(#"""
@@ -1272,6 +1280,88 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         TVMM live migration (`tarwin/tvmm/live-migration`) — `tvmm/TVMMLiveMigration.swift`.
+        """#)
+
+        DocText("Package-owned architecture, wire and decision-source conversions").docHeading(2).tocID("catalogue-package-owned-source-contracts")
+
+        DocText(#"""
+        Tarwin changes (`tarwin/changes`) — `package-owned/TarwinChangeHistory.swift`.
+        """#)
+
+        DocText(#"""
+        Proposed decisions for the train ledger (`tarwin/boot/package-decision-proposals`) — `package-owned/TarwinBootPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        MosaicDisplay 1 — paravirtual presentation on Tarwin (`tarwin/gpu/mosaic-display-paravirtual-presentation`) — `package-owned/MosaicDisplayParavirtualPresentation.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin native image v1 — producer, signer and loader contract (`tarwin/loader/native-image-wire-source-contract`) — `package-owned/NativeImageWireSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        Executable page integrity (`tarwin/loader/executable-page-integrity-source-contract`) — `package-owned/ExecutablePageIntegritySourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-net composition layer — skeleton design (`tarwin/net/composition-layer-source-contract`) — `package-owned/TarwinNetCompositionLayerSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-net worker composition — design (`tarwin/net/worker-composition-source-contract`) — `package-owned/TarwinNetWorkerCompositionSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        Object type decisions proposed for the train log (`tarwin/object/package-decision-proposals`) — `package-owned/TarwinObjectPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Panic, watchdog and recovery implementation decisions (`tarwin/panic/package-decision-proposals`) — `package-owned/TarwinPanicPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Power and thermal implementation decisions (`tarwin/power/package-decision-proposals`) — `package-owned/TarwinPowerPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-probe implementation decisions (`tarwin/probe/package-decision-proposals`) — `package-owned/TarwinProbePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Security implementation decisions (`tarwin/security/package-decision-proposals`) — `package-owned/TarwinSecurityPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Synchronization decisions proposed for the train log (`tarwin/sync/package-decision-proposals`) — `package-owned/TarwinSyncPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Execution decisions proposed for the train log (`tarwin/syscall/package-decision-proposals`) — `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Task decisions proposed for the train log (`tarwin/task/package-decision-proposals`) — `package-owned/TarwinTaskPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Time decisions proposed for the train log (`tarwin/time/package-decision-proposals`) — `package-owned/TarwinTimePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-trace implementation decisions (`tarwin/trace/package-decision-proposals`) — `package-owned/TarwinTracePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        Update and versioning implementation decisions (`tarwin/update/package-decision-proposals`) — `package-owned/TarwinUpdatePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS specification (`tarwin/trfs/specification-source-contract`) — `package-owned/TrfsSpecificationSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        Android window bridge (`tarwin/tvmm/android-window-bridge`) — `package-owned/TvmmAndroidWindowBridge.swift`.
         """#)
 
         DocText("Package-owned operator contracts").docHeading(2).tocID("catalogue-package-owned-operator-contracts")
@@ -1511,7 +1601,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all ninety-nine pairs in that map satisfy it.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,320 ordered nonheading content lines, 119 exact first-heading page titles and 347 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,510 page units with zero diagnostics.
         """#)
 
         DocText(#"""
@@ -1685,6 +1775,33 @@ enum TarwinDocumentationIndex {
         Conversion note for this operator-contract group: first markdown headings are represented exactly by page titles, lower-level headings outside fenced code are typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes. File inventories, architecture boundaries, validation commands, performance caveats, host-equipment requirements and unimplemented-surface statements therefore remain source text rather than summaries.
         """#)
 
+        DocText("Package-owned architecture, wire and decision-source conversions").docHeading(2).tocID("conversion-package-owned-source-contracts")
+
+        DocText(#"""
+        `TARWIN-CHANGES.md` — converted to `package-owned/TarwinChangeHistory.swift` as page `tarwin/changes`.
+        `tarwin-boot/decisions.md` — converted to `package-owned/TarwinBootPackageDecisionProposals.swift` as page `tarwin/boot/package-decision-proposals`.
+        `tarwin-gpu/MosaicDisplay.md` — converted to `package-owned/MosaicDisplayParavirtualPresentation.swift` as page `tarwin/gpu/mosaic-display-paravirtual-presentation`.
+        `tarwin-loader/IMAGE-WIRE.md` — converted to `package-owned/NativeImageWireSourceContract.swift` as page `tarwin/loader/native-image-wire-source-contract`.
+        `tarwin-loader/INTEGRITY.md` — converted to `package-owned/ExecutablePageIntegritySourceContract.swift` as page `tarwin/loader/executable-page-integrity-source-contract`.
+        `tarwin-net/COMPOSITION.md` — converted to `package-owned/TarwinNetCompositionLayerSourceContract.swift` as page `tarwin/net/composition-layer-source-contract`.
+        `tarwin-net/WORKER.md` — converted to `package-owned/TarwinNetWorkerCompositionSourceContract.swift` as page `tarwin/net/worker-composition-source-contract`.
+        `tarwin-object/decisions.md` — converted to `package-owned/TarwinObjectPackageDecisionProposals.swift` as page `tarwin/object/package-decision-proposals`.
+        `tarwin-panic/decisions.md` — converted to `package-owned/TarwinPanicPackageDecisionProposals.swift` as page `tarwin/panic/package-decision-proposals`.
+        `tarwin-power/decisions.md` — converted to `package-owned/TarwinPowerPackageDecisionProposals.swift` as page `tarwin/power/package-decision-proposals`.
+        `tarwin-probe/decisions.md` — converted to `package-owned/TarwinProbePackageDecisionProposals.swift` as page `tarwin/probe/package-decision-proposals`.
+        `tarwin-security/decisions.md` — converted to `package-owned/TarwinSecurityPackageDecisionProposals.swift` as page `tarwin/security/package-decision-proposals`.
+        `tarwin-sync/decisions.md` — converted to `package-owned/TarwinSyncPackageDecisionProposals.swift` as page `tarwin/sync/package-decision-proposals`.
+        `tarwin-syscall/decisions.md` — converted to `package-owned/TarwinSyscallPackageDecisionProposals.swift` as page `tarwin/syscall/package-decision-proposals`.
+        `tarwin-task/decisions.md` — converted to `package-owned/TarwinTaskPackageDecisionProposals.swift` as page `tarwin/task/package-decision-proposals`.
+        `tarwin-time/decisions.md` — converted to `package-owned/TarwinTimePackageDecisionProposals.swift` as page `tarwin/time/package-decision-proposals`.
+        `tarwin-trace/decisions.md` — converted to `package-owned/TarwinTracePackageDecisionProposals.swift` as page `tarwin/trace/package-decision-proposals`.
+        `tarwin-update/decisions.md` — converted to `package-owned/TarwinUpdatePackageDecisionProposals.swift` as page `tarwin/update/package-decision-proposals`.
+        `trfs/TRFS.md` — converted to `package-owned/TrfsSpecificationSourceContract.swift` as page `tarwin/trfs/specification-source-contract`.
+        `tvmm/ANDROID.md` — converted to `package-owned/TvmmAndroidWindowBridge.swift` as page `tarwin/tvmm/android-window-bridge`.
+
+        Conversion note for this package-owned source-contract group: first markdown headings are represented exactly by page titles, lower-level headings outside fenced code are typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes. Release-history detail, proposed-decision records, wire-format tables, object ownership rules, composition sequencing, embedded command blocks, status caveats and platform limitations therefore remain source text rather than summaries.
+        """#)
+
         DocText(#"""
         `docs/coverage.md` — converted into the `coverage` shard. `CoverageLedger.swift` carries the opening ledger, `EvidenceAndOpenGates.swift` the closing evidence caveats and open gates, and the sequence shards carry the intermediate requirement-by-requirement rows contiguously through the source file; tables and source links remain flattened under the current DocKit core surface.
         """#)
@@ -1700,30 +1817,7 @@ enum TarwinDocumentationIndex {
         DocText("Unreconciled package-owned markdown inventory").docHeading(2).tocID("unreconciled-package-owned-markdown")
 
         DocText(#"""
-        The central documents above are not the only markdown still beside Tarwin packages. The following inventory is exact rather than a summary: each path is a markdown source present beside the tree that has not yet been reconciled in this ledger with an explicit full-fidelity DocKit conversion entry. A path's presence here is not a claim that no subsystem page overlaps it; it means the conversion owner still has to prove and record the correspondence. Most of these conversions belong to their subsystem lanes. When one lands, remove the path here and add a converted entry naming the exact page or pages in the same request.
-        """#)
-
-        DocText(#"""
-        - `TARWIN-CHANGES.md`
-        - `tarwin-boot/decisions.md`
-        - `tarwin-gpu/MosaicDisplay.md`
-        - `tarwin-loader/IMAGE-WIRE.md`
-        - `tarwin-loader/INTEGRITY.md`
-        - `tarwin-net/COMPOSITION.md`
-        - `tarwin-net/WORKER.md`
-        - `tarwin-object/decisions.md`
-        - `tarwin-panic/decisions.md`
-        - `tarwin-power/decisions.md`
-        - `tarwin-probe/decisions.md`
-        - `tarwin-security/decisions.md`
-        - `tarwin-sync/decisions.md`
-        - `tarwin-syscall/decisions.md`
-        - `tarwin-task/decisions.md`
-        - `tarwin-time/decisions.md`
-        - `tarwin-trace/decisions.md`
-        - `tarwin-update/decisions.md`
-        - `trfs/TRFS.md`
-        - `tvmm/ANDROID.md`
+        At this ledger revision the package-owned unreconciled inventory is empty. Every markdown source formerly listed here now has an exact full-fidelity conversion entry above. This does not mark `docs/spec-audit.md` converted: that central audit source remains in progress for the historical fold narrative and trailing appendices named in its own ledger entry. If a new markdown document appears beside a Tarwin package, it belongs in this inventory until the conversion owner proves and records the exact page or pages in the same request.
         """#)
     }
 }
