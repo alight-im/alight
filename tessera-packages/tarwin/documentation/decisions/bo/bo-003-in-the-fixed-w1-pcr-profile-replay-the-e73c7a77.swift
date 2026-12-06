@@ -8,13 +8,13 @@ enum DecisionBO003InTheFixedW1PcrProfileE73C7A77 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         In the fixed W1 PCR profile, replay the complete copied log from zero; require one archive event then one configuration event, refuse any other extending event in PCRs 8 or 9, any PCR 10 record, and a missing or duplicated successful-exit event. Compare only replayed values with one complete live TPM read.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Dedicated measurement banks cannot be distinguished from firmware use unless ambiguity fails closed.
         """#)
 

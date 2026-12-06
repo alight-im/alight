@@ -8,13 +8,13 @@ enum DecisionMM010IndividuallyGuardedLargeAllocationsUseThe18672A1F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Individually guarded large allocations use the same tag/quarantine split as small zones: MTE slots are retagged and may be reused immediately, while non-MTE slots join a caller-completed batch quarantine before same-type reuse.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 14.3 applies initialization and tagging to all kernel allocations; section 14.4 does not exempt large objects. Reuse remains same-type only, so batching does not weaken type isolation.
         """#)
 

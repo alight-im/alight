@@ -8,13 +8,13 @@ enum DecisionTS010KeepAtMostOneQosPropagation0EB7D027 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep at most one QoS-propagation edge per waiter in caller-pinned kernel storage, replacing it when the thread changes what it waits on. Transitive queries walk every edge source for at most one step per slot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.2 requires propagation through several wait kinds but not a graph representation. A thread cannot block in more than one wait at once; caller storage avoids implicit allocation and the step bound makes cycles finite without recursion.
         """#)
 

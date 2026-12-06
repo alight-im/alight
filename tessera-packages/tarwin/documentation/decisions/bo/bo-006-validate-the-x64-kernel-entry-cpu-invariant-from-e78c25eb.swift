@@ -8,13 +8,13 @@ enum DecisionBO006ValidateTheX64KernelEntryCpuE78C25EB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the x64 kernel-entry CPU invariant from explicit per-processor start-state evidence: the boot processor must be running and every other firmware-enabled processor must be not started, with duplicate or malformed inventory and unavailable evidence failing closed. Because x64 has no architectural firmware query for wait-for-SIPI state, the architecture boot layer must derive the input from its authoritative INIT-SIPI-SIPI or ACPI multiprocessor-wakeup control path rather than cached mutable memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.6 requires x64 application processors not to be started at kernel entry but does not define a query mechanism. A validator over fresh architecture-supplied start-state evidence is the narrowest portable boundary: it enforces the complete inventory invariant without inventing a firmware encoding or pretending that a cached memory byte is hardware evidence.
         """#)
 

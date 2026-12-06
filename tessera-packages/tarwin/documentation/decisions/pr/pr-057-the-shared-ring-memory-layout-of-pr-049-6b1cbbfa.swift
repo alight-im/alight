@@ -8,13 +8,13 @@ enum DecisionPR057TheSharedRingMemoryLayoutOf6B1CBBFA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The shared ring memory layout of PR-049 is implemented once in `TarwinProbe/RingMemory.swift`: byte 0 is the producer head, byte 64 the consumer tail, records begin at byte 128, and `probeRingMemorySlots` returns exactly the backing extent the kernel producer takes. `ProbeRingMemoryView` is the service/user consuming end: it resumes a replacement consumer at the shared tail, acquires the head for each step, copies one complete fixed-size record before invoking its sink, and publishes the tail only after acceptance. Attach resets both cursors through the same layout code.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.2 requires rings to user space, while PR-049 fixed only the memory layout. Without one shared implementation every service would rederive offsets, cursor ordering and replacement behavior; a wrong initial cursor or early tail release loses or replays probe evidence even though the kernel producer and PR-017 cursor are correct. Keeping the view in the probe package preserves the kernel/user boundary without making the kernel trust consumer memory.
         """#)
 

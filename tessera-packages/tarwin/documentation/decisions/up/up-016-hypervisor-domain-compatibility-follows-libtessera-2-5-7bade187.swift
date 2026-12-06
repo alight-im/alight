@@ -8,13 +8,13 @@ enum DecisionUP016HypervisorDomainCompatibilityFollowsLibtessera27BADE187 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hypervisor-domain compatibility follows LibTessera §2.5 directly: a declaration is available when it was introduced no later than the kernel's LibTessera ABI version and is never withdrawn; older info-topic versions keep being served. LibTessera is admitted to issue system calls only when both its train and its system-call table digest equal the kernel's.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §33.5 and §33.2. Comparing the table digest as well as the train label catches a mislabelled or mixed image.
         """#)
 

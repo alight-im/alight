@@ -8,13 +8,13 @@ enum DecisionMM140PerCpuBuddyLeavesCarryIntrusiveD732EC53 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Per-CPU buddy leaves carry intrusive per-order availability links in their fixed metadata, while the buddy set owns caller-supplied per-CPU/use/order head slots. Exact-address release lookup hashes the 256 KiB leaf-slot index; a 1 MiB (16 KiB-page) leaf is linked once into each of its four constituent slot chains using encoded replica nodes. Assignment, allocation and release resynchronize only the touched leaf, and remote fallback is bounded by the §32 CPU count rather than memory size.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4 requires a buddy allocator with per-CPU page lists and boot-sized contiguous reserves, while Tarwin's performance rule forbids allocation or release cost proportional to unrelated memory. §8.2 forbids implicit allocation, so both list links and exact-lookup collision nodes must live in fixed caller-owned metadata. Encoding replica nodes lets 16 KiB-page leaves serve interior-page frees without guessing page size or creating duplicate-node cycles when small hash tables collide.
         """#)
 

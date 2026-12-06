@@ -8,13 +8,13 @@ enum DecisionVM012TvmmVirtioBlkExposesAtMost19403EEB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tvmm virtio-blk exposes at most 64 request queues and 128 total descriptor segments per request, with SIZE_MAX bounded by the device-wide 1 MiB pinned-I/O limit and BLK_SIZE set to 4 KiB. SIZE_MAX, SEG_MAX and BLK_SIZE are always offered; RO, FLUSH, MQ, DISCARD and WRITE_ZEROES are offered only for backing capabilities, queues above zero cannot be enabled until MQ is negotiated, and optional commands are answered UNSUPP when their feature was not negotiated. Geometry, CONFIG_WCE, lifetime, secure erase and zoned mode are not offered. Discard alignment is conservatively published as eight 512-byte sectors. Backing reads are buffered before publication, every discard/write-zeroes range is validated before host effects, and host operations are atomic at the device boundary: `.wait` is definite pre-transition backpressure retaining the descriptor head for a continuation retry, while `.completed` owns the whole batch.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 24.3 requires multi-queue virtio-blk with discard and write-zeroes but does not choose queue/segment limits, optional feature profile, alignment or backpressure ownership. Fixed limits are required for bounded resource use; conservative 4 KiB alignment matches the memory-object granularity without forbidding narrower backing operations. Omitting unrelated optional surfaces keeps the device exact rather than fabricating geometry, lifetime or zoned behavior. Atomic backpressure is required because a partially consumed write or range batch would make retry ownership ambiguous even though virtio permits indeterminate per-segment failure after a definite host error.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM016MemoryObjectBackingPagesStoreArchitecture6AC6DB13 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory-object backing pages store architecture tags packed four bits per 16-byte granule, even granule in the low nibble. Tags live with the backing page: sharing observes them, copy-on-write copies them, and reuse or destruction of ordinary RAM clears them.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.11 requires tags to survive compression and swap but does not define kernel metadata packing. Backing-page ownership is the architectural lifetime; the packed fixed form is caller-owned and covers the largest supported base page.
         """#)
 

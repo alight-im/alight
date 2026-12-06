@@ -8,13 +8,13 @@ enum DecisionPW145KernelwakesourcespaceArmforsleepTokenThroughIsThe2B396635 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelWakeSourceSpace.armForSleep(token:through:)` is the composition boundary for a whole-registry sleep dispatcher. It runs one caller operation under the wake-source lock with the pinned registry and the pinned rollback scratch together; the ordinary per-source `armForSleep` is implemented through it. A packet-wake routing table can therefore perform its one registry arming pass without owning or copying either the registry or a second scratch buffer, while resume routing uses the already public serialized `withRegistry` borrow because no scratch is involved. The operation must not retain the scratch, sleep or reenter the space.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PW-143 gave kernel-matched packet wake a correct whole-registry dispatcher, but the kernel space kept the only correct rollback scratch private behind a per-source callback API. A composition could either duplicate pinned scratch and risk disagreeing about capacity/lifetime, or bypass the space's serialization to reach the dispatcher; both defeat the ownership the space exists to provide. Lending the pair for exactly one serialized pass preserves fixed ownership and makes the correct integration the direct one. Exposing the scratch as mutable public state (rejected: callers could use it outside the lock or after arming). Making power-kernel depend on the network wake package (rejected: tarwin-net is above the Embedded kernel power layer and would invert the package boundary). Copying scratch for each dispatcher (rejected: duplicated fixed storage can diverge and wastes kernel memory for every device table).
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW030TheCpuThrottlePercentagePublishedInC985CEA6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The CPU throttle percentage published in the power page for a cluster is the share of its nominal maximum frequency withheld by the thermal cap: 100 − floor(cap × 100 ÷ nominal), so any cap below nominal reports at least 1, and a cluster whose cap is not programmed reports 100.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §18 defines `cpuThrottlePercent` only as a percentage. Deriving it from the programmed cap makes the published value the enforced one; rounding toward more throttling never hides an active cap from applications that adapt their work to it.
         """#)
 

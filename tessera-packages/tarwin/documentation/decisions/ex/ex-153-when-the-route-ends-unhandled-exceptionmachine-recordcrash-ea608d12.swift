@@ -8,13 +8,13 @@ enum DecisionEX153WhenTheRouteEndsUnhandledExceptionmachineEA608D12 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When the route ends unhandled, `ExceptionMachine.recordCrash` is called once with the message, then the process terminates with `TaskExit(.crashed, code:)`, the code being the message's TIR runtime code or 0 when the fault maps to none. With no `KernelExceptionSpace` bound every exception takes this path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Rule 3 orders the crash report and the termination but gives no exit code; the runtime code is the one number rule 2 already defines for the fault. A kernel without lanes must still end a faulting process rather than resume it.
         """#)
 

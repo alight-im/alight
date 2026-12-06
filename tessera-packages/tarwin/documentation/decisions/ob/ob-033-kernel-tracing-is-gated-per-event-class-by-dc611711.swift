@@ -8,13 +8,13 @@ enum DecisionOB033KernelTracingIsGatedPerEventDC611711 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel tracing is gated per event class by `KernelTraceGate`, one atomic word with a bit per class. An emit site tests its bit before reading the clock, building the event or touching the ring. Classes start off; the trace service turns them on.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.2 does not say how tracing is turned on, but an always-on context-switch and system-call trace would tax every path it names. The gate gives trace sites the same one-compare disabled cost section 28.1 requires of log entries.
         """#)
 

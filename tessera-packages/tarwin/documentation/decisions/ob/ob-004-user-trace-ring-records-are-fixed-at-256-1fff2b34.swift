@@ -8,13 +8,13 @@ enum DecisionOB004UserTraceRingRecordsAreFixed1FFF2B34 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         User trace ring records are fixed at 256 bytes: version/kind header, Monotonic timestamp, value or flow id, category at most 64 bytes, name at most 128 bytes and the remaining bytes for opaque encoded arguments. The Perfetto exporter requires valid UTF-8 category/name, service-interned counter tracks, fixed64 flow ids and emits undecoded argument bytes as a lossless hexadecimal `args` debug annotation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera specifies shared-page disablement but no record layout or key/value schema for trace arguments. A fixed record preserves the no-syscall hot path, service interning prevents user-controlled track UUID authority, and hex export loses no bytes without inventing schema meaning.
         """#)
 

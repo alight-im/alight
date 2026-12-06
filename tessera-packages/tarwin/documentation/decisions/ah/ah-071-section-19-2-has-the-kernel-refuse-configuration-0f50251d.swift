@@ -8,13 +8,13 @@ enum DecisionAH071Section192HasTheKernel0F50251D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 19.2 has the kernel refuse configuration writes that alter ACS, and section 19.4 item 4 allows peer-to-peer DMA only where "the platform's ACS and IOMMU configuration keep the transfer isolated"; neither says what a hosted hierarchy does with a device's own request, and the hosted PCI hierarchy had no extended configuration space, so enumeration that reads and enables access control found nothing and nothing depended on what it wrote. Hosted functions have extended configuration space (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PCIExpressIsolation.swift`): ports state the access control services capability with all five controls unless the test builds them with fewer, a function of a multi-function device can state the two redirect controls, an endpoint the address translation, page request and process address space capabilities, and a control bit is held only where it is implemented and cleared by the reset that clears the function. `HostedPCIFunction.request` routes a memory request of the function's own hop by hop: sibling functions of a device without request redirect reach each other inside the device; a downstream port without request redirect hands the request to the sibling port whose window holds the address; a redirected request that arrives at a port without upstream forwarding is an unsupported request rather than one handed back down; source validation and translation blocking stop a request at the first port that enforces them; whatever reaches the root complex is returned with its requester identifier for the test to take to the IOMMU unit, which the root complex always consults. Completion redirect is a held bit with no data path of its own, and egress control and direct translated peer-to-peer are not offered.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A kernel's isolation groups and its refusal of ACS writes are only testable against a hierarchy in which leaving a control off has the consequence it has on hardware (a peer's registers written without the IOMMU seeing it); defaulting ports to the full capability keeps existing hierarchies isolatable, and building one without it is how a test proves the kernel then groups the functions together. A request walks only the ports above its source (`testARequestDoesNotGrowWithTheHierarchy`).
         """#)
 

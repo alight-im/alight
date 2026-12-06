@@ -8,13 +8,13 @@ enum DecisionTS028IdleDurationPredictionIsTheInterval187A0F7A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Idle duration prediction is the interval until the caller's next programmed wake event; no event is unbounded and a past event predicts zero. The governor does not synthesize a utilization-style history.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 requires prediction but defines no estimator. In a tickless kernel the next wake is the only hard time bound supplied to idle entry; event-driven wakes remain protected by the QoS latency bound rather than by speculative history.
         """#)
 

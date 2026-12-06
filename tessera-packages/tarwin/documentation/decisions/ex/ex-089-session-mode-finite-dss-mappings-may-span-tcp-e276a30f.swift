@@ -8,13 +8,13 @@ enum DecisionEX089SessionModeFiniteDssMappingsMayE276A30F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Session-mode finite DSS mappings may span TCP segments. The receiver treats the mapped 16-bit payload length as the wire boundary, validates the checksum only after the final byte becomes contiguous in the TCP receive window, and only then exposes one mapping event to the receive plane. Out-of-order fragments already retained by TCP complete when their hole fills. A checksum failure at completion enters the ordinary MP_FAIL fallback state; an overlapping finite mapping before completion is a wire violation, while the reserved infinite mapping may supersede the span.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.3.1 makes the mapping length independent of one TCP segment and protects the whole mapping with one checksum. Delivering a prefix before validation would expose bytes that the checksum later condemns. Reusing the receive window keeps one copy of already acknowledged bytes and preserves ordinary TCP reordering semantics.
         """#)
 

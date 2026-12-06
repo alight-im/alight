@@ -8,13 +8,13 @@ enum DecisionDV068AMatchDictionaryMaskFormUsesF2628C09 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A match dictionary mask form uses the Appendix A.2 fields exactly as named: `mask` is the bit-selection mask and `bits` is the exact expected value of `property & mask`. The mask must be nonzero, and expected bits outside the mask reject the dictionary at validation rather than creating a form that can never match.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The table's JSON shape was easy to read as a value/mask pair because the first placeholder is named `value`, but its prose says the masked bits equal `bits`. Treating `mask` as the selector is the only reading consistent with both the field name and prose. Rejecting impossible expected bits follows the same fail-closed validation as malformed ranges, empty arrays and empty prefixes; silently keeping an impossible predicate would hide a packaging error as a driver that never probes.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX077AnInitiatingMptcpEndpointClosingBeforeF370AAC7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An initiating MPTCP endpoint closing before sending any data repeats its MP_CAPABLE ACK and sends a TCP probe one sequence position before SND.UNA, retrying until a validated Data ACK confirms the keys. Only then does it send DATA_FIN; retries respect egress backpressure, the retry budget and TCP user timeout.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.1 requires reliable delivery of the initiator's keys, but an empty stream has no first data packet to carry their retransmission. The standard TCP out-of-window probe elicits an ACK without inventing data or sending a DATA_FIN to an unconfirmed listener.
         """#)
 

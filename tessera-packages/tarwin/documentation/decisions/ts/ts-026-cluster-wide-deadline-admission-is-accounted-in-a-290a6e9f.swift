@@ -8,13 +8,13 @@ enum DecisionTS026ClusterWideDeadlineAdmissionIsAccounted290A6E9F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Cluster-wide deadline admission is accounted in a DeadlineClusterLedger with one caller-pinned slot per cluster; cluster identity UInt32.max is the empty sentinel. Cluster capacity is fixed for the ledger lifetime, migration moves a reservation with the destination 90% capacity check before the source debit, and the job cap is not rechecked on a move because job totals do not change when a thread migrates.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 12.3 caps admitted deadline utilization per CPU cluster at 90% but does not say how migration interacts with the cap. Rechecking the job cap on a move would double-count the moving reservation; a failed move must leave both clusters unchanged because a half-moved reservation cannot be represented.
         """#)
 

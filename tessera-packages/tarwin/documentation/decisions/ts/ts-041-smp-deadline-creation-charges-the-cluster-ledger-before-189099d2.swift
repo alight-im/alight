@@ -8,13 +8,13 @@ enum DecisionTS041SmpDeadlineCreationChargesTheCluster189099D2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SMP deadline creation charges the cluster ledger before creating the run-queue reservation and rolls that charge back if queue creation fails. Queue teardown removes the exact reservation before releasing the ledger; both operations occur under the scheduler composition lock.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.3 requires cluster-wide admission but does not define its transaction order against per-CPU queue state. Charging first prevents an unaccounted queue reservation, while teardown cannot release a reservation that the queue still owns; the composition lock makes the postcondition exact after validation.
         """#)
 

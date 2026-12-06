@@ -8,13 +8,13 @@ enum DecisionMM044LargeAllocationGuardExtentsAreZero56426EB7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Large-allocation guard extents are zero-canaries in the logical model: allocation zeroes both page-sized guard regions, and `guardsValidate` scans them for any nonzero write. Actual unmapped-guard protection remains architecture-layer work.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4 requires guard pages around individually mapped large allocations. In the caller-owned-memory logical model there is no paging, so arithmetic-only validation detected nothing; zero-canaries are the strongest evidence available without inventing a protection mechanism the memory manager does not own.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionVM004KeepEmberAsTheGraphicsApi11DC53A9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep Ember as the graphics API and the paravirtual surface profile as the device contract; Metal is only one hosted rendering backend. TMS1/TMC1 presentation is a separate channel bound to a client, not a virtio-gpu extension. Release the surface only after GPU completion and compositor release; retain uncertain submissions until drained.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A guest ID is not host authority, and a finished blit does not mean the compositor has stopped reading.
         """#)
 

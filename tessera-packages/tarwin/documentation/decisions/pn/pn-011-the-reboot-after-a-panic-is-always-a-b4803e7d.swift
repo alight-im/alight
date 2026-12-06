@@ -8,13 +8,13 @@ enum DecisionPN011TheRebootAfterAPanicIsB4803E7D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The reboot after a panic is always a reset through firmware and `tarboot`, never a soft reboot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §6.5: `tarboot` decrements the tries of an unconfirmed slot before booting it. Only a pass through `tarboot` makes "repeated panics on an unconfirmed slot exhaust its tries and fall back" true.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD014ComposeX64Rv64AndAarch64ProtectionD7CC4209 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Compose x64/RV64 and AArch64 protection planning, trap/unwind validation, segment staging and binding application before execution. Binding tables run in TLD1 order after validating storage, exactly writable file-backed PT_LOAD bytes are snapshotted into caller storage, and those bytes are restored when any table fails. Full installation takes proof-carrying placement and TLS reservations matched to the exact image, while low-level appliers still receive only arithmetic. AArch64 composition uses the established process-key signer and one caller scratch buffer partitioned in table order. Protection scratch remains four typed caller-owned ranges.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.2 requires randomized placement, relocation, import, runtime, dispatch, TLS and feature initialization before execution, then relocated data read-only, but does not define a cross-table transaction representation or protection-scratch layout. Their destinations are disjoint after validation, so table order is observable only through failure atomicity; caller-supplied rollback storage avoids allocation and invented encoding. Planning before staging makes malformed protection storage fail without touching the image.
         """#)
 

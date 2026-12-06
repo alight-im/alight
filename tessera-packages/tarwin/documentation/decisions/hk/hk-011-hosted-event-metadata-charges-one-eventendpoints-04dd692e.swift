@@ -8,13 +8,13 @@ enum DecisionHK011HostedEventMetadataChargesOneEventendpoints04DD692E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted event metadata charges one `EventEndpoints` allocation stride separately from event object headers. Standalone events use the sole live handle family of their endpoint; paired events use the union of live endpoint families. Cross-process sharing, no live family, or an endpoint grant queued in IPC makes the record external, while dead endpoints contribute no owner.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes object kernel memory in process footprint but does not separate event endpoint records from object headers. The endpoint record is fixed kernel state that coordinates signaling and endpoint destruction, so it follows the same movable-object ownership rule as port and channel-pair state. Union ownership is required for a pair because either surviving endpoint can keep the record meaningful; for the currently published standalone event surface this reduces exactly to sole-handle-family ownership.
         """#)
 

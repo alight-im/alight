@@ -8,13 +8,13 @@ enum DecisionLD070ValidateTheVersionByteOfEveryBDCF54DB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the version byte of every CIE record in `.eh_frame`: a CIE (identifier word zero) must carry at least a version byte, and that byte is 1, the only `.eh_frame` CIE version. Remaining CIE content validation and FDE validation stay separate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6 makes `.eh_frame` DWARF Call Frame Information. The CIE version byte introduces the record's content interpretation, and `.eh_frame` admits exactly version 1; any other value is not a CIE the unwinder can read, so the image cannot carry the unwind information TVISA requires.
         """#)
 

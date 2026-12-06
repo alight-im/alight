@@ -8,13 +8,13 @@ enum DecisionIP001TheKernelPortwaitSyscallReturnsBusyB1E336F0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel `portWait` syscall returns `Busy` on a port with a bound completion ring; the shared ring is the sole completion-record consumption path for that port. LibTessera's public `Port.wait` on a ring port first drains that ring in user space and enters the private `Port.enter` kernel call only when it must consume submissions or sleep.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.5 gives ring completion ownership to user space but does not give the kernel `portWait` syscall a way to copy ring-published records without corrupting shared-memory ordering. Refusing that mixed syscall preserves ordering, while ringless ports retain blocking work-pool semantics and ring ports still satisfy the public `Port.wait` contract through `Port.enter`.
         """#)
 

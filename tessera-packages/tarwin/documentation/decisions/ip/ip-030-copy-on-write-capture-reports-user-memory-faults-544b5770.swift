@@ -8,13 +8,13 @@ enum DecisionIP030CopyOnWriteCaptureReportsUser544B5770 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Copy-on-write capture reports user-memory faults separately from internal snapshot failures. `ChannelCaptureResult.invalidUser` completes as `InvalidArgument`; a malformed capture token or snapshot-invariant failure remains the internal fault path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §10.3 requires a fault in the kernel user-copy path to return `InvalidArgument`, while LibTessera channel semantics still consume transferable handles once the write is attempted. A single nil capture result could not distinguish an invalid user range from memory-manager corruption without either misreporting the user error or treating corruption as a benign argument fault.
         """#)
 

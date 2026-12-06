@@ -8,13 +8,13 @@ enum DecisionSE036KernelKeyObjectsAreNonCopyable0F4B4AE5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel key objects are non-copyable Swift values because key state is authority. Wrappers own or borrow exactly one object and expose backend operations on its opaque reference; they never return or copy the object itself. In particular, a filesystem volume key runs an operation only after exact mount-identity comparison and delegates retirement to its unique owned object.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.6 requires key objects, sealing, retirement and no key-material export but does not choose the language-level ownership representation. A copyable value would duplicate lock/seal/retirement state, so retiring or locking one duplicate could leave another duplicate authorized for the same backend reference. Non-copyability makes that invalid state unrepresentable while preserving callbacks as the backend boundary and never exposing key bytes.
         """#)
 

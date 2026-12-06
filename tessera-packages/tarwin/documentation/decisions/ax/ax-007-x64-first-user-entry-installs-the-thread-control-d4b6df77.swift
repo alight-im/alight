@@ -8,13 +8,13 @@ enum DecisionAX007X64FirstUserEntryInstallsTheD4B6DF77 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 first user entry installs the thread-control-block address in `IA32_FS_BASE` and the user shadow-stack pointer in `IA32_PL3_SSP` immediately before IRET. A newly allocated user shadow stack starts empty at its page-aligned end; no restore token is written for a first entry. User shadow-stack PTEs use the architectural Write=0, Dirty=1, User=1, NX encoding and are inserted only through a dedicated translation operation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.3 requires the TCB pointer and user shadow stacks but does not name x64's register mechanism. FS base is the x64 thread-pointer base, `IA32_PL3_SSP` is the architectural suspended-user SSP, and Linux's CET implementation uses the same empty initial top-of-shadow-stack representation. Separating shadow-stack insertion prevents ordinary read-only data construction from accidentally producing the control-flow-sensitive Write=0/Dirty=1 encoding.
         """#)
 

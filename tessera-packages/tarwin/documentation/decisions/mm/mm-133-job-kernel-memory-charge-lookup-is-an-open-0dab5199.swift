@@ -8,13 +8,13 @@ enum DecisionMM133JobKernelMemoryChargeLookupIs0DAB5199 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Job kernel-memory charge lookup is an open-addressed index over the fixed charge-slot table, keyed by the avalanche-mixed nonzero job identifier. Zero-balance removals become reusable tombstones, never virgin probe terminators, so exact charge and uncharge operations do not scan unrelated jobs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 14.5 charges every kernel allocation to the job on whose behalf it is made. That charging occurs on allocator entry points, where Tarwin's performance rule forbids a scan over all jobs; because §8.2 forbids implicit allocation, the fixed caller-owned charge slots themselves provide the hash table and deletion must preserve probe chains.
         """#)
 

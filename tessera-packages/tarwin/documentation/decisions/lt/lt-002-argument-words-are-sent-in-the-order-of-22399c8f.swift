@@ -8,13 +8,13 @@ enum DecisionLT002ArgumentWordsAreSentInThe22399C8F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Argument words are sent in the order of the LibTessera call's parameters: a Buffer is two words (address, length), a fixed record is one pointer word, an array is pointer then count.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         This is the order every kernel call provider decodes; the tests run each call through the kernel's dispatcher and providers so a disagreement fails.
         """#)
 

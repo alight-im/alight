@@ -8,13 +8,13 @@ enum DecisionPW126TheConformanceGuestSPower10000FAB0350B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The conformance guest's `power.10000-cycles` enters the suspend idle state through the kernel's own idle entry path: the boot processor's wait is one `CPUIdleStateSet.enterIdle` pass per armed cycle iteration over a machine `IdleEntryPort` (the architectural wait and, where the firmware offers it, the PSCI/SBI retention state), with the machine's states the port cannot enter withdrawn once before the first cycle through `withdrawUnenterable`. The capture gains `withdrawn-idle-states`, and a state the port does not admit or an entry firmware refuses fails the case as before. Parked secondary processors keep the guest platform's own park loop, which answers to the suspend path's park and resume rather than to the idle governor.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PW-059 built the machine's idle table but the case then reimplemented the entry by hand beside the kernel's path (PW-091, PW-092), so the on-target run proved nothing about withdrawal, residency accounting or the fallback ordering the kernel actually runs. A firmware refusal maps to `refused` rather than `rejected` because the machine's firmware answers no permanent denial for a state it reported, and the expectation of zero refusals keeps either answer from hiding.
         """#)
 

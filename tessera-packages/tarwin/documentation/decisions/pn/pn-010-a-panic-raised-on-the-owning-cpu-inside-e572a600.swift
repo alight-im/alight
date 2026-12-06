@@ -8,13 +8,13 @@ enum DecisionPN010APanicRaisedOnTheOwningE572A600 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A panic raised on the owning CPU inside the panic sequence does not retry the stage that was running: the sequence continues with the next stage under the first cause, and a failure while resetting halts. The one exception is the stage that stops the other CPUs, which is run once more without the steps that precede the stop request. Stages only move forward.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Retrying a stage that faulted would loop; skipping it guarantees progress towards the reset. Leaving the other CPUs running would let them keep damaging state and writing storage, so that stage gets one more attempt.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP024ServiceReceiveAndServiceReplyRequire29657F0B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Service.receive and Service.reply require a nonzero handle-array address to be 8-byte aligned, exactly as Channel.write/read and ring channel messages do. A zero-length handle array needs no address or alignment.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The service messages carry the same handle arrays as channel messages, but the private service-call section does not repeat their operand alignment rule. Rejecting misaligned vectors as InvalidArgument keeps one user-memory contract across every handle-list copy and avoids architecture-dependent unprivileged unaligned accesses.
         """#)
 

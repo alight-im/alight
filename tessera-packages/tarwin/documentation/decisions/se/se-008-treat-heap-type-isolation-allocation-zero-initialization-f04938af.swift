@@ -8,13 +8,13 @@ enum DecisionSE008TreatHeapTypeIsolationAllocationZeroF04938AF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Treat heap type isolation, allocation zero-initialization and stack protection as required hardening outcomes on every architecture; require heap quarantine on x64 and rv64, while AArch64 requires MTE only when the hardware is present and may use quarantine as an additional mechanism.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.2 makes these heap and stack properties mandatory but does not name portable outcome bits. The table expressly includes quarantine for x64 and rv64 and makes AArch64 MTE conditional on hardware presence, so the minimum required outcome set follows that architecture-specific wording without making optional hardware mandatory.
         """#)
 

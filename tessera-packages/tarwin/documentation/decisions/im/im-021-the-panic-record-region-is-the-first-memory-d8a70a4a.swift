@@ -8,19 +8,19 @@ enum DecisionIM021ThePanicRecordRegionIsTheD8A70A4A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic record region is the first memory-map extent of type `panic record` (Appendix A.1), used through the direct map up to 1 MiB. A map without one gives a panic that resets without a record. At boot the kernel validates the region with `tarwin-trace`'s `panicRecordCause` and publishes the cause of a committed record in its boot record page; it does not consult TBIB offset 208, which it treats as the boot chain's statement for user-space collection, and it leaves the record in place until a panic of its own replaces it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.4 requires a reserved RAM region preserved across warm reset and Appendix A.1 gives the map a type for it; nothing says how the kernel finds its own region. The map is the one place the boot chain already describes memory the allocator must not take.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Using the address at TBIB offset 208 as the region (rejected: it is defined as the previous kernel's record, and is 0 on a first boot, when a region is still needed).
         """#)
 

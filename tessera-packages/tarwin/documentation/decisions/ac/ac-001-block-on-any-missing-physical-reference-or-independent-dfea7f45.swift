@@ -8,13 +8,13 @@ enum DecisionAC001BlockOnAnyMissingPhysicalReferenceDFEA7F45 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Block on any missing physical reference or independent workload result; compare ten-run geometric means per workload, build and serial.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Averages across machines or a portable unit test can hide a release regression.
         """#)
 

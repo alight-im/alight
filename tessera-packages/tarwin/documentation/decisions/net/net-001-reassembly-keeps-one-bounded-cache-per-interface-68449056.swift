@@ -8,13 +8,13 @@ enum DecisionNET001ReassemblyKeepsOneBoundedCachePer68449056 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reassembly keeps one bounded cache per interface generation, keys IPv4/IPv6 fragments by full tuple, rejects differing overlaps and never refreshes the original deadline. Exact duplicates are idempotent; cache-full fragments are dropped without evicting existing state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IP fragments are untrusted input. Rejecting overlap ambiguity and bounding first-seen lifetime prevents cache-pinning and byte-confusion attacks before transport demux.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionHV010TheRiscVVsTimerIs4619D6AD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The RISC-V VS timer is explicit-time fixed value state covering htimedelta and vstimecmp when the caller's henvcfg.STCE admission path makes the CSR visible. Virtual time is host time plus the full wrapping delta, and vstimecmp compares as a complete unsigned integer, including natural deassertion when time wraps from UInt64.max to zero. The interrupt output is the comparator level; enable and pending arbitration remain in AIA/IMSIC state. Delivery failure commits neither the CSR nor time transition. Reset compare is deterministically zero with a zero delta.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.4 names vstimecmp but does not define its representation or failure composition. Sstc defines unsigned comparison and requires the interrupt to remain posted until the compare becomes greater than time; representing that as a level avoids inventing edge state. STCE remains outside the timer because it is part of the guest environment configuration, not comparator state. Deterministic reset values are a composition choice rather than a guest architectural contract.
         """#)
 

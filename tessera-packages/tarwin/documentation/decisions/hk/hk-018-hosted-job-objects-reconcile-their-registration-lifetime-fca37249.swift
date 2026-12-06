@@ -8,13 +8,13 @@ enum DecisionHK018HostedJobObjectsReconcileTheirRegistrationFCA37249 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted job objects reconcile their registration lifetime at serialized kernel boundaries. A registered job holds one kernel reference; when neither a live process handle table nor queued IPC reaches it, the kernel performs the one-way last-handle-close transition exactly once, applies kill-on-close to current members, removes the registration once the job has no member processes or child jobs, and releases the kernel reference. The root job is never removed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §9.1 destroys objects when their last reference ends and §11.4 makes kill-on-close depend on the last job handle, but those rules cannot be observed by refcount alone while the job-tree registration itself is a kernel reference. Boundary reconciliation is the narrowest honest implementation in the serialized hosted kernel: user reachability is exact at each syscall boundary, close remains one-way even if a transferred handle arrives later, and the registration reference is released only after the tree no longer needs the node.
         """#)
 

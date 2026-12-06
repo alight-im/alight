@@ -15,8 +15,10 @@ import TarwinEntryTestPlatform
 @_extern(c, "tarwin_watchdog_note_scheduled") func noteScheduledEntry(_ cpu: UInt32, _ now: UInt64)
 @_extern(c, "tarwin_watchdog_timer_interrupt")
 func timerInterruptEntry(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer)
+@_extern(c, "tarwin_watchdog_hard_source_arm") func hardSourceArmEntry(_ cpu: UInt32) -> Bool
+@_extern(c, "tarwin_watchdog_hard_source_disarm") func hardSourceDisarmEntry(_ cpu: UInt32)
 @_extern(c, "tarwin_watchdog_hard_interrupt")
-func hardInterruptEntry(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer)
+func hardInterruptEntry(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer) -> UInt8
 
 /// One interrupted frame, never dereferenced by the host composition.
 func interruptContext() -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: 0x5150)! }
@@ -39,10 +41,15 @@ final class WatchdogWorld: @unchecked Sendable {
   var serviceAnswer = true
   var stopAnswer = true
   var resetIndication: UInt8 = 2
+  var hardArmAnswer = true
+  var hardClaimAnswer: UInt8 = 1
   private(set) var starts: [UInt64] = []
   private(set) var services = 0
   private(set) var stops = 0
   private(set) var resetIndicationReads = 0
+  private(set) var hardArms: [UInt32] = []
+  private(set) var hardDisarms: [UInt32] = []
+  private(set) var hardClaims: [UInt32] = []
   private(set) var reports: [(kind: UInt8, cpu: UInt32, observer: UInt32, stalled: UInt64)] = []
 
   private func locked<T>(_ body: () -> T) -> T {
@@ -75,6 +82,21 @@ final class WatchdogWorld: @unchecked Sendable {
       return resetIndication
     }
   }
+  func hardArm(_ cpu: UInt32) -> Bool {
+    locked {
+      hardArms.append(cpu)
+      return hardArmAnswer
+    }
+  }
+  func hardDisarm(_ cpu: UInt32) {
+    locked { hardDisarms.append(cpu) }
+  }
+  func hardClaim(_ cpu: UInt32) -> UInt8 {
+    locked {
+      hardClaims.append(cpu)
+      return hardClaimAnswer
+    }
+  }
   func report(_ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalled: UInt64) {
     locked { reports.append((kind, cpu, observer, stalled)) }
   }
@@ -100,6 +122,15 @@ func mockWatchdogTakeResetIndication() -> UInt8 { watchdogWorld.takeResetIndicat
 @_cdecl("tarwin_watchdog_platform_lockup_report")
 func mockLockupReport(_ kind: UInt8, _ cpu: UInt32, _ observer: UInt32, _ stalled: UInt64) {
   watchdogWorld.report(kind, cpu, observer, stalled)
+}
+@_cdecl("tarwin_watchdog_platform_hard_arm") func mockHardArm(_ cpu: UInt32) -> Bool {
+  watchdogWorld.hardArm(cpu)
+}
+@_cdecl("tarwin_watchdog_platform_hard_disarm") func mockHardDisarm(_ cpu: UInt32) {
+  watchdogWorld.hardDisarm(cpu)
+}
+@_cdecl("tarwin_watchdog_platform_hard_claim") func mockHardClaim(_ cpu: UInt32) -> UInt8 {
+  watchdogWorld.hardClaim(cpu)
 }
 
 
@@ -150,8 +181,14 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertFalse(extendEntry())
     XCTAssertEqual(takeResetIndicationEntry(), 2)
     XCTAssertEqual(watchdogWorld.resetIndicationReads, 0)
+    XCTAssertFalse(hardSourceArmEntry(0))
+    hardSourceDisarmEntry(0)
+    XCTAssertEqual(hardInterruptEntry(0, 1_000, interruptContext()), 0)
     timerInterruptEntry(0, 1_000, interruptContext())
     XCTAssertEqual(watchdogWorld.reportCount(), 0)
+    XCTAssertTrue(watchdogWorld.hardArms.isEmpty)
+    XCTAssertTrue(watchdogWorld.hardDisarms.isEmpty)
+    XCTAssertTrue(watchdogWorld.hardClaims.isEmpty)
   }
 
   func testASoftLockupIsReportedOncePerStallOnADebugImage() {
@@ -191,10 +228,52 @@ final class WatchdogEntryTests: XCTestCase {
     XCTAssertTrue(install())
     cpuOnlineEntry(1, 0)
     noteScheduledEntry(1, 249)
-    hardInterruptEntry(1, 249, interruptContext())
+    XCTAssertEqual(hardInterruptEntry(1, 249, interruptContext()), 1)
+    XCTAssertEqual(watchdogWorld.hardClaims, [1])
     XCTAssertEqual(watchdogWorld.reports.first?.kind, 2)
     XCTAssertEqual(watchdogWorld.reports.first?.cpu, 1)
     XCTAssertEqual(watchdogWorld.reports.first?.observer, 1)
+  }
+
+  func testAnotherOwnersPerformanceInterruptRunsNoLockupCheck() {
+    XCTAssertTrue(install())
+    watchdogWorld.hardClaimAnswer = 0
+    cpuOnlineEntry(1, 0)
+    noteScheduledEntry(1, 249)
+    XCTAssertEqual(hardInterruptEntry(1, 249, interruptContext()), 0)
+    XCTAssertEqual(watchdogWorld.hardClaims, [1])
+    XCTAssertEqual(watchdogWorld.reportCount(), 0)
+  }
+
+  func testAFailedHardSourceRestartStillRunsTheLockupCheck() {
+    XCTAssertTrue(install())
+    watchdogWorld.hardClaimAnswer = 2
+    cpuOnlineEntry(1, 0)
+    noteScheduledEntry(1, 249)
+    XCTAssertEqual(hardInterruptEntry(1, 249, interruptContext()), 2)
+    XCTAssertEqual(watchdogWorld.reports.first?.kind, 2)
+    XCTAssertEqual(watchdogWorld.reports.first?.cpu, 1)
+  }
+
+  func testAnInvalidHardClaimIsConsumedAsAFailedRestart() {
+    XCTAssertTrue(install())
+    watchdogWorld.hardClaimAnswer = 255
+    cpuOnlineEntry(1, 0)
+    noteScheduledEntry(1, 20)
+    XCTAssertEqual(hardInterruptEntry(1, 20, interruptContext()), 2)
+    XCTAssertEqual(watchdogWorld.reportCount(), 0)
+  }
+
+  func testHardSourceArmAndDisarmReachOnlyValidCpus() {
+    XCTAssertTrue(install(cpus: 2))
+    XCTAssertTrue(hardSourceArmEntry(1))
+    hardSourceDisarmEntry(1)
+    watchdogWorld.hardArmAnswer = false
+    XCTAssertFalse(hardSourceArmEntry(0))
+    XCTAssertFalse(hardSourceArmEntry(2))
+    hardSourceDisarmEntry(2)
+    XCTAssertEqual(watchdogWorld.hardArms, [1, 0])
+    XCTAssertEqual(watchdogWorld.hardDisarms, [1])
   }
 
   func testIdleAndPausedTimeAreNotLockups() {

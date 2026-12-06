@@ -8,13 +8,13 @@ enum DecisionPW088TheBootInstantOfTheWake478EAAB3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Boot instant of the wake plan is converted to a counter value by the published clocks when the boot CPU parks, not at admission, and the clocks are suspended only around that CPU's idle: devices, the other CPUs and memory go down and come back with `Monotonic` running. When the timekeeper refuses the sleep (no `Power` resource) or the alarm cannot be converted, the CPU does not idle and the rest of the cycle unwinds as for an immediate wake; `lastPark` says which. The tables are told the slept time (`systemSlept`) before any other CPU runs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Clock corrections between admission and park would make an early conversion wrong. §17.1's "not advancing during system sleep" is about the time nothing runs; device suspend is work that timeouts on `Monotonic` must still bound. Idling without a convertible alarm could sleep past a wake the tables owe, and unwinding through the normal resume keeps one path instead of an error path that leaves devices suspended.
         """#)
 

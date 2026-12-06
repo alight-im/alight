@@ -8,13 +8,13 @@ enum DecisionLD063ValidateThePlacementOfEveryDynamic8195358C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the placement of every dynamic export: its entry value is aligned to 16 bytes and its target section is byte-for-byte contained in an executable read-only PT_LOAD with matching file and virtual displacements.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §5 and §17.2 require function entries to be 16-byte aligned, with their type tag and landing-pad bytes immediately before the entry. Native export binding already uses an RX load and file/virtual correspondence when validating a queried entry; universal section admission must not let unqueried exports name bytes outside that executable representation.
         """#)
 

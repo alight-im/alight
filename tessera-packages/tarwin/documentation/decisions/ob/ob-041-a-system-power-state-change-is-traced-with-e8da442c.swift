@@ -8,13 +8,13 @@ enum DecisionOB041ASystemPowerStateChangeIsE8DA442C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A system power state change is traced with domain zero, the state left as the previous word, and a next word holding the state entered in bits 0 to 7, the connected-standby phase in bits 8 to 15 and the cause in bits 16 to 23 (`PowerTraceWords`, which also reads the words back).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         OB-032 gives a power record a previous and a next word; `PowerStateEvent` (tarwin-power) also carries a phase and a cause, which section 26.1's standby maintenance wake-ups need in order to be told apart. Both fit the next word without changing the record.
         """#)
 

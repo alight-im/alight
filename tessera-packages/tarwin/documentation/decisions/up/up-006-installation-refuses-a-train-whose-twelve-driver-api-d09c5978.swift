@@ -8,13 +8,13 @@ enum DecisionUP006InstallationRefusesATrainWhoseTwelveD09C5978 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Installation refuses a train whose twelve Driver API versions exclude the version of any driver a built-in device requires and reports the first such driver. The window is the twelve `YY.M` versions ending with the train's month and never extends before 26.11.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §19.2 states the refusal; Tarwin §33.3 states the window.
         """#)
 

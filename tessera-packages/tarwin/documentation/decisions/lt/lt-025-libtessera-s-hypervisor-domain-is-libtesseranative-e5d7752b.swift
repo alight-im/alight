@@ -8,13 +8,13 @@ enum DecisionLT025LibtesseraSHypervisorDomainIsLibtesseranativeE5D7752B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera's hypervisor domain is `LibTesseraNative/Hypervisor.swift`: one typed method per operation of section 23.3 (`virtualMachineCreate`, `virtualMachineMap`, `virtualMachineUnmap`, `virtualMachineDirtyLog`, `virtualMachineInjectInterrupt`, `virtualMachineAssignDevice`, `virtualCpuCreate`, `virtualCpuRun`, `virtualCpuGetRegisters`, `virtualCpuSetRegisters`, `virtualCpuRequestExit`) over the train-private numbers and word layouts of HV-015, with the same `TesseraError` as every other domain. It adds no version of its own: it is part of the library and of its train. Requests the kernel would refuse without looking at an object (no permission, an empty range, an invalid device slot, an empty register buffer) are refused before entering it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 33 rule 5 makes the hypervisor API a LibTessera domain that follows LibTessera's versioning; until now a monitor reached the calls by number. The domain offers exactly what the calls do: nothing for guest exceptions, a dirty ring or register sets the kernel has no call for (spec audit, open question 22).
         """#)
 

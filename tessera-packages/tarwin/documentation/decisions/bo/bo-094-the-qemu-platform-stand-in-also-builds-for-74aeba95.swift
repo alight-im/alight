@@ -8,13 +8,13 @@ enum DecisionBO094TheQemuPlatformStandInAlso74AEBA95 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The QEMU platform stand-in also builds for rv64. Its image is a flat copy of a position-independent ELF behind the same PE32+ RISC-V header form as tarboot's rv64 application: the entry applies the ELF relative relocations itself and the PE base-relocation block is empty. QEMU's stock RISC-V EDK II is not a Secure Boot build, so the rv64 validation scenarios take the firmware and variable-store template from SECURE_FIRMWARE_RV64 and SECURE_FIRMWARE_RV64_VARS.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 5.1 includes rv64 machines and section 6.2 puts them on the UEFI chain, so the stand-in cannot remain aarch64/x64-only once the boot-path test kernel already has an rv64 entry. No PE-producing RISC-V linker exists in the toolchains the build may use; reusing tarboot's proven flat-image form keeps firmware loading, signing and Secure Boot enforcement exactly the same exercise as for tarboot itself.
         """#)
 

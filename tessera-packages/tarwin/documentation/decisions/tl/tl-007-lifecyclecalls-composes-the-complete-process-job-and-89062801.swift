@@ -8,13 +8,13 @@ enum DecisionTL007LifecyclecallsComposesTheCompleteProcessJob89062801 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `LifecycleCalls` composes the complete process, job and thread syscall providers of Tarwin section 11 behind one allocation-free `CallProvider`, with exact single-owner routing by call number and separate task/object context inputs because `Thread.id` resolves through the caller's object table rather than the task context, while `LifecycleWorker` is the bounded sleepable maintenance edge that drains standing projections and footprint violations and invokes the memory manager's pending teardown settlement.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11 spans object-call and kernel-call providers, but the syscall layer intentionally contains no process-lifecycle composite. Owning the whole surface in lifecycle prevents a kernel composition from mixing halves of creation, control and teardown across unrelated providers; bounded worker rounds make interrupt and call paths constant-cost while keeping sleepable memory and job accounting work out of those paths.
         """#)
 

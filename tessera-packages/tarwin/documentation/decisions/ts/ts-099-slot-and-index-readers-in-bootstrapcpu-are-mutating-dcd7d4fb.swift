@@ -8,13 +8,13 @@ enum DecisionTS099SlotAndIndexReadersInBootstrapcpuDCD7D4FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Slot and index readers in `BootstrapCPU` are `mutating`, and the slot table addresses a slot through an exclusive access (`unsafeAddress`/`unsafeMutableAddress`). `forEachOccupiedSlot` is the one shared-borrow reader, kept for auditors, and reads only identities.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A shared borrow of the inline tier, or a coroutine accessor over the two tiers, is compiled as a copy of the whole 15 KiB inline tier per field read (measured: 86 µs per dispatch instead of 50 ns); a pointer escaped from a shared borrow is undefined behavior the optimizer miscompiled.
         """#)
 

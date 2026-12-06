@@ -8,13 +8,13 @@ enum DecisionTS075CpuaccountingmachinePairsBothIdentitiesInAnC0F3F3A6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `CPUAccountingMachine` pairs both identities in an execution-boundary hook: the architectural executing thread and the charging accounting subject. A close whose either identity differs from the open, or an idle/zero transition while a run is still open, latches accounting failure instead of validating only the charging half.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 12.5 and 17.1 distinguish execution from charging only for synchronous-IPC donation and require exact CPU-time accounting, but do not state which identity errors the adapter must detect. Checking both is the narrow fail-closed reading: accepting a wrong executing thread would pair one frame's execution with another frame's accounting boundary, while checking only execution would miss the donation errors already covered by TS-071.
         """#)
 

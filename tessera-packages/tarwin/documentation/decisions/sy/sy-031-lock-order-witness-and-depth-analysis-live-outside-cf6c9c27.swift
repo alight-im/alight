@@ -8,13 +8,13 @@ enum DecisionSY031LockOrderWitnessAndDepthAnalysisCF6C9C27 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Lock-order witness and depth analysis live outside `LockOrderValidator`'s hot path in `LockOrderDepth`. A witness is breadth-first reconstruction in caller storage: the output begins with the held class, takes the refused edge to the acquiring class, follows recorded edges back, and repeats the held class. Depth analysis is iterative Kahn ordering over the dense class matrix and reports the longest recorded order chain as a conservative capacity bound, not proof that the chain was simultaneously held.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 requires validation and `TARWIN-P0004` on cycles but does not define diagnostic depth. The validator's acquisition path must stay one matrix read in the common case, so witness reconstruction and quadratic depth measurement belong in a cold allocation-free analysis path. Edges are monotonic, making a found witness stable even while unrelated orders are still being recorded.
         """#)
 

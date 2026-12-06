@@ -8,13 +8,13 @@ enum DecisionMM019MemoryObjectEntriesOwnCompressedBlockD8F1C8E7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory-object entries own compressed-block references independently of resident frame references. Pool-aware clone, destroy, decommit, resize, volatile-discard, read, write, and pin operations retain, resolve, or drop those references explicitly; legacy entry points reject compressed pages rather than leaking or zeroing them.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Compression is an internal representation of committed anonymous data, not a demand-zero hole. Explicit ownership keeps copy-on-write clones safe while preserving atomic validation and avoiding hidden allocation inside fixed memory-object storage.
         """#)
 

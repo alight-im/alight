@@ -8,13 +8,13 @@ enum DecisionPW090ADescriptionThatStatesNoFormB2AFE2A2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A description that states no form (no `chassis-type`, profile 0) is `unspecified`: not handheld, not mobile. A `chassis-type` that is not one string or is stated twice, a string outside DTSpec v0.4's list, a FADT with a wrong signature, length or checksum and a reserved profile are refused with a reason, and the caller holds the machine as `unspecified` knowing the description said something unread. The devicetree read ends at the root's first child node.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Treating an unstated machine as handheld would make every server without the property Critical for want of a skin zone (PW-010), and offering connected standby there would wake a machine nobody carries. A value guessed from a damaged table could turn skin protection off on a device that is held. Root properties precede child nodes in a flattened tree, so stopping there makes the read independent of the tree's size (measured on 16 and 16,000 nodes).
         """#)
 

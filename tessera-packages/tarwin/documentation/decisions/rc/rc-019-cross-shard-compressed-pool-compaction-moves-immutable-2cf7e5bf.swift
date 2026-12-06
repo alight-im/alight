@@ -8,13 +8,13 @@ enum DecisionRC019CrossShardCompressedPoolCompactionMoves2CF7E5BF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Cross-shard compressed-pool compaction moves immutable bytes, never the compressed-page identity: a slot keeps its issuing shard for identity and free-list ownership while recording the shard whose bytes currently hold the block. Each byte shard has an intrusive occupant list capped at one shard's fixed slot cardinality; final discard shifts only that list and removes bytes from the byte shard, while a cross-shard move needs no object-memory reverse-index migration because serial and slot never change. Moves fail atomically when the destination lacks byte room or occupant-list room.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.6 requires the background compactor to compact fragmented compressed segments but does not state how block identity survives movement. Stable identities are already published through memory-object backing entries and clone references, so moving metadata would force an unrelated owner migration on every compaction; separating byte occupancy from slot ownership makes compaction local to the pool while preserving exact accounting and bounded shard-sized maintenance. Tests: `crossShardCompactionMovesBytesWithoutChangingCompressedIdentity`.
         """#)
 

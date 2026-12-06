@@ -8,7 +8,7 @@ enum DecisionPD102ThePrinterClassAddressesGetDeviceC0F1E19F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The printer class addresses GET_DEVICE_ID unlike every other interface request (interface in the index's high byte). `UsbDeviceRingSession.permits` (`drivers/usb`) therefore lets an interface-scoped session send request type 0xA1, request 0 when the index's high byte is an interface it owns and that interface is of the printer class; without this a printer behind another interface (a scanner at interface 0) could not be identified by its driver.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionDV031DevicekitManagerLoggingIsATypedE8CD3ED2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit manager logging is a typed structured-event boundary, not formatted text inside decision logic. The registry emits a lifecycle event only after a committed legal transition (initial appearance counts as entry into Discovered, and subtree deletion emits the final transition to Removed). The node supervisor emits match/start/restart records tagged with exact node and stable IDs; probe-decline reasons are truncated to 256 bytes of text before buffering, completed restarts use the monotonic interval from failure to Running plus the candidate-local restart ordinal, and pending supervisor records are bounded at 64 with an explicit overflow bit. The manager shell must drain that buffer with the actions of every supervisor call; Ember logging owns timestamps, transport, persistence, log-list filtering and crash-report delivery.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §21 mandates categories and which events must be logged but does not define event representation, the boundary between decision logic and the log transport, or protection against unbounded driver-supplied text. Typed events preserve the exact diagnostic facts without inventing strings in the core; bounded pending storage is required because the manager cannot let one repeatedly failing driver consume memory before the transport drains its records.
         """#)
 

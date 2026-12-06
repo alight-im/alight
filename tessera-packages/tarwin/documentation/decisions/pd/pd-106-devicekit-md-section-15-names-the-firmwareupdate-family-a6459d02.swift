@@ -8,7 +8,7 @@ enum DecisionPD106DevicekitMdSection15NamesTheA6459D02 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md section 15 names the `FirmwareUpdate` family and its client (the update service) but not its operations. `FirmwareUpdateDevice` (in `drivers/usb-dfu`, beside the first driver that offers it) defines one endpoint per update path of a device: a description (path name, mode `application` or `update`, vendor, product, revision, number of targets, whether it writes and reads), `state()`, `prepare()`, `beginWrite(target:bytes:)` and `write`, `beginRead(target:)` and `read(atMost:)`, and `cancel()`. No operation waits for the device; `write` takes what the driver has room for and says how much. The image's length is stated at `beginWrite`, since several paths (DFU among them) end an image with an explicit step. Policy, signature checks and consent stay with the update service (17.4); the driver moves bytes. Verified by `UsbDfuTests.NodeDriverTests`.
         """#)
 

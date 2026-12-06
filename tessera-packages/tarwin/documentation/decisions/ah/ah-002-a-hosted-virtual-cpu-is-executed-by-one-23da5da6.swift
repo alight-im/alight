@@ -8,13 +8,13 @@ enum DecisionAH002AHostedVirtualCpuIsExecuted23DA5DA6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A hosted virtual CPU is executed by one host thread at a time and takes interrupts only at delivery points on that thread: restoring the mask to unmasked, `pollInterrupts`, and `waitForInterrupt`. Nothing interrupts host code asynchronously (no signals).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec is silent on hosted delivery. Delivery at the places kernel code opens interrupts is the safe choice: host code that is not async-signal-safe is never interrupted, and masked sections keep exactly their hardware meaning.
         """#)
 

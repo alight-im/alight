@@ -8,13 +8,13 @@ enum DecisionTS128HostedtimekeeperSleepAuthorizedbyParkAfterwakeIs776DB6DB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `HostedTimekeeper.sleep(authorizedBy:park:afterWake:)` is the one place the hosted clocks learn of a system sleep: it publishes `.suspend`, runs the caller's `park` (the suspending CPU's suspended idle), and on return publishes `.resume(sleptNS:)` with the time the counter covered meanwhile, then gives the new clocks and the nanoseconds slept to `afterWake` for the timer tables. The hosted counter counts through a suspend (AH-022), so it is the measure of the sleep; a machine whose counter stops takes the figure from its wake hardware instead. The package depends on `tarwin-time` and `tarwin-arch-hosted` only: the power package's suspend platform calls `sleep` around its own `parkBootCPU`, not the reverse.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 distinguishes `Monotonic` from `Boot` only by the sleep, and the suspend path of section 26.2 told no clock (the gap the audit records). Measuring the sleep where the clocks are stopped and started brackets exactly the interval `Monotonic` loses, whatever the park does. Keeping the dependency pointing from power to time follows the lock and layer order: the clocks are below the policy that decides to sleep.
         """#)
 

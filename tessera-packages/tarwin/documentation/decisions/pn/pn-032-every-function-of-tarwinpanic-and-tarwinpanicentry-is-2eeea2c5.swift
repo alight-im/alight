@@ -8,13 +8,13 @@ enum DecisionPN032EveryFunctionOfTarwinpanicAndTarwinpanicentry2EEEA2C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every function of `TarwinPanic` and `TarwinPanicEntry` is declared callable in any context, and `tests/check-kernel-profile.sh` holds both modules to the §8.1 profile on the three targets (context discipline, an invariant on every `unsafe` under strict memory safety, no floating point, no unwind tables).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Panics, lockup checks and stop handling run from interrupt and NMI context with interrupts masked; watchdog, critical-service and recovery code takes no sleeping lock either. Declaring the whole package any-context lets the checker refuse a call from it into anything that may sleep.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAH007HostedKernelStacksAreMappedLarger6883C3FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted kernel stacks are mapped larger than the section 8.3 sizes (default 512 KiB, never smaller than the section 8.3 size) with one inaccessible guard page immediately below; `kernelStackBytes` reports the section 8.3 size and `highWaterBytes`/`withinDepthRule(of:)` measure depth against a budget. Shadow stacks, memory tagging and control-flow enforcement are reported as not offered by `HostedProcessorFeatures`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Unoptimised host frames and the host thread library's use of the stack do not fit 24 or 32 KiB. The host gives the port no shadow stack to own; rule 5 of section 1.4 and TarwinHosted section 7 say such features are not offered rather than weakened.
         """#)
 

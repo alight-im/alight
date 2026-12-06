@@ -8,13 +8,13 @@ enum DecisionLD049WhenANativeImageCarriesRidlmetaC25B6901 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When a native image carries `.ridlmeta`, validate the complete KLF-RIDL 1.0 metadata blob even when no early import consumes it: consume the exact record sequence, require valid UTF-8 strings, nonzero ABI UUIDs, one current ABI, known status values and no trailing bytes. Early binding still requires the requested UUID to be current or supported and rejects retired UUIDs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR §27.8 and TVISA §6.2 define `.ridlmeta` as the verbatim RIDL metadata blob, while KLF-RIDL §24.3 gives its exact encoding. Admitting malformed or trailing metadata lets signed bytes outside the wire format ride in an otherwise valid native image and weakens later runtime registration evidence.
         """#)
 

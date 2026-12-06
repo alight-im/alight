@@ -8,13 +8,13 @@ enum DecisionLD053ValidateEveryExtensionObjectIdentifierAsADBCE19F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate every extension OBJECT IDENTIFIER as minimal base-128 DER content while scanning certificate extensions, including noncritical extensions whose semantics the code-signing purpose profile does not use.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TIR certificate chains use DER-encoded X.509 certificates. A malformed extension identifier is outside X.509 even when the extension is noncritical or unrecognized; accepting it would weaken strict certificate evidence and make duplicate/unknown-extension processing depend on bytes that are not an identifier at all.
         """#)
 

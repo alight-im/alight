@@ -8,13 +8,13 @@ enum DecisionFZ035TheGpuDoorbellsTargetJudgesTheAA68EF14 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `gpu-doorbells` target judges the doorbell decision path as three total functions: `DoorbellEnforcement.decide` over the eight translation-fact patterns against both backings (compared exactly, since it is a decision function, with leniency only for which of several simultaneously broken rules a refusal names — section 22.3 fixes the verdict, not the order of the checks), `DoorbellPageSet` construction over shaped offset storage (soundness judged from the offsets themselves, not from the defect the input asked for, because a defect that does not apply leaves the storage sound), and `grantDoorbell` against a reference sound page set, where the hook must be reached exactly when enforcement, epoch, process and designation all pass and then with exactly the grant's arguments. Grants run against sound reference storage whatever defect the shape carries, so the two surfaces are judged independently.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 22.3 and 34.1 (the GPU row: doorbell attributes and revocation): a doorbell mapping that is readable, cached or executable is a device-memory confusion primitive, so the interesting defect is a grant the rules forbid reaching the platform's mapping hook at all, which a crash oracle cannot see (tests `GpuDoorbellFuzzTests`; `tarwin-fuzz --target gpu-doorbells`, in `--benchmark`).
         """#)
 

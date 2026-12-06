@@ -8,13 +8,13 @@ enum DecisionKC006KcoreSOwningContiguousVectorRequires175B0589 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         kcore's owning contiguous vector requires an explicit compiler type identity at construction and an explicit allocator plus Sleepable/AnyContext selection at every operation that can allocate. It has no dropping deallocation path: `destroy(allocator:)` deinitializes all elements and returns storage, and dropping live ownership is a kernel programming error. Growth is geometric but failure leaves every element and the old allocation untouched.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.2 requires collections that never allocate implicitly but does not define their ownership or growth contract. Kernel allocation context is dynamic caller policy, so storing or inventing one inside the collection would be wrong; explicit destruction is necessary because no allocator object can safely be captured by a noncopyable fixed-layout collection without creating implicit lifetime and type-erasure dependencies.
         """#)
 

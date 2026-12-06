@@ -8,13 +8,13 @@ enum DecisionPW012PowerOffAndRestartUseThe21E9FC69 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Power-off and restart use the validated dependent-before-provider power plane with no wake sources armed. Every device transition must succeed before the platform primitive is invoked once; a device refusal or definite pre-effect platform refusal resumes the suspended prefix in reverse order with cursor recovery, while a platform point-of-no-return result is terminal for the old kernel instance.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.1 names Off and §9.4 gives the Power resource reboot/shutdown authority, but neither specifies device ordering or failure composition for shutdown. Reusing the suspend power plane is the safest ordering because providers remain available while dependents stop, and distinguishing pre-effect refusal from point of no return prevents both repeated platform side effects and resuming a machine that is already going down.
         """#)
 

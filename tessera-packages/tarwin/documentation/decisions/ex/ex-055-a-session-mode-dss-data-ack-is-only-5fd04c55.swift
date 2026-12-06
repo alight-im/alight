@@ -8,13 +8,13 @@ enum DecisionEX055ASessionModeDssDataAck5FD04C55 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A session-mode DSS Data ACK is only committed to a subflow's expansion reference after the session send plane accepts it. The send plane rejects acknowledgments beyond its highest position ever assigned to a subflow, including DATA_FIN; standalone TCP-mode multipath checks against its own sent sequence position. Sequence comparisons use wrap-aware deltas.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.3.2 makes Data ACK cumulative acknowledgment of transmitted connection data. Trusting an out-of-range ACK as the next expansion reference can permanently suppress later valid acknowledgments, and accepting positions that only exist in the unscheduled application buffer can discard bytes the peer never received.
         """#)
 

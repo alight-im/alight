@@ -8,13 +8,13 @@ enum DecisionBO046UefiAcpiVersionEvidenceComesFromDAF5B115 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         UEFI ACPI-version evidence comes from the sole checksum-valid FADT reached through the validated RSDP/XSDT chain: byte 8 is the major version, and for the ACPI 5.1-or-later extended layout only the low nibble of byte 131 is the minor version; the high nibble is errata evidence and never numeric minor magnitude. A missing, duplicate, malformed or unreachable FADT is no version evidence, and the normalized section 5.2 admission requires at least 6.4.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §5.2 mandates ACPI 6.4 on UEFI systems but does not say where a boot loader reads the version. The ACPI specification defines the FADT major/minor fields as following the specification version in lock-step and separates errata into the high nibble, so using those exact bytes avoids both unsupported-firmware admission and errata letters being mistaken for later minor versions.
         """#)
 

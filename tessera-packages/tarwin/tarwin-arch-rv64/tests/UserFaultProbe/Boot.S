@@ -57,7 +57,7 @@
 .equ FRAME_FROM_USER, 288
 .equ FRAME_F0, 296
 .equ FRAME_USER_SSP, 552
-.equ FRAME_ALLOC, 560
+.equ FRAME_ALLOC, 576
 .equ PERCPU_EXCEPTION_TOP, 0
 .equ PERCPU_EXCEPTION_NESTING, 8
 .equ PERCPU_USER_TP, 32
@@ -806,7 +806,7 @@ fault_count: .quad 0
 .section .bss
 .balign 16
 percpu: .zero 96
-user_frame: .zero 560
+user_frame: .zero 576
 .balign 16
     .zero 16384
 probe_stack_top:

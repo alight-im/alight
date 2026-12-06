@@ -8,13 +8,13 @@ enum DecisionTS036WakeRoutingPreflightsRunQueueImport2B682326 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Wake routing preflights run-queue import and deadline-cluster movement for every candidate before CPU ranking and excludes candidates that fail either check. After selection a sleeping thread's machine-frame ownership moves before queue export; queue import, ledger move and wake follow in that order. A suspended thread has no frame move. Failure before export leaves all queues and ledgers unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 requires wake-time CPU choice but not its multi-CPU transaction order. Preflighting every candidate prevents an admission failure from hiding the next legal placement; moving the frame before queue state and waking last avoids dispatching a thread whose execution state or deadline accounting has not moved.
         """#)
 

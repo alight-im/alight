@@ -8,13 +8,13 @@ enum DecisionEX013PrivatePortEnterTakesTwoRegister6519E101 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Private `Port.enter` takes two register words (port handle, deadline) and returns only a status: zero when completions are ready or would be after the turn, Timeout, Cancelled or the validation error. It needs no user-memory access: operation records travel through the shared submission ring, never through call arguments.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 10.5 names the call but not its wire shape. Everything it consumes already lives in the ring, so the only inputs are the port and how long to sleep.
         """#)
 

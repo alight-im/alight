@@ -8,13 +8,13 @@ enum DecisionEX082TcpKeepaliveActivityIsRefreshedOnlyAEF09159 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TCP keepalive activity is refreshed only after sequence, timestamp and ACK validation, and starts at establishment or passive acceptance. Unacceptable segments leave the idle deadline and unanswered-probe count unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A packet with the right tuple but unacceptable TCP state is not evidence that the peer answered a keepalive probe; accepting it as such can indefinitely prevent the failure detection required by RFC 1122 section 4.2.3.6.
         """#)
 

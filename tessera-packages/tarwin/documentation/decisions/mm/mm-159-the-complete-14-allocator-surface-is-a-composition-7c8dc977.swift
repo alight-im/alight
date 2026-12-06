@@ -8,13 +8,13 @@ enum DecisionMM159TheComplete14AllocatorSurfaceIs7C8DC977 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The complete §14 allocator surface is a composition object over caller-owned small-heap, large-object, object-metadata, job-charge and weak-token storage. It provisions a first-use or exhausted exact type/size zone from already owned small backing with a 4 KiB target population and at most the fixed 64-slot bitmap, then invokes the composition reclaimer only between failed sleepable attempts; `AnyContext` never invokes it. Current CPU/job identity and counted/unique destruction are composition inputs, weak references occupy fixed opaque token slots, and every entry point is exactly the kcore `KernelAllocator` protocol surface — size and alignment as `UInt64`, the type identity named `type`, the descriptor passed as a raw pointer and the `KernelAllocationContext` flags carried by allocation, counted and unique allocation, and reallocation alike, with no private duplicate vocabulary. The surface follows kcore's mutating-protocol serialization contract: composition supplies the context-appropriate exclusion, and reclamation is invoked outside serialized attempts.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.1 defines flags-carrying allocator entries and §14.5 requires `Sleepable` allocation to wait for reclamation, but neither names the kernel-composition boundary for current-thread identity, destruction or reclamation epochs. Making them explicit inputs preserves §8.2's no-implicit-allocation rule and keeps the caller's serialization boundary exact without sleeping or invoking re-entrant memory mutation in the middle of an update. A bounded 4 KiB slab target is an implementation placement choice: exact type/size keys preserve isolation, the fixed 64-bit slot bitmap bounds the choice, and smaller populations use edge fragments without rescanning or reallocating metadata.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS089AThreadcpuOrProcesscpuTimerQueueDB8F9C9E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A ThreadCpu or ProcessCpu timer queue carries a fixed nonzero thread or process KOID binding in its constructor, while Monotonic, Boot and UTC queues carry the system binding. Mismatched, zero or object-bound system-clock combinations fail construction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-053 requires each CPU-time timer queue to be bound to exactly one measured clock identity, but scalar nanosecond deadlines alone cannot distinguish one thread or process clock from another. Making the binding part of construction turns a wrong-clock queue into unrepresentable state while leaving deadline arithmetic and fixed heap behavior unchanged.
         """#)
 

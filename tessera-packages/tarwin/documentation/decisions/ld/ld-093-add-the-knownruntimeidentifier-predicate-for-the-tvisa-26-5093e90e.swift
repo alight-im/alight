@@ -8,13 +8,13 @@ enum DecisionLD093AddTheKnownruntimeidentifierPredicateForThe5093E90E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Add the knownRuntimeIdentifier predicate for the TVISA 26.11.1 runtime-entry identifier set and use it in the arm64 runtime-binding admission.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Runtime-entry identifiers are a closed spec-defined set; admitting others accepts images the runtime cannot bind.
         """#)
 

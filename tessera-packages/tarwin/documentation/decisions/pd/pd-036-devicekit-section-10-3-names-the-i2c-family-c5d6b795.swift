@@ -8,13 +8,13 @@ enum DecisionPD036DevicekitSection103NamesTheC5D6B795 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit section 10.3 names the `I2C` family and says device drivers connect through the node's provider with asynchronous transfers completed through ports, but defines no interface, and no I2C controller driver exists. `drivers/i2c-hid/Sources/I2CBus` defines the device side as the HID driver needs it: `I2CDeviceEndpoint.transfer(write:readLength:)`, one waited transaction (write, repeated start, read) with the one device address the manager scoped the endpoint to, at most `I2CLimits` bytes each way, obtained with `connect(node: provider, as: I2CFamily.self)`. The answer is exactly the length asked for.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A HID over I2C exchange is a few bytes and each step depends on the answer to the last, so the class driver waits for each transaction; how the runtime maps that onto the family's port completions is the runtime's business, as for the other families' endpoints in these packages. Scoping the endpoint to the device keeps a class driver from addressing another device on the bus (section 10.3: a driver reaches only its own device).
         """#)
 

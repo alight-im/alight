@@ -8,13 +8,13 @@ enum DecisionMM105CopyOnWriteSlicesRetainCompressedE38A1952 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Copy-on-write slices retain compressed and swapped references through the owning composition. Private file windows retain the absolute file offset of their first page, including through nested and shared-window slices; read-ahead skips explicitly zeroed pages.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Slice creation must preserve backing ownership without forcing residency, and later pager faults must read the requested file window rather than the beginning of the file. Explicitly zeroed pages no longer name file content.
         """#)
 

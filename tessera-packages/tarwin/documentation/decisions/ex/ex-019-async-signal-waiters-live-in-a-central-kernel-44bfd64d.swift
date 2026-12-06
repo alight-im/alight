@@ -8,13 +8,13 @@ enum DecisionEX019AsyncSignalWaitersLiveInA44BFD64D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Async signal waiters live in a central kernel registry keyed by KOID, not in the objects: one lazily-created FIFO of 8 waiters per object, slab-sized at boot. A signal change on an object with no registry entry is a no-op; entries auto-release when their last waiter completes and must be destroyed before the object header is recycled. A full per-object FIFO or a full slab is the limit error (33).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec makes Object.waitAsync universal but never says where waiter state lives; embedding storage in every object type would multiply object sizes for a feature most objects never use. Eight waiters per object mirrors the fixed-capacity style of every other kernel slab.
         """#)
 

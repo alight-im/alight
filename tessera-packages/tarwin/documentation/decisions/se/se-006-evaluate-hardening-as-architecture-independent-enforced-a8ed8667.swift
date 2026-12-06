@@ -8,13 +8,13 @@ enum DecisionSE006EvaluateHardeningAsArchitectureIndependentEnforcedA8ED8667 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Evaluate hardening as architecture-independent enforced outcomes, require the complete outcome set independently on every CPU before user code runs, include AArch64 MTE whenever the hardware is present, and offer no process exception. If closing the gated writer's writable alias fails, keep interrupts masked and the writer busy as a fatal CPU state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.2 names mechanism families while the architecture packages own their control bits; outcome evidence is the narrowest portable boundary. Section 25.1 permits no mixed-security SMP state or per-process weakening, and restoring interrupts or accepting more writes beside a potentially open protected alias would continue execution after the security invariant had already been lost.
         """#)
 

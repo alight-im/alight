@@ -8,13 +8,13 @@ enum DecisionAR022AnRv64MachineContextHasAEADF898D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An rv64 machine context has a machine-dependent size of 448 fixed bytes plus `32 × vlenb` bytes for v0...v31, with vector type/length/start/csr in the fixed header. Every hart admitted to one Tarwin SMP machine must report the same nonzero power-of-two `vlenb`; the discovery snapshot carries it in word 6 and context switch compares it on both contexts before restoring vector state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.10 makes RVV ordinary vector state eager, while the vector architecture leaves VLEN implementation-specific. A fixed small context would either truncate vector state or impose an unsupported architecture limit; dynamic pinned storage preserves every register at any VLEN. Heterogeneous VLEN cannot preserve TVISA's process-wide `vscale` across migration, so uniformity is platform admission evidence rather than a scheduler special case.
         """#)
 

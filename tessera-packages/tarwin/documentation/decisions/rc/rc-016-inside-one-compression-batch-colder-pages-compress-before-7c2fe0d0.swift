@@ -8,13 +8,13 @@ enum DecisionRC016InsideOneCompressionBatchColderPages7C2FE0D0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Inside one compression batch, colder pages compress before warmer ones and frozen processes before unfrozen ones at equal age (`CompressionOrder`, `compressesBefore`).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A batch cut short must have taken the coldest memory there was rather than the handiest. Section 11.1 makes frozen processes first in line for reclamation; applying that tie-break only inside equal coldness preserves the age evidence as the primary victim order.
         """#)
 

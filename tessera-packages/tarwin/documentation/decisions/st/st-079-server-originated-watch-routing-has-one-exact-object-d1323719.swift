@@ -8,13 +8,13 @@ enum DecisionST079ServerOriginatedWatchRoutingHasOneD1323719 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Server-originated watch routing has one exact-object exception to ST-078's recursive rescan: a recursive watch of the very `object` a server event names already receives that exact event, so only recursive watches of other objects are overflown for lack of ancestry evidence. A server overflow is different: because events were actually lost, every direct and recursive Watch of the mount rescans. That exceptional volume-wide overflow scans the fixed object slots, never event history.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ST-078 requires recursive watches to rescan when the wire cannot prove ancestry, but does not define the boundary case in which the watched directory is itself the event's object. Treating that exact fact as delivered avoids a false overrun without guessing ancestry; a true overflow cannot use the exception because the lost events' objects are unknown. `ServerVolumeCallTests.testServerOriginatedEventsReachTheirWatches` covers both cases through `Watch.read`, and `testAServerWatchOverflowMakesEveryWatchOfTheVolumeRescan` covers direct and recursive overflow.
         """#)
 

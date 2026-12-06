@@ -8,13 +8,13 @@ enum DecisionBO042ProtectedSlotStateItsRevision1D996E4D1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Protected slot state, its revision-1 byte encoding, TPM NV transport, selection/confirmation/update transitions and confirmed-floor advancement are runtime boot-state primitives in `tarwin-boot`; `tarboot` re-exports them for selection but owns only firmware discovery and object loading. Runtime confirmation is only the persistent success transition for the exact booted active slot. The anti-rollback floor remains tarboot's later-boot duty after it has selected and authenticated the same confirmed slot's boot set.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.5 assigns distinct actors: `tessera.init` sets the success flag after services start, while `tarboot` raises the monotonic counter after a confirmed boot. Keeping the primitives only in the separate boot-loader package either makes them unreachable to the runtime init path or invites a second implementation; sharing them does not move the counter transition into init.
         """#)
 

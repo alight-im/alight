@@ -8,19 +8,19 @@ enum DecisionPD074ANonDataRequestIsA1250EA2B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A non-data request is a barrier in the byte stream: the driver executes it only after every byte written before it has been taken by the device, and reads nothing further from the client until it is answered. `drain` is the barrier with nothing to execute.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A client that changes the baud rate or raises a line after writing must know which bytes went out under which setting; the class has no ordering between the control and bulk pipes, so the driver provides it.
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 11.2; CDC PSTN 1.2 6.3
         """#)
 

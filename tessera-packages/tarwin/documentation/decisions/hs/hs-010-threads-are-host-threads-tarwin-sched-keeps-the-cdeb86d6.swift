@@ -8,13 +8,13 @@ enum DecisionHS010ThreadsAreHostThreadsTarwinSchedCDEB86D6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Threads are host threads. `tarwin-sched` keeps the class, deadline and donation state; the hosted layer applies it with pthread QoS classes, `thread_policy_set` and work intervals (`os_workgroup`). XNU does the dispatching.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

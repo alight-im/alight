@@ -8,13 +8,13 @@ enum DecisionLT007LogWriteCutsAMessageLongerC6226D9E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Log.write` cuts a message longer than the kernel's message limit instead of failing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A log call that fails on a long message loses the diagnostic at the moment it matters; the kernel bounds are still honoured.
         """#)
 

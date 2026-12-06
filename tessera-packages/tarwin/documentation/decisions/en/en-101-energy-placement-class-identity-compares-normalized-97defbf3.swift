@@ -8,13 +8,13 @@ enum DecisionEN101EnergyPlacementClassIdentityComparesNormalized97DEFBF3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Energy placement-class identity compares normalized performance-state tables by exact content, not by their flattened storage offsets. A content-aware boot build compares each CPU only with one representative per existing class; empty state ranges are interchangeable because both carry no per-state energy evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.6 requires CPUs with the same capacity, energy and feature behavior to be interchangeable but does not define a representation for firmware tables copied per CPU. Storage position is an accident of flattening ACPI or device-tree input; exact record-by-record equality neither splits identical CPUs nor merges CPUs whose energy evidence differs. Representative comparison keeps boot classification linear in the number of real processor classes instead of comparing every CPU with every earlier CPU. Tests: `EnergyPlacementClassTests`; benchmark: `EnergyScaleBenchmarkTests.testContentAwareClassBuildStaysLinearInTheMachine`.
         """#)
 

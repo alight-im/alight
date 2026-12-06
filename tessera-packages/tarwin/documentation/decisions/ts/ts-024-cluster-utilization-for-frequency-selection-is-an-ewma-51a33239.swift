@@ -8,13 +8,13 @@ enum DecisionTS024ClusterUtilizationForFrequencySelectionIs51A33239 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Cluster utilization for frequency selection is an EWMA with weight 1/4 per accounting window, biased upward in both directions; the first window is adopted directly rather than blended with a fabricated zero history. Busy-time ratios use full-width division because real windows overflow a 64-bit nanosecond multiplication.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 requires decayed utilization for frequency choice but defines neither the decay nor its rate. The work-interval estimator family is the existing in-spec analog; adopting the first sample directly avoids under-provisioning frequency for several windows after boot or cluster reactivation.
         """#)
 

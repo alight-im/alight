@@ -8,13 +8,13 @@ enum DecisionMM003InitialFileReadaheadIsConservativeAnd18827471 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Initial file readahead is conservative and bounded at 32 pages: sequential 8/6/4/2 pages by QoS (user-interactive, user-initiated, utility, background), strided at most 4, random zero, always below the reserve floor.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.5 requires sizing by access pattern and QoS but gives no table. Conservative bounds avoid memory-pressure amplification.
         """#)
 

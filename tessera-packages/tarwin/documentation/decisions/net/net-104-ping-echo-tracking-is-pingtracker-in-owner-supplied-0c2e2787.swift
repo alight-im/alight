@@ -8,13 +8,13 @@ enum DecisionNET104PingEchoTrackingIsPingtrackerIn0C2E2787 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ping echo tracking is `PingTracker` in owner-supplied fixed words: outstanding requests chain in emission order with a keyed sequence index, deadlines expire as a prefix because the pump clock is monotonic and every deadline is emission plus the same timeout, a full tracker refuses a new request, the owner may move it into larger storage, and a re-emitted sequence after sixteen-bit wrap replaces its first tracking. Completed outcomes occupy a bounded ring; when the owner stops draining, the newest completion overwrites the oldest undrained one.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 21 requires ping evidence but does not state an allocation-free queue shape or overflow rule. Emission-order expiry costs the expired requests rather than every outstanding request, and the keyed index avoids scanning unrelated requests. Refusing when full keeps the owner responsible for capacity; overwriting only an undrained oldest outcome preserves recent evidence without pretending backpressure can create storage. Tests: `PingTrackerTests`; benchmark: `PingTrackerBenchmarkTests.testChurnCostDoesNotGrowWithTheRequestsOutstanding`.
         """#)
 

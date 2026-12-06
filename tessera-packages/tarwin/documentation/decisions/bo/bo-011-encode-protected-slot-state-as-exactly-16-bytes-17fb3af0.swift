@@ -8,13 +8,13 @@ enum DecisionBO011EncodeProtectedSlotStateAsExactly17FB3AF0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Encode protected slot state as exactly 16 bytes: ASCII `TSLT`, revision 1, active slot, per-slot tries and a one-bit success flag, the one-bit persistent recovery request of BO-036, one zero byte, and a little-endian CRC-32 (IEEE reflected) of the first 12 bytes. The carrying firmware/SoC store must authenticate and atomically persist it; CRC only rejects torn or corrupted bytes, and malformed state selects recovery rather than zero tries.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.5 does not define the protected variable encoding. A fixed little-endian binary format is implementable in the no-allocation boot profile (unlike Foundation-dependent codecs), exact measurement-independent state stays small, and whole-object validation prevents a partial or truncated state from being interpreted as boot authority.
         """#)
 

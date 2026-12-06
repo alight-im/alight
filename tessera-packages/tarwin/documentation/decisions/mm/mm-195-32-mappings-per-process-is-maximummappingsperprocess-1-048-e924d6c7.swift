@@ -8,13 +8,13 @@ enum DecisionMM19532MappingsPerProcessIsMaximummappingsperprocessE924D6C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §32 "Mappings per process" is `maximumMappingsPerProcess` (1,048,576) and bounds the mapping-record storage an address space is given: `UserAddressSpace.init` refuses more. Within the storage it was given, a process that has used every record is refused the next mapping as resource exhaustion, as before.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The address space took storage of any size, so nothing stated the limit. The records are the mappings (a split adds one, a merge removes one), so a bound on the storage is the bound on the process, checked once at creation and never per call. Same rule as MM-171 for object capacity.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionQE003TheGuestReportsOnTheFirmware0F0D4B78 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The guest reports on the firmware console as lines `TARWIN-E2E <name>[ <hex>]`; the evaluator ignores everything else on the console and does not accept a line cut off before its terminator.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The firmware console is the one output available on all three architectures before the kernel runs, and firmware writes its own text to it.
         """#)
 

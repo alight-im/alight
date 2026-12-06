@@ -8,13 +8,13 @@ enum DecisionST044BlockqueueKeepsItsWholeSchedulingIndex793FB131 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `BlockQueue` keeps its whole scheduling index inside the caller-pinned `BlockSlot` slab: empty-slot list, request-ID buckets, acceptance-order list, two range treaps (reads; block-changing operations) augmented with the furthest end LBA, per-operation counts of earlier conflicting operations and of later waiting ones, ready treaps per hardware queue and ready level, the flush list and the replay list. Treap heap order is a fixed mix of the request ID. Per-queue counters and ready roots are stored in the slot whose index is the queue number, so registration requires `queueCount <= pendingLimit` and at most 2^31 - 1 slots.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 20 does not say how the scheduler finds the next request. Rescanning the slab made every dispatch quadratic in the pending limit, which a device with tens of thousands of pending requests cannot afford. Keeping the index in the slab preserves the no-allocation rule and the existing registration interface; ID-derived heap order keeps tree depth independent of the LBAs clients choose. A slab smaller than the queue count could never use every queue.
         """#)
 

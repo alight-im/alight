@@ -8,13 +8,13 @@ enum DecisionPW022SystemsleepRetainsTheExactFoldedTimerwakeplanE9CFF7C8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SystemSleep retains the exact folded `TimerWakePlan` with an admitted cycle token and passes that immutable value to the platform parking primitive. The platform treats a `.atBoot` instant already reached by park time as an immediate wake; `.unavailable` and due instants are never admitted. No suspend entry point accepts or recomputes a separate low-power wake program.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.2 requires wake timers to wake the machine from sleep. Even with serialized inputs, recomputing the nearest wake at park time—or accepting a second value from the caller—creates an avoidable admission/programming split in which a cycle can be validated against one deadline and armed for another. Carrying the admission value through the token boundary makes the required equality structural while preserving the running system's ability to handle timer interrupts that fire before deep idle.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionST018BlockqueuePendingStateIsAnExactD790395E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `BlockQueue` pending state is an exact caller-pinned `BlockSlot` slab shared with the completion-port binding. A slot holds scheduler command/state/replay fields plus the reservation and terminal status for that same operation; never-reused request IDs supply ordering, so slot reuse does not reorder conflicts. Unbound direct completions clear the ID immediately, while port-backed completions keep it until DMA retirement and reservation release reset the whole slot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §8.2 forbids implicit kernel allocation and §20.2 makes block ordering kernel state, but the spec does not say where pending scheduler storage lives. A growable Swift array both allocated implicitly and separated scheduler lifetime from the already fixed completion slab. Unifying one operation per fixed slot removes those paired lifecycle invariants and keeps every scan bounded by registered capacity rather than completion history. Request-ID ordering is necessary because physical slot order is reuse order, not submission order.
         """#)
 

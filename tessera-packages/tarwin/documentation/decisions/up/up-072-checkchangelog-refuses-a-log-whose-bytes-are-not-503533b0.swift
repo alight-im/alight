@@ -8,13 +8,13 @@ enum DecisionUP072CheckchangelogRefusesALogWhoseBytes503533B0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `checkChangeLog` refuses a log whose bytes are not text: a control byte other than the tab and the carriage return of a line ending, or the delete byte, anywhere in the record refuses it as `nonTextBytes` at the byte's line before the line's structure is read. The tab is text; bytes at or above 0x80 are the non-ASCII text repertoire and are not interpreted because the log's structure is ASCII. `changeLogTrainWindow` and `newestChangeLogTrain` continue to derive train windows only after this conformance decision.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §33.6 makes the log the train sequence and UP-038 signs a manifest only with a conforming one, but the structural check once read headings only: damage inside a paragraph, including zero bytes the record itself carried on main between sequences 3010 and 3604, could conform and sign a train. Exact non-text refusal is damage evidence rather than a guess at which entry or heading the bytes belong to. Test: `ChangeLogTests.bytesThatAreNotTextRefuseTheLogWhereverTheyStand`.
         """#)
 

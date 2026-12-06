@@ -8,13 +8,13 @@ enum DecisionEX063MpCapableSSynOccupiesTheE8C918AA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MP_CAPABLE's SYN occupies the initial data sequence number. Session send and receive planes, standalone mappings, and initial Data ACKs therefore begin at the key-derived IDSN plus one, using wrapping arithmetic. The raw key-derived IDSN remains available for session correlation and join arming.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.1 explicitly assigns the first connection-level sequence position to the MP_CAPABLE SYN; mapping application payload at the raw IDSN is off by one and fails interoperability with conforming peers.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP007ServiceWaitersAreKeptInA479777CE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Service waiters are kept in a bounded per-CPU registry supplied with fixed slots by the service owner. A failed direct-call attempt leaves the server token registered; only successful donation consumes it. When the request is instead committed to the ordinary channel queue, the fallback path first proves a message is present and then withdraws exactly one waiter so the server drains the older queued message before direct calls resume.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.4 permits several server threads to share one Service object and requires direct switching without a run-queue scan, but does not state where waiting-server tokens live or how they interact with the channel fallback. A per-CPU fixed registry preserves the no-scan scheduler boundary and bounded kernel memory, while the consume-on-success/wake-on-commit rule is the smallest ordering needed to prevent a parked server from sleeping behind an already queued request.
         """#)
 

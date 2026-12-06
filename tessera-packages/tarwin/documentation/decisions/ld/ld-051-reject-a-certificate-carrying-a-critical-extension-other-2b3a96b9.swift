@@ -8,13 +8,13 @@ enum DecisionLD051RejectACertificateCarryingACritical2B3A96B9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reject a certificate carrying a critical extension other than basicConstraints, keyUsage or extendedKeyUsage while evaluating code-signing purpose. Unknown noncritical extensions remain ignored, and the recognized purpose extensions continue to require exact DER values.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE states that certificate purpose still applies to hybrid proof verification. X.509 marks a critical extension as essential to correct certificate use; accepting an unrecognized critical extension would let signed certificate bytes impose or constrain purpose in ways the loader cannot evaluate, while noncritical extensions explicitly carry no such requirement.
         """#)
 

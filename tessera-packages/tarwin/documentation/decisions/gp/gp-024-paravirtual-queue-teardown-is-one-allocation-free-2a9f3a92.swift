@@ -8,13 +8,13 @@ enum DecisionGP024ParavirtualQueueTeardownIsOneAllocation2A9F3A92 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Paravirtual queue teardown is one allocation-free serialized evidence sequencer. In order it polls platform hooks for stopping doorbells, stopping interrupts, stopping device consumption, draining GPU access, draining CPU access, draining scanout access, invalidating mappings and releasing or recycling the memory. A hook returning false means that exact step is not definitely complete and may be polled again; true is latched by the sequencer and that hook is never repeated. `complete` exists only after memory release succeeds, so early completion cannot authorize reuse. The hooks, not the portable sequencer, own the platform mechanism and must bind it to the exact queue generation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md section 29.4 requires stop, drain, invalidation and only-then-release ordering, while MosaicDisplay adds scanout references, but neither defines the platform operations or an ordering among the three stop steps or among GPU/CPU/scanout drain. A fixed order is fail-closed and testable: stopping new notification/consumption edges before drain prevents the teardown from depending on activity it is trying to retire, and memory release remains the sole terminal step. Generic `inout` hooks avoid stored closure allocation in Embedded Swift while still allowing asynchronous hardware evidence to be polled without pretending that a request is completion.
         """#)
 

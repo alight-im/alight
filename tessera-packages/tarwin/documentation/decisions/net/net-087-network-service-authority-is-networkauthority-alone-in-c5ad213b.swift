@@ -8,19 +8,19 @@ enum DecisionNET087NetworkServiceAuthorityIsNetworkauthorityAloneC5AD213B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Network-service authority is `NetworkAuthority` alone in `tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift`, compiled by `check-kernel-profile.sh`: a value constructible only when `ResourceDirectory.authorizes` proves the presented object is the registered Network resource. The `NetWorker` policy enforcement surface moves unchanged to `ApplicationPolicyWorker.swift`, which remains with the unconverted worker. Existing `ApplicationPolicyTests` cover both the positive resource proof and refusal of another or unregistered resource, plus denial enforcement through the worker.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.3 rule 2 gives policy installation to the service holding the Network resource. The kernel profile (AC-008, NET-036) can represent that proof as an empty value, but the file previously also extended the hosted worker class and so could never compile in the profile. Splitting authority from enforcement keeps the capability proof in kernel mechanism while the object-owning worker is converted separately.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep the worker extension in the same file (not expressible in the profile). Pass the resource object through every policy operation (the proof would be re-evaluated or could be confused with a different object). Use an entitlement bit instead (§21.3 names resource ownership, not merely a caller entitlement).
         """#)
 

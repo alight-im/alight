@@ -8,13 +8,13 @@ enum DecisionIP043Ip042SupersedesIp041S05B8CAD1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IP-042 supersedes IP-041's oversized-only fallback boundary. The complete request-shape validation remains exactly as IP-041 states, but any otherwise valid request may use the ordered channel path when direct donation is unavailable; oversize is only one such case. No-waiter inline requests therefore queue rather than failing, while malformed, response-shaped, event-shaped, cross-transaction, same-end and unbound submissions remain InvalidArgument.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 16.4 makes direct switching conditional on a waiting server but still defines Channel.call as sending a message and waiting for its reply. Rejecting an inline request solely because no server thread is currently parked would make correct service use racy and would not protect any transport invariant, whereas queueing preserves the FIFO path that a later Service.receive can drain. This clarification reconciles IP-041's malformed-input rule with IP-042's no-current-donation-target case without widening the kinds of bytes accepted as service requests.
         """#)
 

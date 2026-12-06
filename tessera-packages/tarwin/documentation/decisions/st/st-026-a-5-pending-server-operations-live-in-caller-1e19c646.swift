@@ -8,13 +8,13 @@ enum DecisionST026A5PendingServerOperationsLive1E19C646 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A.5 pending server operations live in caller-pinned `FsPendingSlot` storage whose count is the fixed outstanding-operation limit. Requests are compacted in that slab; a completed request is removed by copying the last live slot over it. The mount owner pins the initialized slab for the channel lifetime.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Appendix A.5 fixes the operation space and concurrency bound but does not prescribe where the kernel keeps per-request revocation state. General Swift collection growth is unavailable to the kernel's no-implicit-allocation profile. Compaction keeps begin/finish/disconnect bounded by the configured slab and independent of identifier history while preserving the exact grant and wire record needed for synchronous revocation.
         """#)
 

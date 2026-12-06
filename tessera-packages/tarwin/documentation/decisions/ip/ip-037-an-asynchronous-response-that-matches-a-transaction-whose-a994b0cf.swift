@@ -8,13 +8,13 @@ enum DecisionIP037AnAsynchronousResponseThatMatchesAA994B0CF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An asynchronous response that matches a transaction whose deadline already expired is consumed and discarded with that transaction after the Timeout completion wins; it is not re-enqueued as ordinary channel input. Bytes are ordinary input only when they never matched the transaction or arrive after that transaction has already been consumed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 16.5 says a caller deadline cancels its call and that the server's reply to a cancelled call is discarded. The more general LibTessera rule that unmatched replies remain readable applies only after the message no longer identifies the cancelled live transaction; treating the matching expired response as ordinary input would resurrect exactly the reply the kernel was required to discard.
         """#)
 

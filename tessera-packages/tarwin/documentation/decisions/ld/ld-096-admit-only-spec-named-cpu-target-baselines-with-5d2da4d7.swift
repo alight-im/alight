@@ -8,13 +8,13 @@ enum DecisionLD096AdmitOnlySpecNamedCpuTarget5D2DA4D7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Admit only spec-named CPU target baselines with their exact scale byte and feature closure in unsigned-artifact target validation: aarch64.base/v86/v9, x64.v3/v4/avx10_2/apx, rv64.base/zvk, with W0-baseline matching for unmodified baselines.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The previous check validated only the feature closure, admitting arbitrary target names the ISA spec never defines.
         """#)
 

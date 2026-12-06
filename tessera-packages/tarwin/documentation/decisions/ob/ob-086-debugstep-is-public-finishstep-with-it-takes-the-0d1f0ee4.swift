@@ -8,13 +8,13 @@ enum DecisionOB086DebugstepIsPublicFinishstepWithIt0D1F0EE4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `DebugStep()` is public: `finishStep` with it takes the architecture's step state out of a register set whose step this stub did not arm.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A step trap can arrive for a step the debugger no longer waits for (it detached during the step, or the trap is spurious); the processor must not keep stepping.
         """#)
 

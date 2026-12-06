@@ -8,13 +8,13 @@ enum DecisionLD097GuardMatchesw0baselineAgainstWrappedOrOut1B6F5934 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Guard matchesW0Baseline against wrapped or out-of-range input buffers via relocationExtent.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every other wire reader rejects non-extent input; the baseline matcher read raw memory and faulted on adversarial pointers.
         """#)
 

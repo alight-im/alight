@@ -8,13 +8,13 @@ enum DecisionKC002TranslationContextIdentitiesAarch64Rv64Asid7D4DDB57 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Translation-context identities (aarch64/rv64 ASID, x64 PCID) come from one caller-owned fixed-bitmap allocator in KCore, lowest-free-first, capacity a boot input fixed by the machine width. Reuse is exact because release requires the composition to have already invalidated every translation of the retired identity; that invalidation is composition work.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Process launch composition needs per-process context identity for the invalidation operands of MM-052, and nothing allocated those identities. The width differs per ISA and machine, so the allocator cannot fix a capacity; the bitmap is caller-owned for the same no-implicit-allocation reason as KC-001.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX200ThePerProcessSystemCallRangeBC367C14 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The per-process system-call range is write-once state recorded through `ProcessCallState.recordSystemCallRange`, which refuses a second recording. `Process.create` records it from the image when the image carries one; a composition records it itself, before the process's first trap, for a process it makes without the Launcher call — the first process of the boot, which never passes through `Process.create` but does carry LibTessera. A process that never has one recorded keeps nil, which the trap entry treats as an empty range.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §10.1 makes no exception for the boot process: every system-call instruction of every process is inside LibTessera's recorded range or the process ends. The image-field path of EX-199 covers Launcher-made processes only, and a plain writable field would let a later write move the boundary under a running process, which no part of the system may do — a process's LibTessera mapping is fixed for its lifetime, so write-once is the exact contract.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW106PacketwakewatchIsThePerDeviceSwitchDFE25A52 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PacketWakeWatch` is the per-device switch of that matching: one atomic word holding the token of the sleep being watched, zero while the machine runs, so a received packet costs one load outside a sleep. The sleep path opens it after the device's patterns are armed and closes it at disarm. A packet that matches signals the `WakeGate` with cause `networkPattern`; a packet arriving after the sleep has its wake is not matched. A wake never consumes the packet: it goes on to the network stack. `WakePattern.matches(count:byteAt:)` reads only the bytes the mask makes significant, so a packet in a ring or a buffer chain is matched in place.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.2
         """#)
 

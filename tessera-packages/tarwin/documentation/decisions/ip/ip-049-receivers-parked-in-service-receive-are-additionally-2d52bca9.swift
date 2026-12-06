@@ -8,13 +8,13 @@ enum DecisionIP049ReceiversParkedInServiceReceiveAre2D52BCA9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Receivers parked in `Service.receive` are additionally recorded in one machine-wide `ServiceParking` directory: fixed slots keyed by (Service koid, CPU index) with a parked-receiver count, indexed by embedded hash chains for the exact pair and for the service alone, and serialized by the service lock. Every per-CPU `ServiceWaiters` transition has a `parking:` form that mirrors it there in the same critical section. A request committed to a bound service end's queue reports who must wake a receiver: a local receiver is withdrawn at once; when the only parked receivers are on other CPUs the result names one such CPU, the writer sends it the cross-CPU service-wake notification, and that CPU withdraws one of its own receivers under the service lock (a notification that finds nobody parked is a no-op). Direct switch stays same-CPU only; a remote receiver is never switched to. A full directory refuses `Service.receive` before the thread parks.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.4 requires the direct switch only when caller and server are on one CPU and says nothing about a server parked on another. The scheduler's receive token is CPU-local, so only the owning CPU can withdraw it; with per-CPU registries alone a call from a different CPU queued its request and woke nobody, leaving the server asleep behind it until an unrelated wake (a lost wake-up, the unsafe outcome). A directory by service makes the lookup cost independent of CPU count and of unrelated parked services, instead of probing every CPU's registry on each queued request; counting per (service, CPU) keeps it exact with bounded storage, and refusing before parking means a full directory can never hide a sleeper.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionFZ011ThePanicHarnessRequiresOfAn6C7E7393 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic harness requires of an accepted firmware watchdog table that the kernel then touches only registers the table names, with the named width, keeps every write inside the instruction's field (other bits zero, or as read when the instruction preserves), and programs a countdown that lasts at least the timeout asked. The countdown property is required only where the table's count field can hold every count of the range its header declares; a narrower or non-contiguous field is reported as the class `watchdog:count-field-narrower-than-range`, not as a failure. In the panic sequence the harness requires one record under the first cause, written after the stop request and before any reset, by the owning CPU only, with bounded waits under a stopped or backward clock, and that no other CPU's status changes after the record; whether a second failure before the owner's own capture leaves the owner's registers out of the record is reported as a class only. Recovery follows the package's reading that a device with no credential enrolled may be erased. A defect found in a package the harness does not own is listed in the fuzz README and marked a known issue in that target's test; it is not removed from the oracle.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 30 states what a panic, the watchdog and recovery achieve, not how a contradictory firmware table or a failure inside the panic path is handled, so the harness fixes only the properties that follow from "a kernel that stops scheduling is reset", "stops other CPUs, writes the panic record, and reboots" and "after confirming the user's credential". Keeping a found defect in the oracle keeps the health capture honest while the owning package is fixed.
         """#)
 

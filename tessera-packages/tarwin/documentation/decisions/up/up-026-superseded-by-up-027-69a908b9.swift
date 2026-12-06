@@ -8,13 +8,13 @@ enum DecisionUP026SupersededByUp02769A908B9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Superseded by UP-027.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The private `TBSP` partition layout was never read by `tarboot`, so a train installed through it could not boot.
         """#)
 

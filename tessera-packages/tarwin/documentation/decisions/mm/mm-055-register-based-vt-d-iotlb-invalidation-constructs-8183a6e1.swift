@@ -8,13 +8,13 @@ enum DecisionMM055RegisterBasedVtDIotlbInvalidation8183A6E1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Register-based VT-d IOTLB invalidation constructs validated operand pairs with page-selective granularity for single leaf retirement (IVA before IOTLB, address-mask aligned and aperture-contained), domain-selective at teardown, and global at boot or recovery only. On aarch64 and rv64 the device translation walk shares the stage-2 table formats, so IOTLB invalidation reuses the MM-053 stage-2 operands; explicit SMMU command-queue or platform IOMMU command construction is a hardware-profile dependency outside this surface.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Page-selective invalidation is the exact form for one device mapping and the only granularity DMA retirement ever needs per leaf; the narrowest exact invalidation rule of MM-052 applies to device translation unchanged. Sharing stage-2 operands on aarch64/rv64 follows because the model gives devices the same guest-physical walk; inventing command-queue encodings beyond the validated register interface would exceed what the platform validation covers.
         """#)
 

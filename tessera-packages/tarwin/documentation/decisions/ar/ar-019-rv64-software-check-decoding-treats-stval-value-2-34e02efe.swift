@@ -8,13 +8,13 @@ enum DecisionAR019Rv64SoftwareCheckDecodingTreatsStval34E02EFE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 software-check decoding treats `stval` value 2 as forward-edge CFI and value 3 as backward-edge CFI when `scause` is synchronous cause 18. Other `stval` values are unknown evidence, never aliased onto one of the CFI classes, and non-software-check traps expose no software-check type.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 5 and 18 make Zicfilp and Zicfiss mandatory but do not restate the architecture's `stval` subtype encoding. Separating forward and backward violations is necessary for exact security reporting and process termination, while preserving unknown values keeps newer software-check types fail-closed instead of misclassified.
         """#)
 

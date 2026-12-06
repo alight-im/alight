@@ -8,13 +8,13 @@ enum DecisionLT021TheBlockingChannelCallIsThe7CE70B41 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The blocking `Channel.call` is the overload of `channelCall` without `port` and `key` (words ten and eleven zero) and returns the reply's byte and handle counts. `channelRequest` is the request-reply transport on top of it: it accepts only a message with the `response` flag, the request's ordinal and the request's transaction identifier, throws the error an error reply carries, and returns the decoder positioned at the body.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §16.4 says LibTessera's RIDL channel transport chooses the synchronous call automatically for request-reply calls; the kernel selects the form by a zero port word (IP-056). A reply the kernel matched by transaction can still be a wrong message from a faulty server, and a generated client must not decode it as its method's result.
         """#)
 

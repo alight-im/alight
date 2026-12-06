@@ -8,13 +8,13 @@ enum DecisionDV036MmioOrderingInTheSwiftRegister3BC3D28D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MMIO ordering in the Swift register interface is `relaxed`, `acquire`, `release` or `ordered`. Relaxed operations are still volatile indivisible device-memory accesses; acquire applies only to reads, release only to writes, and ordered carries both edges. Register definitions are naturally aligned whole-width accesses, the wrapper never synthesizes wider/narrower accesses, and access width must match both the definition and the typed operation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §9.2 requires typed register blocks with declared orderings but does not name the ordering algebra or validation rules. The acquire/release split is the smallest ordering model drivers need for DMA and doorbell publication; direction restrictions prevent meaningless combinations. Refusing width synthesis is required because hardware registers often have width-specific side effects.
         """#)
 

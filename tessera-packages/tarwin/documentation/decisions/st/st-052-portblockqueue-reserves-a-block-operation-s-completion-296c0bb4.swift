@@ -8,13 +8,13 @@ enum DecisionST052PortblockqueueReservesABlockOperationS296C0BB4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PortBlockQueue` reserves a block operation's completion-port operation itself (`BlockReservation`), passing the block operation's ID as the port operation's attachment. `cancel(port:operation:)` resolves the attachment through the scheduler's ID index and then requires the stored token to equal the whole presented token on the same port.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The port's cancellation callback hands back a `PortOperation`, whose index and serial are private to the port; without an attachment the queue could find the slot only by reading the slab, which costs the pending limit per cancel. `TarwinIoCompletion.IoReservation` reserves without an attachment, so the block layer holds the same retain, reserve, finish and release sequence with one. The attachment is a lookup hint only: a token of a released operation, or of another port, fails the comparison.
         """#)
 

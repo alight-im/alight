@@ -8,13 +8,13 @@ enum DecisionDV060CamerasensorAndImagesignalprocessorEndpointsHaveB246754C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `CameraSensor` and `ImageSignalProcessor` endpoints have exactly the camera service as their client, the same system-service authority as the service-facing `Camera` family. They are not application device-access families and no driver-to-driver shortcut is implied by their names.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §12.5 makes the camera service the only path through which camera statistics and frames are consumed and says drivers cannot deliver frames elsewhere, while §18.4 names only the service-facing `Camera` spelling in its table. Because DV-042 keeps the hardware-family spellings distinct, leaving them out of the authority table would make the mandated camera pipeline unusable; giving them any broader authority would violate the privacy boundary. The narrowest consistent reading is camera-service-only access for all three camera families.
         """#)
 

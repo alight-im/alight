@@ -8,13 +8,13 @@ enum DecisionGP010TrustedDmaMappingFactsCarryThe5BB477C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Trusted DMA mapping facts carry the nonzero kernel device identity of the IOMMU domain's slot in addition to the object identities. A GPU address space or user-mode queue publishes a system-memory translation only when that trusted device equals the space or queue's device; device-local validation already performs the same table-identity check.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         GP-005 and GP-006 proved the Memory/DmaBuffer/IOMMU composition but did not bind it to the device named by the translation or queue. Without that identity, a correctly formed DMA mapping for one device could be represented as backing for another device with a different aperture, firmware contract or reset epoch. The device registry owns the domain-to-slot relationship, so carrying it in trusted facts closes the substitution without trusting driver input or scanning unrelated slots.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM098CommittingAnyPageOfADiscardedF78D5D68 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Committing any page of a discarded contiguous object, including through a shared window, rematerializes the whole object as one reserve run. Commit preflights that run and fails without allocating ordinary pages when none is available.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Contiguous objects retain their physical-layout guarantee after volatile discard; filling only the requested hole from ordinary backing would break that guarantee while reporting successful commitment.
         """#)
 

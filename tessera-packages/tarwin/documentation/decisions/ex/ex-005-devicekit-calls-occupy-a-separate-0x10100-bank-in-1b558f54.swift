@@ -8,13 +8,13 @@ enum DecisionEX005DevicekitCallsOccupyASeparate0x101001B558F54 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit calls occupy a separate 0x10100 bank in the shared call index.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Preserve existing train call numbers. See [execution decisions](../tarwin-syscall/decisions.md).
         """#)
 

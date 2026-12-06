@@ -8,7 +8,7 @@ enum DecisionPD101GetDeviceIdIsSentWithB5D0CFBB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         GET_DEVICE_ID is sent with wValue the configuration's index (its value minus one, the descriptors carrying no index), wIndex the interface in the high byte and the selected setting in the low byte, asking for 2048 bytes. The length prefix is read most significant byte first as the class says; a prefix that only fits the other way round is read that way, one larger than a full answer means the ID was cut at what was asked, and one that fits neither is ignored. A printer that stalls the request comes up with an empty identity; one that does not answer is not brought up.
         """#)
 

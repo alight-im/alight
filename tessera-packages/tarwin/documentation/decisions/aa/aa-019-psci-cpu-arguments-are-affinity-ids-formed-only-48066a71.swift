@@ -8,13 +8,13 @@ enum DecisionAA019PsciCpuArgumentsAreAffinityIds48066A71 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PSCI CPU arguments are affinity IDs formed only from MPIDR Aff0 through Aff3 (`raw & 0x000000ff00ffffff`), never raw MPIDR_EL1 values. Architecture entry passes raw MPIDR_EL1 to secondary bootstrap so topology code retains all hardware evidence, while PSCI wrappers validate and use only the affinity encoding.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PSCI's CPU_ON and CPU_OFF operands carry affinity fields, whereas MPIDR_EL1 contains additional control or implementation state. Section 6.7 does not define the conversion; making it explicit prevents a CPU read from hardware from being rejected or misencoded when passed back to firmware.
         """#)
 

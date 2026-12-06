@@ -8,13 +8,13 @@ enum DecisionSE083TheMachineGenerationSharedPageIs8CC67B1F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The machine generation shared page is the canonical four-word atomic publication of `tarwin-security/random/Sources/TarwinRandomCore/GenerationPage.swift`: sequence, version header, generation-low and generation-high, all 64-bit words at the start of one naturally aligned 4 KiB or 16 KiB page. The sequence is zero before first publication, odd while one replacement is open, and even and nonzero exactly when header and generation words are complete; publication exhaustion never wraps or admits one more replacement. Both generation words zero are physical hardware, while every other pair is the generation identity without provenance because the process needs only identity equality with the seed returned by the private Random.fill trap. Restore uses separate invalidate and publish operations so the whole window before fresh entropy exists has no answer; readers use one bounded coherent read and answer nothing for malformed versions, open replacement or persistent interference.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.4 row Random (TW-042) requires a read-only machine-generation page checked by every process before a draw, while section 31 requires restored virtual machines to produce no output until fresh entropy is mixed, but neither fixes the page's atomic publication state machine or the bounded failure behavior. Without ordered multiword publication a user thread can accept a torn mixture of two generations and keep a stream a restored snapshot also possesses; an unbounded reader can also be turned into a user-mode spin by interference. Tests: `GenerationPageTests`.
         """#)
 

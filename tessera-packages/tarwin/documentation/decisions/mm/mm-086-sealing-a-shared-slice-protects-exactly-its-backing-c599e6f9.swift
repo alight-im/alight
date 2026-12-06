@@ -8,13 +8,13 @@ enum DecisionMM086SealingASharedSliceProtectsExactlyC599E6F9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sealing a Shared slice protects exactly its backing pages from writes through the parent or any other shared view. Overlapping sealed windows each retain that protection until their objects retire; unrelated parent pages and independent copy-on-write snapshots remain writable. Volatile reclaim skips protected pages, and protection changes validate only the requested mapping intersection.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A shared window's sealed contents must not change through another alias, but the window does not own unrelated parent pages or private snapshots. Per-page lifetime references preserve both guarantees without unnecessarily sealing the entire parent.
         """#)
 

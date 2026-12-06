@@ -8,13 +8,13 @@ enum DecisionPW018SystemSleepAdmissionConsumesTheFolded3E94DDA0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         System-sleep admission consumes the folded `TimerWakePlan` produced by the serialized ordinary timer queues in addition to the separate process-surviving `Power.scheduleWake` registry. A future `.atBoot` plan may be programmed as the low-power wake; a plan at or before the current Boot time is already a pending wake source and blocks admission until drained, and `.unavailable` blocks admission because entering deep idle would silently discard a wake-marked timer.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.2 makes every timer flagged as a wake source a system wake source, while tarwin-time owns the actual ordinary timer queues and already computes the exact clock-domain-specific wake plan. Passing the folded plan across the package boundary keeps timer ownership in tarwin-time, avoids duplicating UTC/monotonic clock reasoning in tarwin-power, and makes the admission decision atomic with wake-lock and power-alarm policy.
         """#)
 

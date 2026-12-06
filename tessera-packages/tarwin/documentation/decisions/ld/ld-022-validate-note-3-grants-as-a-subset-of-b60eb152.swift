@@ -8,13 +8,13 @@ enum DecisionLD022ValidateNote3GrantsAsAB60EB152 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate note 3 grants as a subset of an independently authorized canonical entitlement array before signing-candidate admission completes. Both arrays use IMAGE-WIRE's exact RFC 8785 encoding; malformed or noncanonical policy rejects even an empty grant list, and policy storage must be disjoint from the image.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE requires a signed image's grants not to exceed what policy authorizes but does not define device policy storage. Passing the authorized maximum in the same canonical encoding preserves exact decoded byte names without inventing a policy wire format.
         """#)
 

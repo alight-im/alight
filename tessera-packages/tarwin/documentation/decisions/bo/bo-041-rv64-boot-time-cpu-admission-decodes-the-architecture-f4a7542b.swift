@@ -8,13 +8,13 @@ enum DecisionBO041Rv64BootTimeCpuAdmissionDecodesF4A7542B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 boot-time CPU admission decodes the architecture port's version-1 AR-011 discovery snapshot prefix of at least seven words in tarboot itself, refining AR-010's enumeration with the implemented seventh `vlenb` word, without heap allocation or a dependency on the kernel runtime architecture package: format version, three extension-presence words, exact SBI version, mmu-type mask and hart-local `vlenb`. Mandatory admission is the complete decomposed RVA23U64/RVA23S64 closure plus H, Sstc, Svpbmt, Svinval, Svnapot, Sv48, Zicfiss, Zicfilp, Ssaia, SBI 2.0 and a nonzero power-of-two vector length. Optional feature bits are Sv57, Smmtt, Zkr, the complete rv64.zvk closure and Svvptc in bits 0...4.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RISC-V supplies extensions through device-tree or RHCT discovery rather than architectural feature registers. Tarboot must fail closed before kernel code exists, while the boot-half boundary rule is the same as BO-038 and BO-039; fixing the optional-bit encoding keeps SMP intersection and later architecture use unambiguous.
         """#)
 

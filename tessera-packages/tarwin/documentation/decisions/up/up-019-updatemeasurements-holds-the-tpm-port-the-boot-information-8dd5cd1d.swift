@@ -8,13 +8,13 @@ enum DecisionUP019UpdatemeasurementsHoldsTheTpmPortThe8DD5CD1D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `UpdateMeasurements` holds the TPM port, the boot information block's event log and the trusted initial values of PCR 11 and PCR 12, and performs both update measurements through TarwinBoot's measured-root operation (log replay, live register check before and after, event published last). After a PCR 12 extension it also requires the published event to carry the digest the soft reboot verified against the manifest. Once an extension's outcome is unknown the state stops and nothing more is measured until firmware resets the registers.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §6.4.3 and §29.3 step 2 require the log to describe the running software. Reusing the boot path's operation keeps one replay rule for the verifier; checking the event against the verified digest ties "verifies it" and "extends PCR 12 with its hash" to the same bytes.
         """#)
 

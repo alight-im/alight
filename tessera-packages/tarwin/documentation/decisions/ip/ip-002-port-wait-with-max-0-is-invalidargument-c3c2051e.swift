@@ -8,13 +8,13 @@ enum DecisionIP002PortWaitWithMax0IsC3C2051E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Port.wait` with `max = 0` is `InvalidArgument`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The operation cannot satisfy “dequeues up to max” while blocking for at least one completion; returning zero would be indistinguishable from timeout.
         """#)
 

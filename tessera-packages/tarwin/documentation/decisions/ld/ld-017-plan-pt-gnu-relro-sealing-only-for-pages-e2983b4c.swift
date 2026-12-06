@@ -8,13 +8,13 @@ enum DecisionLD017PlanPtGnuRelroSealingOnlyE2983B4C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Plan PT_GNU_RELRO sealing only for pages whose every byte is covered by non-overlapping validated ranges in initially writable loads; reject partial coverage rather than rounding either direction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ELF supplies byte ranges while memory protection is page-granular. Section 7.2 requires relocated data to become read-only but does not state how interior partial pages are laid out. Exact full-page coverage is the only sealable case that neither seals unrelated bytes nor leaves RELRO writable.
         """#)
 

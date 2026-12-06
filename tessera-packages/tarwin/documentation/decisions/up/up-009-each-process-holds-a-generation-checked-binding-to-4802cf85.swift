@@ -8,13 +8,13 @@ enum DecisionUP009EachProcessHoldsAGenerationChecked4802CF85 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each process holds a generation-checked binding to the snapshot it started from. A superseded snapshot is retired when its last binding is released, and immediately when it has none at activation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §29.2: running applications continue on the old snapshot until their next launch and the old snapshot is retired when no process uses it. Generations stop a stale binding from addressing a reused entry.
         """#)
 

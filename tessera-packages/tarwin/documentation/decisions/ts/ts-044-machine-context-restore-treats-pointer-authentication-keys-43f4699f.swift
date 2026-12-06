@@ -8,13 +8,13 @@ enum DecisionTS044MachineContextRestoreTreatsPointerAuthentication43F4699F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Machine-context restore treats pointer-authentication keys, memory-tagging mode, vscale and system-call range as immutable process-owned access-control state, while the TCB, lazy extended-vector save mask and shadow-stack storage are thread-owned. Restoring a thread of a different process must install the incoming process state before user execution; switching threads within one process may retain it. A missing installed-state proof installs, while the same process identity with inconsistent process state or an ISA mismatch fails closed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 11.2 and 11.3 assign process and thread state but not their ownership across a machine-context switch. Process identity rather than value equality decides retention because identical-looking control state still belongs to a different protection domain; failing closed prevents key, tagging or syscall-range confusion.
         """#)
 

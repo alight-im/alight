@@ -8,13 +8,13 @@ enum DecisionTS063WorkIntervalFrequencyDemandIsThe7BF319E3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Work-interval frequency demand is the interval's shared normalized member demand when at least one member occupies the selected cluster, and zero when none does. `WorkInterval` converts reference-capacity demand to parts per billion by dividing by its reference capacity and rounding upward. Multiple concurrent intervals are combined by their owner as a maximum before the governor update.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 requires scaling cluster frequency by work-interval deadlines but does not define unit conversion or aggregation. Every member of one interval has the same remaining group estimate and deadline, so member demands cannot differ; finding one resident member is sufficient and summing would provision the same work once per participant. Members outside the cluster cannot consume that cluster's frequency, while an unknown member is simply nonresident in this observational path. Normalizing to ppb matches the frequency-point contract.
         """#)
 

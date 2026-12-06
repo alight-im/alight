@@ -8,13 +8,13 @@ enum DecisionAA010AnAarch64KernelThreadStackIsF00FBCF7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An aarch64 kernel thread stack is validated as exactly two contiguous 16 KiB writable data pages with an unmapped guard page immediately below, plus separate nonzero contiguous page-aligned shadow storage that does not overlap in either virtual or physical space. The initial GCSPR value is the last eight-byte slot of that shadow storage; context initialization writes the first thread-entry return target there while the storage is still ordinary writable memory, then the composition publishes the storage with its GCS treatment before activating a GCS context.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.3 fixes the 32 KiB stack, guard and shadow storage but not their validation or first-entry serialization. A context switch initially enters through `ret`, so a GCS-enabled first thread needs a valid first return entry even though no call chain exists yet; initializing before permission conversion avoids inventing a privileged write around GCS memory protections. The opt-in GCS switch also executes the architected GCS synchronization barrier at the migration boundary because writing GCSPR_EL2 alone does not order guarded-control-stack memory effects.
         """#)
 

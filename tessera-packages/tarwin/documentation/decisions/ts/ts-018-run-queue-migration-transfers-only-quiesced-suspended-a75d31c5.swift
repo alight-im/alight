@@ -8,13 +8,13 @@ enum DecisionTS018RunQueueMigrationTransfersOnlyQuiescedA75D31C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Run-queue migration transfers only quiesced suspended, ready or sleeping threads through a state-exact snapshot. The destination preflights capacity and realtime admission before source removal; export revalidates the exact snapshot and leaves the source unchanged on mismatch. EEVDF lag is rebased onto the destination class clock, starvation age and partial slice service survive, deadline releases are caught up on the shared monotonic clock, and a ready import dispatches through SchedulerHeart. Running, receiving and serving threads fail closed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 requires migration and cluster-first pull balancing but does not define the transfer representation. Snapshot validation prevents a stale queue mutation from moving the wrong state; lag rebasing follows TS-017, while donated synchronous-IPC execution and live machine frames are CPU-local and cannot be represented by a run-queue value.
         """#)
 

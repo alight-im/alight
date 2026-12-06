@@ -8,13 +8,13 @@ enum DecisionTS017QosAndDeadlineClassTransitionsRebaseA1398189 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         QoS and deadline class transitions rebase a thread's virtual start relative to the destination class clock. This supersedes TS-011's absolute-position rule.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each class has an independent virtual clock; carrying an absolute timestamp across clocks changes the thread's lag and can give it an unfair service windfall.
         """#)
 

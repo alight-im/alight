@@ -8,13 +8,13 @@ enum DecisionUP005AntiRollbackAndSignatureChecksFor3ADEC748 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Anti-rollback and signature checks for a downloaded boot set use the same rule as slot selection (`bootSetError`): TARWIN-B0001 for a bad signature, TARWIN-B0002 for a security version below the monotonic counter. They are repeated on the copy in reserved memory before a soft reboot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §6.5 protects boot; refusing at install time avoids arming a slot that `tarboot` would reject, and re-verifying the bytes that will actually run closes the gap between install and reboot.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP088TarwinschedkernelKerneldirectcpuIsTheProduction58CF8E0B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinSchedKernel.KernelDirectCPU` is the production implementation of IPC's `DirectSwitchCPU`; `KernelDirectSchedulerBridge` in `tarwin-ipc/kernel` states the conformance there. Every operation except the fused reply already has the IPC boundary's exact name and shape. `replyAndWaitResult` converts the scheduler's own `ReplyWait` case-for-case: failure and ordinary reply are terminal states, and a parked result carries the same receiver token forward unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.4 requires direct same-CPU switching and scheduling-context donation, while IP-082 requires the replying server to be parked for its next request. TarwinSched is a lower layer and cannot depend on IPC, so the conformance cannot live in the scheduler. Putting the one retroactive conformance in IPC's kernel-composition package keeps every kernel from duplicating the transition or accidentally using the boundary's weaker fallback. The conversion itself is constant-time; all thread-state cost stays in the production scheduler, which `tarwin-sched` already benchmarks. `KernelDirectSchedulerBridgeTests` proves failed, replied and parked outcomes remain distinct and that a parked outcome preserves the receiver's service and thread identity.
         """#)
 

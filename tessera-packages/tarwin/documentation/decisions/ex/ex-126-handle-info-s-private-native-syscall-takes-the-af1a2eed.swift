@@ -8,13 +8,13 @@ enum DecisionEX126HandleInfoSPrivateNativeSyscallAF1A2EED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Handle.info's private native syscall takes the handle plus a user output pointer to the exact 32-byte HandleInfo record. The kernel writes type/reserved, rights, object KOID and zero explicitly as four little-endian words and returns only status in registers.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera defines a 32-byte return structure, while the private syscall result convention returns status plus at most a few word values. Because only LibTessera may issue calls, a private output-pointer word is the smallest ABI extension; explicit serialization avoids depending on Swift or Kira aggregate layout and preserves the reserved fields of the public record.
         """#)
 

@@ -8,7 +8,7 @@ enum DecisionPD104TheDriverMatchesPrinterClassInterfacesA989E68C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The driver matches printer class interfaces (class 7, subclass 1, score 400) and, in `start`, uses the first setting with protocol 4 and a bulk endpoint each way, selecting it when the interface has more than one setting. An interface with no such setting gets no driver: the older protocols need a driver per printer language, which Tessera does not have. The IPP over USB capabilities descriptor (type 0x21) is not read.
         """#)
 

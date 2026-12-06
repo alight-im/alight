@@ -8,13 +8,13 @@ enum DecisionDV138AcpiDsdDevicePropertiesEnterThe72F9CD8D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ACPI `_DSD` device properties enter the section 19.1 inventory as typed values: integers, strings, buffers, nested packages and namespace references, preserving key bytes and order. The result object is read as the specification's alternating UUID-buffer/data-package pairs; only the Device Properties UUID is decoded here, other well-formed UUIDs are ignored for the subsystem that owns them, and a malformed outer shape, odd key/value list, empty or duplicate key, unresolvable reference or nesting past the interpreter's depth limit faults the device description.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin.md section 19.1 requires the firmware-described device registry to carry the evidence drivers match on, and ACPI's `_DSD` is the namespace's typed-property mechanism. Treating unknown UUIDs as fatal would make standard hierarchical data unusable, while treating malformed property data as absent would let a driver bind on a partial description; ignoring the unknown and failing the malformed closed are the exact separation. References stay namespace references rather than being dereferenced because a reference is itself a property value in ACPI's model. `AcpiDeviceTests` covers exact scalar, nested, reference and ignored-UUID decoding plus malformed-input faulting against AML compiled by ACPICA.
         """#)
 

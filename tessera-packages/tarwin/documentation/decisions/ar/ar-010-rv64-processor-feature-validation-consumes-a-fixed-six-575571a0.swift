@@ -8,13 +8,13 @@ enum DecisionAR010Rv64ProcessorFeatureValidationConsumesA575571A0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 processor-feature validation consumes a fixed six-word discovery snapshot: format version, three extension presence words, the exact `sbi_get_spec_version` return and an mmu-type bitmask. The port owns the extension bit numbering and validates the decomposed RVA23 user-profile closure plus Tarwin's mandatory supervisor facts as one fail-closed set.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RISC-V has no architectural feature registers, so §5.1 discovery necessarily arrives through the device tree or RHCT and SBI calls rather than the port reading CSRs. Fixing the snapshot encoding in the port keeps every boot-chain parser in agreement and makes a missing mandatory extension fail validation instead of being relabeled optional; IMSIC/APLIC topology stays platform evidence the device composition binds rather than a falsely CPU-local bit.
         """#)
 

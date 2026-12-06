@@ -8,13 +8,13 @@ enum DecisionPR012ARedirectVerdictIsAcceptedOnly7FDF39C1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A redirect verdict is accepted only after the network composition confirms that its nonzero identifier resolves to an endpoint object. The resolver is a dispatcher callback outside the probe entry; omitting it fails every redirect closed while pass, drop and mark remain unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.3 defines redirect as redirecting to an endpoint, not returning an arbitrary integer. Probe shape validation cannot prove endpoint lifetime or identity, so accepting the integer alone would let a filter redirect traffic to a non-object or reused endpoint slot. Keeping resolution outside the metered probe preserves the verifier boundary and makes unintegrated compositions fail closed rather than silently forwarding.
         """#)
 

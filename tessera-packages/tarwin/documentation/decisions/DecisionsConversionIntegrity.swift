@@ -44,6 +44,10 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
+        Source-derived decision, reason and additional-cell sections use `DocMarkdown`, not `DocText`, because their source is markdown table-cell inline prose. `DocMarkdown` stores the same payload byte-exact while marking it as markdown for compilation and rendering, so inline code spans, emphasis and links keep the meaning they had in the source table without rewriting the preserved text. Conversion-authored provenance and explanatory prose remain `DocText` because they are not markdown source-cell content.
+        """#)
+
+        DocText(#"""
         Markdown table delimiters are not decision text. A pipe escaped for the markdown table with a preceding backslash is decoded to the literal vertical bar the table renderer would show, while bitwise-or and concatenation operators written with vertical bars remain inside the decision or reason cell that owns them. No converted page retains a backslash-escaped pipe.
         """#)
 
@@ -179,6 +183,24 @@ enum DecisionsConversionIntegrity {
 
         DocText(#"""
         The round-12 strict render gate passed on this final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,200 flat nodes, 9,509 projected sections, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
+        """#)
+
+        DocText("Round-13 markdown-semantics verification").docHeading(2).tocID("round-13-markdown-semantics-verification")
+
+        DocText(#"""
+        Round 13 corrected the representation of all 6,242 source-derived decision, reason and additional-cell sections across the 3,100 row pages from plain `DocText` to `DocMarkdown`. This was a representation correction, not a rewrite of ledger text: the preserved payloads still compare byte-for-byte with their source cells after the documented markdown table-escape decoding, while compiled nodes now carry the markdown format attribute needed for source-faithful inline rendering. Provenance, navigation and conversion-authored explanatory prose were not reclassified as source-cell markdown.
+        """#)
+
+        DocText(#"""
+        The independent exact-cover audit was repeated after that correction at workspace sequence 23872 without using the conversion generator. Both markdown source digests remained the values recorded above. All 6,242 source-derived sections across all 3,100 row pages occurred exactly and in page order in their provenance-named rows, and reverse coverage left only row markers, identifiers, table delimiters and whitespace in every one of the 3,100 logical source rows. All filename digests matched their raw source-row bytes, including the documented OB-091 and PD-133 split-row exceptions, and the quoted stray suffix still equalled physical line 2897 exactly.
+        """#)
+
+        DocText(#"""
+        The mission-specific Tessera-log audit again found exactly the nine row-start lines TJ-001 through TJ-009 on physical lines 8 through 16 of `docs/decisions.md`, exactly one digest-named page for each in the `tj` shard, correct source-line provenance, and exact Decision and Reason payloads. Structural audit found 3,152 unique Swift enums, page titles and page paths across the decisions tree, all 49 shard-navigation pages linking their row pages exactly once in markdown-ledger source order, the Tessera context linking only the stable TJ shard navigation, and all 3,151 typed `doc:` links resolving to existing page paths.
+        """#)
+
+        DocText(#"""
+        The round-13 strict render gate passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,206 flat nodes, 9,510 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
         """#)
     }
 }

@@ -8,13 +8,13 @@ enum DecisionDV014DriverUpdateOffersCollapseToTheBB5D35F0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Driver update offers collapse to the latest installed version: a newer installation supersedes an older still-pending update for the same node rather than queueing behind it, and time spent inside one replacement is not idle time available to a newer offer.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.8 requires replacement at the node's next idle point but does not define multiple updates arriving before that point. Replacing once directly to the newest installed driver minimizes downtime and prevents an obsolete intermediate version from becoming live only because it arrived first.
         """#)
 

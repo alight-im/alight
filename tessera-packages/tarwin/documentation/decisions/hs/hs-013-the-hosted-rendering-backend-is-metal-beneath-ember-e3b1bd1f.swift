@@ -8,13 +8,13 @@ enum DecisionHS013TheHostedRenderingBackendIsMetalE3B1BD1F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted rendering backend is Metal beneath Ember and the paravirtual surface profile. The hosted GPU driver is a DeviceKit driver process that owns an `MTLDevice`; GPU buffers are `IOSurface`s, fences are `MTLSharedEvent`s exported as Tarwin fences (Tarwin.md section 22). Each MosaicDisplay output is a `CAMetalLayer` in a Tessera.app window.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

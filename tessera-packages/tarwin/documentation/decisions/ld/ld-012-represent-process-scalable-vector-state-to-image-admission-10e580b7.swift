@@ -8,13 +8,13 @@ enum DecisionLD012RepresentProcessScalableVectorStateTo10E580B7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Represent process scalable-vector state to image admission as an optional fixed vscale. A mode-zero target is vector-length agnostic and admits every process state; a mode-one target admits only a process fixed at exactly its nonzero wire vscale. Process creation and the set of valid scales remain TVISA section 15.2 responsibilities.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         IMAGE-WIRE defines only the two target bytes and their mode meaning. TVISA is absent from the owned material, so the loader must not invent process-creating scaling rules; exact equality is the only check the wire mode itself supplies.
         """#)
 

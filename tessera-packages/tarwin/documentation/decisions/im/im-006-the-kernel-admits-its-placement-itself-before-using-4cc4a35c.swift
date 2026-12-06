@@ -8,13 +8,13 @@ enum DecisionIM006TheKernelAdmitsItsPlacementItself4CC4A35C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel admits its placement itself before using any relocated pointer: `admitKernelPlacement` takes the five image boundaries from relocated read-only slots (so their values prove tarboot applied relative relocations for the handed-off base), requires the base to be one of the 2^18 positions and requires the code start to be executing at the handed-off physical base. The first translation tables are then built by `KernelBootTables` in a fixed pool of zeroed table pages inside the image, with the image's four protections, the largest leaves alignment allows, and a transition window at the image's physical address that is dropped once the kernel runs at its virtual base. The builder never remaps an occupied slot and fails closed on pool exhaustion.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §7.5 has tarboot apply the relocations and §6.6 enters the kernel at its physical placement with translation off (or an identity map), so the kernel itself must cross to the randomized base of §7.6; the spec does not say how. A fixed pool is needed because x64's entry identity map covers only the loaded images and the TBIB, so no other memory is reachable before the kernel's own tables are live. Refusing remaps keeps W^X of §13.14 a structural property of the tables rather than of call order.
         """#)
 

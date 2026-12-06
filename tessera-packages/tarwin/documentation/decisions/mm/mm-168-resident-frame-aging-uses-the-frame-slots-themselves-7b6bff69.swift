@@ -8,13 +8,13 @@ enum DecisionMM168ResidentFrameAgingUsesTheFrame7B6BFF69 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Resident-frame aging uses the frame slots themselves as intrusive nodes in 256 fixed access-age lists. Allocation links a frame when its reference count becomes nonzero, release unlinks it exactly when the count reaches zero, access relinks it at age 255, and each epoch halves ages while walking those lists. The epoch cost is the number of live resident frames, never provisioned free physical-memory capacity.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.6 requires periodic coldness aging, but the kernel must not scan memory merely because it exists. Age is already a UInt8, so 256 buckets are the exact domain; intrusive links reuse caller-owned frame metadata with no allocator.
         """#)
 

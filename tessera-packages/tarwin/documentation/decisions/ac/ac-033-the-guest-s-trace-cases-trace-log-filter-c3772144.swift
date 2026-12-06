@@ -8,13 +8,13 @@ enum DecisionAC033TheGuestSTraceCasesTraceC3772144 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The guest's Trace cases (`trace.log-filter-ring`, `trace.counters-ownership`, `trace.per-cpu-events`, `trace.user-ring`, `trace.monotonic`, `trace.counter-callchains`) run `TarwinTrace` itself on the three machines: the rings are written by every processor QEMU gives the guest and read back through the mapped ring region with the service-side views and parsers, between guard pages the kernel is never told about. `trace.monotonic` stamps events from the machine's clock; the other cases use a counter that only orders readings, because they are not about the clock. The counter unit a `PerformanceSession` programs and the stopped thread's stack a sample walks are memory the case builds, not a PMU and not a live thread.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §28 fixes what is recorded, refused and counted, which `TarwinTrace` implements without a running trace or logger service; the guest has no user threads and QEMU's TCG machines expose no dependable PMU, so the cases prove the session and sampling rules on the target instruction sets and leave hardware counter programming to the architecture packages' own evidence. Ring geometry, record sizes, the sampling interval and the chain bound are read from the kernel's declarations, so the cases do not restate them.
         """#)
 

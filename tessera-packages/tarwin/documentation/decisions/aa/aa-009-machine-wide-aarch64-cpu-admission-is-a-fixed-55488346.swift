@@ -8,13 +8,13 @@ enum DecisionAA009MachineWideAarch64CpuAdmissionIs55488346 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Machine-wide aarch64 CPU admission is a fixed-storage fold over every online CPU: mandatory features and CPU random-number generation use logical conjunction, optional feature bits use intersection, ASID and physical-address widths use minima, and the RAS version is reported only when uniform. An empty CPU set, a reserved ASID-width encoding or an unrecognized physical-address width is unsupported.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 5.1 says unsupported mandatory hardware exists on no supported system and features count only when every core has them, but does not define the cross-core representation. Intersection/minima are the only values safe to program identically on every core, while treating a reserved width as its smallest architectural value could publish translations or entropy instructions the implementation does not actually support.
         """#)
 

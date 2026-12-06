@@ -8,13 +8,13 @@ enum DecisionMM012PhysicalMemoryObjectCreationRequiresAn1038E6EF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Physical memory-object creation requires an explicit use authority of `MmioRange` or firmware table; the object records that use and non-physical kinds cannot carry it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.3 restricts physical objects to those two clients but does not name the kernel-internal proof. An explicit bounded use value fails closed without inventing access beyond the spec.
         """#)
 

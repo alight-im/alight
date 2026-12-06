@@ -8,13 +8,13 @@ enum DecisionLD088ValidateCfiLocationAdvancementAgainstTheD0777A47 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate CFI location advancement against the function extent: in every FDE instruction stream, the cumulative row location — primary `advance_loc` deltas and `advance_loc1/2/4` operands scaled by the CIE code-alignment factor — must never exceed the FDE `address_range`, with overflow rejected.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6.3 requires CFI exact at every instruction of the function; a row location beyond the function's extent describes instructions the function does not have, so the stream cannot be exact and the image is not unwindable.
         """#)
 

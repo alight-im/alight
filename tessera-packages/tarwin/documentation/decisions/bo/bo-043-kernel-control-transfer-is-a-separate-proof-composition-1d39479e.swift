@@ -8,13 +8,13 @@ enum DecisionBO043KernelControlTransferIsASeparate1D39479E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel control transfer is a separate proof composition after post-exit handoff publication. The aarch64, x64 and rv64 entry points each require the internal measured-handoff token for the same ELF machine, validate a fresh same-architecture secondary-processor hold and the live architecture entry evidence against that token's TBIB address and exact kernel reservation, and only then call the narrow platform transfer boundary with the entry and TBIB physical addresses. x64 additionally walks the active page tables over a read-only physical-memory byte source; aarch64 requires cache-maintenance evidence for exactly the kernel reservation. A boundary that reports failure is terminal, and invalid evidence never calls it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.6 makes the register, translation, interrupt, cache and secondary-CPU hold state part of boot correctness, while control transfer is inherently architecture-specific and nonreturning. Keeping validation and the machine-code boundary separate makes the ordering testable without pretending that a host closure proves a real jump; requiring the handoff token prevents unmeasured or differently placed bytes from reaching the final transfer path.
         """#)
 

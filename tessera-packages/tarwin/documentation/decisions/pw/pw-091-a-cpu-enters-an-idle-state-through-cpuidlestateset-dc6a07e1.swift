@@ -8,13 +8,13 @@ enum DecisionPW091ACpuEntersAnIdleStateDC6A07E1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A CPU enters an idle state through `CPUIdleStateSet.enterIdle(cpu:index:port:book:withdrawals:bootNow:)` over an `IdleEntryPort`, which answers one of four things (`IdleStay`): the CPU stayed (with or without losing context), a wake had already been sent, the port did not enter this once (`refused`), or firmware or the processor does not take the state (`rejected`). After `refused` or `rejected` the CPU waits in the architectural state in the same pass, and the pass is counted against the state the path tried.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7's governor and section 26.1's suspend both end in "the CPU idles"; if a state that cannot be entered returned to the idle loop instead, the loop would choose it again and spin at full power. A wake already sent is the one answer that must not wait.
         """#)
 

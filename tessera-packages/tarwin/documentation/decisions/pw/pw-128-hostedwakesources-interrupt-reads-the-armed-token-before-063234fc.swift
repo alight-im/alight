@@ -8,13 +8,13 @@ enum DecisionPW128HostedwakesourcesInterruptReadsTheArmedToken063234FC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `HostedWakeSources.interrupt` reads the armed token before anything else: an interrupt of the running machine — all but a sliver of its life — costs one atomic load and is never scanned against the wake lines. Line matching happens only while a suspend is armed, when an interrupt is the rare event the machine waits for. The token already read is handed to the gate signal, which validates it against the cycle the gate holds, so a disarm landing between the load and the signal is safe.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The machine's interrupt handler offers every interrupt to the wake sources. Matching first and checking the token afterwards made every interrupt of the running machine pay a scan linear in the board's wake-line count — exactly the growth the workspace performance rule forbids, for a wake decision that cannot apply while nothing is armed. The hosted benchmark measures one interrupt at 8 and at 512 wake lines and holds the cost level.
         """#)
 

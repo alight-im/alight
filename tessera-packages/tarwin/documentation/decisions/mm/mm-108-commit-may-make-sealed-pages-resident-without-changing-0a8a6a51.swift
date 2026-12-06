@@ -8,13 +8,13 @@ enum DecisionMM108CommitMayMakeSealedPagesResident0A8A6A51 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Commit may make sealed pages resident without changing their contents, including through sealed shared windows; decommit and writes remain prohibited. This supersedes the commit restrictions in MM-085 and MM-089.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A seal forbids writes, while commit guarantees residency and preserves existing bytes. Read faults already restore sealed backing without granting write access.
         """#)
 

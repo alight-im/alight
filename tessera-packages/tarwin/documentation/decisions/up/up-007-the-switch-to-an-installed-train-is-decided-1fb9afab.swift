@@ -8,13 +8,13 @@ enum DecisionUP007TheSwitchToAnInstalledTrain1FB9AFAB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The switch to an installed train is decided once: full reboot when firmware or `tarboot` changes; live activation only when the train records no kernel or system-call-table change, the running train is the manifest's previous train and the running kernel and table digests equal the manifest's; otherwise soft reboot when the platform supports it and the new train's 52-train window contains the running train; otherwise full reboot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §29.2's record compares with the previous train only, so a system two trains behind cannot rely on it; §33.4 lets the new kernel reject a boot information block from a train outside its window, so such a soft reboot must not be attempted.
         """#)
 

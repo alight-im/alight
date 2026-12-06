@@ -8,13 +8,13 @@ enum DecisionEX094MultiQueueInputStagingIsLane2CE6164D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Multi-queue input staging is lane-based rather than one global FIFO. A hardware frame carries its arrival queue; frames whose TCP or UDP tuple can be proven are reclassified into the lane selected by the interface's registered Toeplitz key, while non-transport, fragmented, malformed or checksum-invalid frames stay on their arrival lane for the ordinary input chain to judge. Each logical lane is FIFO and lanes drain in persistent round-robin order. A missteered transport frame still joins its flow's hash lane.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 21.4 requires receive-side scaling but does not define software input ordering. Flow affinity is the purpose of RSS, so the hash lane must override arrival metadata for proven transport tuples; without that, one hardware missteer can reorder a flow. Independent lanes cannot fairly share one strict submission FIFO without head-of-line blocking, while reordering independent flows is already permitted by the network. Round-robin is the smallest ordering that preserves per-flow FIFO without giving one hardware queue permanent priority.
         """#)
 

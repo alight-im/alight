@@ -8,13 +8,13 @@ enum DecisionAA061TheLinkedAarch64KernelIsCompiled9E923F29 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The linked aarch64 kernel is compiled with `-mgeneral-regs-only` and the x64 kernel with `-mno-sse -mno-sse2 -mno-mmx -mno-red-zone` (`tessera/build/tarwin-kernel/build-kernel.sh`), the flags the arch packages' own profile checks already used. On aarch64 the build then runs `tarwin-arch-aarch64/tests/check-image-general-registers.sh` on the link: an instruction naming a `v`, `q`, `d`, `s`, `h`, `b`, `z`, `p`, `za` or `zt` register, FPCR or FPSR fails the build unless its function is listed in `Sources/TarwinArchAarch64Asm/floating-point.symbols` (the entry routines that save, restore or clear that state), and a listed function the image defines that names none fails too. `tests/check-kernel-profile.sh` proves both refusals on assembled fixtures. Vector-length and streaming-mode control registers (ZCR, SMCR, SVCR) are not counted: they hold no thread data.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.1 rule 2 says everything outside `@KernelFloatingPoint` is compiled for general-purpose registers only. The per-package object check (KC-023) compiled that way but the composed kernel did not, so in the image the compiler was free to zero and copy through NEON registers in any context, which would corrupt the interrupted thread's vector state because the kernel saves it lazily. A check of the link also covers the compiler's outlined helpers and every package, including ones with no object check of their own. The x64 image has no equivalent gate yet; the flags alone hold it, and a scan of the link built with them found such registers only in the x64 entry assembly.
         """#)
 

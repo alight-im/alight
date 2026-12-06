@@ -8,13 +8,13 @@ enum DecisionEX017LogWriteTakesSevenRegisterWords77610B84 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Log.write` takes seven register words: level, then pointer/length pairs for subsystem, category and message. Empty fields are accepted everywhere; the size caps (64, 64, 4096) are inclusive maxima. Appending never fails because a full ring drops its oldest record, so the only errors are wire validation and user-memory faults.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec fixes the caps but not the wire shape or the empty-field cases; seven words fit the register-plus-tail calling convention, and nothing in the spec makes an empty field illegal.
         """#)
 

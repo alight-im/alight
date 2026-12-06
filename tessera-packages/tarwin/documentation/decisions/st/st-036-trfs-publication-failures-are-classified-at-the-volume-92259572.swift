@@ -8,13 +8,13 @@ enum DecisionST036TrfsPublicationFailuresAreClassifiedAt92259572 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS publication failures are classified at the volume boundary before capability errors are formed: exhausting the append-only v1 high-water mark records `spaceExhausted` and maps to NoSpace, while media/write/flush failure records `media` and remains an operation failure. Every attempted mutation starts a fresh classification, including read-modify-write operations whose merge read can fail before a copy-on-write page is appended.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS v1 says capacity must return an error and never overwrite committed sectors, while LibTessera exposes NoSpace separately from internal operation failure. Boolean publication results alone erased that distinction, and a stale capacity result could otherwise misclassify a later media or integrity failure. Keeping the root cause with the volume transaction preserves exact error semantics without changing the authenticated on-disk format.
         """#)
 

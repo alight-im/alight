@@ -8,13 +8,13 @@ enum DecisionIP010LargeChannelPayloadsUseAMemory52041010 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Large channel payloads use a memory-manager capture boundary rather than IPC-owned page references: for a page-aligned message of at least 16 KiB, composition calls `ChannelQueue.writeCopyOnWrite` before making any kernel payload copy. The memory manager returns a nonzero kernel-private token for a copy-on-write snapshot of the user pages, reads exactly the queued byte count into the pinned receiver buffer, and releases the token exactly once after read or receiver teardown. The tokens occupy caller-supplied per-message slots, the snapshot's bytes still count against the channel's logical byte quota, and only the circular kernel-copy occupancy is bypassed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 16.1 requires copy-on-write page transfer for large aligned channel messages but does not define the IPC/memory-manager boundary. IPC cannot own frame lifetimes or reverse page-table permissions, while a token boundary keeps those responsibilities in memory management. Counting logical bytes preserves the specified backpressure contract independently of storage representation; fixed slots avoid implicit kernel allocation.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionDV035PowercontrolSSwiftSurfaceHasSeparate0A08D899 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PowerControl`'s Swift surface has separate enable and rate operations for clocks, enable and voltage operations for regulators, assert/deassert for resets, and one bus-independent device power-state operation. Resource names are exact opaque power-plane names supplied by firmware or platform drivers; pin control is not part of this surface because DeviceKit §9.2's PowerControl row names only power states, clocks, regulators and resets.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §9.2 enumerates the resource kinds PowerControl reaches but gives no operation signatures. Separate typed operations avoid encoding unrelated platform services into one overloaded command; exact opaque names preserve the power plane as authority instead of letting drivers invent register-level access. Excluding pin control follows the normative table rather than the broader §14.3 family catalog.
         """#)
 

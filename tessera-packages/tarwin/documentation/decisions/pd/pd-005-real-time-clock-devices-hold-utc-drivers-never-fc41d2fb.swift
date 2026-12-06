@@ -8,13 +8,13 @@ enum DecisionPD005RealTimeClockDevicesHoldUtcFC41D2FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Real-time clock devices hold UTC. Drivers never apply a time zone; the CMOS driver reads whatever BCD/binary and 12/24-hour encoding register B holds and writes back in the same encoding without changing it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §14.3 says only "wall-clock persistence". UTC is unambiguous across daylight-saving changes and is what the time service keeps; rewriting the firmware's encoding would break a dual-boot peer for no gain.
         """#)
 

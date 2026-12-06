@@ -8,13 +8,13 @@ enum DecisionBO001UseTbibRevision1CheckProducer2270070F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Use TBIB revision 1; check producer train against the approved 52-train history. Validate the entire sorted, disjoint map and reserved fields before consuming it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A valid prefix does not make the rest of the handoff trustworthy. See [boot decisions](../tarwin-boot/decisions.md).
         """#)
 

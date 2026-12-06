@@ -8,13 +8,13 @@ enum DecisionMM147SmallHeapSlabsJoinIntrusivePendingA9BE4D49 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Small-heap slabs join intrusive pending and draining batch lists exactly when their non-MTE quarantine bitsets become nonzero; beginning and completing a batch consume only those list heads. Batch visit counters are diagnostic evidence for fixed-scale conformance.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.2 requires bounded quarantine before small-slot reuse, while Tarwin's performance rule forbids batch work proportional to unrelated provisioned zones. §8.2 forbids implicit allocation, so batch membership lives in fixed slab metadata. A slab can be in both lists during overlapping generations because pending belongs to the next batch while draining belongs to the in-flight batch.
         """#)
 

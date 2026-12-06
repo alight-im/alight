@@ -8,13 +8,13 @@ enum DecisionPN022RepairReVerifiesASlotS85890513 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Repair re-verifies a slot's existing boot set and system image and, if intact, makes the slot unconfirmed with the initial tries of §6.5; it rewrites nothing. Reinstall does the same for newly written contents. Both refuse a boot set with an invalid signature, for another target, or below the anti-rollback counter, and treat an unreadable counter as a refusal.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §6.5 rollback protection must hold in recovery too, or recovery would be the downgrade path. A repaired slot has to prove itself again through the normal tries mechanism.
         """#)
 

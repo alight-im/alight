@@ -8,13 +8,13 @@ enum DecisionIM019KernelboottablesTakesTablePagesFromIts7B840438 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelBootTables` takes table pages from its fixed pool first and then from frames the caller supplies, which it reaches only through the direct map named once by `reachFrames` and zeroes before linking; a frame that is null, unaligned, outside the direct map or inside the pool is refused. `tarwin-image-stage` publishes the memory map tarboot would: the staging pages and the kernel's placement reserved, the block and the map as boot information, the boot set as itself, the rest of `--ram` usable.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The image's pool is sized for the image and the direct map (§7.5); mappings made after the allocator exists must not be bounded by it. A staged boot that called the kernel's own pages usable would let the allocator hand them out, which the real handoff never does.
         """#)
 

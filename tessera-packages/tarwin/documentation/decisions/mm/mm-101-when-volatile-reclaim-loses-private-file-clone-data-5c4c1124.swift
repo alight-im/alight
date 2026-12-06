@@ -8,13 +8,13 @@ enum DecisionMM101WhenVolatileReclaimLosesPrivateFile5C4C1124 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When volatile reclaim loses private file-clone data, it preflights the whole object and converts every page, including file holes and leases, to private zero backing. Reclaiming only file-cache leases continues to report survival.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The lock result describes the entire object: a false result promises zero contents even for untouched file pages. Sealed or pinned pages and unavailable pager release must block whole-object loss before any page is changed.
         """#)
 

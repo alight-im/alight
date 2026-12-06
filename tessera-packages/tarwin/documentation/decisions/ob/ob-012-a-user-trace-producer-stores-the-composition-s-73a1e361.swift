@@ -8,13 +8,13 @@ enum DecisionOB012AUserTraceProducerStoresThe73A1E361 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A user trace producer stores the composition's opaque 64-bit thread identity and compares it only after the shared-page enabled bit. Wrong-thread enabled writes are rejected before timestamp, content or ring work; disabled writes remain the mandated single enabled-bit compare.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.2 requires per-thread rings but does not expose a portable thread identifier to the ring format. Making the identity opaque keeps the record unchanged and lets LibTessera use its native thread token, while checking after enablement preserves the zero-work disabled fast path.
         """#)
 

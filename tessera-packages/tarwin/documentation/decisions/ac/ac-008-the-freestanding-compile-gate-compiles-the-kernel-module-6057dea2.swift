@@ -8,13 +8,13 @@ enum DecisionAC008TheFreestandingCompileGateCompilesThe6057DEA2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The freestanding compile gate compiles the kernel module set in dependency order — syscall ABI, KCore, the target's architecture module, time, scheduler, objects, synchronization, memory management, boot/bootstrap, security/loader, task core, IPC, hypervisor, probe, trace/debug-image, device, block, network, GPU, power and the TRFS kernel modules — and passes the same feature gates the owning SwiftPM manifests require (`RawLayout`, `-enable-builtin-module`) to every module. A module that no longer compiles allocation-free for any of the three bare-metal targets fails the gate; the gate never drops the module or weakens `-no-allocations` to turn green.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8 makes the Embedded Swift kernel profile a property of every kernel package, but each package's hosted tests compile for the host only. Without one gate that compiles the whole set freestanding in dependency order, a single package can silently stop compiling for the bare-metal targets — as TarwinMM did when escaping closures and heap arrays entered under `-no-allocations`. Using the manifests' own feature gates keeps the gate measuring the same language the packages are written in rather than a stranger dialect.
         """#)
 

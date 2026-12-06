@@ -8,13 +8,13 @@ enum DecisionST002APositionalTrfsRangeReadStopsD6A81C14 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A positional TRFS range read stops with an error on the first media or integrity failure rather than converting that failure to EOF or a successful short read. Pages already authenticated may have been copied, but the failing page contributes no prefix to the destination.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS makes corruption distinct from absence and forbids unauthenticated prefixes of a user page. LibTessera permits short reads only as legitimate transfers, so an integrity failure cannot be reported as EOF; the all-or-nothing unit is the authenticated page, not the whole scatter/gather range.
         """#)
 

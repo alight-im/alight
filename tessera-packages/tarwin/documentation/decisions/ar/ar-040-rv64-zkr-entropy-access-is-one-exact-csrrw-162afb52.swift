@@ -8,13 +8,13 @@ enum DecisionAR040Rv64ZkrEntropyAccessIsOne162AFB52 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 Zkr entropy access is one exact `csrrw rd, seed, x0` poll followed by fail-closed decoding. Reserved/custom bits 29...16 have no baseline Tarwin meaning and are ignored; entropy bits are meaningful only in ES16, so nonzero low bits in BIST/WAIT/DEAD or nonzero upper XLEN bits are malformed machine evidence. BIST, WAIT, ES16 and DEAD remain distinct outcomes, with no hidden retry or conversion of WAIT into failure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Zkr specification requires a read-write access and explicitly makes read-only CSRR forms illegal, while Tarwin does not define retry or health policy. Preserving every architectural status keeps security evidence available to the random composition; ignoring reserved/custom fields follows the external contract rather than inventing incompatibility with legitimate implementations, and validating entropy presence by state prevents a faulting DEAD source from being consumed as randomness.
         """#)
 

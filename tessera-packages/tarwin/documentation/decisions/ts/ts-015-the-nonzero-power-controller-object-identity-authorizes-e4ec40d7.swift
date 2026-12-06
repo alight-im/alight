@@ -8,13 +8,13 @@ enum DecisionTS015TheNonzeroPowerControllerObjectIdentityE4EC40D7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The nonzero power-controller object identity authorizes clock suspend and resume separately from the Clock resource that authorizes UTC mutation. Either operation without its exact authority leaves kernel and published time unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 names Clock-resource authority for UTC but not sleep-transition authority. Suspend and resume change every clock domain, so they fail closed behind the power controller's object identity rather than compile-time trust.
         """#)
 

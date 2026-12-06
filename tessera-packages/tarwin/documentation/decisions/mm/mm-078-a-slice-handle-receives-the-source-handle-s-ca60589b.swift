@@ -8,13 +8,13 @@ enum DecisionMM078ASliceHandleReceivesTheSourceCA60589B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A slice handle receives the source handle's rights intersected with Memory's default-created rights, for both Shared and CopyOnWrite slices.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A slice derives access to existing bytes rather than creating independent zero-filled authority. Default rights for a new Memory object cannot amplify the rights on the source capability; otherwise a Duplicate-only handle could recover Read or Write.
         """#)
 

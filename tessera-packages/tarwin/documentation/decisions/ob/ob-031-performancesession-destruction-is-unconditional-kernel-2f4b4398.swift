@@ -8,13 +8,13 @@ enum DecisionOB031PerformancesessionDestructionIsUnconditionalKernel2F4B4398 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PerformanceSession destruction is unconditional kernel authority rather than an owner-checked counter operation. When the object is destroyed, active hardware is disabled/read/released exactly once and the payload is sealed whether the final reference disappeared through the creator or a transferred handle that was never usable for counter operations. There is no public owner-authenticated close operation separate from generic object destruction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 9.1 ties object lifetime to references rather than to the identity of whichever process dropped the last one, while section 28.3 restricts start/stop/read use to the owner even when a handle is transferred. Reapplying that use restriction at destruction could leave a PMU programmed forever after a transferee closed the last handle, and exposing close as an owner operation would invent a fifth PerformanceSession operation not named by section 28.3. Destruction is already kernel authority, so it must release the hardware resource without widening any user-visible counter access.
         """#)
 

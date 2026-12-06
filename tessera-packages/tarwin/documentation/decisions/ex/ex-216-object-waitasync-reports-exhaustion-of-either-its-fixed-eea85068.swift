@@ -8,13 +8,13 @@ enum DecisionEX216ObjectWaitasyncReportsExhaustionOfEitherEEA85068 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Object.waitAsync` reports exhaustion of either its fixed observer storage or the destination port's completion reservation as `OutOfMemory` (30), synchronously and in a signal-wait completion submitted through a port ring. `TooManyHandles` (33) is reserved for handle-namespace capacity and is never an observer or completion-storage result.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         EX-155 already chose `OutOfMemory` for these fixed kernel-memory reservations, but the observer provider and ring interpreter still carried EX-019's older limit code. The two submission paths are one logical operation with one refusal contract; using the handle-capacity error made user-mode retry and diagnostics treat kernel memory exhaustion as a process-handle condition. Tests: `ObserverSpaceTests.testThePoolsAreBoundedAndReused` and `RingExecutionTests.testSignalCapacityRefusalCompletesOutOfMemory`.
         """#)
 

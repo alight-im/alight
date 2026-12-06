@@ -8,13 +8,13 @@ enum DecisionEX033HostedEndpointCompositionUsesOneSerializedBFB4D718 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted endpoint composition uses one serialized NetWorker generation (interface 1, epoch 1), driven only from the tarwind kernel loop. Until a real transmit bridge exists, egress on that loopback generation is reinjected in bounded groups rather than fabricating external reachability; the BSD-backed hosted shortcut remains the external-networking path. Endpoint completions re-resolve the destination port handle at completion time, require Write then, and post kind Net (7) with a monotonic timestamp. Hosted port slabs hold 256 completions, matching the hosted fixed-quota composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted HS-012 backs hosted external networking with BSD sockets, while the spec does not say how a hosted kernel without a driver bridge exposes the native packet worker. Loopback reinjection is the only behavior that does not invent external connectivity; re-resolution prevents a closed or right-reduced port handle from retaining authority merely because an operation was submitted earlier.
         """#)
 

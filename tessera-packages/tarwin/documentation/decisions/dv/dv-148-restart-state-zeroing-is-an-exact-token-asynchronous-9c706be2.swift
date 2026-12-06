@@ -8,13 +8,13 @@ enum DecisionDV148RestartStateZeroingIsAnExact9C706BE2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Restart-state zeroing is an exact-token asynchronous operation; an uncertain answer retries the same idempotent erasure under a fresh token, and inability to zero the manager-held object is a shell invariant violation rather than a driver restart failure
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.5.2 requires the region to be zeroed when the driver version changes but does not describe an asynchronous memory operation or lost completion. Exact tokens prevent a stale answer from releasing the replacement; retrying is safe because every attempt writes the same zeros. Treating a manager memory failure as driver failure would consume the driver's restart budget for a fault it did not cause
         """#)
 

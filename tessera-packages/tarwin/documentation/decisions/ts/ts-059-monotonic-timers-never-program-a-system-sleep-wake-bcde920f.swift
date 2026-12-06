@@ -8,13 +8,13 @@ enum DecisionTS059MonotonicTimersNeverProgramASystemBCDE920F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Monotonic timers never program a system sleep wake, even when their object is marked as a wake source. Monotonic does not advance during sleep, so sleep cannot carry such a timer across its deadline; Boot and UTC are the wake-alarm clock domains. A Monotonic timer still programs the per-CPU architectural comparator while the system is awake. This supersedes TS-009's refusal of system sleep.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 defines Monotonic as stopping during system sleep while section 17.2 does not carve out clock domains for wake sources. Applying wake-source semantics only where the clock can advance avoids the incorrect alternatives of blocking sleep for every Monotonic wake-source timer or converting the deadline into Boot time, which would fire the Monotonic timer early in its own clock domain.
         """#)
 

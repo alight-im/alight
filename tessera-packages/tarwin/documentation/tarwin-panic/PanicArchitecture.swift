@@ -23,6 +23,36 @@ enum PanicArchitecture {
         `TarwinPanicRecord` is the kernel-facing identity of a captured panic: which cause class fired, which processor or service context was associated with it and which evidence bytes were committed. Host tools inspect the canonical form through `tarwin-panic-inspect` and the library validation entry points `readPanicEvidence` and `validatePanicRecordEvidence`. Test-only hex patterns are never acceptable as production panic evidence.
         """#)
 
+        DocText("Kernel trap-site tables").docHeading(1).tocID("trap-sites")
+
+        DocText(#"""
+        Assertions and deliberate fatal traps are machine instructions before they are panic causes. A trap frame alone can say only that the architecture reached a breakpoint, illegal-instruction or trap exception; the identity of the failure comes from the kernel image's `.tirtrap` section. `KernelTrapTable` is the canonical owner of that table in the panic package. It reads the exact TVISA format once at boot: a count, ordered eight-byte entries, zero padding and no trailing bytes. It also checks that the instruction at each registered program counter is exactly the architecture's encoding of the table entry's code, using the same aarch64, x64 and rv64 sequences as the user-image validator in `tarwin-loader`.
+        """#)
+
+        DocText(#"""
+        The runtime lookup is deliberately narrow. Given one interrupted program counter it subtracts the image base, rejects offsets outside the table's u32 domain and binary-searches the validated entries without allocating. A nearby instruction is never a match, a malformed prefix is never trusted and an absent or corrupt table produces no cause rather than an invented one. This matters because the panic path cannot invoke the loader, scan memory or repair image metadata after the kernel has already trapped.
+        """#)
+
+        DocText("Fatal memory-error causes").docHeading(1).tocID("memory-errors")
+
+        DocText(#"""
+        Machine checks, Arm RAS memory-error exceptions and rv64 platform memory-error reports are not ordinary trap-frame faults. The architecture port first decides whether the error is survivable, confined to user memory, recoverable through a copy fixup or fatal to the kernel. Only the fatal outcome enters `TarwinPanicFaults`' machine-check conversion, and that conversion produces the `TARWIN-P0007` panic cause. Corrected accounting, diagnostic-only reports and user-contained poison never become kernel panics merely because hardware reported them.
+        """#)
+
+        DocText(#"""
+        The conversion is evidence-preserving rather than uniform for its own sake. x64 carries IA32_MCi_STATUS, plus IA32_MCi_ADDR and IA32_MCi_MISC only when their valid bits prove them. aarch64 carries a valid normal RAS record's status and usable non-secure physical address, while continuation, proxy, malformed or absent records fall back to the exception syndrome that made the scan fatal. rv64 has no single architectural RAS register format, so the cause carries normalized severity, ownership and location evidence beside the platform's opaque syndrome. A missing physical address remains zero; recovery and host diagnosis must never be shown invented location evidence.
+        """#)
+
+        DocText("Kernel memory dumps").docHeading(1).tocID("kernel-dumps")
+
+        DocText(#"""
+        A debug-image memory dump is a controlled evidence transformation, not a blind copy of physical memory. `KernelDumpMemoryInventory` starts from tarboot's Appendix A.1 memory map and admits only ordinary kernel or handoff evidence: usable memory, ACPI-reclaimable memory, the boot set, boot information and the previous panic record. Firmware runtime memory, ACPI NVS, persistent memory, reserved memory and unusable memory stay outside the payload even when their bytes happen to be readable. The inventory validates overlap and address arithmetic before any device write, sorts without allocation in pinned scratch, carries each entry's type through that sort and coalesces adjacent evidence extents.
+        """#)
+
+        DocText(#"""
+        The resulting extents are still not a licence to touch memory. The composition must declare the contiguous direct map through which the panic writer reads, and an extent outside that declaration makes the whole dump unreadable before the first block is written. `writePanicKernelMemoryDump` then delegates to `tarwin-debug-image`'s commit-last writer: there is one partition format, one CRC rule and one failure policy. This separation keeps memory-map provenance in the panic package and storage-format correctness with the debug-image format owner.
+        """#)
+
         DocText("Watchdogs and lockups").docHeading(1).tocID("watchdogs")
 
         DocText(#"""
@@ -31,6 +61,10 @@ enum PanicArchitecture {
 
         DocText(#"""
         `LockupDetector` watches processor progress rather than service health. It is evidence-oriented: a lockup report carries which processor stopped making progress and what interprocessor evidence was observed. The detector must avoid cascading false positives when every processor is stopped by the same platform event, and must not allocate or block in the reporting path. Production wiring still belongs to the kernel's scheduler and interrupt owners; this package supplies the policy and evidence primitives those owners embed.
+        """#)
+
+        DocText(#"""
+        The hard-lockup interrupt path is an attribution boundary before it is a detector call. An architectural performance-counter overflow, pseudo-NMI, profiler interrupt and panic-stop NMI can share one interrupt entry on real machines. `tarwin_watchdog_hard_interrupt` therefore asks the composition whether the interrupt is the watchdog source's heartbeat before running `checkHard`. A foreign overflow remains available to its owner and causes no lockup evidence; a watchdog overflow is consumed even if the counter cannot be restarted, because losing later heartbeats must never conceal a processor that is already stopped. CPU-local fixed entries arm and disarm the source so bring-up, offlining and power transitions have one linking contract while the architecture packages retain counter discovery and register programming.
         """#)
 
         DocText(#"""

@@ -8,13 +8,13 @@ enum DecisionLD152KernelimagetrustEnrollpinnedrootIsTheBootTime9739F064 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelImageTrust.enrollPinnedRoot` is the boot-time enrolment operation for a root whose bytes came from a boot handoff. The handoff bytes are transport, not trust storage: the root is copied into one pinned kernel allocation before enrolment, and a successful copy is the trust state's for the kernel's life. Duplicate, invalid and full-store answers are decided before allocation; a memory failure enrols nothing; every failure frees any copy it made and leaves the catalog epoch unchanged. `ImageTrustStore.capacity` exposes the fixed capacity the check needs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 6 and 25.3 put the enrolled roots on the boot chain's side of the kernel boundary but do not make the handoff memory permanent kernel storage. If the store pointed at that memory, later reuse or corruption of the handoff could change what a signed image is judged against without an epoch advance. Copying once at boot keeps lookup exact and constant-cost without making launch-time enrolment copying or allocation part of every judgement. Tests `KernelImageTrustTests.testABootRootIsCopiedIntoPinnedTrustStorage`, `testPinnedEnrolmentFailuresCopyNothingAndDoNotAdvanceTheEpoch` and `testPinnedEnrolmentOfAFullStoreCopiesNothing`.
         """#)
 

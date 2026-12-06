@@ -8,13 +8,13 @@ enum DecisionPW161ClusterfrequencyactuatorHasWriteObservingFormsOfF55907ED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ClusterFrequencyActuator` has write-observing forms of `requestFrequency` and `applyPending`, and `KernelFrequencyComposition` threads that boundary through policy ceilings, thermal programming and `applyPendingFrequency`. The observer is a non-optional, non-escaping closure so a capturing kernel hook does not allocate closure storage in a no-allocation frequency path. It runs once for each accepted hardware write after the actuator records it: a synchronous request reports the calling CPU only when that CPU belongs to the cluster and its port accepts; a scheduler pass reports every accepted catch-up write on its own CPU; publication without a write, an already-current register and a refusal report nothing. `EnergyAccountingMachine.frequencyChanged` is the intended bounded hook.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 26.5 accounts CPU energy by run time per frequency, so the accounting boundary is the moment a CPU's performance request reaches hardware. Request publication is not that moment for coordinated clusters, and a port refusal is positive evidence of the opposite. Inferring the boundary from a final pass outcome is also wrong because one pass can cross more than one request. Reporting only accepted writes keeps every machine from reimplementing coordination and refusal cases incorrectly while keeping the energy machine scheduler-owned. Tests: `FrequencyCompositionTests` write-observation ordering, refusal and energy-hook cases.
         """#)
 

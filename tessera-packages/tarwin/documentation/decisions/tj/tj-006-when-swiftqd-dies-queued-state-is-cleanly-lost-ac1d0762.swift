@@ -8,13 +8,13 @@ enum DecisionTJ006WhenSwiftqdDiesQueuedStateIsAC1D0762 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When swiftqd dies, queued state is cleanly lost and clients are told loudly, rather than persisting the queue across restarts
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Persisted queues resurrect commands whose submitter, working directory or machine state may be gone, and replay-after-crash semantics hide corruption. Broken connections are unambiguous; the CLI reports the job id and log path and exits nonzero, so the caller decides what to rerun. Jobs already running survive with their output in their per-job log files
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS113AnIdlePullOrAPeriodic0D4976E7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An idle pull or a periodic balance examines a bounded number of ready threads of each scheduling class on a donor, the ones the donor's dispatcher would run first, and passes over the rest of that class (`forEachReadyMigrationCandidate(perClassLimit:)`, `SchedulerSMPCoordinator.migrationVisitLimit`). A class whose examined threads cannot move does not hide a lower class that can.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 says an idle CPU pulls work from the busiest CPU and does not say how many of that CPU's threads are considered. A donor may hold thousands of ready threads that the puller may not run (affinity, required features, Background work kept off performance cores by section 12.6); visiting them all made the cost of going idle grow with another CPU's queue. Threads of one class rotate through the head of their order as they are served, so a movable thread behind immovable ones is reached by a later pull or balance period.
         """#)
 

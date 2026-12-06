@@ -8,13 +8,13 @@ enum DecisionLD091ValidateTheHybridEnvelopeCertificateChain2EB35AA8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the hybrid envelope certificate chain at parse time: the envelope chain region must parse as a complete CertificateChainJSON object before any signature is accepted, with chain-admission tests covering exact object shape and the common root.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An envelope whose chain bytes are malformed JSON would otherwise be admitted and only fail deep inside signature verification, splitting the admission decision across layers; validating at parse keeps the wire admission boundary exact.
         """#)
 

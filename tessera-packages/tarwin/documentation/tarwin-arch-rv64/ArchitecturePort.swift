@@ -39,7 +39,7 @@ enum TarwinArchRv64Overview {
         DocText("Evidence classes").docHeading(1).tocID("evidence-classes")
 
         DocText(#"""
-        Host Swift tests prove portable behavior: decomposition and parity, exact admission ordering, arithmetic overflow boundaries, cache-line span geometry, interrupt identity populations, route retarget ownership, direct-map construction and fail-closed malformed inputs. QEMU probes execute what host tests cannot: exception vectors, syscall entry and four-register returns, user mode, context switch, preemption, live translation, instruction-cache maintenance, cache maintenance and zeroing, shadow-stack and landing-pad enforcement, entropy, wired interrupts, kernel interprocessor interrupts, machine identity, system reset, firmware idle, hard-lockup overflow delivery, hypervisor entry and stage-two invalidation.
+        Host Swift tests prove portable behavior: decomposition and parity, exact admission ordering, arithmetic overflow boundaries, cache-line span geometry, interrupt identity populations, route retarget ownership, direct-map construction and fail-closed malformed inputs. QEMU probes execute what host tests cannot: exception vectors, syscall entry and four-register returns, user mode, context switch, preemption, live translation, instruction-cache maintenance, cache maintenance and zeroing, shadow-stack and landing-pad enforcement including ordinary shadow-memory reads and forbidden ordinary stores, entropy, wired interrupts, kernel interprocessor interrupts and native-probe per-hart slot publication, machine identity, system reset, firmware idle, hard-lockup overflow delivery, hypervisor entry and stage-two invalidation.
         """#)
 
         DocText(#"""
@@ -78,6 +78,16 @@ enum TarwinArchRv64Overview {
 
         DocText(#"""
         A kernel trap inside the current probe image follows the PR-045 recovery boundary. Dispatcher-proved recovery evidence is validated as even-aligned canonical kernel text before exception classification and takes precedence over copy fixup, because the trapping instruction is failed hit evidence rather than ordinary kernel copy implementation. Applying it replaces only sepc and a0 in the trap frame and clears sstatus.SPELP so a stale Zicfilp landing-pad expectation from the trapping stream cannot be restored against the fixed recovery pad. The interrupted stack pointer, syndrome and all other thread and control-flow state remain as delivery recorded them; user-origin frames are never native-probe recovery frames.
+        """#)
+
+        DocText("Performance-sample call chains").docHeading(1).tocID("performance-call-chains")
+
+        DocText(#"""
+        Section 28.3 sampling records are exact interrupted-context evidence. The architecture port first extracts the interrupted PC, s0 frame pointer and correct user or kernel shadow-stack pointer from trap-frame evidence — the kernel value is captured by entry before dispatcher calls can push return edges of their own — with cross-half validation before any memory extent is trusted. It then validates the two rv64 chain shapes before the trace layer serializes them: ordinary frame-pointer records and Zicfiss shadow-stack entries. A frame pointer names a caller frame base, the previous frame base is two words below it and the return PC one word below it. Because rv64 ordinary stacks grow downward, a valid caller chain ascends strictly in memory; cycles, backward pointers, misalignment, incomplete records, unreadable words, zero or odd PCs and cross-half PCs end the chain instead of being normalized.
+        """#)
+
+        DocText(#"""
+        Shadow-stack capture is indexed hardware evidence rather than a linked chain. The interrupted context's SSP names the newest occupied return-address word and older entries sit upward toward the end of the validated shadow extent. The port proves the extent's alignment, canonical half and SSP membership once, then performs constant-time indexed reads for the record writer. User and kernel captures deliberately use different canonical-half validation so a user sample cannot claim kernel text and a kernel sample cannot escape into user text. The architecture never dereferences the interrupted thread itself in this portable surface: composition supplies the exact word reader for current kernel memory, user copy-fault access or a stopped remote hart.
         """#)
 
         DocText("Operational rule").docHeading(1).tocID("operational-rule")

@@ -8,13 +8,13 @@ enum DecisionAA013AnAarch64PerCpuExceptionStackBCD89BC8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An aarch64 per-CPU exception stack is validated as exactly two contiguous 16 KiB writable data pages with an unmapped guard page immediately below, while its TPIDR_EL1 control block is any aligned pinned range of at least the three assembly-owned words whose touched pages are private writable kernel memory at the corresponding contiguous physical bytes. Control initialization writes stack top, zero nesting and zero user-GCS publication before vector installation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.3 requires per-CPU exception/interrupt stacks of the same 32 KiB size but does not define their control-block topology. The entry assembly needs three words at fixed TPIDR_EL1 offsets; proving page-level ownership without requiring the rest of the per-CPU allocation to be contiguous with the stack preserves the architecture-independent per-CPU layout while closing guard, overlap and partially mapped-control failure modes.
         """#)
 

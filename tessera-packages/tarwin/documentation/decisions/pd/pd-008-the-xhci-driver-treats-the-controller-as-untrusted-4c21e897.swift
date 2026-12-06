@@ -8,13 +8,13 @@ enum DecisionPD008TheXhciDriverTreatsTheController4C21E897 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The xHCI driver treats the controller as untrusted: capability offsets are checked against the register block before use, and an event naming a slot, endpoint or TRB the driver did not issue is ignored. A command or waited transfer has a bounded wait (5 s by default); a timed-out transfer is stopped and taken back, a timed-out command is `deviceNotResponding`, and a host-system or host-controller error ends the driver with a hardware error.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19 puts device memory and registers outside the trusted base; the xHCI specification gives no command timeout. Indexing with device-supplied values or waiting forever would let a faulty controller trap or hang its driver.
         """#)
 

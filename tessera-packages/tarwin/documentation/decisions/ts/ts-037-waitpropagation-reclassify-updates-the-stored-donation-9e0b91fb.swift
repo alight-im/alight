@@ -8,13 +8,13 @@ enum DecisionTS037WaitpropagationReclassifyUpdatesTheStoredDonation9E0B91FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `WaitPropagation.reclassify` updates the stored donation class on a waiter's existing edge without moving its owner or channel. Hosted thread QoS and realtime reclassification refreshes every active edge before recomputing transitive inherited classes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.2 propagates the waiter's scheduling context while it remains blocked. A waiter whose QoS changes during that wait otherwise leaves the owner permanently boosted at the old class or under-boosted at the new one; edge replacement cannot be used because the pending call, not the syscall layer, owns the edge lifetime.
         """#)
 

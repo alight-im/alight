@@ -8,13 +8,13 @@ enum DecisionLT016ServicereplyRefusesBeforeEnteringTheKernel27F75484 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `serviceReply` refuses, before entering the kernel, a response shorter than a header, one whose header carries another transaction, lacks RESPONSE or carries EVENT, or exceeds the channel's byte or handle limit; `serviceReceive` refuses a buffer shorter than a header and offers at most the channel's limits as capacity.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         These are the kernel's own refusals (§16.4); making them locally saves the trap and keeps the error the same.
         """#)
 

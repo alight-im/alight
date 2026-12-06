@@ -8,13 +8,13 @@ enum DecisionMM002MemoryMapDynamicPlacementAcceptsAnFB9EE8FC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.map` dynamic placement accepts an already randomized, page-aligned candidate from the caller; fixed mappings must be whole mappings inside an existing reservation, and unmap is whole-mapping only.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec requires randomization and fixed-map reservation but does not specify partial unmap. Whole operations avoid hidden split state.
         """#)
 

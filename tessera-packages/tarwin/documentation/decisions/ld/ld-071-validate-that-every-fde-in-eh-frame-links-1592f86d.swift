@@ -8,13 +8,13 @@ enum DecisionLD071ValidateThatEveryFdeInEh1592F86D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate that every FDE in `.eh_frame` links to a CIE: the nonzero identifier word is a backward distance from the identifier field itself to the start of an earlier CIE record in the same section, and that target must be the start of a validated CIE. FDE content validation remains separate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6 makes `.eh_frame` DWARF Call Frame Information. An FDE has no meaning without its CIE, and the format links each FDE backward to one by exactly this offset; accepting a dangling or non-CIE link registers unwind records the unwinder cannot interpret.
         """#)
 

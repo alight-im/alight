@@ -8,13 +8,13 @@ enum DecisionGP077TheParavirtualDeviceInterfaceRegisterFile34CFC47E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The paravirtual device-interface register-file case is the independently tracked acceptance result `gpu.device-interface`. It belongs to the GPU suite with the other `tessera.tvgpu` results, and the QEMU GPU integration script, the TvGpuGuest host package wiring and the section-34 ledger all name that same result rather than letting the register-file evidence pass inside an unexamined script transcript.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin.md section 22.12 makes `tessera.tvgpu` part of the W4 GPU exit, while section 34 requires every conformance result to be independently required. The register-file contract is neither the whole KMetal presentation case nor one of the older kernel-only memory/fence/queue cases: negotiation, surface registration, doorbell routing and teardown each have distinct failure modes. Naming the result in every traceability list keeps a script/case mismatch visible instead of silently reducing W4 coverage.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionBO013OnDicePlatformsDeriveTheNext5A965E48 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         On DICE platforms derive the next CDI as HMAC-SHA256 keyed by the current CDI over the fixed bytes `Tarwin DICE CDI 1` followed by the exact 32-byte boot-set measurement and then the exact 32-byte boot-configuration measurement. Erase padded key blocks and intermediate digests before returning.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.4 requires derivation from the same measurements but does not fix their encoding or MAC. The fixed order and domain separator make the input unambiguous without allocation or re-encoding, while HMAC-SHA256 matches the SHA-256 measurement bank required by the QEMU boot profile.
         """#)
 

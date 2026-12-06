@@ -154,7 +154,7 @@ public enum KMetalObjectSharing {
       && description.process == charged.id
       && description.bytes == allocation.bytes
       && backingMatches(description.backing, allocation: allocation.backing)
-      && description.protected == (proof.usage & GpuResourceUsage.protected != 0)
+      && description.protected == ((proof.usage & GpuResourceUsage.protected) != 0)
   }
 
   /// Export a native buffer with an explicit usage-rights subset. The proof
@@ -165,7 +165,10 @@ public enum KMetalObjectSharing {
   /// source operation ceiling. `memoryAllocation` must be the accountant's
   /// exact ticket for the same charged allocation; the export begins an
   /// alias there, never a second charge, and the returned pair must be
-  /// retired through `retireExportedBuffer`. Neither half is trusted by itself.
+  /// retired through `retireExportedBuffer`. Protectedness is an attribute
+  /// of the memory, not a right that can be narrowed or added in transit, so
+  /// the requested export mask must preserve that bit exactly. Neither half
+  /// is trusted by itself.
   public static func exportBuffer(
     _ buffer: KMetalBuffer,
     proof: GpuResourceProof,
@@ -183,6 +186,7 @@ public enum KMetalObjectSharing {
       memoryMatches(
         memoryAllocation, memory: memory, allocation: allocation,
         proof: proof, kernelContext: kernelContext),
+      (requestedUsage & GpuResourceUsage.protected) == (proof.usage & GpuResourceUsage.protected),
       let description = buffers.resolve(buffer, context: context),
       description.binding == proof.resource, description.bytes == proof.bytes,
       let memoryAlias = memory.beginAlias(memoryAllocation)
@@ -201,7 +205,8 @@ public enum KMetalObjectSharing {
   /// layout, compression, sample or mip shape is not the exported object. As
   /// with a buffer export, `memoryAllocation` is revalidated as the exact
   /// charged allocation and the returned pair carries the memory-pressure
-  /// alias that must retire with the export capability.
+  /// alias that must retire with the export capability. The requested mask
+  /// must preserve protectedness exactly rather than stripping or adding it.
   public static func exportTexture(
     _ texture: KMetalTexture,
     proof: GpuResourceProof,
@@ -219,6 +224,7 @@ public enum KMetalObjectSharing {
       memoryMatches(
         memoryAllocation, memory: memory, allocation: allocation,
         proof: proof, kernelContext: kernelContext),
+      (requestedUsage & GpuResourceUsage.protected) == (proof.usage & GpuResourceUsage.protected),
       let description = textures.resolve(texture, context: context),
       description.binding == proof.resource,
       description.width == proof.width, description.height == proof.height,

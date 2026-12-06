@@ -8,13 +8,13 @@ enum DecisionMM125KernelStackRetirementBindsTheExact65ED9991 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel-stack retirement binds the exact odd shootdown ticket started for that unmap before accepting completion evidence. A retry may advance only to a later ticket; completion of the bound or a later serialized ticket releases the slot, while unbound, pending, failed or older evidence never does.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §8.3 stack backing cannot be reused while any CPU retains its translation, but a bare `.complete` token does not identify which invalidation it proves. Because MM-112 serializes tickets, a later completion implies earlier completion; older or unrelated evidence does not.
         """#)
 

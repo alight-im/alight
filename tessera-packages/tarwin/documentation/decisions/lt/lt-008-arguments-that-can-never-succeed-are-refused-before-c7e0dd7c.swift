@@ -8,13 +8,13 @@ enum DecisionLT008ArgumentsThatCanNeverSucceedAreC7E0DD7C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Arguments that can never succeed are refused before the trap with InvalidArgument: a writable and executable mapping, a zero timer period, replace together with exchange on rename, an empty watch mask, an empty buffer list for file I/O, a startup tag a parent may not supply, dual-stack on IPv4, a stream with no buffers.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Safest first: the kernel refuses the same requests; refusing early costs nothing and never widens what is accepted.
         """#)
 

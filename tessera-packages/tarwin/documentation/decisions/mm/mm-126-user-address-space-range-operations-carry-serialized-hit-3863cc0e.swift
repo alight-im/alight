@@ -8,13 +8,13 @@ enum DecisionMM126UserAddressSpaceRangeOperationsCarry3863CC0E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         User address-space range operations carry serialized hit marks in their fixed mapping records and count reservation-split capacity in two passes. Coverage is proved by summing non-overlapping intersection bytes; no range operation allocates or sorts a temporary slot array.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §8.2 requires kernel collections and operations to avoid implicit allocation, while §13.4 requires exact range unmap/protect semantics. The fixed metadata record already belongs to the operation's serialized address space, so a transient mark is the smallest caller-owned storage; because mappings cannot overlap, equality of covered bytes with the requested length is exact contiguous-coverage evidence.
         """#)
 

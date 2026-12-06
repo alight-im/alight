@@ -8,13 +8,13 @@ enum DecisionAR070Rv64KernelDebugClassificationSeparatesTheC58B81C8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 kernel-debug classification separates the architectural environment-break encodings from trigger evidence (`tarwin-arch-rv64/Sources/TarwinArchRv64/KernelDebug.swift`). `rv64KernelDebugTrap` accepts cause 3 only from kernel execution with an even, canonical kernel-half `sepc`; `ebreak` and `c.ebreak` are `.breakInstruction` with exact lengths, and other encodings are `.trigger` with `stval` preserved. User breakpoints, other causes and impossible program counters return nil so ordinary release dispatch is unchanged. The composition supplies the instruction word; S-mode cannot read machine-mode trigger CSRs, so hit bits and trigger identity are not invented.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 requires kernel debugging but does not specify rv64 break classification. RISC-V cause 3 covers environment-break instructions and trigger matches; exact instruction decode is the only supervisor-mode evidence separating them without fabricating trigger state. Tests cover both lengths, trailing bits, trigger `stval`, user/cause/alignment/canonical-half refusal, the Sv57 boundary and unchanged ordinary dispatch.
         """#)
 

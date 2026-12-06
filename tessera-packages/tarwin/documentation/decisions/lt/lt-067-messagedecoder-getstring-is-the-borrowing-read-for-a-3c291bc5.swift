@@ -8,13 +8,13 @@ enum DecisionLT067MessagedecoderGetstringIsTheBorrowingRead3C291BC5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `MessageDecoder.getString()` is the borrowing read for a wire-format String: it validates UTF-8 without copying and otherwise throws `invalidArgument`. `tessera.system` uses it for `connectService` names written by the client, `listServices` names and required entitlements, and the `volumeChanged` path and `localeChanged` locale in events.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Wire format v1 defines these fields as Strings rather than Bytes, while the no-allocation native API exposes text as raw UTF-8 views. Validation at the boundary keeps a malformed service or system event from handing the caller bytes outside the type; it is deliberately not a service-name, path or BCP-47 policy check because section 12 specifies none. `UserSideTests.serviceDiscoveryRoundTrips` proves Unicode service text is accepted and surrogate bytes are refused in both directions; `systemEventsDecodeByOrdinal` covers valid and malformed event text. The benchmark measures strict service-list decoding at 16 and 1,024 records.
         """#)
 

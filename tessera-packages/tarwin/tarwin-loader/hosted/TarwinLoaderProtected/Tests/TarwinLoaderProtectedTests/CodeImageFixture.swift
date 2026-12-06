@@ -200,7 +200,6 @@ struct CodeImageFixture: @unchecked Sendable {
       put(UInt64(sectionTableAt), 40, 8)
       put(64, 58, 2)
       put(UInt64(baseSectionCount + (initializers ? 1 : 0)), 60, 2)
-      put(5, 62, 2)
       var names: [UInt8] = [0]
       func name(_ text: String) -> UInt64 {
         let at = names.count
@@ -218,18 +217,40 @@ struct CodeImageFixture: @unchecked Sendable {
         put(offset, at + 24, 8)
         put(size, at + 32, 8)
       }
+      // TVISA orders the loadable sections it names. A framework's read-only
+      // export data therefore precedes the unwind and trap metadata even
+      // though its compact fixture uses no other read-only sections.
+      var sectionIndex = 1
+      var rodataIndex = 0
+      if framework {
+        rodataIndex = sectionIndex
+        header(
+          sectionIndex, ".rodata", 1, 2, UInt64(Self.exportRVA),
+          UInt64(0xc000 + Self.exportRVA - Self.readOnlyDataRVA),
+          UInt64(8 * exports.count))
+        sectionIndex += 1
+      }
       let address = UInt64(Self.readOnlyDataRVA + 0x100)
-      header(1, ".eh_frame_hdr", 1, 2, address + 8, UInt64(tables + 8), 7)
-      header(2, ".eh_frame", 1, 2, address + 16, UInt64(tables + 16), 4)
-      header(3, ".tirtrap", 1, 2, address, UInt64(tables), 4)
-      header(4, ".tirload", 1, 0, 0, UInt64(sectionAt), UInt64(section.count))
+      header(sectionIndex, ".eh_frame_hdr", 1, 2, address + 8, UInt64(tables + 8), 7)
+      sectionIndex += 1
+      header(sectionIndex, ".eh_frame", 1, 2, address + 16, UInt64(tables + 16), 4)
+      sectionIndex += 1
+      header(sectionIndex, ".tirtrap", 1, 2, address, UInt64(tables), 4)
+      sectionIndex += 1
+      header(sectionIndex, ".tirload", 1, 0, 0, UInt64(sectionAt), UInt64(section.count))
+      sectionIndex += 1
+      let stringsIndex = sectionIndex
+      put(UInt64(stringsIndex), 62, 2)
       let stringsName = name(".shstrtab")
-      let at = sectionTableAt + 5 * 64
+      let at = sectionTableAt + stringsIndex * 64
       put(stringsName, at, 4)
       put(3, at + 4, 4)
       put(UInt64(namesAt), at + 24, 8)
       put(UInt64(names.count), at + 32, 8)
+      sectionIndex += 1
       if framework {
+        let dynsymIndex = sectionIndex
+        let dynstrIndex = sectionIndex + 1
         let symbolsAt = 0x15700
         let stringsAt = 0x15900
         var symbols = [UInt8](repeating: 0, count: 24)
@@ -237,21 +258,17 @@ struct CodeImageFixture: @unchecked Sendable {
         for (index, export) in exports.enumerated() {
           let at = strings.count
           strings += Array(export.utf8) + [0]
-          symbols += word(UInt64(at), 4) + [0x11, 0] + word(8, 2)
+          symbols += word(UInt64(at), 4) + [0x11, 0] + word(UInt64(rodataIndex), 2)
             + word(UInt64(Self.exportRVA + index * 8), 8) + word(8, 8)
         }
-        header(6, ".dynsym", 11, 0, 0, UInt64(symbolsAt), UInt64(symbols.count))
-        put(7, sectionTableAt + 6 * 64 + 40, 4)
-        put(1, sectionTableAt + 6 * 64 + 44, 4)
-        put(8, sectionTableAt + 6 * 64 + 48, 8)
-        put(24, sectionTableAt + 6 * 64 + 56, 8)
-        header(7, ".dynstr", 3, 0, 0, UInt64(stringsAt), UInt64(strings.count))
-        header(
-          8, ".rodata", 1, 2, UInt64(Self.exportRVA), UInt64(0xc000 + Self.exportRVA - Self.readOnlyDataRVA),
-          UInt64(8 * exports.count))
+        header(dynsymIndex, ".dynsym", 11, 0, 0, UInt64(symbolsAt), UInt64(symbols.count))
+        put(UInt64(dynstrIndex), sectionTableAt + dynsymIndex * 64 + 40, 4)
+        put(1, sectionTableAt + dynsymIndex * 64 + 44, 4)
+        put(8, sectionTableAt + dynsymIndex * 64 + 48, 8)
+        put(24, sectionTableAt + dynsymIndex * 64 + 56, 8)
+        header(dynstrIndex, ".dynstr", 3, 0, 0, UInt64(stringsAt), UInt64(strings.count))
         file[symbolsAt..<symbolsAt + symbols.count] = symbols[...]
         file[stringsAt..<stringsAt + strings.count] = strings[...]
-        put(UInt64(names.count), at + 32, 8)
       }
       if initializers {
         // `.tirinit` v1: two canonical records, priority 3 before priority 4.
@@ -273,7 +290,7 @@ struct CodeImageFixture: @unchecked Sendable {
       }
       // Later section headers add names after `.shstrtab` itself is written;
       // publish the final string-table size only once every name exists.
-      put(UInt64(names.count), sectionTableAt + 5 * 64 + 32, 8)
+      put(UInt64(names.count), sectionTableAt + stringsIndex * 64 + 32, 8)
       file[namesAt..<namesAt + names.count] = names[...]
     }
     // Canonical non-segment bytes on the first code page prove that prepare

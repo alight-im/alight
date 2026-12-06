@@ -8,13 +8,13 @@ enum DecisionLD084ValidateFilterFunctionTargetsEveryReferenced9B058E40 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate filter-function targets: every referenced filter-table entry's `u32` image-relative offset must lie inside an executable PT_LOAD memory extent of the image.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.4 defines filter entries as image-relative offsets of filter functions that the personality routine calls; an offset outside executable memory cannot name a function, so the filter semantics would be undefined.
         """#)
 

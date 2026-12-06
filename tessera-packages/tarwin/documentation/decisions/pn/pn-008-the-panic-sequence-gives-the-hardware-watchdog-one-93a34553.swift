@@ -8,13 +8,13 @@ enum DecisionPN008ThePanicSequenceGivesTheHardware93A34553 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic sequence gives the hardware watchdog one last service before it starts and never services it again.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic path may hang (storage, firmware); §30.2's guarantee that a kernel that stops scheduling is reset must cover the panic path too, while a full timeout is enough to write the record.
         """#)
 

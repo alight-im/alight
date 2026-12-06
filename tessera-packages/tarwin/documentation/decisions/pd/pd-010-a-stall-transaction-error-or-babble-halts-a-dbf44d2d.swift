@@ -8,13 +8,13 @@ enum DecisionPD010AStallTransactionErrorOrBabbleDBF44D2D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A stall, transaction error or babble halts a non-control endpoint until the class driver calls `clearHalt` (Reset Endpoint, Set TR Dequeue past everything queued, CLEAR_FEATURE(ENDPOINT_HALT)); transfers queued behind the failed one complete as cancelled. The default control endpoint recovers by itself on the next request. Removal completes every transfer in flight with `deviceRemoved`, in submission order, children before their hub.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `UsbDevice` family leaves error recovery open. Only the class driver knows whether queued data is still meaningful after an error, so nothing is replayed behind its back; a control stall is a per-request answer, not a state.
         """#)
 

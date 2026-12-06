@@ -8,13 +8,13 @@ enum DecisionMM192TheUserRegionsFollowAppendixA5CDB5B80 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The user regions follow Appendix A.2 as corrected by TW-030: `userRegion` classes `2^32` to `2^43` as the image region and `2^43` to `2^46` as ordinary mappings (`imageRegionBase`, `ordinaryMappingRegionBase`, `ordinaryMappingRegionEnd` in `Mapping.swift`), so `ImageReservations` accepts every position the loader's 28-bit draw can produce.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The package still ended the image region at `2^40`, the value TW-030 replaced, so a reservation the loader drew at or above `2^40` was refused.
         """#)
 

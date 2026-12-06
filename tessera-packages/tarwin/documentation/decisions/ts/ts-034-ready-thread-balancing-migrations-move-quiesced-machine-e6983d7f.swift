@@ -8,13 +8,13 @@ enum DecisionTS034ReadyThreadBalancingMigrationsMoveQuiescedE6983D7F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ready-thread balancing migrations move quiesced machine-frame ownership before queue export, using the same rollback ordering as sleeping wake migration. A ready frame is not live on the source CPU, but it remains architecture-owned state rather than part of the run-queue snapshot.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-018 excludes machine frames from the migration value without making them CPU-independent. Moving ownership before export is the only ordering in which a destination dispatch cannot observe queue state whose frame is still owned by the source.
         """#)
 

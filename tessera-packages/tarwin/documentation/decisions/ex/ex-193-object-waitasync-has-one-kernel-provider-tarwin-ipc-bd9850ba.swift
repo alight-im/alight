@@ -8,13 +8,13 @@ enum DecisionEX193ObjectWaitasyncHasOneKernelProviderBD9850BA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Object.waitAsync` has one kernel provider: `tarwin-ipc`'s `WaitAsyncCalls` over `SignalCaller` and `KernelObserverContext`, the observer/port owner that reserves and delivers the completion. The legacy `ObjectWaitAsyncCalls` provider is removed from `TarwinObjectCalls`; a composition must not be offered two decoders for one train number.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §9.6 makes asynchronous object waits port completions, and `tarwin-ipc` owns the observer and port machinery. The older provider ended at a context with no production conformer, while composing both providers would hide the call as a duplicate; keeping one canonical decoder preserves the call's behavior and its type, rights, cancellation and observer-ordering semantics.
         """#)
 

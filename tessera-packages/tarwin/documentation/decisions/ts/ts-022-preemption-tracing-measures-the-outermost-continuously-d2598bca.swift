@@ -8,13 +8,13 @@ enum DecisionTS022PreemptionTracingMeasuresTheOutermostContinuouslyD2598BCA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Preemption tracing measures the outermost continuously disabled interval on each CPU. Nested spinlock and per-CPU sections do not restart the measurement; a backwards monotonic sample permanently fails that CPU's monitor closed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.9 bounds preemption-off time but does not define nested measurement. Measuring only inner lock scopes would let nested sections evade the bound; losing track after a clock failure cannot prove safety.
         """#)
 

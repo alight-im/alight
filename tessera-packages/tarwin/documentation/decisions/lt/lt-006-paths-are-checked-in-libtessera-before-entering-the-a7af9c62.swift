@@ -8,13 +8,13 @@ enum DecisionLT006PathsAreCheckedInLibtesseraBeforeA7AF9C62 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Paths are checked in LibTessera before entering the kernel (relative, no empty, `.` or `..` component, no NUL or control byte, component and path length limits), failing with InvalidPath or NameTooLong and the offending byte offset in the detail word. The kernel still checks.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The failure is the same one the kernel would report, without the trap; the offset makes the error explainable. The kernel check stays the enforcement, so nothing relies on the library.
         """#)
 

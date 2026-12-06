@@ -8,13 +8,13 @@ enum DecisionNET109TcpEmissionScratchIsTcpsegmentscratchslabMemoryE04B2909 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TCP emission scratch is `TcpSegmentScratchSlab`: memory fixed at connection creation, sized from the path to the largest emission request the sending path can make — the maximum IP/TCP header plus the largest of the path MSS, the conservative Fast Open SYN payload and the segmentation-superframe payload. It never grows; a request beyond it is a sizing proof failure rather than an allocation, and the hosted growing `TcpSegmentScratch` wrapper is retired.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Segment emission needs temporary wire-format memory on every send, but a growing scratch buffer would be an allocation point in the kernel profile. The largest legitimate emission is derivable from the path at creation, so fixed storage sized to it is exact: no correct request can exceed it, and one that does is evidence of a sizing bug rather than a reason to allocate.
         """#)
 

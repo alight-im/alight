@@ -8,13 +8,13 @@ enum DecisionSY028EdgeExactConditionWaitingSamplesItsE0FD0F4B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Edge-exact condition waiting samples its condition once before private insertion and once after insertion but before the scheduler block is committed. A satisfying second sample retracts the insertion without synthesizing a block/ready pair. Once queued, the queue gate is the exactly-once linearization among wake, timeout and cancellation; wake stores the publication snapshot in the ticket slot before readying it, and a later resample or clear is never completion evidence. Bit-interest matching wakes leave nonmatching waiters queued in FIFO order.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.1 requires blocking until a condition but does not define the race produced when condition publication and queue insertion cross two synchronization domains. The two-sample/private-retraction rule closes stale-sample compositions without making the producer serialize its data lock with the wait queue. Freezing the satisfying word is necessary because a condition can change again before the scheduler resumes the woken thread.
         """#)
 

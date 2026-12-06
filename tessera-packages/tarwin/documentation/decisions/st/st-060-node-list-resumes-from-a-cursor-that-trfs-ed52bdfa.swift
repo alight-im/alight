@@ -8,13 +8,13 @@ enum DecisionST060NodeListResumesFromACursorED52BDFA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Node.list` resumes from a cursor that TRFS defines per snapshot kind (`TrfsVolume.forEachEntry(of:in:from:body:)`): in an indexed snapshot it is the position after the last returned entry in the directory's key order, so each call costs one index descent plus the entries it returns; in a snapshot answered from the record chain it counts entries. Entries created or removed between two calls may or may not be seen, but no entry present throughout is skipped or repeated in an indexed snapshot. `parent(ofDirectory:in:)` reads the parent a directory's index record already stores, which is what routes a change to recursive watches of its ancestors.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera 13.1 gives `Node.list` an opaque cursor and no consistency rule; a cursor that counted entries in an indexed directory would make a full listing quadratic.
         """#)
 

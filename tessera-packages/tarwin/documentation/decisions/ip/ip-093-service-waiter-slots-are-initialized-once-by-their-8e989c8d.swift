@@ -8,13 +8,13 @@ enum DecisionIP093ServiceWaiterSlotsAreInitializedOnce8E989C8D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Service-waiter slots are initialized once by their owner and reached only through `IPCPinnedSlab`. `ServiceWaiters` rewrites a position by ordinary assignment when a parked receiver enters or leaves the per-CPU registry; no position is dynamically initialized, manually overwritten as raw memory or deinitialized while the registry exists.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 16.4 requires a bounded registry of parked receivers for direct synchronous calls but does not choose the fixed-storage representation. Compiler-owned access keeps donation and receiver lookup within strict memory safety while preserving constant-cost hash-chain behavior. `ServiceWaiterTests` proves parking, adoption, direct donation, withdrawal, exact slot reuse and scale behavior over both the test scheduler and the production scheduler boundary.
         """#)
 

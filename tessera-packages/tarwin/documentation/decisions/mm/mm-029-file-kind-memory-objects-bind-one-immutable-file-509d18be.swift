@@ -8,13 +8,13 @@ enum DecisionMM029FileKindMemoryObjectsBindOne509D18BE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         File-kind memory objects bind one immutable file object and exact byte size at creation. Their faults and backing-transparent operations require caller-supplied pager pin, atomic upgrade and unpin closures: without them they fail closed; shared writable publication requires the pager's writable lease, and clones are private file mappings whose write faults copy the cache page into anonymous memory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.3 binds file object pages to the §20.3 pager and includes private file mappings under clone. A pagerless demand-zero file object silently fabricates file content, while release-plus-repin write upgrading would violate lease lifetime before unmapping/TLB invalidation.
         """#)
 

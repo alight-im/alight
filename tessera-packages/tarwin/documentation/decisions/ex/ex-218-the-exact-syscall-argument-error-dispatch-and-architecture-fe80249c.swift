@@ -8,13 +8,13 @@ enum DecisionEX218TheExactSyscallArgumentErrorDispatchFE80249C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The exact syscall argument, error, dispatch and architecture-entry implementation is the separate kernel module `TarwinSyscallExact`; `TarwinSyscallEdge` is only the hosted conformance oracle over it. `TarwinSyscallExact` is part of the system-call layer's kernel-profile gate on all three architectures.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The exact dispatcher is kernel code, while the oracle's variable-length route and register models are hosted conformance code. Keeping them in one module forced the user-trap probe to compile a hand-picked subset of files and left no module boundary a kernel composition could depend on without also compiling hosted code. A separate module makes the dependency exact, removes the probe's special case and lets the kernel profile hold the same dispatch implementation that user-mode exactness tests exercise. Tests: `ExactDispatchTests`, `ExactTrapTests` and `tests/check-kernel-profile.sh`.
         """#)
 

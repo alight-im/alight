@@ -8,13 +8,13 @@ enum DecisionLD019KeepNativeCodePageInvalidationState2C21064F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep native code-page invalidation state separate from the rebuildable proof cache. Any failed exact-page preparation invalidates that image instance permanently; report termination once and treat later attempts as already invalid.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3/SE-002 permits no retry after a bad code page. The pager cannot use a malformed proof or inconsistent fault input as a safe execution state, and cache rebuilding must never erase the security outcome.
         """#)
 

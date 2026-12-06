@@ -8,13 +8,13 @@ enum DecisionPW089TheMachineSFormIsMachineform26A807B7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The machine's form is `MachineForm` (`TarwinPower`), read by `deviceTreeMachineForm` from the root node's `chassis-type` and by `fixedAcpiMachineForm` from the FADT's `Preferred_PM_Profile` (both in `TarwinPowerFirmware`). Handheld, where skin temperature applies, is convertible, tablet, handset and watch; mobile, where connected standby is offered, is those and laptop. `SystemSleep.init(…form:)` and `ThermalZones.evaluate(now:form:)` take the two facts from it. ACPI profiles map: desktop and workstation to desktop, mobile to laptop, the three server profiles to server, appliance PC to embedded, tablet to tablet.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.1 says connected standby is "on mobile devices" and §26.4 rule 3 says skin targets apply "to handheld devices" without saying how the kernel knows which it runs on; both were a caller's boolean with no source. The two firmware fields are the only standard statements of form. A laptop rests on a desk or a lap through its base, whose temperature is a skin zone only when the board gives one, so it is not required to have one; a convertible is held as a tablet.
         """#)
 

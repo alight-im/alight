@@ -8,13 +8,13 @@ enum DecisionMM075MappinginfoOptionsReportsTheMapS4F648B4F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `MappingInfo.options` reports the map's Fixed, Private and advisory HugePages flags. GuardBelow and GuardAbove describe guards still attached to that mapping fragment; splitting preserves each guard only on its original outer edge. Reserved-only ranges report zero options.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.2 exposes mapping options but does not describe them after a partial unmap or protection split. Preserving mapping origin and reporting live edge guards makes each returned fragment truthful without inventing guards at new interior boundaries.
         """#)
 

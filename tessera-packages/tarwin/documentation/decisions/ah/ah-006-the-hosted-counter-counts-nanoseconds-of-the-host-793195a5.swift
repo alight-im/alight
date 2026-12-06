@@ -8,13 +8,13 @@ enum DecisionAH006TheHostedCounterCountsNanosecondsOf793195A5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted counter counts nanoseconds of the host's monotonic clock; a machine may instead be created with a manual counter that moves only through `advanceCounter`. The per-CPU deadline comparator is one-shot and is checked at delivery points; `waitForInterrupt` sleeps no later than the deadline.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 5.1 asks for an invariant counter; the manual form gives tests exact time without sleeping.
         """#)
 

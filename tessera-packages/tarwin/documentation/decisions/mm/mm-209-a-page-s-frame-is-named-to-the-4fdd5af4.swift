@@ -8,13 +8,13 @@ enum DecisionMM209APageSFrameIsNamed4FDD5AF4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A page's frame is named to the tables as a position in the object space's frame memory plus a base the composition supplies (`frameBase`), or as the physical address a file page's lease carries. A page with no frame at publication time (reclaimed between resolution and publication) publishes nothing and the fault resumes, to be taken again.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinMM` depends on `kcore` alone (MM-194) and its object space indexes frames from zero over memory it is given; only the composition knows where that memory is. Faulting again is correct and costs one trap; publishing a stale frame would not be.
         """#)
 

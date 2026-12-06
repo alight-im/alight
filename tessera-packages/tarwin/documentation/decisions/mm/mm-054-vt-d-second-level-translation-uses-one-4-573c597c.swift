@@ -8,13 +8,13 @@ enum DecisionMM054VtDSecondLevelTranslationUses573C597C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         VT-d second-level translation uses one 4 KiB four-level builder with device-only leaf permissions (read bit 0, write bit 1, no user/execute/PAT), intermediate entries carrying both permissions, the aperture limit taken from firmware-reported address bits, and the translation arena unreachable by devices. Misaligned reads and writes are rejected by every translation leaf read-back, user and device alike.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         VT-d had firmware parsing but no table builder while arm/rv64 device translation is covered by the stage-2 formats; device-write-only leaves follow because a producing device never reads its output. The misaligned read-back hole surfaced in review of the VT-d audit test and the same reject applies retroactively to the user builders, since a misaligned lookup is never a translation query.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAX024AnX64SupervisorShadowStackPageEF439086 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An x64 supervisor shadow-stack page is published only through a dedicated kernel-template insertion that encodes Present, Write clear, User clear, Dirty set and NX set on one naturally aligned in-width 4 KiB physical page. It is write-back, non-global and unavailable through the ordinary kernel leaf encoder; freezing the template closes later insertion just as for other kernel mappings.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §8.3 requires a CET supervisor shadow stack beside every x64 kernel and interrupt stack, while x86 makes Write=0/Dirty=1 the architectural shadow-memory encoding. Ordinary read-only insertion differs only in Dirty and could therefore accidentally produce shadow memory if the bit were caller-controlled; a dedicated encoder removes that ambiguous permission combination without making kernel shadow pages user-accessible, executable or persistent across unrelated root switches.
         """#)
 

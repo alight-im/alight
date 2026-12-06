@@ -8,13 +8,13 @@ enum DecisionLT050ATimePageReadThatLoses6F5E2408 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A time-page read that loses the publication race is retried with a bounded exponential backoff before it is unavailable: LibTessera watches only the train-shared page's atomic sequence word to tell a writer in progress from a suspended or invalid clock, delays by repeated counter reads (never a trap), and still gives up after a fixed bound. A consistently unavailable page does not pay the backoff.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin sections 10.4 and 17.1 make clock reads syscall-free but do not say how user space behaves when it overlaps the writer's ordered-field update. A tight retry loop can finish all of the underlying reader's attempts inside one publication on a busy or continuously slewing system, manufacturing `BadState` where waiting a few counter reads would return the time. The bound preserves the no-indefinite-spin rule; repeated counter reads work with hardware and simulated counters and do not require the counter to advance while the reader waits.
         """#)
 

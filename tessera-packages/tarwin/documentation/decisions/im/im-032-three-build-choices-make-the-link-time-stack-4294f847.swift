@@ -8,19 +8,19 @@ enum DecisionIM032ThreeBuildChoicesMakeTheLink4294F847 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Three build choices make the link-time stack-depth check (§8.3) decidable on the composed image. `__stack_chk_fail` enters the stack-check panic through an indirect jump after loading the boot thread stack's top, on all three architectures. The rv64 kernel is compiled without jump tables, as the x64 one already is. On x64 and rv64 a call that does not return is followed by a trap instruction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The architecture packages' checks treat an annotated indirect jump with a zero frame as the root of a new stack, which is what a failed guard's panic is; a direct jump charged the panic path to every function with a protector and closed a cycle through the panic sequence. A jump table is an indirect jump whose targets the check cannot see. A function that ends in a call is read as running on into the function placed after it; a trap there states that it does not, and stops a processor that returned from such a call.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Per-function `jumps` annotations for each table (rejected: the symbol names of specializations change with every compiler or source change); ordering sections so that nothing reachable from the panic sequence follows such a call (rejected: holds only for one layout).
         """#)
 

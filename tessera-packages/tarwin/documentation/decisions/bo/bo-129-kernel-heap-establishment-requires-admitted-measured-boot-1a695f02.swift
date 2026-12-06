@@ -8,13 +8,13 @@ enum DecisionBO129KernelHeapEstablishmentRequiresAdmittedMeasured1A695F02 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel heap establishment requires admitted measured-boot evidence. After boot-entropy admission and the exact-once seed handout, `EarlyBootComposition.establishHeap` refuses with exact `measuredBootNotAdmitted` evidence before the IM-044 ordering transition whenever no verified measured-boot artifact exists; admission itself remains a one-shot machine-reading operation outside the phase ordering, and the refusal leaves machine and ordering state unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.4 makes boot-set and boot-configuration measurements evidence of the machine that booted, so an optional verification API does not authorise a heap on a machine whose handed log was never proven against live PCRs 8 and 9. Gating the terminal heap transition closes that hole without making measurement admission a hidden ordering phase. Tests: `EarlyBootCompositionTests`, `MeasuredBootVerificationTests`.
         """#)
 

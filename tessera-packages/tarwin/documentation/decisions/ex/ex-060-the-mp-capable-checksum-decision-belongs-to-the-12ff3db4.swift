@@ -8,13 +8,13 @@ enum DecisionEX060TheMpCapableChecksumDecisionBelongs12FF3DB4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The MP_CAPABLE checksum decision belongs to the MPTCP session and is copied to every active and passive MP_JOIN subflow when it is attached. An active first subflow can request checksum use explicitly.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.1 makes checksumming a connection-wide decision, and §3.3.1 requires every later DSS mapping to follow that decision. Defaulting joined subflows independently to no checksum would omit required checksums and allow corrupted joined-subflow payload to bypass validation.
         """#)
 

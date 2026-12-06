@@ -8,13 +8,13 @@ enum DecisionMM210ATranslationIsPublishedAsTaggedC54382AE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A translation is published as tagged memory when the address space was created with memory tagging on and the frame belongs to an anonymous or clone object. File-cache, physical, contiguous-device and shared-slice-of-file frames are never tagged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.11 gives tags to heap memory of a tagging process. The spec has no per-mapping tag switch; these are the object kinds whose frames the object space keeps tags for (they are what it compresses with tags).
         """#)
 

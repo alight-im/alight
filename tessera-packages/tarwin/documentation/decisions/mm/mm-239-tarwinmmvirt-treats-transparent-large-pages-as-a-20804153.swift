@@ -8,13 +8,13 @@ enum DecisionMM239TarwinmmvirtTreatsTransparentLargePagesAs20804153 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinMMVirt treats transparent large pages as a publication merge hint proved from memory-owner evidence, never as a widening of the faulted base page's ownership operation. A device PRI/ATS request must carry an exact page-table-binding snapshot naming its consumer, and backing completions must report whether memory tags survived restoration or copying; a compressed or swapped tagged page whose completion drops tag state is a backing failure, not a mapping resolution.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.5 requires large-page use and memory-tag resolution, and section 13.12 requires device faults to follow CPU permissions, but the spec does not define the interface by which three separate authorities prove those facts. Keeping population evidence in the memory owner, binding evidence in the SVA owner, and tag state in backing completion preserves those ownership boundaries while making every one explicit at the fault coordination point. Tests: `VirtFaultPlanTests.testLargePageEvidenceProducesOnlyAMergeHintForEligibleBacking`, `testDeviceRequestMustNameItsExactPageTableBinding`, and `VirtFaultDirectorTests.testCompressedTaggedMemoryMustReturnWithItsTagsPreserved`.
         """#)
 

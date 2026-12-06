@@ -8,13 +8,13 @@ enum DecisionMM088MemoryQueryAcceptsAnOutputBuffer85A8DC14 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.query` accepts an output buffer of at least 56 bytes, writes only the 56-byte MappingInfo and returns BufferTooSmall with detail 56 when the buffer is shorter. An overflowing output span is rejected before user copying.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The result layout is 56 bytes and §4 defines BufferTooSmall detail as the required size. A larger capacity is not a different result layout and must not be rejected or overwritten beyond the result.
         """#)
 

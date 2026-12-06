@@ -8,13 +8,13 @@ enum DecisionAA015Aarch64WatchdogAndProfilingPseudoNmis06DC14E9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         aarch64 watchdog and profiling pseudo-NMIs use GIC priority bytes 0x10 and 0x20, ordinary interrupts use 0xa0, masking ordinary interrupts uses ICC_PMR 0x30, and the interrupts-on mask is the maximum canonical value for the CPU interface's implemented priority width. Priority bytes with nonzero unimplemented low bits are rejected.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.1 requires pseudo-NMI watchdog and profiling delivery but does not assign GIC priority values. These values remain distinct and canonical even in the minimum four-bit priority space, preserve watchdog precedence over profiling, and use the architectural rule that priorities numerically greater than ICC_PMR are masked. This is priority masking rather than a false claim of a truly unmaskable interrupt.
         """#)
 

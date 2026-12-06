@@ -8,13 +8,13 @@ enum DecisionEX107TheCompositionPingClientOwnsOneB1914C65 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The composition ping client owns one fixed echo identifier and disambiguates by sequence; replies matching nothing are silently dropped, and outstanding requests expire after three seconds. Composition authorizes source and destination explicitly — the pump never invents a source address.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.1 requires the echo service and LibTessera §15 has no ping surface, so ping is composition-internal service machinery rather than endpoint API. The fixed identifier is sufficient because matching is against the pump's own outstanding registry, never against foreign traffic; the three-second bound keeps the registry finite under total loss, and silent drops of unmatched replies are required since any host may answer a ping we no longer track.
         """#)
 

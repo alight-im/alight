@@ -8,13 +8,13 @@ enum DecisionAH019AHostedMachineResetsOnceHostedmachineE7DB3B0A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A hosted machine resets once. `HostedMachine.reset(_:)` (and a watchdog expiry) puts it in reset for good: every other online CPU is sent the non-maskable stop without waiting, no CPU can be brought online again, the watchdog stops, and the reset is recorded in the machine's `HostedResetDomain`. The next boot is a new `HostedMachine` created on the same domain, which holds what outlives a reset: a reserved memory region (kept by a warm reset, zeroed by a cold one) and the reset indication (kind, cause, counter, requesting CPU), read and cleared once by `takeResetIndication`. One machine at a time boots on a domain. `reset` returns on the calling host thread, which must then halt; `powerOff` gives a reset machine's halted host threads back to the test.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.4 item 2 requires a reserved RAM region preserved across warm reset and section 30.1 a reboot, but neither says how a hosted run models them. A host thread cannot be ended from outside, so the old boot's CPUs are halted rather than destroyed and the new boot is a new machine, which keeps the two boots' state apart.
         """#)
 

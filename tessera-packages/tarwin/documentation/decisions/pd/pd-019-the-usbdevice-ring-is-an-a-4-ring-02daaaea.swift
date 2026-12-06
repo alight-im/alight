@@ -8,13 +8,13 @@ enum DecisionPD019TheUsbdeviceRingIsAnA02DAAAEA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `UsbDevice` ring is an A.4 ring pair with 64-byte records plus a transfer region both sides map. A request record carries operation, endpoint, a 64-bit tag, the offset and length of its data in the region, the setup packet for control, and for isochronous the packet count and the offset of a packet table (one word per packet: length in, `status << 24 | bytes` out). A completion carries status, endpoint, operation, tag, bytes moved, the controller microframe and a detail word. Operations are control, transfer (bulk and interrupt), isochronous, cancel, clear-halt and set-interface. The exact layout is in `drivers/usb/Sources/UsbDeviceRing/Wire.swift`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §10.2 requires the family "through a ring" and Tarwin A.4 fixes the ring but not the records. Data in a shared region instead of in records lets one 64-byte record describe a megabyte transfer and keeps the copy count at one per direction.
         """#)
 

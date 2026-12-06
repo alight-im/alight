@@ -8,13 +8,13 @@ enum DecisionAX001X64KernelAndUserSegmentSelectorsF6596D22 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 kernel and user segment selectors are fixed as kernel code `0x08`, kernel data `0x10`, user code `0x1b` and user data `0x23`. Interrupt/exception entries accept only the kernel code selector, and runtime IDT entry points must be upper-half kernel addresses.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin specifies upper-half x64 mappings and architectural exception delivery but not a GDT layout. A fixed minimal layout keeps the syscall, IRET and IST contracts exact; rejecting low-half IDT offsets prevents an exception entry from escaping the kernel half.
         """#)
 

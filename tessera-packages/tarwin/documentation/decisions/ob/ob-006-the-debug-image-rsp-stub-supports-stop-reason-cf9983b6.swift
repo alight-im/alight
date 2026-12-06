@@ -8,13 +8,13 @@ enum DecisionOB006TheDebugImageRspStubSupportsCF9983B6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The debug-image RSP stub supports stop reason, qSupported/thread/current/attached discovery, thread selection, register read/write, bounded hex memory read/write, continue, step and detach. Memory reads are prevalidated before a reply starts; packet payloads are capped at 4,096 bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 names the protocol but not the minimum command set. These are the commands LLDB needs for basic inspection/control, and prevalidation prevents a malformed or unmapped access from becoming a torn protocol reply.
         """#)
 

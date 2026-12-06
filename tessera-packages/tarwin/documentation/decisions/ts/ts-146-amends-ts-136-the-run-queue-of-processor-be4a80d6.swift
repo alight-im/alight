@@ -8,13 +8,13 @@ enum DecisionTS146AmendsTs136TheRunQueueBE4A80D6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Amends TS-136: the run queue of processor `n` in `TarwinSchedKernel` has identity `n + 1`, which is also the processor number in its scheduler events and measures; `KernelScheduler.processorIndex(ofEventCPU:)` gives the index back.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `BootstrapCPU` parks no receiver on a run queue with identity zero (zero names no processor in a receiver token), so processor 0 could not serve a synchronous call.
         """#)
 

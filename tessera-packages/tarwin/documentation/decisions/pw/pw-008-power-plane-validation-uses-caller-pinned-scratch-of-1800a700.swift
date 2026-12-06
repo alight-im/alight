@@ -8,13 +8,13 @@ enum DecisionPW008PowerPlaneValidationUsesCallerPinned1800A700 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Power-plane validation uses caller-pinned scratch of two Int words per node plus one per edge and writes the dependent-before-provider order into separate caller-pinned storage that remains immutable for the controller's lifetime. Validation refuses negative or out-of-range endpoints, cycles and arithmetic overflow before any device transition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.3 fixes dependency ordering but not representation. The kernel profile forbids implicitly allocating collections, so the topological order cannot be an array owned by a convenience API; fixed scratch also makes denial happen before the first half-controlled device rather than after an allocation failure.
         """#)
 

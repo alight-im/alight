@@ -8,13 +8,13 @@ enum DecisionDV052DriverPowerCallsAreSerializedPerCE0E516E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Driver power calls are serialized per node and committed only by their exact successful answer. `On` is never a suspend target. A failed suspend leaves the node Running and a failed resume leaves it Suspended; power policy may evaluate the node again after the call completes. A crash, hang, restart or removal invalidates the outstanding answer, so a replacement instance never consumes the old process's power result.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.3 makes Running↔Suspended transitions conditional on successful `suspend`/`resume` calls but does not define overlapping-call or failure behavior. Asynchronous driver transport makes a late answer possible; serializing and epoch-invalidating the call is the only way to keep the registry state exact. Leaving the prior state unchanged on failure is the conservative reading because the driver did not commit to the requested transition.
         """#)
 

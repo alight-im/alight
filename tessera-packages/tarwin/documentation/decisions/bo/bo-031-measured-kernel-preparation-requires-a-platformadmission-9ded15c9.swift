@@ -8,13 +8,13 @@ enum DecisionBO031MeasuredKernelPreparationRequiresAPlatformadmission9DED15C9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Measured-kernel preparation requires a `PlatformAdmission` proof token. The token is constructed only from normalized section 5 platform facts plus one mandatory-feature result for every firmware-enabled CPU; it carries the admitted CPU count and the intersection of optional feature bits. A zero-count, refused or platform-inadmissible inventory has no token and therefore no boot preparation path.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §5 makes the mandatory hardware and every-core feature intersection a precondition for support, while §6.2 makes tarboot the booting authority. Leaving admission as a Boolean caller expectation would let an authenticated boot set bypass the hardware gate in the same way BO-027 closed premeasurement allocation; making the result proof-carrying binds the hardware gate into the boot composition without giving tarboot authority to invent platform evidence.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionHS003LibtesseraAppsRunAsTheirSigned0C2DF832 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera apps run as their signed Tarwin ELF images. The task host maps them; nothing is relinked as Mach-O.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionDV032ADriverSandboxInventoryIsExact84D42DA5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A driver sandbox inventory is exact and closed: device slots compare node, IOMMU group and slot epoch; consumed family endpoints compare node and family; package resources compare exact opaque paths bounded at 1,024 UTF-8 bytes; and a valid launch has exactly one restart-state region. Network endpoints, presence and broad file-system access have no representable grant. Package-resource paths used through the resource interface are distinct from ambient file-system paths. A shared-model process may add a slot only for a new node and loses that exact epoch plus all endpoints of the node together on unbind. Job memory and thread limits must both be nonzero, equality is within budget, exceeding either restarts the driver, and a zero limit reaching enforcement fails closed as exceeded. On CPUs with MTE, launch requires synchronous memory tagging.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §18.1 requires least-authority driver sandboxes and restart on job-limit excess but does not define identity comparison, shared-process grant updates, malformed-limit handling or the package-resource boundary. Exact epochs preserve Tarwin §19.6 restart isolation; omitting ambient-authority representations is stronger than filtering after launch. Because the specification does not provide a path grammar or length, exact byte comparison with a fixed small bound prevents normalization escapes and unbounded validation cost while leaving package format policy to TIR.
         """#)
 

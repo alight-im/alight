@@ -8,13 +8,13 @@ enum DecisionAA020TarwinSEl20StageOne02831A8C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin's EL2&0 stage-one translation control fixes both input halves at 48 bits and the granule at 16 KiB, with inner-shareable write-back/write-allocate table walks, no top-byte ignore and no hardware dirty/affinity updates. On a 52-bit physical machine the output-size field remains 48 bits because the architecture implementation deliberately does not use FEAT_LPA2 descriptors; physical frames at or above 2^48 are outside the kernel physical map. Permission indirection is programmed only after machine-wide FEAT_TCR2 and FEAT_S1PIE evidence, and direct translation writes TCR2 as zero when the register exists.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The specification mandates the 16 KiB granule and W1 permission-indirection encoding but does not fix table-walk cacheability, physical-address-width degradation, or initial control-register construction. A fixed complete TCR value avoids inheriting unknown firmware bits; truncating the output width is safe only because frames outside it are never represented, and requiring both TCR2 and S1PIE closes the gap between an architected control register and a meaningful permission-indirection encoding.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTA027TheHostedTaskHostValidatesGuest8621A4D1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted task host validates guest execution addresses before touching a Mach thread: a created thread’s entry PC, initial stack pointer and TLS/TCB address must name bytes in the task window below the gate page, and `setThreadState` applies the same confinement to the replacement PC and stack pointer. Out-of-window and gate-page state is refused as invalid before register mutation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hosted kernel remains authoritative for the map and thread state, but the task host is the final Mach-thread mutation edge and previously trusted these pointers completely. A malformed or racing command could install a PC, stack or TCB outside the reserved guest window, or inside the gate page that belongs to the syscall/TLS mechanism rather than user execution state. Fail-closed validation does not prove the addresses are mapped or correctly protected — that remains the kernel’s authoritative-policy responsibility — but it prevents the host-specific executor from ever pointing a real Mach thread outside the hosted task’s address envelope. Tests: `spawnedSandboxedTaskRunsLifecycleCommands` covers invalid creation and replacement-state addresses.
         """#)
 

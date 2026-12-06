@@ -8,13 +8,13 @@ enum DecisionEX001NumberThe135NamedPublic239DF802ED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Number the 135 named public §23 calls from 1 in ASCII lexical order; zero is invalid.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The introductory count disagrees with the named list. Preamble aliases are not extra calls.
         """#)
 

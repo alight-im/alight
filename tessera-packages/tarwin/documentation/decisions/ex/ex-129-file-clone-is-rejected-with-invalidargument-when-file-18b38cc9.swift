@@ -8,13 +8,13 @@ enum DecisionEX129FileCloneIsRejectedWithInvalidargument18B38CC9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `File.clone` is rejected with `InvalidArgument` when `file` and `source` are the same handle, before either handle is looked up; otherwise the destination is proved with `Write` and then the source with `Read`, and the file system decides the rest.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera states the rights and the `Unsupported` case but not self-cloning. Replacing a file's contents with its own shared blocks does nothing useful and would have the file system lock one file twice; refusing it at entry is the safe reading. Two different handles to one file reach the file system, which alone can tell.
         """#)
 

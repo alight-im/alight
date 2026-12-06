@@ -8,13 +8,13 @@ enum DecisionAX013X64CommonExceptionInterruptEntryExecutes2E2E5629 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 common exception/interrupt entry executes `cld` before interpreting or dispatching kernel state. SYSCALL already clears DF through SFMASK, but faults and interrupts can arrive with user DF set.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The x64 kernel ABI, like the System V ABI, requires DF clear for kernel code. Clearing it at the architectural entry removes the user-controlled register class at its root instead of relying on every kernel path to tolerate a reversed direction flag.
         """#)
 

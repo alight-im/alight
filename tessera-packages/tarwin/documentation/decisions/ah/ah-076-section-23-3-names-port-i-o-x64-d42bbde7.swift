@@ -8,13 +8,13 @@ enum DecisionAH076Section233NamesPortID42BBDE7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.3 names port I/O (x64) among the virtual-CPU exits but does not state how the architecture-neutral interface carries it or when the hardware has it. In the hosted unit port I/O is optional x64 hardware: `HostedVirtualizationUnit(machine:portIO:)` with `portIO: true` has it, and a unit made without it treats the port instructions as undefined (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Virtualization.swift`). The model has two instructions, `readPort` and `writePort`, encoding a 16-bit port, a width of one, two or four bytes and one general register. Either stops the run as `.portIO` with the direction, port, width, register and the low bytes being written (zero on a read); the virtual machine monitor resumes the instruction with `skipInstruction` after it has done the access and, for a read, written the register. A confidential guest discloses the output register on a write and accepts the input register on a read, one register each way.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 port I/O is neither memory nor a system register, so MMIO and system-register exits cannot express it; the exit must carry direction, width and data because decoding the intercepted instruction again would make the virtual machine monitor depend on guest memory that can change. Widths one, two and four are the widths of x64 `in` and `out`; an eight-byte access is two instructions there. Supplying a read result after the exit rather than in the exit record is the same completion shape as the rest of the model, and one disclosed or accepted register is the smallest confidential-computing boundary that preserves the instruction semantics. Making the feature optional keeps non-x64 machines honest. `VirtualizationTests` covers direction, width, data, completion and the absent feature; `ConfidentialGuestTests` covers disclosure and acceptance; `HostedMachineBenchmarks.testGuestPortIOExitDoesNotGrowWithMachineSize` measures the exit.
         """#)
 

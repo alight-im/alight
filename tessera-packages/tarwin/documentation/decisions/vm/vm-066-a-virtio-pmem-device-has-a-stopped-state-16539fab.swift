@@ -8,13 +8,13 @@ enum DecisionVM066AVirtioPmemDeviceHasA16539FAB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A virtio-pmem device has a stopped-state record only while no backing flush is in flight. The record carries the flush queue's position and bus-master state; an active flush makes snapshot capture refuse the device, because the completion belongs to the host operation generation that started it and cannot be reconstructed from the guest-visible queue alone. Restoring a quiesced record repins the queue, restores its positions and then reapplies bus mastering, which schedules any retained work.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §24.4 requires snapshots of complete machine state and §24.3 names virtio-pmem, but neither says how a persistent-memory flush that is asynchronous in the backing is represented. Treating an in-flight flush as unsnapshottable is exact; snapshotting only its device-visible active bit could complete or discard the wrong operation after restore.
         """#)
 

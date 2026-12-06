@@ -47,7 +47,7 @@ private func withAcceleratorScheduler(
   lanesPerBatch: Int = 4,
   _ body: (
     inout KMetalAcceleratorScheduler, inout KMetalCommandQueueTable,
-    KMetalContext, KMetalCommandQueue, KMetalCommandQueue
+    borrowing KMetalContext, KMetalCommandQueue, KMetalCommandQueue
   ) -> Void
 ) {
   var batchSlots = [KMetalAcceleratorBatchSlot](

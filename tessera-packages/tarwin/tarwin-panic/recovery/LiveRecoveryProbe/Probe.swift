@@ -236,20 +236,6 @@ struct ModelElement: EraseDevice {
   }
 }
 
-/// Physical memory as the composition reaches it: the machine's RAM only.
-struct RAMMemory: DiagnosticMemory {
-  mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    let base = UInt64(machineMemoryBase)
-    let extent = UInt64(machineMemoryBytes)
-    guard address >= base, address - base <= extent, UInt64(bytes.count) <= extent - (address - base)
-    else { return false }
-    bytes.copyMemory(
-      from: UnsafeRawBufferPointer(
-        start: UnsafeRawPointer(bitPattern: UInt(address)), count: bytes.count))
-    return true
-  }
-}
-
 struct ProbeMachine: RecoveryMachine {
   var authority = ModelAuthority()
   var drivers = NoDrivers()
@@ -258,7 +244,7 @@ struct ProbeMachine: RecoveryMachine {
   var bootSets = BlockBootSets()
   var slots = BlockSlots()
   var element = ModelElement()
-  var diagnostics: BootDiagnosticSource<RAMMemory, MemoryRecoveryLog, NoDiagnosticBytes>
+  var diagnostics: BootDiagnosticSource<DirectMapDiagnosticMemory, MemoryRecoveryLog, NoDiagnosticBytes>
   var carried = NoCarriedTrains()
   var audit: MemoryRecoveryLog
 
@@ -297,12 +283,15 @@ func serveRecovery(info: BootInfo, bootSlot: TarwinPanic.BootSlot) -> UInt32 {
   else { return 13 }
 
   guard
-    let audit = MemoryRecoveryLog(memory: ram(Layout.work + UInt(3 * 4096), Layout.logBytes))
+    let audit = MemoryRecoveryLog(memory: ram(Layout.work + UInt(3 * 4096), Layout.logBytes)),
+    let physical = DirectMapDiagnosticMemory(
+      physicalBase: UInt64(machineMemoryBase), physicalBytes: UInt64(machineMemoryBytes),
+      virtualBase: UInt64(machineMemoryBase))
   else { return 14 }
   let machine = ProbeMachine(
     images: images, snapshots: snapshots,
     diagnostics: BootDiagnosticSource(
-      info: info, memory: RAMMemory(), recoveryLog: audit, kernelDump: NoDiagnosticBytes()),
+      info: info, memory: physical, recoveryLog: audit, kernelDump: NoDiagnosticBytes()),
     audit: audit)
   let frame = ram(Layout.work + UInt(4 * page + Layout.workWords * 8), Layout.frameBytes)
   guard

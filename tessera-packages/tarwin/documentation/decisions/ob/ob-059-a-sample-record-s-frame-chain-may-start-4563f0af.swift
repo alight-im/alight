@@ -8,13 +8,13 @@ enum DecisionOB059ASampleRecordSFrameChain4563F0AF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A sample record's frame chain may start with the sampled instruction: `writePerformanceSample` and `writePerformanceSessionSample` take `sampledPC` (zero: none, as before), written first and counted within the chain's bound. `performanceSampleSource` (`TarwinCounterCalls`) gives the writer the backend, the capabilities it is checked against and the leading instruction for one delivered sample: the extension's name and the address it recorded, or, for a sample the counter's interrupt took, the frame-pointer (or shadow-stack) backend and the interrupted instruction.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.3 says records carry call chains; the chain of a sample starts at the sampled instruction, which the frame pointers alone do not give (they give return addresses), and which for a precise sample is not the interrupted one. The record's backend states how that one sample was taken, so a session the extension cannot serve is not written under its name.
         """#)
 

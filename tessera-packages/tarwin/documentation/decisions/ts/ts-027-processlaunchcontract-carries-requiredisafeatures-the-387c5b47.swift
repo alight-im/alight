@@ -8,13 +8,13 @@ enum DecisionTS027ProcesslaunchcontractCarriesRequiredisafeaturesThe387C5B47 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ProcessLaunchContract carries requiredIsaFeatures, the union of optional ISA feature bits (TVISA section 30.4) across the process's images as computed by the loader, in the same bit currency as CpuOffer.features so placement confinement needs no translation. Zero means unconstrained placement, and the launch contract does not validate individual bits because their meaning is architecture-specific and the loader owns it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 12.6 confines threads to CPUs having every feature the process's images use but does not say where the requirement is recorded. The launch contract is the only point where the loader's result meets the durable process record, and a single mask per process matches the spec's process-wide confinement rule.
         """#)
 

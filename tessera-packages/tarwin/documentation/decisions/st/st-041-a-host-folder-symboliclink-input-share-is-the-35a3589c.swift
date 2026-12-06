@@ -8,13 +8,13 @@ enum DecisionST041AHostFolderSymboliclinkInputShare35A3589C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A host-folder `symbolicLink` input share is the exact byte shape `name 0x00 target`, with a nonempty target of at most 4,096 bytes and no embedded NUL. The server exposes symlinks as metadata-only nodes: lookup, attributes, enumeration, rename, removal and `readLink` operate on the link itself, while data and truncation opens keep `O_NOFOLLOW` and fail rather than following it. A short `readLink` output share is `.noSpace` with no prefix.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Appendix A.5 names symbolic-link operations but does not choose their input payload shape or host-backed confinement rule. Hiding links destroys user data visibility, yet opening them in the server would let host absolute or parent-relative targets escape the picker grant. Treating target bytes as opaque contents matches the kernel capability model: only the confined namespace resolver may interpret them inside the authorized Node. The fixed target cap keeps one request's private staging bounded; because output shares can be smaller than a link, probing one byte beyond the share is necessary to avoid falsely publishing a truncated target as complete.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPD001PlatformDriversDriversInputDriversRtc7DB240D7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Platform drivers (`drivers/input`, `drivers/rtc`, `drivers/usb`, `drivers/platform`) parse every device-supplied structure fail-closed and bounded: a HID report descriptor over 4096 bytes, with more than 1024 fields, 16 nested collections, an 8-deep global stack, a report over 4096 bytes, mixed ID/no-ID reports, or any reserved item is refused whole and the device is not published.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19 treats devices as untrusted and is silent on HID limits. Refusing is safest; the bounds exceed every shipping descriptor and keep parse cost and memory fixed.
         """#)
 

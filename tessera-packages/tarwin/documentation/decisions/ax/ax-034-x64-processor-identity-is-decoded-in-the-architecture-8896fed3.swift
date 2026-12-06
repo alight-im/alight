@@ -8,13 +8,13 @@ enum DecisionAX034X64ProcessorIdentityIsDecodedIn8896FED3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 processor identity is decoded in the architecture package from CPUID leaf 0 EBX/ECX/EDX and leaf 1 EAX. Display family is base family plus the extended family only when base family is 0xf; display model adds the extended model field only for base families 0x6 and 0xf. The fixed stage-0 snapshot is valid identity evidence only when it covers leaf 1 within the leaf-0 maximum and its rows are zero-extended 32-bit registers; malformed evidence is no identity.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.8 requires a train-versioned table of CPU models, while `tarwin-security` is a higher layer and cannot own privileged CPUID access. The architectural extended family/model rules are exact hardware decode, not security policy. Fail-closed malformed snapshots prevent a truncated boot handoff from being mistaken for a model-zero processor.
         """#)
 

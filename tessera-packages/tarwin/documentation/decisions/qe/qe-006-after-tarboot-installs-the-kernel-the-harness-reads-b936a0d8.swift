@@ -8,13 +8,13 @@ enum DecisionQE006AfterTarbootInstallsTheKernelTheB936A0D8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         After tarboot installs the kernel the harness reads the stage word the kernel publishes in its boot record out of the running machine through QEMU's monitor: the pages around the boot processor's translated program counter first, all of memory only if no word is there, one read per page. A span holding more than one stage word yields no stage. A tarboot image that prints nothing and whose boot processor executes outside memory is recorded as started and trapped before it bound a console.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The composed kernel has no console and tarboot tells nobody where it placed the image (section 7.6). The record page lies inside the image the processor is executing, so the read does not grow with the machine's memory in the usual case.
         """#)
 

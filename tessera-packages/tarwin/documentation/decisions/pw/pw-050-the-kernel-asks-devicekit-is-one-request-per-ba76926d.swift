@@ -8,13 +8,13 @@ enum DecisionPW050TheKernelAsksDevicekitIsOneBA76926D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         "The kernel asks DeviceKit" is one request per device to the DeviceKit manager, carrying an identifier never reused, the device's registry identifier, suspend or resume, the reason (suspend-to-idle, connected standby, power off, restart) and a Boot-clock deadline; the manager answers done or refused with the same identifier (`DeviceSleepRequests`). An answer whose identifier is not the device's outstanding request is ignored. The composition carries requests over the manager's `DeviceRoot` through `DeviceManagerLink`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.3 and DeviceKit.md section 16.3 give the order and no message. An identifier that is never reused is what lets a late answer to a withdrawn request be told from the answer to the next one.
         """#)
 

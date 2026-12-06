@@ -8,13 +8,13 @@ enum DecisionST086TarwinTrfsJournalIsASeparateADCE590E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin/trfs/journal` is a separate layer-5 package for the storage-protocol half of TRFS crash consistency. It treats the append-only transaction plus alternating anchors as TRFS v1's journal (the format has no separate write-ahead log): exact anchor codec/recovery, append-flush-durable-anchor publication, writer fencing, high-water committed-sector admission and deterministic power-cut injection. Namespace records, file data authentication and encryption remain in `trfs`; the journal verifies only the head through the caller's authenticated-read callback.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 20.3 sends TRFS to TRFS.md, whose Publication rules fix crash behavior but do not name a package boundary for conformance and kernel composition. Keeping the protocol half independent lets power-cut and committed-sector semantics be tested without depending on the whole namespace implementation, while the head callback prevents the journal from weakening record authentication or choosing media policy. Tests: `TRFSJournalTests` cover every publication boundary, torn anchors, uncertain durable writes, backward high-water marks, uncommitted-tail rewrite and reserved-extent lease admission; `TRFSJournalScaleBenchmarkTests` shows recovery reads exactly two anchors and admission does not scan history.
         """#)
 

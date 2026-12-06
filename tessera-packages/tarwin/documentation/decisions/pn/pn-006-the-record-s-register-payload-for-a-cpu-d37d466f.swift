@@ -8,13 +8,13 @@ enum DecisionPN006TheRecordSRegisterPayloadForD37D466F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The record's register payload for a CPU is one status byte followed by the architecture's register bytes. The status byte is the stop source (1 panicking, 2 stop interrupt, 3 NMI or pseudo-NMI, 4 concurrent panic), `0xFE` for an offline CPU and `0xFF` for a CPU that could not be stopped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §28.4 requires "registers of every CPU". A CPU that cannot be stopped has none to give; an explicit marker keeps the record complete and says which CPUs are missing, which for a lockup is the most useful fact in it.
         """#)
 

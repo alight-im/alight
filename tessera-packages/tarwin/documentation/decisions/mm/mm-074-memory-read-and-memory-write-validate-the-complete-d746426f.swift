@@ -8,13 +8,13 @@ enum DecisionMM074MemoryReadAndMemoryWriteValidateD746426F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.read` and `Memory.write` validate the complete object range and user-address arithmetic, then transfer in bounded chunks without a per-call byte limit. If a later user copy faults, the call returns InvalidArgument and earlier completed chunks remain transferred.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.3 specifies byte-granular copies without a size cap or an atomicity guarantee. Bounded staging avoids untrusted-size kernel allocations; preflighting the object range prevents a known out-of-range request from partially modifying the object.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX027ChannelCallTakesChannelRequestPointer330C5BE4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Channel.call` takes (channel, request pointer, request length, request handles pointer, request handle count, response pointer, response length, response handles pointer, response handle capacity, deadline, port, key). A request shorter than the 24-byte wire header is malformed at the door since it can never carry a transaction id. The provider bounds the handle counts to UInt32 width only; the actual per-message caps are runtime limits the boundary enforces. Reply matching by transaction id, deadline and peer-close completion are boundary semantics.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec fixes the LibTessera signature and the matching behaviour but not the syscall wire shape; flattening the buffers into pointer/length pairs follows the established wire convention.
         """#)
 

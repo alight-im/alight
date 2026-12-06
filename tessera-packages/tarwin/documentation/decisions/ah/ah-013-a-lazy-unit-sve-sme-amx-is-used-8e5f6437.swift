@@ -8,13 +8,13 @@ enum DecisionAH013ALazyUnitSveSmeAmx8E5F6437 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A lazy unit (SVE, SME, AMX) is used on a hosted CPU through `useExtendedUnit`, which stands for the instruction that touches the unit: the first use by the loaded thread enables the unit with zeroed state, adds it to the thread's switch mask for good and reports the trap to the caller's handler; a switch saves and restores only the units in the incoming or outgoing thread's mask and clears a unit the incoming thread never used. The hosted CPU owns sixteen kernel floating-point nesting frames.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.10 item 3 fixes first-use trapping and the per-thread mask but not hosted mechanics. Clearing an unused unit on restore gives the isolation that leaving the unit disabled gives on hardware. Sixteen frames exceed the scheduler's nesting depth, so the port is never the limit.
         """#)
 

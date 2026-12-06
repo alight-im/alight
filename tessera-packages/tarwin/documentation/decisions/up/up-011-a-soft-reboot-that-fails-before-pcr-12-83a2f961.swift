@@ -8,13 +8,13 @@ enum DecisionUP011ASoftRebootThatFailsBefore83A2F961 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A soft reboot that fails before PCR 12 is extended aborts with the system running and the slot's tries untouched. Any failure once the extension may have happened, including an uncertain extension, requires a full reboot through firmware.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         After the extension the measurement log names software that is not running (§6.4.3); only a firmware reboot resets the PCRs, and it boots the same armed slot.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX198ABlockingSyscallSCompletionTimeout07457EAF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A blocking syscall's completion, timeout, cancellation and termination race is resolved by one exactly-once seq-cst park-state claim. The first non-pending claimant owns the user-visible outcome, and a late event is discarded rather than producing a second completion or mutating the result.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 9, 10 and 11 require exact once-only completion ordering but do not name the kernel-internal arbitration. An atomic fixed-word claim gives constant-time behavior, no allocation and a total race winner without scanning wait queues.
         """#)
 

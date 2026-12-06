@@ -8,13 +8,13 @@ enum DecisionAX027AnX64PerCpuControlBlockC2E54691 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An x64 per-CPU control block is initialized as one complete six-word architectural publication before GS base, the IDT or SYSCALL is enabled: exception stack top, zero exception nesting, syscall stack top, zero user-stack scratch, and Tarwin's fixed user SS/CS selectors. The initializer validates the pinned block's 64-byte alignment and minimum extent, 16-byte-aligned canonical kernel-half stack tops, and rejects partial or lower-half facts.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.4 makes GS base the x64 per-CPU boundary, while the entry assembly consumes six initial control words before any dispatcher can run. Initializing them as one validated write set prevents a vector or syscall from observing a mixture of stale scratch and a new stack. The helper deliberately validates only architectural facts; backing-stack topology and page-table ownership require separate memory-composition proof.
         """#)
 

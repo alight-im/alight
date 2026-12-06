@@ -8,13 +8,13 @@ enum DecisionST075TheIndependentTrfsReaderTreatsOverlappingED26DF9D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The independent TRFS reader treats overlapping reserved extents, and an authenticated metadata, index, link or file-page sector inside any reserved extent, as damage. The check runs after both chain authentication and index-tree authentication because internal index nodes are reached only by the tree walk.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A reservation takes unused sectors and version 1 never recycles one, so no committed snapshot reference can legitimately name those sectors; overlap would give two files rewrite authority over the same bytes, which TRFS.md reserves to one file.
         """#)
 

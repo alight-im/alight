@@ -8,13 +8,13 @@ enum DecisionIM033TheKernelHeapSBackingIs8BAEA0A5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel heap's backing is taken from the start of the separately randomized allocator range, in this order, each part between unmapped guard pages: the allocator's records, the small-object arena, the large-object region. The small arena is one sixty-fourth of usable memory within 1 MiB to 16 MiB, the large region one thirty-second within 1 MiB to 256 MiB; all of it is mapped on frames from the page allocator when the heap is established. Device-register mappings keep coming down from the end of the range and never pass the heap's end.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4 sizes regions at boot and §7.6 randomizes the allocator's regions, but neither states sizes or placement. `tarwin-mm`'s allocator takes fixed backing and indexes at most 4096 slabs in one small arena, which 16 MiB exceeds for every size class; records are kept apart from object memory so no object overrun reaches them.
         """#)
 

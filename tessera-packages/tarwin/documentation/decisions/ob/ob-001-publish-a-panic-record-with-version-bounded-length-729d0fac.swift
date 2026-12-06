@@ -8,13 +8,13 @@ enum DecisionOB001PublishAPanicRecordWithVersion729D0FAC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Publish a panic record with version, bounded length, CRC32 and last-written commit byte. Clear it only after archival succeeds.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Warm reset may interrupt either write or collection. CRC detects damage; it does not authenticate provenance.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionBO086TheUefiApplicationWritesTarbootKernelEB67C50A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The UEFI application writes `tarboot: kernel measured and installed` when `prepareMeasuredKernelBoot` has authenticated and measured the boot set and installed the relocated kernel at its randomized placement, before the handoff allocations and ExitBootServices. `enterMeasuredKernelOnUEFI` takes a required callback at that exact point; the aarch64, x64 and rv64 applications use it to write the same fixed line as the raw payload. `uefi/qemu/run.sh` inspects the kernel only after it appears, and `tarwin.sh` requires it before accepting the kernel's stage.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.2 names the boot steps but not how a loader makes them observable. A kernel stage word read after ExitBootServices cannot distinguish them, and tarboot has no console after the exit; the line is the last pre-exit fact it can report. It is not a claim that the exit or transfer succeeded, so the harness still requires the kernel's stage word and a second randomized placement. Polling from the admission line could inspect a machine that had not even prepared the kernel; the preparation line gives inspection the same meaning it already had on the raw payload.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD018RepresentFinalPageProtectionsAsIndependent4525BF1D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Represent final page protections as independent present/read/write/execute bits, with zero reserved for holes; unknown PT_LOAD flag bits reject the image, and RELRO sealing can only remove write.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ELF permission bits are not a stable high-level representation and undefined flag bits may carry semantics the loader cannot enforce. A present bit distinguishes a valid no-access load from a hole without inventing wire meaning.
         """#)
 

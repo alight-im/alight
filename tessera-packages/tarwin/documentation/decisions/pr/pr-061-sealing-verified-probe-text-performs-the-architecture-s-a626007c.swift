@@ -8,13 +8,13 @@ enum DecisionPR061SealingVerifiedProbeTextPerformsTheA626007C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sealing verified probe text performs the architecture's instruction-fetch synchronization before any writable-to-executable permission change, and failure leaves the text unsealed. Signature verification also proves the resident image disjoint from the detached signature, public-key halves, canonicalization scratch and cryptographic work area before hashing or copying evidence, while helper-vector installation is audited byte-for-byte before the vector is made read-only.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.4 makes the exact signed bytes executable and section 27.2 makes helpers the probe's only kernel reach. A permission change alone does not prove every CPU fetches the bytes just written on architectures with incoherent instruction and data caches, and an overlapping verification workspace could rewrite the evidence being authenticated. Exact helper-vector comparison catches corruption or partial installation before the sandbox boundary is sealed rather than letting image bytes supply kernel entry addresses.
         """#)
 

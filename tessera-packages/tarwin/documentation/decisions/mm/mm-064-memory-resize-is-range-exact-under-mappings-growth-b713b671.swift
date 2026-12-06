@@ -8,13 +8,13 @@ enum DecisionMM064MemoryResizeIsRangeExactUnderB713B671 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.resize` is range-exact under mappings. Growth may always proceed without checking mappings. Shrinkage is Busy exactly when the removed byte range intersects an existing mapping; unmapped tails may still be removed. Cache-policy changes remain Busy while any mapping exists because they are object-wide metadata changes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.3 makes shrinking Busy only when it intersects a mapping; an object-wide resize veto rejected valid growth and tail trimming. Cache-policy mutation is object-wide, so its existing any-mapping Busy gate remains the coherent rule.
         """#)
 

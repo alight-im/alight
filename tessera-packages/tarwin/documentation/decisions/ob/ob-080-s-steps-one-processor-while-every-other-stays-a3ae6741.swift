@@ -8,13 +8,13 @@ enum DecisionOB080SStepsOneProcessorWhileEveryA3AE6741 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `s` steps one processor while every other stays held: the stub arms the step in the stepped processor's registers on the board, `DebugStopBoard.step` lets that processor alone leave `hold`, and it enters `hold` again from the trap after one instruction (`stepped`). The stepping processor is the thread of the last `Hc` (`selectRunThread`), any thread when `Hc0` or `Hc-1`. The stopping processor's own step uses `withdraw` and `publish`. A debugger that leaves during a step withdraws it; a processor that takes a step trap with no stop in force takes the arming out itself.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 says the stub "stops all CPUs while connected"; a step that released every processor would let the machine run on between two instructions of the stepped one. LLDB selects the thread with `Hc` before `s` when the stub offers no `vCont`.
         """#)
 

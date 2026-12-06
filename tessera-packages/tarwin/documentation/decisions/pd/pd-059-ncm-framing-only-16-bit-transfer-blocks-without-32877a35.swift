@@ -8,13 +8,13 @@ enum DecisionPD059NcmFramingOnly16BitTransfer32877A35 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NCM framing: only 16-bit transfer blocks without frame check sequences, the format every function supports and its default, so `SET_NTB_FORMAT` and `SET_CRC_MODE` are never sent. A transmit block is the header, the frames (each placed so its payload meets `wNdpOutDivisor` and `wNdpOutPayloadRemainder`) and one pointer table at the end, aligned to `wNdpOutAlignment`, within `dwNtbOutMaxSize`, a lane and `wNtbOutMaxDatagrams`; a block below the function's largest that would end on a packet boundary is made one zero byte longer (counted in `wBlockLength`) instead of being followed by an empty packet. Every frame waiting when a lane is free goes into as few blocks as hold them; no frame is delayed to fill a block. A received block is checked whole before any frame of it is delivered (signatures, lengths, table chain bounded by the block's size, every frame inside the block and within the frame limit); a malformed block is dropped and counted. For ECM a frame is one transfer, followed by an empty transfer when it is a whole number of packets; an empty received transfer is no frame.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NCM leaves table placement, aggregation policy and the handling of malformed blocks to the host. Sending what is waiting keeps latency at one transfer; the pad byte saves a transfer per such block.
         """#)
 

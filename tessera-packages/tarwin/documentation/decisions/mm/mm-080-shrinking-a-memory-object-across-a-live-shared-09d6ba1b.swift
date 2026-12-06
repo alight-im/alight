@@ -8,13 +8,13 @@ enum DecisionMM080ShrinkingAMemoryObjectAcrossA09D6BA1B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Shrinking a Memory object across a live Shared slice returns Busy; growing or shrinking outside all Shared slice windows remains allowed. CopyOnWrite snapshots do not prevent shrinking the source.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Shared slices are live windows into their parent, so truncating their backing would invalidate existing capabilities. Busy distinguishes that live ownership conflict from OutOfMemory and follows the same range-exact rule as mappings.
         """#)
 

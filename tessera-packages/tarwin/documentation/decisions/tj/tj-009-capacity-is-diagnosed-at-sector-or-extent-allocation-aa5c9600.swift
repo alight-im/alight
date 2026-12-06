@@ -8,13 +8,13 @@ enum DecisionTJ009CapacityIsDiagnosedAtSectorOrAA5C9600 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Capacity is diagnosed at sector or extent allocation, not at `beginTransaction`
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS requires an error at capacity rather than destructive reuse, but a zero-append publication such as a fork allocates nothing and must keep the current high-water mark. Refusing to open transaction state would make a full volume unable even to publish that legal fork; refusing the first append or reservation enforces capacity exactly where storage would be consumed
         """#)
 

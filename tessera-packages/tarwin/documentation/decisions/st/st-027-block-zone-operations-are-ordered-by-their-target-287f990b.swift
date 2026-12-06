@@ -8,13 +8,13 @@ enum DecisionST027BlockZoneOperationsAreOrderedBy287F990B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Block zone operations are ordered by their target byte range, not as device-wide barriers. A zone command conflicts with overlapping data or zone commands in either direction, while commands in disjoint zones may be in flight together. Flush remains the only device-wide ordering barrier in the block scheduler.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §20.1 names zone operations but does not give them flush semantics; the wire operation already names exactly one whole zone. Range-local ordering preserves the dependency needed by open/reset/finish/close and overlapping I/O without making throughput collapse as the number of independent zones grows.
         """#)
 

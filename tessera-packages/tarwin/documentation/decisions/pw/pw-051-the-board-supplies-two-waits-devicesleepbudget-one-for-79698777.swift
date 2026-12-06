@@ -8,13 +8,13 @@ enum DecisionPW051TheBoardSuppliesTwoWaitsDevicesleepbudget79698777 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The board supplies two waits (`DeviceSleepBudget`): one for all devices' suspension together, one for each wait on a device's resume. A suspend not answered inside the first is reported to the manager's supervisor (`unanswered`), withdrawn with a resume request, and fails the transition, which rolls the already-suspended devices back. If the withdrawal is not answered or is refused the device is `lost`: it is not asked again until the manager reinstates it. A resume not answered in time is waited for again on the same request when recovery retries; a refused one is asked afresh.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A driver that never answers must not hang a sleep or a shutdown (§26.1 has no state for it), and DeviceKit.md section 8 already makes a hung driver its supervisor's concern. The spec gives no timeout; DeviceKit.md section 16.3's 300 ms is a requirement on reference devices, so the bound is the board's, not a constant here.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX106TransmitChecksumOffloadForTcpUses8CA089ED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Transmit checksum offload for TCP uses the same pseudo-header partial contract as UDP, stamped onto each path once at construction or adoption: outbound connects, listener promotions (including SYN/ACK encoding), and MPTCP join mints. Offload state is never connection identity — TcpPath equality excludes it. Resets encode partial through the same contract.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.4 names checksum as a hardware offload without transport-specific exceptions. Stamping at construction is the only seam that keeps encoding state exact: every TCP frame of a connection leaves through one interface in this composition, and a frame whose checksum field does not match its offload marking would be corrupted by hardware finalization or dropped by software validation.
         """#)
 

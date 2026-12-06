@@ -8,13 +8,13 @@ enum DecisionIP039RingChannelCallResponseMatchingValidates432A73C0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ring Channel.call response matching validates the candidate write before consuming its transaction: endpoint and Write resolution, response-transaction probe, kernel-copied handle-list bounds, live/unique/Transfer validation, and only then exact transaction removal. An accepted response never enters the destination FIFO; the provider copies bytes into the original caller's pinned output, moves handles directly or drops undeliverable grants, and finishes the reserved port operation through a port-koid boundary. Loopback replies whose caller and server are one process keep successful handle names in place as the serialized net effect of remove-and-reinstall, while error and undeliverable loopback handles are still dropped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 16.4 requires transaction-matched asynchronous calls and exact handle movement, but does not specify how response routing composes channel writes, two process tables, or completion-port ownership. Consuming a transaction before transport validation would let an invalid write destroy an unrelated live call; consuming it after validation but before user-memory copying preserves exactly-once ownership while avoiding kernel buffering. Same-process preservation is valid only because the table lock makes removal and reinstallation indivisible and because no intermediate state is observable.
         """#)
 

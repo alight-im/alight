@@ -8,13 +8,13 @@ enum DecisionEX183TheEightPresenceCallsRunOver9FD420E2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The eight Presence calls run over the native call context: `KernelTaskContext` conforms to `PresenceContext` over a `PresenceCallMachine` (`providers/Sources/TarwinCallKernel/PresenceForward.swift`), whose one hook `forwardPresence(_:words:)` is the route to the Presence service. The kernel resolves every handle the call names and hands the service a `PresenceForward`: the caller's koid and application id, and the koids of the Presence, the target Node (with the rights the caller's handle carries), the brokered process, the picker's start location and the completion port. Each handle is proved again when its identity is taken.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Decision EX-128 leaves the channel to the composition, as EX-162 does for the Devices service. A handle name means nothing outside its process, so only the kernel can tell the service which objects were named; proving again closes the window in which another thread closes or replaces a name between the provider's check and the forwarding.
         """#)
 

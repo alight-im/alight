@@ -8,13 +8,13 @@ enum DecisionBO036APersistentRecoveryRequestIsByteEBE037B2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A persistent recovery request is byte 10 of the revision-1 protected slot object: zero means no request, one requests recovery, and every other value invalidates the whole object. The request is one-shot. tarboot clears it in the same atomic protected object and proves the exact fresh readback before selecting recovery; a lost acknowledgement is complete only when that exact readback exists. Consuming it never changes either slot's tries or success evidence. The transient Ctrl-R request is independent, does not mutate protected state, and still selects recovery even when protected slot state is malformed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.2 requires a recovery request but does not define its storage or power-loss semantics. Keeping the bit in the already authenticated, atomic protected object prevents an ordinary unprotected firmware variable from redirecting boot. One-shot consumption avoids a permanent recovery loop while exact readback preserves the same uncertain-write discipline as attempt and update transitions; key input remains fail-safe because a person at the keyboard can select recovery even when slot state cannot be decoded.
         """#)
 

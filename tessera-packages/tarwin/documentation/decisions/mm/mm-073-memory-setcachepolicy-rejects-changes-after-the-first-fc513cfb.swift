@@ -8,13 +8,13 @@ enum DecisionMM073MemorySetcachepolicyRejectsChangesAfterTheFC513CFB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Memory.setCachePolicy` rejects changes after the first successful `Memory.map` of that Memory source, including Private maps; unmapping does not reopen the gate and failed maps do not close it. This supersedes the cache-policy mapping-count rule in MM-058 and MM-064.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §6.3 requires policy selection before the first mapping, not merely while no mapping exists. A Private map is still a successful map of the named Memory source even though its writable view is implemented by an internal clone.
         """#)
 

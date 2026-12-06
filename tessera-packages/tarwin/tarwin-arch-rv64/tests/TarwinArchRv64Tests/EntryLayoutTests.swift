@@ -42,8 +42,9 @@ import Testing
   #expect(Rv64TrapLayout.f0 == 296)
   #expect(Rv64TrapLayout.f0 + Rv64TrapLayout.floatingPointBytes == 552)
   #expect(Rv64TrapLayout.userSSP == 552)
-  #expect(Rv64TrapLayout.size == 560)
-  #expect(Rv64TrapLayout.allocationSize == 560)
+  #expect(Rv64TrapLayout.kernelSSP == 560)
+  #expect(Rv64TrapLayout.size == 568)
+  #expect(Rv64TrapLayout.allocationSize == 576)
   #expect(Rv64TrapLayout.allocationSize % Rv64TrapLayout.alignment == 0)
 }
 

@@ -8,13 +8,13 @@ enum DecisionAX017X64PageFaultDecodingPreservesTheBC98C6D9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 page-fault decoding preserves the complete raw error value and marks bits outside Tarwin's baseline fields (0...6 and SGX bit 15) as reserved-or-new rather than rejecting or reinterpreting the value. Only a non-present fault with no protection-key, shadow-stack, SGX, reserved-bit or unknown evidence is an ordinary demand-translation fault.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.4 requires exact exception dispatch but x64 condenses several memory-error causes into vector 14. Treating every non-present page fault as resolvable would turn CPU-security or future architectural evidence into an incorrect user mapping; preserving unknown bits follows the same forward-compatible evidence rule as the aarch64 syndrome decoder.
         """#)
 

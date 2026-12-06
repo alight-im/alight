@@ -8,13 +8,13 @@ enum DecisionHS011StorageIsTrfsInTarwindOverD43C4258 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Storage is TRFS in `tarwind` over a file-backed block device: a sparse disk image in `~/Library/Application Support/Tessera/Disks/`, flushed with `F_FULLFSYNC`. A shared folder of the Mac's is a file-system server (Tarwin.md section 20.4) granted only through the picker.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

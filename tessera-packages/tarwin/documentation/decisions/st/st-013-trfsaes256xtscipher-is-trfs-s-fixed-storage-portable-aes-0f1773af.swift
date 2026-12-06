@@ -8,13 +8,13 @@ enum DecisionST013Trfsaes256xtscipherIsTrfsSFixedStorage0F1773AF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TrfsAes256XtsCipher` is TRFS's fixed-storage portable AES-256 implementation. It expands the distinct XTS data/tweak keys once inside pinned kernel cipher state, rejects identical halves, never stores the input key bytes after expansion and compiles without allocation on all three kernel targets. Platform composition may substitute a CPU-AES-instruction implementation of the same `XtsCipher` boundary without changing media, drivers or key objects.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS requires kernel software AES-256-XTS when controller inline encryption cannot use hardware-wrapped keys, but does not name the cipher implementation boundary. Keeping even the portable implementation inside TRFS gives every target a verified correctness baseline while preserving the narrower performance-critical hardware acceleration boundary; neither form exposes key bytes, schedules or plaintext to the driver protocol.
         """#)
 

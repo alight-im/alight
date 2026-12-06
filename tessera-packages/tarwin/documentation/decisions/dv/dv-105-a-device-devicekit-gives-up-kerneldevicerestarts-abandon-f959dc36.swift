@@ -8,7 +8,7 @@ enum DecisionDV105ADeviceDevicekitGivesUpKerneldevicerestartsF959DC36 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A device DeviceKit gives up (`KernelDeviceRestarts.abandon`) ends its data paths exactly as a removed one does (section 19.6 step 5): every block operation becomes `removed` and every packet `deviceRemoved`, and the queues refuse new work. Section 19.6 names no status for a device that is present but will not be served; `BlockStatus` and `TxDisposition` have no other terminal for it, and to a client the two cases are the same: the device is gone for good. The owner is told through `blockEnded` and `networkEnded`, releases the operations from its own context, destroys the queue and detaches the path. When a device has a block queue and an interface, `DeviceDataPaths.budget(of:)` gives the shorter budget of rule 6 (storage); a group with no path gets nil and the composition chooses by the device's family.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionSY045TranslationshootdownTargetCpusUseServetargetAs3A71964D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TranslationShootdown` target CPUs use `serveTarget` as the package-boundary remote half of the rendezvous. Service samples the exact owed mailbox ticket rather than the coordinator's active word — IPI delivery can legitimately run before that word admits pollers — performs the local architecture invalidation before acknowledgment, and leaves an invalidation refusal unacknowledged. A synchronous broadcast invalidation publishes completion into every captured target mailbox because its contract already is evidence for those CPUs. Mailbox acknowledgment requires the newest exact ticket, and a post-acknowledgment request read makes a generation superseded during service explicit uncertainty rather than retry evidence. The interrupt-safe form masks across sampling, invalidation and acknowledgment.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SY-036 established machine completion evidence, but the receiver half remained a documented sequence every IPI handler had to reproduce correctly. A handler that acknowledged before invalidating, treated an architecture refusal as completion, or let an abandoned ticket satisfy its retry could make backing look reusable while a CPU still held the translation. The package boundary service makes the ordering structural, keeps retry uncertainty explicit and costs one indexed mailbox access plus the architecture operation rather than a scan of the target list or unrelated CPUs. Tests: `TranslationShootdownTests` target-service acknowledgment, no-request, refusal, interrupt ordering and supersession cases; benchmark: `testSparseTargetShootdownBenchmarkAtPhysicalCPUScale` now executes the target service inside delivery.
         """#)
 

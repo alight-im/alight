@@ -8,13 +8,13 @@ enum DecisionAX038X64MmioPrimitivesOperateOnlyOnC10A4716 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 MMIO primitives operate only on naturally aligned canonical kernel-half virtual addresses after the memory composition has published device memory. Each primitive performs exactly one scalar access of its named width; loads use the assembly boundary's speculation fence and stores use its ordering fence. No width is synthesized from smaller accesses, no physical-to-virtual translation is guessed, and device acknowledgment remains the device contract rather than a fabricated primitive result.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19.3 requires device-memory MMIO but does not define the architecture primitive boundary. Driver compositions otherwise had exported x64 assembly with no typed Swift boundary, which would invite raw-pointer reimplementation. Exact-width operations preserve device semantics because multi-register devices may respond differently to fragmented or combined access; kernel-half validation rejects user addresses before the instruction boundary without pretending the architecture can know platform MMIO physical topology.
         """#)
 

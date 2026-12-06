@@ -8,13 +8,13 @@ enum DecisionIM058TheKernelCompositionSThreadNamespaceE736CB5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel composition's thread namespace is machine-wide: one table of 64 kernel-thread slots (`Scheduler.swift`), each holding the `TarwinSchedKernel` record, the machine-context storage and the stack top, with thread zero reserved for each processor's idle context as the scheduler contract asks. Threads migrate under the placement coordinator like any other's, so the per-processor thread identifier namespaces the first composition used cannot name a thread. Stack-table owners are 1 for the bootstrap's first thread, 2 through 65 for the processors' idle stacks and 66 through 129 for table slots. Until the firmware model's topology is composed, the scheduler is told of one uniform cluster: cluster 0, capacity 1000, no efficiency split, no isolated siblings.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.8 makes thread placement the coordinator's machine-wide decision, so a thread can never be named by (processor, index) once balancing exists. The uniform-cluster description is the fail-safe first reading of section 12.6: nothing the scheduler decides with it is wrong on homogeneous machines, and heterogeneous topology arrives with the firmware model rather than being guessed from processor order.
         """#)
 

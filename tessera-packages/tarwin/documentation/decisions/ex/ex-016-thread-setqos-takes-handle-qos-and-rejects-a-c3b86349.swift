@@ -8,13 +8,13 @@ enum DecisionEX016ThreadSetqosTakesHandleQosAndC3B86349 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Thread.setQos` takes (handle, qos) and rejects a qos above 5 as InvalidArgument; `Thread.setRealtime` takes (handle, period, computation, constraint) inline in registers, since RealtimePolicy is three 8-byte durations, and rejects a zero period or computation > constraint > period. Both require Manage; the job cap, the realtime entitlement and safe-point kill delivery are enforced inside the kernel boundary.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec fixes the type layouts but not the wire shape; three words fit in registers, so no user-memory round trip is needed. Value validation precedes handle validation, matching the wire-shape-first convention.
         """#)
 

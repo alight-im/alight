@@ -8,13 +8,13 @@ enum DecisionEX003Use233VmVcpuSpelling2F545569 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Use §23.3 VM/vCPU spelling, Probe.attach with last-close detach, and PerformanceSession.create/start/stop/read.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         [One shared source](../tarwin-syscall/decisions.md) for the private ABI. A number does not install a handler.
         """#)
 

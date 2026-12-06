@@ -8,13 +8,13 @@ enum DecisionSE033KernelSecurityAndTheSecurityService46E04598 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel security and the security service are separate Swift targets in `tarwin-security`: `TarwinSecurity` contains only fixed-storage kernel policy, cryptography, keys, hardening, revocation-wire and copy/page-table enforcement boundaries, while variable-length attestation statements and TPM quote evidence live in `TarwinSecurityService`. Boot CPU feature and hardening inventories enter the kernel boundary as caller-pinned unsafe buffers, never Swift arrays.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.6 puts attestation production in the security service while §§8.2 and 25 make the kernel security decisions allocation-free. Moving the service evidence target out of the kernel module lets the central Embedded Swift gate compile every kernel-resident security file without weakening the service boundary or pretending that its variable-length arrays are kernel storage.
         """#)
 

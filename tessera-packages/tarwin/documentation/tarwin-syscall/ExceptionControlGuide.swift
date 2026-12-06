@@ -48,5 +48,15 @@ enum ExceptionControlGuide {
         DocText(#"""
         The encoding has one spelling for each logical exception. A TIR trap carries its nonzero trap code; machine faults that section 11.4 maps to runtime integrity checks carry that code; untagged machine faults carry zero. Reserved bits, trailing bytes, inconsistent cause/code pairs and lane subjects that disagree with the lane kind are malformed input, not alternate interpretations. This exactness lets a debugger treat decoding failure as evidence of corruption rather than silently answering the wrong exchange.
         """#)
+
+        DocText("Kernel channel transport").docHeading(1).tocID("transport")
+
+        DocText(#"""
+        The kernel does not ask every composition to reimplement the offer transport. `ExceptionChannelMachine` supplies two narrow primitives, scratch exclusive to the faulting thread and locked access to the channel pair owning the exact handler object, and the shared implementation encodes the event, identifies the handler endpoint by object identity and writes from its peer through the production bounded channel queue with kernel authority, so the bytes are readable on the exact endpoint the binder chose. The event carries no handles, so no user handle table or transfer authority is involved.
+        """#)
+
+        DocText(#"""
+        This transport is deliberately nonblocking. A full queue or a closed peer consumes nothing and answers false, which the router already treats as a lane that could not take the exception before moving to the next lane. Scratch is needed only for the synchronous encode and copy; once the bytes are queued the faulting thread may sleep on the exchange without pinning the encoding storage. The cost is one bounded encode and one circular-buffer write, independent of unrelated channel history.
+        """#)
     }
 }

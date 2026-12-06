@@ -8,19 +8,19 @@ enum DecisionNET067ThePinnedSourcesAStreamStillF9A44273 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The pinned sources a stream still holds are `TcpReferenceHolds` (`tarwin-net/Sources/TarwinNet/TcpReferenceHolds.swift`, compiled by `check-kernel-profile.sh`): a ring of two-word records (source; bytes still unacknowledged) in the order the sources were given, with a `WordMap` from source to record, in words the owner supplies. Acknowledged bytes count against the oldest source and drop it when none remain; a withdrawn source is found through the index and its record is marked, to leave when it reaches the head, so giving, acknowledging and withdrawing are constant and the order of the rest is kept. A source is held once: `enqueueReferencedOutput` refuses a range of a source the stream still holds. A full ring refuses. `TcpReferenceHoldQueue` in `LegacyArrayForms.swift` is the growing form the connection uses until it is converted.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel profile (AC-008, NET-036) allows no allocation, and the connection kept the holds as an array it searched from the front for every withdrawal and shifted for every source finished. Releases are reported by source, so two holds of one source could not be told apart by the application; the worker hands out a new source token for every send, so the refusal restricts no caller.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A count per source instead of one hold (the release report carries no count, section 21 names one completion per pinned send). Removing a withdrawn record by shifting the ring (cost grows with the sources held).
         """#)
 

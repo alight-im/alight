@@ -8,13 +8,13 @@ enum DecisionTS143KernelschedulerDirectRunsTheThreadStatesB22E78E2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelScheduler.direct` runs the thread states of a synchronous call (park as a receiver, lend the scheduling context, reply, revoke, withdraw) on the caller's processor with interrupts masked and the scheduler lock released: each operation of `KernelDirectCPU` takes the lock for itself and reads the time under it, ignoring the `now` it is given. When the body left the run queue running another thread the processor switches to it before interrupts come back, with no selection; otherwise the run queue selects. A direct operation is not entered inside another.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 12.5 and 16.4 require the direct switch without a pass through the run queue, and the owner of the call (the IPC service table) takes its own locks inside the body and asks for wait propagation under a channel lock, so the order has to be owner lock, then scheduler lock; holding the scheduler lock across the body would invert it. The shapes are those of the IPC boundary (`DirectSwitchCPU`, `ServiceCallMachine.onCPU`), so the kernel states a conformance.
         """#)
 

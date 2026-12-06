@@ -8,13 +8,13 @@ enum DecisionAX035X64ProtectionKeysForSupervisorAreF88BBC7E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 Protection Keys for Supervisor are optional gated-writer acceleration, never mandatory CPU admission or a substitute for read-only protected mappings. CPUID.7.0:ECX[31] is the only feature evidence; CR4.PKS is bit 24; IA32_PKRS is MSR 0x6e1 with access-disable/write-disable pairs in bits 31...0 and zero bits 63...32. Kernel leaf key bits are exactly bits 62...59, key zero remains ordinary memory and is never closed in IA32_PKRS, protected-data classes use nonzero keys, user leaves are outside the supervisor-key encoder, and a writer window clears both pair bits only for its nonzero target key while preserving and restoring every other pair exactly.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 5.1 and 25.2 require PKS to be used when present but do not choose its evidence boundary or representation in Tarwin's serializers. Keeping PKS outside mandatory admission follows the hardware table; exact leaf and MSR encodings prevent a nonzero user-key field from being mistaken for supervisor protection, while making the open value explicitly pair-local preserves the least-privilege state of every other protected-data class.
         """#)
 

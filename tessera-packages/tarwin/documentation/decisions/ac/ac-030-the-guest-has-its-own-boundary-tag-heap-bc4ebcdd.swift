@@ -8,13 +8,13 @@ enum DecisionAC030TheGuestHasItsOwnBoundaryBC4EBCDD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The guest has its own boundary-tag heap behind `posix_memalign`/`free`, serialized by a KCore spin lock, and its C memory routines are byte loops compiled with loop-idiom recognition off. Kernel modules are still compiled with allocation disabled.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Embedded Swift needs an allocator for the harness's closures and buffers, and concurrent actors allocate. Loop-idiom recognition turns `memset` into a call to itself. Using the kernel allocator would make the harness depend on a subsystem under test.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM109LockAndUnlockMayUpdatePurgeabilityCF95A72A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Lock and unlock may update purgeability on sealed discardable objects; reclaim continues to reject sealed objects. Lock still reports any loss that occurred before sealing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Purgeability transitions do not write object contents, and sealing already prevents reclaim from discarding the bytes after the transition.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAR078X64TerminalResetUsesTheFadt9F2F7A31 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 terminal reset uses the FADT reset register as an exact architecture primitive (`tarwin-arch-x64/Sources/TarwinArchX64/ACPIReset.swift`): only ACPI's byte-wide, bit-offset-zero system-memory and system-I/O forms are admitted, a system-I/O address must name one byte inside the architectural port space, and the write is exactly the reset value through the port or the validated MMIO byte store. PCI-configuration-space reset registers are refused at this layer because their segment, bus, device and function routing belongs to the PCI enumerator's ECAM ownership; device quiescing, rollback, processor stopping and any fallback after refusal remain power-composition policy.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 26.1 requires the kernel to invoke the platform primitive only after the serialized power transition has quiesced devices, while section 5.2 makes ACPI 6.4 mandatory on UEFI x64 machines. The FADT describes several address spaces but does not give the architecture port authority to invent PCI routing, so implementing the two directly addressable spaces and failing the third closed keeps a terminal write from reaching an unintended host bridge register. Tests: `ACPIResetTests` covers register admission and validation; the port and MMIO primitives have their own exact-access tests.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX034TrfsDirectoryEnumerationIsSnapshotScoped6EEEB58B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS directory enumeration is snapshot-scoped and returns live entries in backward-chain newest-first order as a format artifact, not a namespace ordering contract. A whiteout suppresses every older entry with the same byte-exact name; integrity or I/O failure makes enumeration damaged, never an empty directory.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS.md requires rights-checked enumeration but does not define result ordering. The chain already defines newest-first traversal; distinguishing damage from emptiness follows the rule that corruption is not absence.
         """#)
 

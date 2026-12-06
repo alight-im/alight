@@ -8,13 +8,13 @@ enum DecisionKC009PerCpuVariableLayoutIsAAB7091C8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Per-CPU variable layout is a fixed replicated-section model: variables are appended in linker order with their natural alignment, every CPU block uses the same maximum-aligned stride, and access is `perCPUBase+offset` only after bounds, alignment and overflow validation. CPU-indexed arrays remain available for data that is logically indexed rather than a profile `percpu` global.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.4 defines per-CPU globals and the architecture base registers but not their layout or validation. Fixed offsets are the linking contract a `percpu` attribute must produce; validating the replicated block prevents an early boot composition error from becoming type-confused kernel memory, while keeping the existing indexed container avoids conflating two different per-CPU data shapes.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionOB092PerfettoTrackUuidsForOneExported026CDF5E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Perfetto track UUIDs for one exported trace come from one service-owned allocator. Regular kernel-CPU and user-thread tracks and interned user-counter tracks share the same nonzero sequence, so no counter can collide with another track and no bytes of a user record are interpreted as a track identity. A counter is interned by its validated `(category, name)`, receives the track label `category/name`, and emits its counter-track descriptor only when first interned; repeated events are one lookup with no duplicate descriptor. The service supplies the counter-table capacity, and a full table interns nothing and allocates no UUID.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         OB-004 requires service-interned counter tracks but left their allocation and descriptor publication to composition. One allocator is the only way the distinctness the drain requires can be proven rather than trusted of each caller. First-use descriptors preserve the self-contained Perfetto stream while bounding repeated export work; refusing insertion when the fixed service table is full avoids unbounded growth from user-controlled category and name bytes.
         """#)
 

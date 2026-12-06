@@ -8,13 +8,13 @@ enum DecisionRC014AReclamationPlanIsExecutedOnly7BF1C8FE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A reclamation plan is executed only in the order it carries and only up to its goal (`executePlan`). Each mechanism step is asked for exactly its assignment; a step that overreports is counted only up to the assignment, and underproduction is not inherited inside the pass. The next pass replans against fresh availability instead.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The plan already caps each rung at its candidates, so inherited debt inside one pass would either re-scan state the plan proved stale or overshoot memory the owner may be touching again. Counting overreports literally would let one defective mechanism silently defeat the bounded pass arithmetic every other consumer relies on. Tests: `PlanExecutorTests`.
         """#)
 

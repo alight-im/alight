@@ -8,13 +8,13 @@ enum DecisionAA072GicrTyperPpinumEncodesTheNumber3C7D33B8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         GICR_TYPER.PPInum encodes the number of implemented 32-bit private-interrupt register frames as one, two or three for values zero, one and two. The architecture package therefore reports 16, 48 or 80 implemented PPIs respectively (the counts exclude the sixteen SGIs but include the ordinary PPIs), maps extended PPI INTID 1056 to bit 32 of the contiguous redistributor register files, and admits an extended PPI for group, priority and enable programming only when that CPU's own TYPER evidence includes it. A reserved PPInum encoding refuses private-interrupt programming rather than assuming any extended register frame.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.1 makes the GICv3 interrupt controller mandatory but leaves implementation-described extended-PPI capacity to architectural discovery. Treating the architectural INTID range 1056...1119 as always present writes unimplemented redistributor registers on a GIC with fewer extended PPIs, while treating encoding two as only 64 total PPIs truncates the final sixteen implemented extended PPIs. Per-redistributor evidence is required on a heterogeneous implementation, and failing closed is the only safe meaning of a reserved capability encoding.
         """#)
 

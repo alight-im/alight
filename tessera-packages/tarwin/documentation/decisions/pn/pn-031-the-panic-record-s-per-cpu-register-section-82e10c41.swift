@@ -8,13 +8,13 @@ enum DecisionPN031ThePanicRecordSPerCpu82E10C41 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The panic record's per-CPU register section is the capture area's stop status byte followed by the saved registers, and its log tail ends with the encoded cause (PN-002) as a log record of its own (PN-038). The section 35 code handed to the record writer is parsed from `PanicCode`'s spelling.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The record keeps one code (§28.4); the status byte tells a reader which CPUs answered, and how, without a second format. Going through the spelling keeps one definition of the codes on each side with no shared numbering.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM182SwapOutMigratesCloneSharedCompressedF59C851C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swap-out migrates clone-shared compressed blocks by retargeting every exact owner reference to one shared encrypted swap slot in a single serialized operation, using the compressed-owner reverse index; compressed-pool swap candidates therefore include shared blocks. This supersedes MM-021's private-only migration limitation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.7 says the compressed pool's coldest segments may be written to swap, while §13.10 requires reclamation before jetsam. Excluding shared compressed blocks would leave reclaimable memory unavailable merely because copy-on-write sharing exists. The exact owner index keeps migration cost proportional to that block's owners, and swap-slot refcounting preserves independent owner restoration and destruction.
         """#)
 

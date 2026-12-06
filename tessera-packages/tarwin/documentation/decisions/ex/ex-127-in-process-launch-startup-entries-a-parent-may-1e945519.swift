@@ -8,13 +8,13 @@ enum DecisionEX127InProcessLaunchStartupEntriesA1E945519 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         In Process.launch startup entries, a parent may supply only StdIn, StdOut, StdErr and application tags from 4096 upward. System, Presence, container, bundle, entitlement, launch-info, parent-channel, job and executable tags are Launcher-minted and are rejected before any handle moves.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera reserves tags the parent may not supply but does not enumerate that boundary. Those fixed objects either name launcher-owned authorities or are products of the launch itself; accepting parent handles for them would let the parent counterfeit container, entitlement, bundle, job or private-channel authority. The standard streams are the only fixed handles whose semantics are parent redirection, so this is the safest narrow boundary.
         """#)
 

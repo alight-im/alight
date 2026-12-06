@@ -8,13 +8,13 @@ enum DecisionVM019TvmmCpuTopologyIsRectangularThread532DEF05 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         tvmm CPU topology is rectangular: thread varies fastest, then core, then socket. The host composer supplies a rectangular envelope inside the admissible execution set; the guest rectangle may narrow but never deepen its socket, core or hardware-thread dimensions. The guest geometry product is the machine's maximum CPU count, never exceeds the host admissible-CPU count or the architectural 512-vCPU limit, and boot CPUs are the lowest contiguous indexes so index zero remains the topology anchor through hot-plug and restore. Guest feature bits are exactly the configuration's selected subset of the host-wide common intersection; no host CPU identifier is copied into the guest. Architecture identifiers are derived deterministically: x64 packs thread/core/socket into APIC topology bit fields, aarch64 places them in MPIDR Aff0/Aff1/Aff2/Aff3 (setting the multithreading bit when threads per core exceeds one), and rv64 uses the flat virtual hart index. Representations that would alias or truncate a coordinate are refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 24.2 requires topology and features selected from the host but does not choose a virtual topology encoding. A bounded rectangular shape gives every index stable firmware, interrupt-controller and restore semantics without scanning host state in the device loop. Using the host-wide intersection rather than the creating CPU's features is required for correctness under migration or heterogeneous scheduling, while deriving virtual identifiers prevents host topology facts from becoming guest authority.
         """#)
 

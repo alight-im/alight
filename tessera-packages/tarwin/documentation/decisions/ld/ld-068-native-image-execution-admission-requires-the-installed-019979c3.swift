@@ -8,13 +8,13 @@ enum DecisionLD068NativeImageExecutionAdmissionRequiresThe019979C3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Native-image execution admission requires the installed revocation list as explicit input and rejects the candidate when note 1's exact 32-byte build identifier is listed. Certificate-chain validation exposes each parsed certificate serial through a fail-closed admission hook; malformed serial evidence rejects before cryptographic verification.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.3 says revocation lists ship with every train and are enforced at load, but does not name the loader API boundary. Making the list mandatory input prevents an accidental no-revocation admission path, and checking the build identifier after structural preflight but before signer acceptance is the narrow point where its identity has been validated but execution has not been granted.
         """#)
 

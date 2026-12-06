@@ -8,13 +8,13 @@ enum DecisionST014TrfsNamespaceSymbolicLinkCreationExposesA12A0E31 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS namespace symbolic-link creation exposes the format's relative-link record directly: creation never resolves or requires the target to exist, and `readLink` returns the link's own bytes without following it. Because a symbolic link's target is its data-like payload in the Node model, Read is the required right for `readLink`; Traverse is irrelevant when nothing is resolved.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS defines the immutable symlink record and lookup behavior, while the generic A.5 protocol names `readLink`, but neither assigns one Node right bit to reading the target. Treating the bytes as link data keeps rights narrowing coherent with file reads and prevents a capability with only metadata inspection from disclosing path bytes the compositor chose not to grant. Creation intentionally does not resolve the target because dangling relative links are valid namespace contents.
         """#)
 

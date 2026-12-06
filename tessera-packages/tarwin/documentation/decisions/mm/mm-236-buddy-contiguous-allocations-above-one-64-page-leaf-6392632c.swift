@@ -8,13 +8,13 @@ enum DecisionMM236BuddyContiguousAllocationsAboveOne646392632C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Buddy contiguous allocations above one 64-page leaf are aligned runs of adjacent whole reserve leaves. A multi-leaf run is published only after every leaf is proven present, wholly free and physically adjacent through exact-address lookup, and each leaf carries the run's order in fixed metadata until the whole run is freed; a smaller-order free of part of the run is invalid. Ordinary leaves and fragmented reserve leaves are never candidates.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §14.4 requires contiguous allocations from boot-reserved regions but does not limit device allocations to the allocator's 64-page leaf. Composing larger power-of-two runs from whole leaves preserves the leaf bitmap representation and one-shot reserve ownership without implicit allocation or variable-size backing tables. Exact adjacency proofs keep ordinary per-CPU memory outside the reserve, while recording the run order prevents a physically contiguous DMA extent from being half-returned into independent use.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionHK014HostedProcessMetadataAlsoChargesThe26852B5E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted process metadata also charges the occupied `JobMember` slot directly to its live process. The slot is allocated from the fixed job-member table when process execution attaches to the job tree and remains immutable process metadata until termination; it cannot move through handles or IPC. Unused global member capacity remains kernel slack, and job-tree node ownership is audited separately because job lifetime is policy- and membership-dependent rather than simple handle ownership.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes kernel memory in process footprint and §14.5 says kernel memory is charged on whose behalf it is allocated, but the spec does not enumerate the hosted job-member record. Direct process ownership is exact for this slot because process creation necessarily occupies it and process termination releases the same membership; charging it to a movable job handle or minting job would reproduce creator-owner accounting rather than memory reclaimed with the process.
         """#)
 

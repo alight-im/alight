@@ -8,13 +8,13 @@ enum DecisionTS083ActiveTimerAuditEnumeratesTheFirstAF68A0A5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Active-timer audit enumerates the first `count` entries of the deadline heap, whose prefix is exactly the live timer set in heap order. It never scans caller-pinned empty backing capacity, and the enumeration order carries no firing-order meaning.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.2 requires bounded one-shot timer queues but does not specify ownership audit indexing. Scanning all 65,536 possible slots to visit a handful of live timers makes teardown and audit cost depend on capacity rather than data, violating Tarwin's performance rule. The deadline heap already maintains the exact live permutation for delivery, so its prefix is the fixed-storage index; adding parallel links would duplicate truth and create a new failure mode.
         """#)
 

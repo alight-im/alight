@@ -8,13 +8,13 @@ enum DecisionMM207AnRv64LeafCarriesAMemory8FBBDEAF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An rv64 leaf carries a memory-type override only where the harts have Svpbmt, and device and uncached memory read back from an x64 leaf, and write-combining and uncached from an rv64 leaf, as one policy.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Without Svpbmt the bits are reserved and the platform's attributes for the physical range are the memory type. Where two policies are one memory type on an architecture the entry cannot tell them apart, and `publish` compares encodings, not policies.
         """#)
 

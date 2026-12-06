@@ -8,13 +8,13 @@ enum DecisionEX090RetransmissionOfAnAlreadyPublishedMapping322045F4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Retransmission of an already published mapping preserves its immutable coverage. When MTU or option space shrinks, TCP retransmits the mapped payload as contiguous fragments: the first fragment repeats the original DSN, subflow sequence, length and checksum computed over the original full flight, while later fragments inside the published span carry no fresh mapping. Zero-window probes likewise repeat the original MP_CAPABLE or DSS coverage instead of narrowing the mapping to the probe byte.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.3.1 makes a mapping fixed once declared and explicitly permits one mapping to cover many packets; section 3.3.6 still requires retransmission of the original data on the original subflow. Shortening the mapping or checksumming only a fragment would violate both the immutable binding and the checksum contract.
         """#)
 

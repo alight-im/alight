@@ -8,13 +8,13 @@ enum DecisionEX047DatagramEndpointinfoByteCountersUseThe822F3701 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Datagram EndpointInfo byte counters use the same application-payload discipline as streams. bytesSent counts payload accepted by successful endpoint send operations, including each accepted SendFlags.More fragment once even while corked; it never counts retransmission or wire encapsulation because UDP has neither at the endpoint. bytesReceived counts bytes copied by successful non-peek receive operations, so truncation counts copied bytes rather than discarded tail bytes. Admission to the mailbox, peeking, close-time drops and failed copies count nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera §15.2 names the counters but does not define datagram truncation, peek or cork interaction. Stream counters already use accepted/delivered application payload; applying the same ownership point keeps one cross-protocol meaning and prevents queue drops or inspection from being reported as application traffic.
         """#)
 

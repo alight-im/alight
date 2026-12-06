@@ -8,13 +8,13 @@ enum DecisionPD038I2chidsimulationDevicekit203ModelsOne4034B7B0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `I2CHIDSimulation` (DeviceKit 20.3) models one device at the level of bus transactions rather than of SCL/SDA: what the device answers to a write and a read, its interrupt line, the time a reset takes (virtual, advanced by the test or by the driver's wait), sleep, and the stored feature reports. It is also the oracle: `findings` records a request before a host reset is acknowledged, while asleep, malformed, for an undeclared report, or an input read with nothing to read or shorter than the report. A reset of the device's own making may cross any request, so only a host reset obliges the host to read the notice first. In device-response fuzzing (20.4) a truthful device must have every report delivered once, in order, with no findings; a lying one must only never get an undeclared report through, never be asked anything after it is given up, and never hold the driver.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Same reasoning as PD-035: the driver under test is the shipped one, and a real device punishes protocol errors with silence, which a test cannot see without the model saying so.
         """#)
 

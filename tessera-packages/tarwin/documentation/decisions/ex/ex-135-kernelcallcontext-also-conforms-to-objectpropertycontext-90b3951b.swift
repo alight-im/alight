@@ -8,13 +8,13 @@ enum DecisionEX135KernelcallcontextAlsoConformsToObjectpropertycontext90B3951B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelCallContext` also conforms to `ObjectPropertyContext` and `ThreadObjectContext`: `Object.setName`, `Object.info` and `Thread.id` resolve the handle inside the read epoch with a reference held for the whole body (one shared `withPinned`). `Object.info` checks `Inspect` and that the topic is the object's own type in the call layer, then asks `CallMachine.objectInfo` for the record; a topic of another type is `Unsupported`, as in the hosted kernel.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 9.5 makes a topic per object type, so the record belongs to the package that owns the type, and the call layer cannot name those packages without depending on all of them; the handle, right and type checks are the same for every type and belong in one place.
         """#)
 

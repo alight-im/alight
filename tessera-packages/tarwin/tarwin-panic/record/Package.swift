@@ -17,6 +17,7 @@ let package = Package(
     .package(name: "TarwinPanic", path: ".."),
     .package(path: "../../kcore"),
     .package(path: "../../tarwin-trace"),
+    .package(path: "../../tarwin-trace/debug-image"),
   ],
   targets: [
     .target(
@@ -25,6 +26,7 @@ let package = Package(
         .product(name: "TarwinPanic", package: "TarwinPanic"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinDebugImage", package: "debug-image"),
       ], swiftSettings: [.strictMemorySafety()]),
     .target(
       name: "TarwinPanicInspect",
@@ -46,6 +48,7 @@ let package = Package(
         .product(name: "TarwinPanic", package: "TarwinPanic"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
+        .product(name: "TarwinDebugImage", package: "debug-image"),
       ]),
   ]
 )

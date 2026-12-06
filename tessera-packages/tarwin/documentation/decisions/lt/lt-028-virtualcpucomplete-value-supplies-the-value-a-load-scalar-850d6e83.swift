@@ -8,13 +8,13 @@ enum DecisionLT028VirtualcpucompleteValueSuppliesTheValueA850D6E83 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `virtualCpuComplete(_:value:)` supplies the value a load, scalar port input or register read is owed, by writing register set 2 (HV-021). `GuestRegisterSet` is an open value (integer, program, completion, and x64's system, extended, interrupt-controller and vector sets), with `wordCount(for:)` giving the exact size the kernel requires per guest architecture or nil where the set does not exist; the get and set methods pass any set and any size through, so the kernel remains the judge.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The completion is the one register write every monitor makes on its hot path, so it gets a method that cannot get the set or size wrong. An open set type lets a later train add sets without a library that refuses them.
         """#)
 

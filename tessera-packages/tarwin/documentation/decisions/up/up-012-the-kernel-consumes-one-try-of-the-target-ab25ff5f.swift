@@ -8,13 +8,13 @@ enum DecisionUP012TheKernelConsumesOneTryOfAB25FF5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel consumes one try of the target slot itself (TarwinBoot `selectProtectedBootSlot`, which must select the target) after the measurement and before DeviceKit quiesces devices.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §6.5 has `tarboot` decrement the counter before booting an unconfirmed slot; a soft reboot bypasses `tarboot`, and without the decrement a train that hangs after a soft reboot would never fall back. The write must happen while storage still answers.
         """#)
 

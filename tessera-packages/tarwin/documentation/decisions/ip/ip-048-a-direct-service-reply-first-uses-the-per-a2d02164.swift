@@ -8,13 +8,13 @@ enum DecisionIP048ADirectServiceReplyFirstUsesA2D02164 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A direct-service reply first uses the per-thread inline area only when the whole reply satisfies the 128-byte/four-handle fast-path shape and that area can hold it. Any otherwise valid reply that does not fit is published to the bound channel atomically inside the direct-switch reply handoff. A bounded-queue preflight runs before handle movement; when the channel is full, Service.reply reports `ShouldWait`/`wouldBlock`, the donation and handles remain owned by the live call, and the server may retry after `WRITABLE`. Once queue publication succeeds, the scheduling-context restoration commits with it, preserving exactly-once ownership.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 16.4 says larger synchronous-call messages use the channel path but does not say how that path interacts with direct-switch restoration or a full bounded channel queue. Delivering after restoring the caller would create a state in which the call had completed but its reply could still be lost, while moving handles before discovering a full queue would make retry impossible. Atomic publication inside the existing `DirectSwitchCPU.reply` delivery closure is therefore the narrow composition point: scheduler state and message state either both commit or neither does. The channel path deliberately carries the reply as an ordered channel message; synchronous-call composition distinguishes inline delivery by the per-thread area size and otherwise drains the channel.
         """#)
 

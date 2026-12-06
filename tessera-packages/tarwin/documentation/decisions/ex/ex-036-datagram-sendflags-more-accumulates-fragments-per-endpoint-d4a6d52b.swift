@@ -8,13 +8,13 @@ enum DecisionEX036DatagramSendflagsMoreAccumulatesFragmentsPerD4A6D52B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Datagram SendFlags.More accumulates fragments per endpoint into one datagram. The first fragment fixes the destination; a different destination or cumulative overflow rejects without mutating the accumulation, and the first fragment without More emits the combined payload. A corked send completion acknowledges accepted fragment bytes, not wire emission. Close drops unemitted corked bytes. In sendMany, the call-wide More flag processes records in order under the same one-destination rule; a failed first record completes with its error, while a later failure ends an already accepted prefix.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §15.2 names More as cork but does not define datagram boundaries, destination changes, overflow or close lifecycle. Socket cork semantics supply the single-datagram meaning; rejection is safer than silently splitting one caller-declared packet.
         """#)
 

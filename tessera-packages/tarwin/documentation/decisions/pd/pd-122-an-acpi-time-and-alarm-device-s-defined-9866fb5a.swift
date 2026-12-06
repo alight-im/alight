@@ -8,13 +8,13 @@ enum DecisionPD122AnAcpiTimeAndAlarmDevice9866FB5A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An ACPI Time and Alarm device's defined `_GCP` bits are published by its clock driver as `acpi.timeAlarmCapabilities`: bits 0 through 8 exactly as ACPI 6.4 assigns them, including expiration-status validity in S4/S5 and each timer's S4/S5 reach on AC or DC. Bits outside that mask are reserved and are not carried. `power.wakeCapable` remains the generic boolean and the alarm operation itself keeps no target sleep state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md section 16.4 requires drivers to declare wake events so the power service can decide what to arm for each sleep, but neither it nor Tarwin.md says how the Time and Alarm device's per-power-source reach is represented. Publishing ACPI's evidence under `acpi.*` follows PD-121's split of generic wake facts from ACPI routing facts. Masking reserved bits keeps firmware noise from becoming policy while preserving every fact the current ACPI contract defines; the operation is unchanged because the client arms one instant and the power service, not the device driver, chooses the system sleep state. `TimeAlarmTests` covers publication, the sleep-state meanings and rejection of reserved bits.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS098EachQueueCountsItsResidentsByA641BC82 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Each queue counts its residents by effective class, updated wherever the effective class can change. The idle governor reads the class mix through `forEachResidentClass`, and work-interval frequency demand asks each cluster CPU's identity index about each demanding member instead of walking residents.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Both ran on idle entry or a frequency update and walked every resident thread; their cost now follows the seven classes and the interval's membership.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX092AnUnacknowledgedActiveFastOpenSuffix3434CC2C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An unacknowledged active Fast Open suffix continues as initial transmission after promotion, segmented contiguously within the post-handshake output limit rather than waiting for loss recovery. In multipath use the first continuation segment repeats the immutable MP_CAPABLE first-data mapping for the whole suffix, later fragments carry no fresh mapping, and a repeated identical mapping is tolerated while reassembly is pending. The receiver may span MP_CAPABLE first-data mappings exactly like DSS mappings; ACK-only DSS during a pending span remains reverse signaling, not a competing mapping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 7413 section 5.1 requires data after SND.UNA to be included in the first ACK packet, and RFC 8684 section 3.3.1 makes one mapping independent of TCP segmentation and immutable once declared. Treating the continuation as one committed sequence range is the only reading that satisfies both: segmentation may change, but the mapping, checksum coverage and receive-plane atomicity may not.
         """#)
 

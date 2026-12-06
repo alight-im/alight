@@ -8,13 +8,13 @@ enum DecisionPW047AWakeSourceCarriesTwoIndependent8A11ED8A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A wake source carries two independent bits: `enabled`, set by its owning driver, and `selected`, set by the power service through the Power resource. A sleep arms the source only when both are set, a new source is selected, and neither bit can be changed while the source is armed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md section 16.4 says devices declare wake capability and the power service selects enabled wake events; §26.2 only lists the sources. With one shared bit the owner could re-enable what the power service turned off (or the reverse).
         """#)
 

@@ -8,19 +8,19 @@ enum DecisionFZ017TheEngineKeepsACounterexamplePastF3F374AE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The engine keeps a counterexample past its cap of sixteen when it shows a failure no earlier input showed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A target with several defects, one of them common, filled the cap with the common one, and the rarer failures were reported with nothing to replay. The retained set stays bounded by the cap plus the target's failure vocabulary.
         """#)
 
         DocText("Evidence references").docHeading(1).tocID("evidence-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `conformance/fuzz/Sources/FuzzCore/Engine.swift`
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW104EnergyaccountingmachineWrapsACpuSSchedulermachine6900910C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `EnergyAccountingMachine` wraps a CPU's `SchedulerMachine` and makes the scheduler's accounting hooks the energy boundaries: `endCPUAccounting` closes the run, `beginCPUAccounting` opens one for the process of the *charging* thread at the frequency the CPU has, and the time between the two is charged to no process. A thread without an account (a kernel thread) is charged to nobody. A boundary the book refuses latches `energyAccountingFailed` and accounts nothing for that run.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The hooks are where the scheduler already separates one thread's time from the next, and `charging` is the owner of the scheduling context, so donated service is billed to the caller (section 12.5) without a second rule here. The switch itself is kernel work for neither process. A refused boundary means the composition passed a wrong clock or a dead account: reporting it is better than charging someone.
         """#)
 

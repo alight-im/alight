@@ -8,13 +8,13 @@ enum DecisionLD116ImageInstallationReturnsTheExactTirgpu49211A24 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Image installation returns the exact `.tirgpu` entry count in the per-process registration, but never a GPU-entry base. The loader re-reads the one TLD1 GPU scalar from the immutable section being installed; the process owner registers the count with `libtirrt`, whose process-local registry allocates the consecutive base.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA section 21.2 requires consecutive process-unique GPU-entry identifiers and Tarwin section 7.3 says the GPU count exists for `libtirrt` registration, but neither assigns allocation of the process-unique base to the kernel loader. Returning only the signed image fact keeps the loader free of runtime-registry state and prevents an image or caller from choosing identifiers; re-reading the scalar during installation keeps the value bound to the bytes actually bound into the process rather than to a separate caller-supplied summary.
         """#)
 

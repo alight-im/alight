@@ -8,13 +8,13 @@ enum DecisionSY049AddressqueueBucketGatesUseTheSameDF313DBF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `AddressQueue` bucket gates use the same wrapping-ticket FIFO mechanism as `KernelSpinLock`, shared as the package-internal `TicketSpin`: arrival claims the next ticket once, waiting reads only the owner ticket, release advances it once and the requeue nesting/lock-order discipline is unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SY-043 removed starvation from the named spinlock primitive, but the §15.2 wait table still carried a private test-and-set gate. A continuous stream of wake, timeout, cancellation or requeue operations could therefore starve an earlier waiter indefinitely on a many-CPU machine even though every higher-level queue inside the critical section was FIFO. Sharing one ticket mechanism removes the divergent implementation instead of adding a second fairness contract; bucket critical sections remain short, allocation-free and exact. Test: `SpinLockTests.testAddressBucketWaitingAcquisitionIsFIFO`.
         """#)
 

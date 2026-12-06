@@ -8,13 +8,13 @@ enum DecisionBO060TheMeasuredBootEventLogA9545F9AA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The measured-boot event log a raw payload hands over lies in memory the handed-off map marks reserved: the payload adds the log's page to the device tree's reservations before composing the map.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6.6 hands the kernel the event log's address, and the kernel-side reader (`readHandoff`) accepts a block only when the log lies in reserved or firmware-table memory. The payload allocated the log from its own working memory, which the map reports as free, so the kernel refused the block; again found by the first run that reached kernel entry.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionOB066PolledvirtioblockDrivesVersion1VirtioBlockEA50636C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `PolledVirtioBlock` drives version 1 virtio block devices only (MMIO register layout version 2, or the PCI common, notification and device configuration structures located at boot): reset, feature negotiation (VERSION_1 required, ACCESS_PLATFORM, BLK_SIZE and FLUSH accepted when offered, a read-only device refused), one split queue of four descriptors with interrupts suppressed and MSI-X vectors unset, one request in flight. Flush is a successful no-op on a device that does not offer it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The virtual machine profiles boot from virtio-blk. Legacy (pre-1.0) devices use guest-physical page frame numbers and a different layout and are not offered by the reference VMM. A device without FLUSH has no volatile cache the driver could ask it to empty.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionKC001KcoreUsesCallerPinnedFixedStorage1B96F2F3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         kcore uses caller-pinned fixed storage for collections, bitsets, trees and per-CPU variables; duplicate intrusive keys and zero-size kernel allocation requests fail closed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The spec names the required kernel-standard-library mechanisms but not their internal APIs. Caller storage preserves the no-implicit-allocation rule; failure is safer than wraparound, aliasing or a meaningless empty allocation.
         """#)
 

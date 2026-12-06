@@ -8,13 +8,13 @@ enum DecisionIP042ServiceCallSubmissionProvesBothThat0E4C8A67 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Service-call submission proves both that the Service witness belongs to the exact channel pair and that the write originates at the end opposite the bound server end before attempting either donation or the ordered fallback. A same-end or unbound submission is InvalidArgument and consumes neither waiter nor handles. A valid request still uses the channel fallback whenever no direct donation is available, including an inline-sized request submitted while no server thread is waiting.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 16.4 binds a Service object to the server end of a channel and requires direct switching only when a server thread is waiting. Without direction and binding validation, a failed fast-path probe could fall through to an ordinary write in the wrong direction or on another channel, producing bytes Service.receive could never drain and potentially waking or consuming the wrong state. Rejecting that misuse preserves transport ownership while retaining the spec-required queued path for calls that merely have no current donation target.
         """#)
 

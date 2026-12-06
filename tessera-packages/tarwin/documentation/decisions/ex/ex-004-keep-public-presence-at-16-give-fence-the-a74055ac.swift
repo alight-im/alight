@@ -8,13 +8,13 @@ enum DecisionEX004KeepPublicPresenceAt16GiveA74055AC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep public Presence at 16; give Fence the private type 32. Do not expose it as a public handle type.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Distinguish nontransferable Presence and exportable fences; [object decision](../tarwin-object/decisions.md).
         """#)
 

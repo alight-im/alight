@@ -8,13 +8,13 @@ enum DecisionFZ009TheRingHarnessPlaysTheHostile6AC1F7B6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The ring harness plays the hostile side of an Appendix A.4 ring: between kernel steps it rewrites the header, both cursors, the idle words and the records. It keeps its own account of the kernel's position and the last peer cursor accepted, and requires that a peer cursor that runs backwards, passes what was produced, or runs more than one ring ahead is refused from then on. The mapping is snapshotted around every kernel step, between guard words, so any write outside the kernel's cursor, idle word and record slot is a failure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.3 requires the kernel to treat ring memory as untrusted on every read; the existing ring fuzzer covers attach and single cursor mutations, and this adds sequences of interleaved hostile writes and the write-set check.
         """#)
 

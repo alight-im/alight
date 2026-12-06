@@ -8,13 +8,13 @@ enum DecisionAX009X64RootActivationEncodesCr3DirectlyEF9807B0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 root activation encodes CR3 directly from the finished root, a 12-bit PCID and an explicit no-flush choice when PCIDE is enabled. Without PCIDE the PCID must be zero and no-flush false because CR3 low bits are legacy control/reserved fields and bit 63 reads as zero; Tarwin never uses legacy PWT/PCD table-cache modes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.3 requires PCIDs to avoid flushes on switches but does not choose the CR3 boundary. Making PCID enablement and no-flush explicit prevents a port fallback that silently flushes every switch or, worse, writes architecturally reserved bits on machines without PCIDE, while PCID allocation and shootdown policy remain in the memory composition.
         """#)
 

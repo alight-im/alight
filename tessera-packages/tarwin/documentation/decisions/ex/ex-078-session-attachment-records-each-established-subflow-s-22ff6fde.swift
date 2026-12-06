@@ -8,13 +8,13 @@ enum DecisionEX078SessionAttachmentRecordsEachEstablishedSubflow22FF6FDE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Session attachment records each established subflow's local and remote address IDs, using implicit zero for the first subflow. Each peer ID retains its observed source addresses after subflows detach, and one ID may have multiple observed addresses. JOIN response IDs reach this state only after handshake validation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 section 3.2 requires the host to retain both address-ID mappings and the IDs associated with established subflows. NAT can rewrite a peer address differently on separate paths, so observations cannot safely be collapsed to one wire address or discarded when a path closes.
         """#)
 

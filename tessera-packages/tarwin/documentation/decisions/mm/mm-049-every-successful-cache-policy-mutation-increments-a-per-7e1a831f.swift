@@ -8,13 +8,13 @@ enum DecisionMM049EverySuccessfulCachePolicyMutationIncrements7E1A831F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every successful cache-policy mutation increments a per-object monotonic generation exposed to the architecture layer. Clones start a fresh generation; failed or sealed mutations never bump it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         MM-038 leaves invalidation of already-published translations to the architecture layer, but a silent mutation gives that layer no evidence anything changed. Mismatched caching attributes are architecturally unpredictable, so exact-once invalidation needs monotonic change evidence at the object boundary.
         """#)
 

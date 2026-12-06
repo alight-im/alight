@@ -8,13 +8,13 @@ enum DecisionLD111TheLoaderAndKernelSecurityEmbeddedD260D871 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The loader and kernel-security Embedded Swift gates compile every Swift file in their kernel module directories through shell source globs rather than hand-maintained filename lists. The loader gate first compiles only the fixed-value TarwinSecurity module surface it imports; the security gate compiles the complete kernel-resident module and excludes only the separate security-service target.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §§7, 8.2 and 25 require the kernel loader and security decisions to run in the no-implicit-allocation kernel profile but do not define host-side proof composition. A filename list can silently omit newly added kernel files, as it did for loader-record cursors, early images, kernel installation and key/cryptography boundaries; globbing the module directory makes coverage follow module membership rather than memory. Splitting at the target boundary preserves SE-033's kernel/service separation.
         """#)
 

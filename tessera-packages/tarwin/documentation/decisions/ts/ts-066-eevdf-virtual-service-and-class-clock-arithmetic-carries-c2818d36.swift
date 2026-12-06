@@ -8,13 +8,13 @@ enum DecisionTS066EevdfVirtualServiceAndClassClockC2818D36 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         EEVDF virtual-service and class-clock arithmetic carries fractional numerators across scheduler events. A thread's numerator uses its fixed weight and migrates with its slot; a class clock carries one numerator for the last nonzero aggregate weight, converting that remainder by floor when the weight changes. Timer prediction includes the current remainder rather than treating the integer clock as the whole rational position.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.2 requires EEVDF but does not fix integer rounding. Independently flooring every accounting interval makes eligibility depend on irrelevant timer probes and preemption boundaries, so two executions with the same service can diverge. Per-thread weights are immutable, making exact numerator carry possible there. Aggregate class weights change with the runnable set; a floor conversion is the monotone fixed-storage approximation at those discrete changes, while all intervals with unchanged weight accumulate exactly rather than losing fractional virtual time.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPO001RegisterWakeSourcesOnlyAgainstResolvedD1B6071B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Register wake sources only against resolved owner process and device identities. Disabled, unregistered, patternless or nonmatching events cannot wake or be attributed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 26 requires attribution; a caller-chosen label or loosely matched packet would falsify power diagnostics.
         """#)
 

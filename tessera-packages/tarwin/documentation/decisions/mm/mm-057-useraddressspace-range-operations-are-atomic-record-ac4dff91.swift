@@ -8,13 +8,13 @@ enum DecisionMM057UseraddressspaceRangeOperationsAreAtomicRecordAC4DFF91 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         UserAddressSpace range operations are atomic record transformations: unmapRange and protectRange split partial edge mappings exactly once each (a straddler consumes two extra records, an edge mapping one), validate capacity and object state before any record changes, and never carry guards onto interior split boundaries. queryMapping/queryReservation expose extents without access filtering, and firstFit scans the lowest aligned gap skipping mapping guards and reservations with the randomization floor caller-supplied.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera requires partial unmap of a mapping to split it and protect ranges to retarget exactly, while the address-space records are the composition policy the arch layer translates from; an operation that fails midway would leave translations and records permanently inconsistent, so all validation precedes all mutation.
         """#)
 

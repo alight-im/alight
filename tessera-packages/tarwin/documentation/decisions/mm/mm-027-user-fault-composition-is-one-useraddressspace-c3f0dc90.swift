@@ -8,13 +8,13 @@ enum DecisionMM027UserFaultCompositionIsOneUseraddressspaceC3F0DC90 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         User fault composition is one `UserAddressSpace.resolveFault`: the mapping lookup validates protection and supplies the object handle, the object driver restores backing, and the published permission is exactly the composition result.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.5 fault handling must run end-to-end from faulting address to translation publication; splitting the lookup from the object driver would let integrators publish permissions the backing state never validated.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionIP062AServiceIsBoundToAABE63272 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A Service is bound to a channel end by the first `Service.receive` on it or by the first blocking `Channel.call` sent to it, whichever comes first; a closed end is never bound. A binding holds a reference to its end's object header, returned when the binding is removed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §16.4 rule 1 says a Service "is bound to the server end" without saying when. A caller that arrives before any server thread must still be recorded against the service so its server can inherit its class (IP-050); the reference keeps the channel pair in memory until every CPU has let go of the service.
         """#)
 

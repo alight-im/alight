@@ -8,13 +8,13 @@ enum DecisionMM170FixedAddressMappingAuthorityCoversThe5EE51172 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Fixed-address mapping authority covers the complete occupied extent, including requested guard pages: the fixed base, payload and both guards must all lie inside one existing reservation before collision validation or publication.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.4.3 restricts fixed-address mapping to ranges the process reserved, while §13.4.2 makes guards part of the mapping rather than accessible object bytes. Treating guards as outside the fixed extent would let an edge reservation exclude unreserved neighboring addresses, so the narrower complete-extent reading is the fail-closed boundary.
         """#)
 

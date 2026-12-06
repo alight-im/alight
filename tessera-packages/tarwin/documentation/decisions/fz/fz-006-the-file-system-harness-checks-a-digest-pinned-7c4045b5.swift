@@ -8,13 +8,13 @@ enum DecisionFZ006TheFileSystemHarnessChecksA7C4045B5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The file-system harness checks a digest-pinned TRFS mount by differential against a known volume it wrote through the volume's own interface: after any patch, block copy or unreadable block, every lookup, listing, length, page and link target either equals the untampered answer or is a failure, and the pinned mount refuses a create. An unpinned mount of tampered media is only required not to trap, to keep reads within a page and to keep listing and lookup in agreement.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires the pinned-root and tampered-media cases but does not say what an unpinned mount of damaged media must answer; the pinned differential is the property that follows from authenticated roots without assuming the on-disk layout, so the oracle stays independent of the implementation.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionMM048ACacheLineWhoseCountReaches62389D0D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A cache line whose count reaches zero is reusable by any type, including lines tentatively keyed by a pop or flush miss. Misses may key a line but never consume capacity, because only nonzero counts pin a line.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §14.4 requires per-CPU caches fronting each zone with fixed storage. If a miss-keyed line could pin capacity while holding no objects, a scan of never-cached types would starve every real type from the bounded per-CPU lines.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLT058TheLaunchResourceSTrainPrivate732E13E1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The Launch resource's train-private `Launch.next` and `Launch.complete` are exposed from `LibTesseraNative` beside the Launcher's process-creation calls. `launchNext` takes a caller-owned buffer of the kernel's maximum request size and answers a strict `LaunchRequest` view of exactly the bytes the kernel wrote: the name and startup entries borrow that buffer, entry handles are the names they received in the Launcher's table, and inconsistent counts or lengths are `InvalidArgument` before any entry is read. `launchComplete` validates locally the shape EX-182 makes impossible (a successful answer needs both child handles, a failed one neither), while the kernel remains the authority for the resource, request identity and handle transfer.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 11.2 and 11.3 require the Launcher to take and answer launch requests but do not define LibTessera's Swift shape. Borrowing the caller's output buffer preserves the profile's no-copy/no-allocation rule; strict decoding keeps a kernel bug or malformed test double from becoming out-of-bounds reads. Tests `LaunchKernelTests` run both methods through the production `LaunchServiceCalls` decoder on aarch64, x64 and rv64, including request fields, entry order and rights, success delivery, failure completion, fail-all and malformed-request refusals that never enter the kernel.
         """#)
 

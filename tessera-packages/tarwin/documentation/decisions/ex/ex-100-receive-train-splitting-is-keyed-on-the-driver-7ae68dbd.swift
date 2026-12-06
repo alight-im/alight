@@ -8,13 +8,13 @@ enum DecisionEX100ReceiveTrainSplittingIsKeyedOn7AE68DBD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Receive train splitting is keyed on the driver’s report, not the interface registration: a completion whose offload flags carry UDP segmentation with a nonzero segment size makes the frame a coalesced train, which the worker pass splits into independent wire packets before endpoint demux. The same frame without the report is one ordinary input.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.4 does not say which entity decides that a frame is coalesced. The driver alone knows what it did, and the ring wire format already validates the report’s shape, so re-checking interface capabilities per frame could only mask a driver bug as silent corruption: a merged payload is never a valid singleton datagram. Splitting inside the worker pass preserves RSS flow affinity — the whole train steers by its header tuple into one lane, keeping per-flow input order exactly as uncoalesced traffic would.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionUP010SoftRebootChecksEligibilityAndThatAA9E66CC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Soft reboot checks eligibility and that the target slot is armed before any application is told to terminate. The termination deadline is the caller's nonzero budget from the moment of delivery; the reboot proceeds when every application has acknowledged or exited, or at the deadline.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §29.3 step 1 gives applications a deadline but no value; the lifecycle policy owns the value, and applications must not be terminated for a reboot that cannot happen.
         """#)
 

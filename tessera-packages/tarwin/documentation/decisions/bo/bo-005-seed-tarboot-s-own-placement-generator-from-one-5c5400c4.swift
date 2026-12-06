@@ -8,13 +8,13 @@ enum DecisionBO005SeedTarbootSOwnPlacementGenerator5C5400C4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Seed tarboot's own placement generator from one fresh 64-byte RAW platform-entropy sample, separate from the TBIB boot seed. Condition that sample with domain-separated BLAKE3 into the ratcheting ChaCha stream used for placement; consume a fresh stream word for every virtual/physical draw, never use a raw word or an unspecified firmware default, and independently qualify every provider discovery can select as trustworthy and hardware-seeded.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.6 requires uniform placement from the platform entropy source. Raw entropy need not be uniform, and stock QEMU/EDK2 exposes a hardware-backed RAW virtio source but no named SP 800-90 DRBG, so tarboot-local cryptographic conditioning is the portable uniform boundary without weakening source admission.
         """#)
 

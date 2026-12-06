@@ -8,13 +8,13 @@ enum DecisionNET008ListenerInputWalksIntrusiveRegistrationOrderB81EC447 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Listener input walks intrusive registration-order links instead of sorting the listener registry per packet.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21 fast-path input must not allocate or scan unrelated state for every TCP segment. Registration order is semantic when overlapping low-level listeners exist, so intrusive links preserve it without per-packet sorting. Multipath token inventory has its own protocol-evidence boundary in NET-011.
         """#)
 

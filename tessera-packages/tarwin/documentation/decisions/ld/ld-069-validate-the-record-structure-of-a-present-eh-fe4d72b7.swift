@@ -8,13 +8,13 @@ enum DecisionLD069ValidateTheRecordStructureOfAFE4D72B7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate the record structure of a present `.eh_frame` section during exception-table admission: length-prefixed records cover the section exactly, each nonzero length includes at least the four-byte CIE/FDE identifier word and fits inside the section, and a zero-length terminator is the section's final four bytes. CIE/FDE payload validation remains separate work.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.6 makes `.eh_frame` DWARF Call Frame Information. DWARF CFI is a sequence of length-prefixed records; truncated, overhanging or post-terminator bytes are not CFI at all, so registering such a section as the image unwind table would hand malformed bytes to the unwinder even when the section is otherwise well placed.
         """#)
 

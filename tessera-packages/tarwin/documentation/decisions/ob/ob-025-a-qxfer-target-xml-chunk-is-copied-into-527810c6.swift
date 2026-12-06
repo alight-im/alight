@@ -8,13 +8,13 @@ enum DecisionOB025AQxferTargetXmlChunkIs527810C6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A qXfer target-XML chunk is copied into a fixed 256-byte inline scratch buffer before the reply frame is emitted, so no XML byte is reread after `$` and no accessor failure can produce a torn partial packet. The debugger serves smaller valid chunks rather than holding a larger buffer on a kernel stack.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 28.5 requires the GDB remote stub but does not define failure behavior while streaming the architecture description. Once `$` and the chunk prefix are emitted, discovering a missing byte leaves no protocol-valid way to abort the packet. Copy-then-send preserves all-or-nothing framing for an unstable or translation-backed accessor while retaining fixed bounded storage.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionDV067VirtioInputUsedRingEntriesAre3CC860A7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Virtio-input used-ring entries are untrusted even when the driver currently has no live buffer: polling consumes the ring whenever the queue is live, so an out-of-range or unowned descriptor head poisons the queue at its interrupt-time position rather than lying latent until a later submission. A descriptor head is ring ownership rather than permanent pin identity. Once that head has been reused for a newer submission, the same used entry is indistinguishable from the newer buffer's valid completion; only an unused or unowned head is malformed evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The virtio split-ring used element names a descriptor head, while the input driver's cookies and DMA pins are private driver state. Refusing to consume entries merely because no pin is live would let a malicious device place malformed evidence where it collides with later work and would contradict the driver's fail-closed completion rules. Conversely, treating a reused head as a duplicate of its old pin would falsely break honest operation because descriptor ownership legitimately moves to the next submission after a valid used completion.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS029IdleWakeLatencyToleranceIsTheD18CD27F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Idle wake-latency tolerance is the minimum caller-supplied per-class tolerance across every resident thread's effective class, including sleeping and suspended residents. An empty CPU is unbounded, an unknown class has zero tolerance, and a nil governor state means the architecture uses its shallowest compatible wait.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 names the QoS mix but no numeric latency table or empty-mix rule. Using effective class preserves donation and work-interval urgency, counting residents is conservative because they can be wake targets, and the platform owns the unspecified numeric policy.
         """#)
 

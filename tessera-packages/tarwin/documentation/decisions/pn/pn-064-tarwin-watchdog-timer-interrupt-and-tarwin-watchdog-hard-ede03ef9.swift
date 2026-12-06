@@ -8,13 +8,13 @@ enum DecisionPN064TarwinWatchdogTimerInterruptAndTarwinEDE03EF9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin_watchdog_timer_interrupt` and `tarwin_watchdog_hard_interrupt` take the interrupted context as a non-null argument and hand it untouched to `tarwinPanic` when a release-image lockup panics. The watchdog entries never read it; it reaches only the composition's `tarwin_panic_platform_capture`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A lockup is found inside the timer interrupt, NMI or pseudo-NMI that observed it. Without the frame at that boundary the panic capture falls back to the panic path's own registers and loses the interrupted state §28.4 asks the record to preserve. Both entries exist only as interrupt-handler call sites, so the frame is required rather than optional.
         """#)
 

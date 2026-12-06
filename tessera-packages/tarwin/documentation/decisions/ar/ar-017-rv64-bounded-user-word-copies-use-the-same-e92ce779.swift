@@ -8,13 +8,13 @@ enum DecisionAR017Rv64BoundedUserWordCopiesUseE92CE779 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 bounded user-word copies use the same span and fault-result contract as x64: aligned nonzero words wholly inside the selected Sv48 or Sv57 low-half user range, all outputs zeroed after a read fault, and no false rollback or success after a write fault. The access closure is the privileged `sstatus.SUM` instruction boundary.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.3 names `sstatus.SUM` but leaves iteration and overflow arithmetic unspecified. Sharing the x64 contract where the architectures agree keeps syscall behavior portable, while carrying Sv57 explicitly prevents a serializer from silently rejecting valid optional-mode addresses or treating them as valid in Sv48.
         """#)
 

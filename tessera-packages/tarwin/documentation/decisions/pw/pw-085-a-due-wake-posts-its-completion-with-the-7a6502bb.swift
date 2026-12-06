@@ -8,13 +8,13 @@ enum DecisionPW085ADueWakePostsItsCompletion7A6502BB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A due wake posts its completion with the first result word 1 and the second the Boot-clock instant of delivery, releases the port and calls `resumeForWake`; when the port is closed the process is still resumed. `PowerCallMachine.powerDeadlineChanged` is called under the power lock whenever the earlier of the next lock expiry and the next wake deadline changes, and the kernel's timer for it calls `service`, which expires locks and delivers at most a given number of wakes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         "The completion is the wake itself" (LibTessera §18.2) gives no payload; the instant lets a client see how far inside its tolerance it was woken. The resume is the purpose of the call and does not depend on the port. One deadline is all the wake-capable timer needs, and a bounded batch keeps the time under the lock bounded.
         """#)
 

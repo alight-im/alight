@@ -8,13 +8,13 @@ enum DecisionPN044303SOperationsAreCode798844BF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.3's operations are code in the nested package `recovery/` (module `TarwinPanicRecovery`), which depends on `tarwin-update`, `tarwin-boot` and `trfs`. `RecoverySession` stays in `TarwinPanic` and keeps deciding; the module produces the evidence the session judges and performs what it admits. Device-specific parts are protocols the recovery boot set's composition implements: `EraseDevice` (secure element and user-data volume), `DiagnosticSource`, `DiagnosticSink`, and `SlotSystemInspector` for a system volume that is not plain TRFS media.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.3 says what recovery can do, not where the code lives. `TarwinPanic` depends only on `kcore` (PN-001) and is linked into every kernel; the update path and the file system are needed by the recovery kernel alone. Without the join, "repair" had rules and no mechanism, and nothing connected the session to the reinstallation.
         """#)
 

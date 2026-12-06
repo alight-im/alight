@@ -8,13 +8,13 @@ enum DecisionPW080TheKernelProfileOwnerOfWakelockCE760A0B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel-profile owner of WakeLock objects and of the power calls is the nested package `tarwin-power/power-kernel` (`TarwinPowerKernel`): `KernelPowerSpace` holds the wake-lock table, the wake alarms and a fixed pool of WakeLock objects under one power lock, and `KernelPowerContext` is the `PowerCallContext` the `PowerCalls` provider runs over. What only the composition has comes through `PowerCallMachine`: the ports by koid, the Boot clock, the entitlement answer, front-most and audio-output, the audit record, the resume of a process and the next deadline.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin-power` is below the call context's packages, so the join cannot live in it; the other subsystems' object owners have the same shape (`tarwin-ipc/kernel`, `tarwin-device/kernel`, `tarwin-gpu/gpu-kernel`). The folder is not `kernel` because SwiftPM names a local package by its folder and those are linked into the same image. `PowerCallBridge` stays for hosts that own their state in one value; the kernel needs the lock, the pool and the deferred close it has no place for.
         """#)
 

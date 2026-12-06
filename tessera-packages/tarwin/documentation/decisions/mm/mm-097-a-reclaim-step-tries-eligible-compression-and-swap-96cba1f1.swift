@@ -8,13 +8,13 @@ enum DecisionMM097AReclaimStepTriesEligibleCompression96CBA1F1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A reclaim step tries eligible compression and swap candidates in coldness order until one succeeds or all have failed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An incompressible page or a swap destination too small for one block does not prove that other pages cannot be reclaimed, so stopping after the first failure could escalate to jetsam prematurely.
         """#)
 

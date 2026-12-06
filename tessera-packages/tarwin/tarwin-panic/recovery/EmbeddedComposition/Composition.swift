@@ -17,7 +17,7 @@ import TarwinUpdate
 // `BootDiagnosticSource`, `NoCarriedTrains`), and what only a device has is
 // left as C symbols the link reports undefined, `recovery_gate_device_*`:
 // the slots' media, the key chain, the driver inventory, the boot-set and
-// slot-state stores, the secure element, physical memory and the link. Those
+// slot-state stores, the secure element, the diagnostic memory extent and the link. Those
 // names belong to this check; a recovery boot set's composition implements
 // the protocols however it likes.
 
@@ -190,14 +190,14 @@ struct GateElement: EraseDevice {
   mutating func discardUserData() -> Bool { deviceDiscardUserData() }
 }
 
-@_extern(c, "recovery_gate_device_memory_read")
-func deviceMemoryRead(_ address: UInt64, _ into: UnsafeMutableRawPointer?, _ bytes: Int) -> Bool
-
-struct GateMemory: DiagnosticMemory {
-  mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    unsafe deviceMemoryRead(address, bytes.baseAddress, bytes.count)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
-  }
-}
+/// The physical extent the kernel may read as diagnostic memory, and the
+/// virtual base at which its first byte appears in the direct map.
+@_extern(c, "recovery_gate_device_memory_base")
+func deviceMemoryBase() -> UInt64
+@_extern(c, "recovery_gate_device_memory_bytes")
+func deviceMemoryBytes() -> UInt64
+@_extern(c, "recovery_gate_device_memory_virtual")
+func deviceMemoryVirtual() -> UInt64
 
 /// The recovery kernel's own log: a range of its memory.
 @safe struct GateLog: DiagnosticBytes {
@@ -234,7 +234,7 @@ struct GateMachine: RecoveryMachine {
   var bootSets = GateBootSets()
   var slots = GateSlots()
   var element = GateElement()
-  var diagnostics: BootDiagnosticSource<GateMemory, MemoryRecoveryLog, NoDiagnosticBytes>
+  var diagnostics: BootDiagnosticSource<DirectMapDiagnosticMemory, MemoryRecoveryLog, NoDiagnosticBytes>
   var carried = NoCarriedTrains()
   var audit: MemoryRecoveryLog
 }
@@ -281,12 +281,15 @@ public func recoveryGateServe(
   info.logSize = logSize
   guard
     let audit = unsafe MemoryRecoveryLog(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
-      memory: UnsafeMutableRawBufferPointer(start: recoveryLog, count: recoveryLogBytes))
+      memory: UnsafeMutableRawBufferPointer(start: recoveryLog, count: recoveryLogBytes)),
+    let physical = DirectMapDiagnosticMemory(
+      physicalBase: deviceMemoryBase(), physicalBytes: deviceMemoryBytes(),
+      virtualBase: deviceMemoryVirtual())
   else { return 0 }
   let machine = unsafe GateMachine(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     images: images, snapshots: snapshots,
     diagnostics: BootDiagnosticSource(
-      info: info, memory: GateMemory(), recoveryLog: audit, kernelDump: NoDiagnosticBytes()),
+      info: info, memory: physical, recoveryLog: audit, kernelDump: NoDiagnosticBytes()),
     audit: audit)
   guard
     var program = unsafe RecoveryProgram(  // Invariant: the device memory range is valid for exactly the byte count passed with it.

@@ -8,13 +8,13 @@ enum DecisionLD105NonemptyPtGnuRelroRangesAreF73E600B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Nonempty PT_GNU_RELRO ranges are canonical in the Tessera image profile: ascending and disjoint by image address in program-header order, with adjacency permitted and zero-length ranges outside the ordering. The loader merges that order with the already ascending PT_LOAD table in one linear pass and rejects unordered input rather than sorting it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §7.1 requires PT_GNU_RELRO coverage but does not define ordering when more than one header is present. Canonical ordering preserves strictly adjacent producer output while removing a quadratic adversarial validation path; sorting in the kernel would hide malformed producer input and cost input-dependent time in a load path that must remain bounded.
         """#)
 

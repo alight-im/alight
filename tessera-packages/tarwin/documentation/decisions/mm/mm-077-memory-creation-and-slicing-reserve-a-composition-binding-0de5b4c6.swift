@@ -8,13 +8,13 @@ enum DecisionMM077MemoryCreationAndSlicingReserveA0DE5B4C6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory creation and slicing reserve a composition binding before allocating the backing or minting a handle. If publication fails, the fresh handle is removed before retiring the binding; failed destruction retains the object for retry on later creation or normal retirement. An unexpected failure to remove the handle returns Internal and preserves the reserved backing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A failed call must not lose ownership of a backing that cannot yet be destroyed. Reserving the binding first makes quota failure side-effect-free and gives every unpublished object a retryable owner.
         """#)
 

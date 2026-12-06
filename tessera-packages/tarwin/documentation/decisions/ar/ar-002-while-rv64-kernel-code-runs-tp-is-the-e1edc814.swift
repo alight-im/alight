@@ -8,13 +8,13 @@ enum DecisionAR002WhileRv64KernelCodeRunsTpE1EDC814 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         While rv64 kernel code runs, `tp` is the per-CPU base and `sscratch` is zero. Before user execution `sscratch` is the same per-CPU base; trap entry swaps it into `tp`, records user `tp` in the frame, clears `sscratch`, and user return reloads user `tp` directly from the frame.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8 fixes the per-CPU discipline but not the nested-kernel invariant. Clearing `sscratch` in the kernel distinguishes user entries from nested supervisor traps without relying on a user-controlled zero value.
         """#)
 

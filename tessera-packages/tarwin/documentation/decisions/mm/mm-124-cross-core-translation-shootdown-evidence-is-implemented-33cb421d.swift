@@ -8,13 +8,13 @@ enum DecisionMM124CrossCoreTranslationShootdownEvidenceIs33CB421D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Cross-core translation-shootdown evidence is implemented in `tarwin-mm` itself rather than by making the layer-1 memory package depend on layer-2 `tarwin-sync`. The memory-local coordinator uses the same serialized monotonic-ticket mailbox contract as MM-112; architecture code supplies broadcast/local invalidation, IPI delivery and CPU-residency evidence.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §36.1 forbids a lower package from depending on a higher layer, while §§13 and 18.3 make backing and ASID reuse depend on completed translation invalidation. Keeping the evidence primitive at the memory boundary preserves the package layering without weakening completion ordering.
         """#)
 

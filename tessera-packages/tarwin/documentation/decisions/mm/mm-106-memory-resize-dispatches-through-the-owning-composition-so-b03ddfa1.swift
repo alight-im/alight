@@ -8,13 +8,13 @@ enum DecisionMM106MemoryResizeDispatchesThroughTheOwningB03DDFA1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory resize dispatches through the owning composition so a shrinking object can validate and release compressed and swapped tail references. Contexts without those providers fail closed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Shrinking discards the removed pages, including their nonresident backing; the syscall layer cannot safely retire resources owned by another subsystem.
         """#)
 

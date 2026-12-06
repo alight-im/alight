@@ -8,13 +8,13 @@ enum DecisionPW026EnergyledgerTreatsFrequencyZeroExclusivelyAsB88845C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         EnergyLedger treats frequency zero exclusively as the idle sentinel. A dispatch report pairing a live process with zero hertz, or idle with a nonzero frequency, is invalid and leaves accounting untouched; unknown nonzero operating frequencies remain unmodelled time.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.5 requires runtime per frequency but does not define the dispatch boundary's idle representation. Zero cannot be a certified operating point, so accepting it as an unmodelled running frequency would erase CPU energy; making the idle/running pairing exact prevents malformed scheduler evidence from corrupting accounting.
         """#)
 

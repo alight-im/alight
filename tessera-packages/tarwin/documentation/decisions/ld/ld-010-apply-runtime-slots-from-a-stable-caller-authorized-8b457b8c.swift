@@ -8,13 +8,13 @@ enum DecisionLD010ApplyRuntimeSlotsFromAStable8B457B8C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Apply runtime slots from a stable, caller-authorized list in TLD1 record order, checking every destination before writing and rejecting identifiers outside TVISA 26.11.1 section 12.2's assigned ranges. The plain applier refuses nonempty AArch64 tables; the AArch64 applier also requires the trusted type tag and stages process-key signatures.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The identifier table is normative, so reserved identifiers fail inside the loader. Resolution, per-entry ABI correctness and development-hook policy remain trusted caller responsibilities because the image format does not carry that evidence; the applier checks association and uses TVISA's storage modifier.
         """#)
 

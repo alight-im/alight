@@ -8,13 +8,13 @@ enum DecisionHV018X64TscScalingIsOneValue385A6E14 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 TSC scaling is one value type covering both hardware encodings: SVM's 8.32 TSC_RATIO and VMX's 16.48 multiplier, with a wrapping 64-bit offset. Guest TSC is `((host × ratio) >> fractionBits) + offset`; TSC-deadline arming converts a guest deadline to the first host count at or after it, never earlier. A ratio outside the hardware field is refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.4 requires TSC offset and scaling but not the arithmetic; using the hardware's own fixed-point form makes the kernel's deadline computation agree bit for bit with what the guest reads
         """#)
 

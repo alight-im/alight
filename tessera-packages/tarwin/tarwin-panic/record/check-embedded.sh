@@ -11,6 +11,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 trace=$(CDPATH= cd -- "$root/../tarwin-trace/Sources/TarwinTrace" && pwd)
+debugimage=$(CDPATH= cd -- "$root/../tarwin-trace/debug-image/Sources/TarwinDebugImage" && pwd)
 compiler=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 tools=$(dirname -- "$compiler")
 objdump=${OBJDUMP:-$tools/llvm-objdump}
@@ -44,6 +45,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$trace/Diagnostics.swift" "$trace/DiagnosticReport.swift" "$trace/KernelLog.swift" \
         "$trace/LogMemory.swift" "$trace/Rings.swift" "$trace/RingMemory.swift" \
         "$trace/KernelEvents.swift" "$trace/PanicTails.swift" "$trace/CrashReport.swift"
+    # The dump writer and polled device boundary are the debug-image files
+    # the record module joins; hardware-specific drivers remain outside it.
+    compile "$target" TarwinDebugImage \
+        "$debugimage/PolledStorage.swift" "$debugimage/KernelDump.swift"
     compile "$target" TarwinPanicRecord -strict-memory-safety \
         "$here"/Sources/TarwinPanicRecord/*.swift 2>"$out/$target/record.log" || {
         cat "$out/$target/record.log" >&2; exit 1; }

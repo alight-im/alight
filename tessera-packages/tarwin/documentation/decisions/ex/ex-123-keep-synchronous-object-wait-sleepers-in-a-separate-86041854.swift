@@ -8,13 +8,13 @@ enum DecisionEX123KeepSynchronousObjectWaitSleepersIn86041854 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep synchronous Object.wait sleepers in a separate AddressQueue instance keyed by the never-reused object KOID at offset zero, with the exact requested signal mask in each sleeper. Signal publication wakes only masks intersecting the new word; arming is level-triggered and an unrelated or concurrent signal change never becomes BadState.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 15.2 specifies physical-page hashing for Sync.wait addresses, while section 9.6 requires ordered object waiting without defining a key or race rule. KOIDs are unique for the boot and object waits are level-triggered, so a separate exact-mask domain avoids collisions with user memory and prevents irrelevant signal transitions from falsifying the wait.
         """#)
 

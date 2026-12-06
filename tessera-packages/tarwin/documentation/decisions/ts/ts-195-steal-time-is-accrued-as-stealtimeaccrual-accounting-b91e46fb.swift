@@ -8,13 +8,13 @@ enum DecisionTS195StealTimeIsAccruedAsStealtimeaccrualB91E46FB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Steal time is accrued as `StealTimeAccrual`: accounting starts from the record total at the accrual's creation so earlier theft is never charged into it, each interval charges only the publication delta bounded by the interval itself, the unconsumed remainder of a coarse publication carries into later intervals exactly, and `ran` plus `stolen` always sums to the elapsed interval.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.7's accounting rule is that stolen time is charged to no thread. Charging the lifetime total would charge theft repeatedly; charging the unbounded delta would let one coarse publication erase arbitrarily much future thread time; dropping the remainder would lose time the host really stole. The carry-over invariant is the exact middle: every stolen nanosecond is charged against exactly one interval and no thread is charged for time it never received. Tests: `StealTimeAccrualTests` pre-accrual isolation, carry-over exactness, the sum invariant across irregular intervals and publications.
         """#)
 

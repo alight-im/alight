@@ -8,13 +8,13 @@ enum DecisionDV013DmabufferCreateRequiresTheMemoryRangeA4334C4E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `DmaBuffer.create` requires the Memory range's offset and length to be multiples of the domain's IOMMU page size. Unaligned ranges are invalid rather than rounded: rounding would either expose bytes outside the caller's range to the device or detach the device's view from the Memory object's bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §19.4 names a Memory range without an alignment contract, while IOMMU translation is page-granular and partial-page exposure is not the requested range. DeviceKit's `DmaPool` already allocates DMA-visible memory with alignment constraints, so fail-closed page alignment is the narrowest safe kernel rule.
         """#)
 

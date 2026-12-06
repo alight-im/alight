@@ -8,13 +8,13 @@ enum DecisionAA047ArmgicredistributormmioAssignprivatetogroup1And920FDE37 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `ArmGICRedistributorMMIO.assignPrivateToGroup1` and `ArmGICDistributorMMIO.assignSPIToGroup1` set an interrupt's IGROUPR bit and clear its IGRPMODR bit, and report the group bit read back. They are read-modify-write of registers shared by 32 interrupts, so the caller serializes them: the owning CPU for its redistributor, the distributor's programming lock for SPIs.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.1 names GICv3 but not interrupt groups. Tarwin takes device and timer interrupts as non-secure Group 1 (AA-037); interrupts reset to Group 0, which arrives as FIQ and is never returned by ICC_IAR1, so without this step no wired interrupt reaches the dispatcher.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW057TheSchedulerSIdleGovernorIs67661201 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The scheduler's idle governor is given the table at the same indices (`schedulerStates`), so the index it selects names the firmware entry. Its model-relative power is the state's distance from the deepest one. A state the machine cannot bring the CPU back from stays in place with latencies the governor rejects.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Devicetree and `_LPI` give no power figure and `_CST`'s is not comparable across tables; both ACPI forms and the devicetree binding order states by increasing saving, which is all the governor's comparison needs. Keeping indices fixed means the governor's choice never has to be translated back.
         """#)
 

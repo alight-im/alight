@@ -8,13 +8,13 @@ enum DecisionPN061ATrainDownloadRefusedBecauseAB4FC1C05 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A train download refused because a built-in device's required driver falls outside the train's Driver API window (`TrainDownloadRefusal.driverBlocks`, tarwin-update UP-053) is reported on the recovery link as download reason 11 and names no artifact. The fixed-width `RecoveryReason` does not carry the driver; the install-time refusal remains class 4 code 5 as before.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         UP-053 added a download-time refusal recovery's total reason mapping had no value for. A distinct reason keeps a driver-blocked train from being misreported as staging damage or transport damage; the recovery wire already had no driver identity, so the device-local associated value is not compressed into the artifact field.
         """#)
 

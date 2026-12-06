@@ -8,13 +8,13 @@ enum DecisionST040KernelTrfsNamespaceLookupConfinedPath817BBB35 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel TRFS namespace lookup, confined path resolution and symbolic-link target reading use borrowed caller-owned byte buffers as their allocating-free spellings (`lookupBytes`, `resolveBytes`, `scopedLookupBytes` and `readLinkBytes`). Array-valued forms are hosted compatibility wrappers excluded from Embedded builds.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §8.2 excludes implicit Swift heap use from kernel code, while the namespace still needs byte-exact paths and symlink targets. Borrowed memory makes ownership and lifetime explicit without changing the path grammar, rights checks or authenticated target bytes; hosted wrappers keep tests and user-space tools source-compatible without making allocation part of the kernel boundary.
         """#)
 

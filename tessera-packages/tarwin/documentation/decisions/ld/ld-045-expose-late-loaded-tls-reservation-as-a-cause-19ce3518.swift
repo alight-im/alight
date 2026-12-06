@@ -8,13 +8,13 @@ enum DecisionLD045ExposeLateLoadedTlsReservationAs19CE3518 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Expose late-loaded TLS reservation as a cause-carrying result: structurally valid PT_TLS evidence that cannot fit the reserved 64 KiB surplus is `tlsExhausted`, the `TVISA-RT-0003` admission cause, while malformed template evidence and missing surplus sequencing remain invalid.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §19.2 assigns `TVISA-RT-0003` only when a late-loaded image does not fit the static TLS surplus; an optional reservation result collapses that runtime refusal into malformed evidence and prevents exact admission reporting.
         """#)
 

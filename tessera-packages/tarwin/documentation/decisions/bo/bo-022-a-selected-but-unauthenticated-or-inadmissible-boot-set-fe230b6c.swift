@@ -8,13 +8,13 @@ enum DecisionBO022ASelectedButUnauthenticatedOrInadmissibleFE230B6C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A selected but unauthenticated or inadmissible boot set consumes the attempt already persisted for its slot. tarboot composes protected selection first because that selection names which object must be read; archive-signature, inventory, rollback and slot-mismatch refusals never restore tries. An explicit recovery request is selected before any counter mutation and leaves both slots byte-for-byte unchanged.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §6.5 requires the decrement before booting an unconfirmed slot but does not define verification failure or recovery interaction. Restoring the counter after a damaged or wrong-path image would let that image occupy the boot path indefinitely without falling back, while consuming the recorded attempt is the same fail-closed outcome as power loss after selection. Recovery is outside A/B selection and must not wear either slot.
         """#)
 

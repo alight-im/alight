@@ -8,13 +8,13 @@ enum DecisionSE005KeepEachTrainSRevocationListD418F1B8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keep each train's revocation list as sorted, duplicate-free sets of image build identifiers and signer-role certificate serials, use binary search at load, and install only a same-or-later train's list that is a superset of the list it replaces.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3 requires revocation lists to ship with every train and be enforced at load but does not define their in-kernel representation or update rule. Sorted sets keep lookup proportional to the list rather than the image, and monotone replacement prevents an update from silently un-revoking either an image or any certificate in its chain.
         """#)
 

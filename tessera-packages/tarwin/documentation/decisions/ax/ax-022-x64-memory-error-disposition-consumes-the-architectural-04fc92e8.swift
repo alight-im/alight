@@ -8,13 +8,13 @@ enum DecisionAX022X64MemoryErrorDispositionConsumesThe04FC92E8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 memory-error disposition consumes the architectural IA32_MCi_STATUS common bits, Intel's complete compound memory-controller MCACOD shape (every channel and the ignored filter bit), or trusted AMD UMC bank evidence with a zero extended error code. MISC physical-address mode and an address LSB no coarser than 12 are required before a report is charged to one 4 KiB page; AMD deferred and poison bits are uncorrected containment evidence. EN is signaling evidence rather than validity, and corrected overflow does not discard the current valid report, while unknown ownership or an unlocatable uncorrected error panics.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.5 requires per-page corrected accounting, user-page termination and kernel panic but does not restate Intel/AMD MCA encodings. Recognizing only early probe channels would miss architectural memory errors, while guessing ownership of a coarse or absent address could terminate or retire the wrong page. The narrow boundary keeps platform bank discovery explicit and makes unclassified evidence fail closed rather than be cleared.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS080SchedulerScansThatInherentlyInspectEvery2DBF1EC3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Scheduler scans that inherently inspect every runnable candidate enumerate the per-class runnable heaps; scans that inherently inspect every resident thread use the occupancy mask, and fixed-slot allocation finds the first zero occupancy bit directly. Migration candidate order is still computed with the same dispatcher comparator, because heap array order beyond each root is not dispatcher order.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 12.7 and 12.8 put competitor-event, thermal-renewal and idle-pull scans on timer and balancing paths, but do not specify their indexes. Scanning the fixed 64-slot array made cost depend on empty or non-runnable resident storage even when no competitor existed. Heap enumeration preserves the exact candidate set while scaling with runnable occupancy; it is not a substitute for dispatcher ordering because only heap roots are ordered.
         """#)
 

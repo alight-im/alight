@@ -8,13 +8,13 @@ enum DecisionPW020SystemsleepAdmitRequiresAnExplicitTimerwakeplan821246DB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `SystemSleep.admit` requires an explicit `TimerWakePlan` argument rather than defaulting to `.none`. A caller must deliberately state that every serialized ordinary timer queue was folded and none requires a low-power wake, or pass the resulting plan.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.2 makes wake-marked ordinary timers part of suspend correctness. A default `.none` would make the easiest integration path silently discard that evidence; requiring the argument cannot prove the caller folded every queue, but it makes omission impossible at the API boundary while `.none` remains the honest result for monotonic/CPU-time-only or empty queue sets.
         """#)
 

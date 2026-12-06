@@ -8,13 +8,13 @@ enum DecisionTS077FirmwareCpuCapacityUsesAcpiCppc229C5FCF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Firmware CPU capacity uses ACPI CPPC highest performance on ACPI machines or the exact product of `capacity-dmips-mhz` and the CPU's maximum OPP frequency on device-tree machines, normalized with the fastest maximum-performance CPU at 1e9 parts per billion and rounded down. CPPC nominal performance is carried on the same scale. The two firmware scales never mix in one machine model. Frequency-point capacity is the state's fraction of its frequency-domain maximum (the governor's demand scale); energy is microwatts per machine-reference CPU of throughput, rounded up, using exact wide integer arithmetic for device-tree `dynamic-power-coefficient * V² * f`. A mixed scale, zero-quantized CPU, contradictory state or unrepresentable cost rejects the whole model. AML/FDT decoding stays in the platform table reader, which supplies exactly these numeric properties to tarwin-sched.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.6 requires a capacity and energy model from CPPC/processor tables or device-tree properties but does not define normalization, units, rounding, or the package boundary. A machine-reference ppb capacity makes heterogeneous demand comparisons exact enough for fixed-point kernel arithmetic, while frequency selection needs a dimensionless fraction of the domain being governed. Rounding capacity down and energy cost up never overstates what a CPU can sustain or understates its cost. Failing closed is necessary because clamping or mixing units would make distinct states indistinguishable and defeat least-energy placement.
         """#)
 

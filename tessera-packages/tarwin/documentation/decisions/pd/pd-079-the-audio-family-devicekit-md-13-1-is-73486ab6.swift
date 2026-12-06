@@ -8,19 +8,19 @@ enum DecisionPD079TheAudioFamilyDevicekitMd1373486AB6 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The `Audio` family (DeviceKit.md 13.1) is defined in `drivers/usb-audio` as the target `AudioDevice`, as `Serial` and `Network` were defined beside their first driver (PD-062, PD-073). One endpoint is one direction. Its client holds a stream, an A.4 ring pair of 64-byte records (requests configure, start, stop, close, volume, mute, each answered by one reply with its tag; events for hardware control changes, jack changes and unasked stops), and a sample buffer: a ring of frames with a header of 32-bit words. Samples are little-endian linear PCM (16, 24 in three bytes, 32 bits) or 32-bit float; channel positions use the USB audio spatial order; volume is in 1/256 dB. A record with anything in it that its kind does not define is refused whole.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         13.1 names what the family carries and not its shape; no other package had one. The buffer keeps samples off the stream, as 13.1 item 2 asks ("data moves through DMA ring buffers mapped into the audio service").
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §19; DeviceKit.md 13.1, A.4
         """#)
 

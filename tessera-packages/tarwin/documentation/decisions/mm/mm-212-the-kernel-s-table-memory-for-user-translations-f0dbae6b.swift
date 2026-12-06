@@ -8,13 +8,13 @@ enum DecisionMM212TheKernelSTableMemoryForF0DBAE6B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel's table memory for user translations is `DirectMapTableMemory` (`tarwin-mm/Sources/TarwinMM/DirectMapTableMemory.swift`): entries are read and written at a frame's direct-map address, and three things are its parameters, not its code: where table frames come from (`TableFrameSource`, which a buddy `PageArena` is), what performs a store (`TableEntryWriter`) and what removes cached translations (`TranslationInvalidator`). A frame outside the direct-mapped range is never read, written or kept: a load of it is an invalid entry, a store to it fails, and a frame the source hands out there goes straight back. A new table is cleared through the writer before any entry names it.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.1 keeps table edits live and section 25.2.1 routes page-table stores through the gated writer where the architecture has one; MM-202 left the stores to "the composition". Making the writer a parameter lets one implementation serve a machine with a gated writer and one without, and lets the tests and the probe run the same loads and stores the kernel does. Failing closed on a frame outside the direct map means a corrupt table entry cannot turn a walk into a read of arbitrary kernel memory.
         """#)
 

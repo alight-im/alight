@@ -8,13 +8,13 @@ enum DecisionST003RecursiveTrfsDirectoryRemovalEnumeratesOnly1E94CA00 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Recursive TRFS directory removal enumerates only the affected subtree, never follows links, rejects duplicate/root directory references as corruption, and publishes every whiteout in one anchor transaction. Nonempty directory removal without the recursive flag fails before publication.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS v1 has no parent or subtree index and LibTessera requires recursive deletion to be atomic within a volume. The scan is proportional to the entries being removed rather than unrelated history beyond the format's existing chain walk; a single anchor is necessary because intermediate half-removed namespaces would violate rename/delete atomicity.
         """#)
 

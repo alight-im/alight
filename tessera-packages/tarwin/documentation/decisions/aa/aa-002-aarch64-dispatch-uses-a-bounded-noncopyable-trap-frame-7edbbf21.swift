@@ -8,13 +8,13 @@ enum DecisionAA002Aarch64DispatchUsesABoundedNoncopyable7EDBBF21 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         aarch64 dispatch uses a bounded noncopyable trap-frame view that permits mutation of x0...x3 alone as call results. Exception syndromes preserve the architected raw EC/IL/ISS/ISS2 encoding and decode named fields without collapsing future exception classes into a fallback.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 11.4 and 18.4 require exact interrupted-register delivery and fault dispatch but do not define the in-kernel frame or syndrome API. Restricting writable result registers prevents accidental reconstruction of unrelated user state, while preserving unknown architected encodings keeps diagnostics and future CPU behavior lossless.
         """#)
 

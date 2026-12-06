@@ -8,13 +8,13 @@ enum DecisionDV004RepresentTheDeviceDiagnosticsOfTarwinF932BA62 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Represent the device diagnostics of Tarwin §35 inside `tarwin-device` as typed numeric events (`D0001` coverage refusal, `D0002` driver restart, `D0003` DMA fault) carrying the IOMMU group, slot epoch and failure cause; the trace composition owns their binary/log encoding. A DMA fault is a distinct driver-restart cause and is diagnosed once when the coordinator fences the old epoch, not after a replacement begins.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The specification assigns meanings and codes but not the kernel-internal event representation or the exact cause boundary. Typed numeric events avoid allocation and a device-to-trace dependency in the restart path; reporting at fencing time preserves the failing epoch and prevents a retried or duplicate restart request from emitting multiple diagnostics for one failure.
         """#)
 

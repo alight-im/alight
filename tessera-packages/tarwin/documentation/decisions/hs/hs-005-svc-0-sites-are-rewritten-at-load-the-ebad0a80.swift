@@ -8,13 +8,13 @@ enum DecisionHS005Svc0SitesAreRewrittenAtEBAD0A80 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `svc #0` sites are rewritten at load. The loader reads the image's trap-site table (TVISA.md section 17.10) and patches each site to a branch to the gate stub before code is made executable. A `svc` not in the table raises SIGSYS in the task; the task host treats it as a Tarwin fatal exception (section 11.4), never as a system call.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

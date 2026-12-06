@@ -8,13 +8,13 @@ enum DecisionST020TrfsFileAllocateTreatsPunchholeAndF5504904 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS `File.allocate` treats `PunchHole` and `ZeroRange` as mutually exclusive modes despite their flag encoding. None of the modes changes EOF. Preallocation publishes canonical zero-page mappings only for holes, grouped in one anchor transaction per contiguous run; existing mappings are left untouched. In v1, punch-hole and zero-range have the same logical data effect: the in-file range is overwritten with canonical zeros through page-atomic copy-on-write, because the format has neither interior extent deletion nor space reclamation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera names the allocate operation and its three option values but does not define their interaction or exact effect on file length. Keeping EOF unchanged is the established allocate-family semantic and prevents allocation policy from becoming a hidden write. TRFS cannot physically reclaim interior sectors in v1, so publishing zeroed copy-on-write pages is the strongest format-faithful implementation of punch-hole readability while preserving crash atomicity; preallocated holes beyond EOF are ordinary authenticated zero mappings that a later resize can expose.
         """#)
 

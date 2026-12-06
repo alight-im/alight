@@ -38,6 +38,27 @@ enum RecoveryOperations {
         """#)
 
 
+        DocText("Diagnostic physical-memory map").docHeading(1).tocID("diagnostic-memory")
+
+        DocText(#"""
+        `DirectMapDiagnosticMemory` is the package-owned primitive through which recovery reads physical memory once boot-chain evidence has justified an artifact address. A composition declares one contiguous readable physical extent and the virtual base where its first byte appears; the primitive performs subtraction-first bounds validation and never lets a hostile top-of-memory address wrap into byte zero. It does not decide provenance. The boot information block and tarboot memory map decide what may be evidence, and the direct-map type only turns a validated physical byte range into bytes.
+        """#)
+
+        DocText(#"""
+        The recovery probe uses an identity direct map over the machine memory its architecture entry makes readable. The freestanding embedded composition likewise uses the canonical primitive, with physical base, byte count and virtual base supplied as device composition symbols. This removes the older unconstrained device byte-copy hook: a device may choose what memory is mapped, but it may not bypass the kernel's bounds and overflow arithmetic for one read at a time. No production platform composition has yet supplied those values, so hardware acceptance remains open.
+        """#)
+
+        DocText("Erase key destruction").docHeading(1).tocID("erase-keys")
+
+        DocText(#"""
+        `SecureElementEraseDevice` is the recovery bridge for device erase key destruction. Its `destroyKeys` step calls the canonical `destroySecureElementKeyInventory` operation over pinned secure-element mailbox, kernel-keyring and destruction-inventory custody. Success means the inventory report is complete: every recorded non-volatile binding is proved empty and exact kernel copies are retired or absent. A hardware refusal stops erase before credential removal or user-data discard; the same incomplete inventory can be retried after the device problem clears because destruction is intentionally idempotent.
+        """#)
+
+        DocText(#"""
+        Credential confirmation and user-data discard are not hidden inside the secure-element mailbox. The mailbox has no credential-check command and the element is not the user-data volume, so recovery compositions provide `RecoveryCredentialEnrollment` and `RecoveryUserDataVolume` implementations beside the key-destruction bridge. The ordering remains the erase session's ordering: confirm, destroy keys, remove enrollment, then discard user data. Test secure elements prove the wire and state-machine behavior; physical secure-element hardware and production credential storage remain composition evidence still to establish.
+        """#)
+
+
         DocText("Recovery-operation audit").docHeading(1).tocID("audit")
 
         DocText(#"""

@@ -8,13 +8,13 @@ enum DecisionMM005SwapStreamEncryptionIsXchacha20With04E3E255 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swap stream encryption is XChaCha20 with a per-boot key, monotonic per-segment nonces and no nonce reuse. TRFS block placement and durability stay in the storage owner.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.7 names encryption and key lifetime but no cipher. XChaCha20 has a large nonce space and no key reuse across boots.
         """#)
 

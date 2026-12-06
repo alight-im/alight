@@ -8,13 +8,13 @@ enum DecisionAH010AHostedaddressspaceMapsUserPagesOntoC5AB0FEC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A `HostedAddressSpace` maps user pages onto caller-owned host memory below 2^47 and is reached only through checked accessors that return failure instead of faulting. Each CPU caches translations tagged by a never-reused space identity, so switching spaces flushes nothing; `unmap` and `protect` return only after every online CPU dropped the affected translations through a waiting remote call. A word store or bulk copy-out writes nothing unless every byte is writable.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 18.3 (invalidation by IPI, address-space identifiers) and the user-copy rule that a bad user address is an error value; all-or-nothing stores are the safe choice where the spec is silent.
         """#)
 

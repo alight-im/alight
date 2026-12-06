@@ -8,13 +8,13 @@ enum DecisionIP097OneEarlyServiceSBootSequence66B80790 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One early service's boot sequence (`EarlyServiceBoot`) is: make the channel pair, install the child end as the process's initial handle, resolve the wiring's entries through the registry, write the startup message through the peer end under the same shape/reserve/preflight/publish ordering as the Launcher's privileged write (IP-004, with trivially-true authority because the kernel mints every handle itself at boot), and register the service only after the write published. Any failure closes the kernel-held peer end and leaves nothing registered, nothing written and nothing consumed.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.2 step 1 makes the bootstrap channel the process's initial handle with the startup handles travelling in its one message; registering before the write would let a lookup return a service whose bootstrap channel is not yet carrying its startup message. Sharing the write plan with the Launcher's path keeps one ordering for every privileged startup write instead of two.
         """#)
 

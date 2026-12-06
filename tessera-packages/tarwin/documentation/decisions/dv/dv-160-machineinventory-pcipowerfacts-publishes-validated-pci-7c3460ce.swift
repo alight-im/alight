@@ -8,13 +8,13 @@ enum DecisionDV160MachineinventoryPcipowerfactsPublishesValidatedPci7C3460CE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `MachineInventory.pciPowerFacts` publishes validated PCI power-management facts by function location from the same enumeration transaction that discovered the function. A valid function with no power capability carries an exact zero-capability D0-only entry; malformed, unreadable, duplicated or unknown-version evidence has no entry even though the device remains enumerated at D0. Power-control composition constructs `PciFunctionPower` from this inventory rather than rescanning configuration space, and a missing entry is a fail-closed power-access refusal.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PCI power state and capability evidence must remain the facts enumeration validated, but Tarwin does not specify where long-lived machine inventory carries them. Rescanning after enumeration can observe capability-list mutation caused by the device or by power transitions, so the absence of validated facts must mean no power access rather than implicit D0 support. Test: `MachineInventoryTests` validated, absent-capability and malformed-chain cases.
         """#)
 

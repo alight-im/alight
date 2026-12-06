@@ -8,19 +8,19 @@ enum DecisionPD076SetLineCodingGetLineCoding8B14A808 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         SET_LINE_CODING, GET_LINE_CODING and SET_CONTROL_LINE_STATE are sent whatever the ACM descriptor's capability bits say, and a stall is answered `unsupported`; SEND_BREAK is sent only when the descriptor declares it. A line coding no line has (zero rate, data bits outside 5 to 8, one and a half stop bits with other than 5 data bits, two with 5) is answered `invalid` without asking the device. Bring-up lowers both control lines, adopts the device's line coding when it gives a valid one, and raises nothing: the client decides when the terminal is ready.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Many devices carry line requests without declaring them, and a stall is harmless; a break on a device without one can hang it. Raising DTR resets many development boards, which must be the client's choice.
         """#)
 
         DocText("Specification references").docHeading(1).tocID("specification-references-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         CDC PSTN 1.2 5.3.2, 6.3
         """#)
 

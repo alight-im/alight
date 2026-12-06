@@ -8,13 +8,13 @@ enum DecisionAR026Rv64MemoryErrorDispositionIsA6BE3BE64 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 memory-error disposition is a normalized platform-evidence boundary: because RVA23 supplies no uniform architectural RAS record format, platform decoders reduce implementation reports to corrected or uncorrected severity, a system physical address and its granularity. Only granularity no coarser than one 4 KiB page may be charged or retired; coarser or absent location evidence is diagnostic for corrected errors and cannot prove user confinement for uncorrected errors.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 18.5 states the required memory-error action but no RVA23 mechanism defines how a hart learns the failing physical page. Inventing a CSR or bank format would contradict hardware that does not implement it. The normalized boundary preserves exact ownership and threshold semantics while leaving implementation-specific RAS decoding to the platform composition.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAR013Rv64LeafInvalidationSelectsSinvalVma362CEEFA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 leaf invalidation selects SINVAL.VMA when Svinval is present and uses SFENCE.VMA only for whole-address-space/whole-ASID invalidation or as a diagnostic fallback on hardware feature validation would already reject.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §18.3 names Svinval, but SINVAL.VMA architecturally invalidates leaf translations rather than every cached walk level. Using it for exact leaf evidence and retaining SFENCE.VMA for broader scopes is the narrow correct split; omitting SINVAL entirely failed the architecture-specific rule, while using it for whole-context invalidation would be incomplete.
         """#)
 

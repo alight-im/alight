@@ -8,13 +8,13 @@ enum DecisionAC016EveryDiagnosticTarwinConformanceCaseUsesCFB4FC77 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every `diagnostic.TARWIN-*` conformance case uses a strict collection-bound `tarwin-diagnostic-health` v1 prefix with exactly one `diagnostic code response` row. The code must be the case under test and the response the exact section 35 response sealed in the definitions archive (`build-error`, process termination, operation refusal, jetsam, boot rejection/fallback/refusal, device-grant refusal, driver restart, feature-unavailable reporting or kernel panic, spelled in machine-readable kebab case). The three build-error diagnostics are evidenced by archiving the exact target cross-compile refusal. Missing, duplicated, mixed-code or malformed structure is not verified; the required code with a wrong observed response fails.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 34.1 requires every diagnostic code and required response, while section 35 does not define a lab encoding. A pass label beside a diagnostic name cannot prove the mandated response, and combining several diagnostics into one capture cannot attribute responses exactly. Compile-time diagnostics still need target evidence: cross-compiling the negative fixture for the same target build tests the kernel-profile enforcement rather than a host-only approximation.
         """#)
 

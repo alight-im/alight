@@ -8,13 +8,13 @@ enum DecisionPW054ACpuSIdleStatesAreC347A480 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A CPU's idle states are one validated table per CPU (`CPUIdleStateSet`), in firmware order, shallowest first, built from devicetree `idle-states` nodes, ACPI `_LPI` entries or ACPI `_CST` entries. A devicetree CPU's table starts with the architectural wait state (WFI), which no node describes. The first state of every CPU must keep processor context and the local timer; two states of one CPU with the same entry method refuse the table. A disabled `_LPI` entry is not a state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §26.1 says "CPUs in their deepest idle state" and §12.7 "the idle governor chooses CPU idle states"; neither says where the states come from. §12.6 already takes the capacity and energy model from ACPI and the device tree, so the idle states come from the same tables. A CPU with no state it can always enter would have nothing to do when a deeper state is not allowed, and two states with one entry method cannot be told apart at entry.
         """#)
 

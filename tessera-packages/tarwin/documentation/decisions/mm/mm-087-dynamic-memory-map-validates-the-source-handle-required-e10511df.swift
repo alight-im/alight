@@ -8,13 +8,13 @@ enum DecisionMM087DynamicMemoryMapValidatesTheSourceE10511DF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Dynamic `Memory.map` validates the source handle, required rights and source extent before searching for address space. A retained file backing is released if placement fails before its mapping object is created.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A placement failure must not mask an invalid handle, insufficient authority or an out-of-range object window, and every successful file-backing acquisition needs a matching release on failure.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX189TheOwnerASchedulerWorkintervalChecksAD6507C8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The owner a scheduler `WorkInterval` checks is its kernel object's koid: any handle carrying the right the operation needs may declare intervals (`write`) or change membership (`manage`), including a correctly transferred handle. The creator process is not remembered as a second authority.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.4 says the owner declares an interval but section 9 makes capability handles the only authority; remembering a creator would be an ambient authority the object model does not define.
         """#)
 

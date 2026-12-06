@@ -8,13 +8,13 @@ enum DecisionNET096TheEndpointShutdownSyscallProviderNames7CD5F0DD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The endpoint-shutdown syscall provider names a `StreamShutdownTarget` boundary instead of the hosted `TcpAcceptedStream`: the target reports whether its transport state admits shutdown and applies the requested half close, while `EndpointShutdown` owns handle validation and syscall status encoding. `TcpAcceptedStream` conforms beside its class in `TcpService.swift`, preserving the existing state mapping and hosted object model; the provider itself is compiled by `check-kernel-profile.sh` with no collection, class or concrete connection reference.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.2 requires endpoint operations as kernel objects, and the kernel profile (AC-008, NET-036) allows no class. The provider's wire-independent validation was already allocation-free but could not enter the profile while its context type mentioned the hosted stream class. Splitting object state from syscall encoding keeps one behavior in one place without copying the provider or weakening the object boundary.
         """#)
 

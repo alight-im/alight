@@ -8,13 +8,13 @@ enum DecisionPW043AuthorityOverThePowerResourceSC9E84128 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Authority over the Power resource's operations is a `PowerAuthority`, a value that can only be made from the registered resource object of kind `Power` in the kernel's `ResourceDirectory`. Every policy operation of `PowerResourcePolicy` that the power service asks for (polling allowance, sleep admission, shutdown, wake-source selection, wake-lock revocation, frequency ceiling) takes one; the paths the kernel takes on its own (process exit, CPU offline, recovery, the polling question itself) take none.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §9.4 gives the Power resource to the power service and says what it grants, but no call carries it yet (see spec-audit open question 9). Asking for the value in the signature keeps the check next to the operation whatever call later delivers the handle, the same way `NetworkAuthority` does for the Network resource.
         """#)
 

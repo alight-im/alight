@@ -8,13 +8,13 @@ enum DecisionHV001ReservePinBeforeInstallingMappingsDoACD1FDD5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Reserve/pin before installing mappings. Do not recycle guest memory, a slot, or its translation domain until all invalidations complete.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Stale translations must never reach new owners. Partial device assignment stays quarantined.
         """#)
 

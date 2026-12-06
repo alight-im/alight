@@ -8,13 +8,13 @@ enum DecisionNET090ALinkSOnLinkPrefixesA99AA6A0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A link's on-link prefixes and default gateways are `EthernetRouteTable` (`tarwin-net/Sources/TarwinNet/EthernetRoutes.swift`, compiled by `check-kernel-profile.sh`) in words the owner supplies: exact prefixes are entries of the shared keyed `FlowTable`, each slot carries a declaration reference count, per-length counts and length bitmaps make lookup probe only installed lengths longest first, and the two gateways are inline addresses behind valid bits. A prefix is accepted only in canonical form, a duplicate declaration shares one entry, removal of the last declaration deletes it, gateway admission keeps the link's usable-unicast rule, and a full table refuses without changing it. `EthernetLink` is now only the hosted owner of the table's words, with an optional composition-supplied index key; a kernel composition sizes the table once and uses it directly. `tests/TarwinNetTests/EthernetRoutes.swift` covers longest-prefix selection, duplicate references, invalid and noncanonical spellings, gateway validation and capacity, and measures lookup with 2 and 2001 installed routes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §21.4 makes next-hop choice part of the kernel interface path, while the kernel profile (AC-008, NET-036) allows no dictionary or sorted array. The hosted link kept prefix references in a Swift dictionary and their lengths in arrays, so route mutation depended on hosted storage and was not expressible in the kernel image. A keyed exact-prefix index keeps input cost independent of unrelated routes: probing the installed lengths is bounded by the address width, not by how many prefixes share those lengths. Keeping duplicate declarations as references preserves the established configuration semantics rather than redefining repeated prefix installation as replacement or refusal.
         """#)
 

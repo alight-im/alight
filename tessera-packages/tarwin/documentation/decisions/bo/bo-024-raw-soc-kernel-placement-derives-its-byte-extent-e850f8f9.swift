@@ -8,13 +8,13 @@ enum DecisionBO024RawSocKernelPlacementDerivesItsE850F8F9 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Raw-SoC kernel placement derives its byte extent and strictest alignment from the authenticated, measured kernel member. One fresh platform entropy word selects the virtual base among the exact 2^18 positions; separate fresh words drive the unbiased physical sampler, with a rejected word never reused and at most eight physical draws before failing closed. The resulting whole-page physical extent is an explicit input to Appendix A.1 memory-map composition and is emitted as reserved before any image bytes are installed. Adjacent memory nodes form one contiguous physical extent for both placement and memory-map containment.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §7.6 requires independent randomized virtual and physical placement but does not define how a raw payload, which has no firmware allocator, proves ownership of the selected memory. Binding geometry and placement to the measurement proof prevents caller substitution; fresh rejection draws preserve uniformity; publishing the exact extent as reserved closes the otherwise possible reuse of kernel pages as free memory. The eight-draw bound only chooses a fail-closed outcome and never changes the distribution of successful draws.
         """#)
 

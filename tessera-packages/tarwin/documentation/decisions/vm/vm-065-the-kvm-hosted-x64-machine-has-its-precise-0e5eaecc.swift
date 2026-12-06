@@ -8,13 +8,13 @@ enum DecisionVM065TheKvmHostedX64MachineHas0E5EAECC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The KVM-hosted x64 machine has its precise-time clock in PCI slot 0: a virtio RTC device with two alarm-free clocks, UTC and monotonic, read by tvmm from the hosting kernel's `CLOCK_REALTIME` and `CLOCK_MONOTONIC`. It offers no counter cross-timestamps and no alarm feature in this composition; unsupported requests are refused by the device rather than approximated by the host. The device model's snapshot record covers this alarm-free form (the request queue's position and bus-master state); a clock device constructed with alarm support still has no stopped state, because the host-side alarm generation would otherwise be lost silently.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §24.3's "virtio-pmem, PTP clock" row names precise time but not its clocks, features or placement. The device model already makes alarms and cross-timestamps optional per clock, so the truthful hosted composition is the two physical-time clocks the host can answer exactly. Carrying only the device-visible alarm bits in a snapshot while dropping the host generation that owns expiration would corrupt machine state, so that form remains unsnapshottable until the generation is represented.
         """#)
 

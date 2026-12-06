@@ -8,13 +8,13 @@ enum DecisionMM096SwapPublicationRetiresItsReservedLedger3B551C49 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swap publication retires its reserved ledger slot when the backing sink is missing or too small, without reusing its nonce. Encryption writes ciphertext directly to the sink rather than copying plaintext there first.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A failed backing acquisition must not exhaust the swap ledger, and the sink may be mapped to persistent storage where staging plaintext violates the encrypted-swap contract.
         """#)
 

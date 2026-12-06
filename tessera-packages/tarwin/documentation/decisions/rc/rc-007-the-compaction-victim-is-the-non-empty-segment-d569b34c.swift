@@ -8,13 +8,13 @@ enum DecisionRC007TheCompactionVictimIsTheNonD569B34C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The compaction victim is the non-empty segment with the lowest utilization, ties toward the least recently victimized, then lowest index; segments being compacted or already swapped are never victims. Emptying the emptiest segment costs the fewest block moves per storage byte won, and the tie-break walks the pool instead of rewriting one segment forever.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 13.6 requires a background compactor without saying what it compacts. Utilization is the exact measure of what buying back a segment earns, since blocks of an emptying segment move into the fullest others.
         """#)
 

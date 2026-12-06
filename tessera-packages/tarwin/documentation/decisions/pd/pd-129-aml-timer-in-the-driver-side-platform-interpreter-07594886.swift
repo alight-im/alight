@@ -8,13 +8,13 @@ enum DecisionPD129AmlTimerInTheDriverSide07594886 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         AML `Timer` in the driver-side platform interpreter is the machine host's monotonic 100 ns clock through `AMLHost.timer()`. A host without a trustworthy clock refuses the operator; the interpreter never substitutes its evaluation step count or any other progress measure. `BusRegionHost` forwards the clock unchanged because GPIO and I2C attachment does not own platform time.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ACPI 6.4 defines `Timer` as monotonic time, while Tarwin.md section 19.1 requires firmware enumeration not to invent evidence. Returning the interpreter step count made time depend on how much AML had run and could satisfy firmware timeout loops without time passing. Failing closed leaves the machine composition responsible for supplying its real monotonic clock, the same boundary the kernel's `AcpiHost.timer()` already exposes. Test `InterpreterTests.testTimerReadsTheMachinesMonotonicClock`.
         """#)
 

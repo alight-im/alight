@@ -8,13 +8,13 @@ enum DecisionMM112CrossCoreTlbShootdownCoordinationUses2FFBF357 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Cross-core TLB shootdown coordination uses monotonically increasing per-CPU mailboxes and one serialized in-flight ticket. The target-residency snapshot is published once per CPU, broadcast invalidation is selected only when remote targets exist and the architecture operation synchronously supplies completion, and otherwise the initiating CPU performs its local invalidation while every other published target must acknowledge before backing reuse. Operation failure returns no completion evidence and leaves the coordinator idle for retry.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §18.3 requires broadcast invalidation where the architecture has it and IPIs otherwise, while MM-052 leaves cross-core coordination to composition. A monotonic ticket separates stale acknowledgments from later generations, narrow target publication is the composition-visible benefit of ASIDs/PCIDs, and completion must mean invalidation rather than mere IPI delivery because recycled backing cannot wait on a CPU that never acknowledged.
         """#)
 

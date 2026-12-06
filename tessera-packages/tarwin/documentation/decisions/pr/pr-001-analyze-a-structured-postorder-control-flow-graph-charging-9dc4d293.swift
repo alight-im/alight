@@ -8,13 +8,13 @@ enum DecisionPR001AnalyzeAStructuredPostorderControlFlow9DC4D293 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Analyze a structured postorder control-flow graph, charging the larger branch and full proven loop count. Reject unknown nodes, effects or bounds.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         No profile escape through unexamined paths. A signed object also needs an immutable pin and matching hook/maps.
         """#)
 

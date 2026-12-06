@@ -8,13 +8,13 @@ enum DecisionNET012RawAndIcmpInputIsIndexed5426F8EB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Raw and ICMP input is indexed by address family, interface generation, transport protocol and bound local address. The four exact/wildcard protocol/local buckets each retain registration ordinals and are merge-visited in that order, so copy taps see only candidate endpoints while overlapping binds preserve worker binding order. Raw IPv6 payload views use the validated extension-chain parser: endpoint units begin after skippable Hop-by-Hop/Destination options, never at the fixed byte-40 extension header.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 21 raw endpoints are kernel fast-path objects. Scanning every raw mailbox for each packet makes input cost grow with unrelated endpoints, while treating byte 40 as transport corrupts both the protocol selector and payload boundary for extension-carried packets. Tuple indexing is exact because raw protocol, kind, interface, epoch and local address are immutable mailbox binding facts; registration ordinals preserve the only ordering semantics copy taps expose. Extension headers are part of IP, not the raw endpoint unit, so the shared RFC 8200 chain parser is the single authority for where transport begins.
         """#)
 

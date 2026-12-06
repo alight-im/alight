@@ -8,13 +8,13 @@ enum DecisionQE001TheEndToEndQemuBoot0CF191A5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The end-to-end QEMU boot harness (`conformance/e2e`) places every boot on one ordered stage ladder taken from sections 6.1, 6.2 and 6.6 and records, per architecture and firmware configuration, the last stage reached, the first stage not reached and the reasons, in `boundaries.tsv`. A run fails when a boot stops anywhere other than recorded, earlier or later.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 6 fixes the chain's order but not how partial progress is reported. A recorded boundary makes a regression and an unrecorded advance equally visible while subsystems land.
         """#)
 

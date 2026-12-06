@@ -8,13 +8,13 @@ enum DecisionAC010CaptureSha256DigestsAreProduced0B9B210D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Capture SHA-256 digests are produced by the platform's standard `shasum` on macOS or `sha256sum` elsewhere, discovered as an executable through the controller's `PATH` and invoked directly with a minimal environment. No fixed `/usr/bin` or other machine layout is part of the harness; absence of the tool makes the collection unverifiable rather than silently skipping integrity sealing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The receipt format needs a portable digest implementation, but hard-coding one machine's tool location would make the controller machine-specific and could pick a different binary than the lab audited. `PATH` discovery keeps the operator-visible tool contract portable while direct exec preserves the no-shell rule.
         """#)
 

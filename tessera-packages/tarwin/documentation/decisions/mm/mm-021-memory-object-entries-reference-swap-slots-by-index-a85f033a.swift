@@ -8,13 +8,13 @@ enum DecisionMM021MemoryObjectEntriesReferenceSwapSlotsA85F033A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Memory-object entries reference swap slots by index plus publication nonce. Swap-out migrates only privately held compressed blocks, writes the encrypted frame before dropping the compressed reference, and swap-in decrypts and decompresses directly to a resident page before retiring one slot reference.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Raw LZ4 frames cannot self-describe, so the ledger carries codec and logical size; the nonce cross-check makes ABA slot reuse harmless. Private-only migration avoids unrepresentable owner enumeration, while clone-shared swap slots use the same explicit refcounting as compressed blocks.
         """#)
 

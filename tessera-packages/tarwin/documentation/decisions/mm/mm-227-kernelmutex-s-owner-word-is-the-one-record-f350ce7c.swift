@@ -8,13 +8,13 @@ enum DecisionMM227KernelmutexSOwnerWordIsTheF350CE7C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelMutex`'s owner word is the one record of mutex ownership. `KernelMemorySpace.serialized` asks `isHeldByCurrentThread` instead of keeping a parallel owner-and-depth cache. When acquisition finds the owner bits free, it preserves the waiters bit in the new word, so a waiter that wins while another waiter is still queued cannot erase demand and make a later unlock wake nobody.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The intermittent hosted failure showed the lock word naming the caller while the parallel owner cache did not; whatever ordering or corruption produced that divergence, two ownership records can always disagree, while the mutex word is authoritative. Re-entry through that word is exactly the memory-lock recursion MM-221 allows. Preserving demand is the fixed-storage alternative to counting waiters: it can produce a wake with no waiter left, but it cannot strand one. `kernelMutexAcquisitionKeepsWaiterDemandVisibleToUnlock` covers the wake behavior and `MemorySpaceTests` covers holder re-entry and four-thread serialization.
         """#)
 

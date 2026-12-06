@@ -8,13 +8,13 @@ enum DecisionMM026OneObjectLevelFaultDriverResolvesFD3514EC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One object-level fault driver resolves every backing state and reports the exact translation the architecture layer may publish: writable only for exclusively owned frames, read-only for shared copy-on-write reads, exception on any restoration failure with no zero-fill fallback.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.5 fault resolution must invoke compressed/swap restoration rather than only modeling policy; centralizing the driver keeps the publish-permission discipline (never writable on a shared frame) in one audited place.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEV001EventEndpointPublicationIsTotalEven14EC4C8E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Event endpoint publication is total even on a composition error that defeats its capacity preflight. A failed move-installation drops the unpublished grant, closes any first endpoint name before it can escape the locked publication edge, restores both endpoints' pre-publication signal words, and returns `.limit`; event resolution likewise drops its temporary pin without a kernel trap. The normal preflight still makes that rollback unreachable in a correct composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel object construction must fail closed without panic: a trap in publication would turn a local fixed-capacity or registry corruption failure into a system-wide reset, while a partially installed pair would publish capability and signal state for an object creation that did not succeed. The creator references retained by the registry make destruction through these rollback drops impossible, so the no-op retirement closures do not hide a reachable object-lifetime transition. Test: `EventEndpointsTests.testPairPublicationFailureIsAtomic`.
         """#)
 

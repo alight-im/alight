@@ -8,13 +8,13 @@ enum DecisionMM204UserpagetableKeepsNoCountOrRecord5591CBFA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `UserPageTable` keeps no count or record per table page. Removing a range detaches every table the range covers whole and scans only the boundary tables to find those it emptied; publishing a page that is already mapped exactly so is a no-op, and publishing anything else over a large page splits it. Table pages are counted and charged to the process (section 13.13).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The cost of an edit is the depth of the table plus the pages edited, independent of how much else is mapped (`userPageTableEditsStayBoundedAtScale`), with no side table to keep consistent with the tables themselves.
         """#)
 

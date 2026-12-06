@@ -229,13 +229,18 @@ public struct PanicCause: Sendable, Equatable {
   }
 
   /// An uncorrectable error in kernel memory. `address` is the physical
-  /// address and `subject` the architecture's error record.
+  /// address when the machine-check evidence proves one, `subject` the
+  /// architecture's primary error-status word and `detail` its auxiliary
+  /// syndrome word (zero when the architecture or record has none). The
+  /// architecture-specific panic-fault package defines which registers those
+  /// words are; keeping them separate preserves evidence that does not fit
+  /// the physical-address field.
   @_semantics("tarwin.context.any")
   public static func uncorrectableMemoryError(
-    cpu: UInt32, physicalAddress: UInt64, record: UInt64
+    cpu: UInt32, physicalAddress: UInt64, record: UInt64, detail: UInt64 = 0
   ) -> PanicCause {
     PanicCause(.uncorrectableMemoryError, .uncorrectableMemoryError, cpu: cpu,
-      address: physicalAddress, subject: record)
+      address: physicalAddress, subject: record, detail: detail)
   }
 }
 

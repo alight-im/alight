@@ -8,13 +8,13 @@ enum DecisionPN019TheWatchdogIsStoppedForSuspendA84389EE {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The watchdog is stopped for suspend and restarted on resume. If the hardware cannot be stopped, suspend is refused.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A watchdog counting through suspend would reset a sleeping machine; one that cannot stop must keep being serviced.
         """#)
 

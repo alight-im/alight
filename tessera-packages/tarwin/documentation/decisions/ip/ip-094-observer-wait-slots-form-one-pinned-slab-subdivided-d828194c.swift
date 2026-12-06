@@ -8,13 +8,13 @@ enum DecisionIP094ObserverWaitSlotsFormOnePinnedD828194C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Observer-wait slots form one pinned slab subdivided into fixed sub-slabs by `IPCPinnedSlab.slice`. `SignalRegistry` and `SignalObservers` then reach positions only through pinned-slab indexes and rewrite them by ordinary assignment; no wait-slot position is dynamically initialized, manually overwritten as raw memory or deinitialized while its registry or list exists.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin section 9.6 requires object observers for `Object.waitAsync` and section 16.3 uses those completions through ports, but neither chooses the fixed-storage representation. Sub-slabs keep one allocation-free registry slab while making every list's bounds compiler-visible. `SignalObserverTests` proves arming, delivery, cancellation and destruction behavior; `SignalRegistryTests` proves lookup, lazy vending, reuse and flat cost as unrelated live objects occupy the slab.
         """#)
 

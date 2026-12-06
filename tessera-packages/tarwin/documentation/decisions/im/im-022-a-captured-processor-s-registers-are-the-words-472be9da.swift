@@ -8,19 +8,19 @@ enum DecisionIM022ACapturedProcessorSRegistersAre472BE9DA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A captured processor's registers are the words of the architecture's trap frame: aarch64 x0 to x30, SP, ELR, SPSR, ESR, FAR (36 words); x64 `X64TrapLayout` from rax through cr2; rv64 `Rv64TrapLayout` from ra through stval. A panic raised by running code (no trap frame) records the callee-saved registers, stack pointer, return address and status as its caller has them, other words zero. The backtrace is a frame-pointer walk of at most 64 return addresses, confined to the kernel stack that holds the frame pointer; a frame pointer outside every kernel stack records the program counter alone.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.4 says "registers of every CPU, backtraces" without a layout. The trap frame is the layout the architecture packages already define and debuggers of the image can be given.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives-1")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A separate register layout for the record (rejected: a second layout to keep in step with the trap frame).
         """#)
 

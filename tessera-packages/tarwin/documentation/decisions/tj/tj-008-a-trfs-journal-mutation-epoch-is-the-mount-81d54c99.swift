@@ -8,13 +8,13 @@ enum DecisionTJ008ATrfsJournalMutationEpochIs81D54C99 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A TRFS journal mutation epoch is the mount token paired with the current anchor generation, without the head digest
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The specification requires mutable mappings to bind to mount incarnation and anchor generation "not merely a digest" but does not define the representation. Generation numbers never wrap and are unique within one mount's serialized writer, so mount+generation distinguishes a fork that republishes the same digest and a remount after an uncertain flush. Adding the digest would not strengthen that distinction and would invite exactly the digest-only comparison the specification forbids
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPR013ArrayPerCpuArrayAndHashEF09AC71 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Array, per-CPU-array and hash-table probe-map backing objects are noncopyable fixed-storage owners. Construction requires the exact pinned byte extent for the declared shape, zeroes it before exposure, and all probe access is a whole-bounds-checked copy through the helper API; a failed access performs no input or output callback.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.2 requires fixed-capacity probe maps and no heap, but does not define how kernel backing storage is exposed to verified probes. Exact noncopyable backing ownership prevents shape/extent mismatches, stale reused bytes and duplicate owners, while validating the complete access before any callback keeps malformed probe input from becoming a partial mutation or observable side effect.
         """#)
 

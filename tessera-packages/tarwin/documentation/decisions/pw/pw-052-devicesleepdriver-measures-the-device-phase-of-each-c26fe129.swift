@@ -8,13 +8,13 @@ enum DecisionPW052DevicesleepdriverMeasuresTheDevicePhaseOfC26FE129 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `DeviceSleepDriver` measures the device phase of each transition on the Boot clock: from the first suspend request to the last device's answer, and from the first resume request to the last device running, each as the latest and the longest value (`DeviceSleepTimes`).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md section 16.3 bounds both at 300 ms on reference devices; without a measurement at the place the requests are made the bound cannot be checked there.
         """#)
 

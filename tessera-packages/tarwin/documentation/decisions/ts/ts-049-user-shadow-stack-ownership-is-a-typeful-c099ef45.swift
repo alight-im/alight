@@ -8,13 +8,13 @@ enum DecisionTS049UserShadowStackOwnershipIsAC099EF45 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         User shadow-stack ownership is a typeful `UserShadowStackProof` carried by thread creation, first-entry frames and machine-context restore. Proof construction requires nonzero storage private to the thread plus guards below and above; thread creation also checks exact section 11.3 sizing. Process-launch first-entry composition passes the main thread's exact proof rather than treating an architecture active bit as proof of ownership or guarding.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 11.2 and 11.3 require private guarded shadow/control-stack installation but do not define a proof representation. An active bit alone cannot distinguish private guarded thread storage from shared or unprotected storage; carrying the validated proof preserves the ownership boundary without inventing an address layout.
         """#)
 

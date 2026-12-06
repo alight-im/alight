@@ -8,13 +8,13 @@ enum DecisionHV020DirectInterruptInjectionOnAarch64Uses6DA3BBFA {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Direct interrupt injection on aarch64 uses GICv4.1 only: GITS_TYPER.VLPIS and VMAPP with every redistributor reporting VLPIS and RVPEID. GICv4.0-only hardware takes the software vITS path. A route is injected directly only when its source is a physical device assigned to the machine, its target vCPU has a mapped vPE and its INTID fits the vPE tables; every other route is delivered by the kernel through the vITS. vLPIs use the vPE's default doorbell (no per-interrupt doorbell), requested only when the vCPU blocks. A vPE is resident exactly while its vCPU is in the guest and follows its thread with VMOVP before the next entry.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 23.4 says "GICv4.1 direct injection where present" and nothing about GICv4.0, whose per-vLPI doorbells and vPE proxy devices are a separate mechanism; one supported hardware form keeps the path exact
         """#)
 

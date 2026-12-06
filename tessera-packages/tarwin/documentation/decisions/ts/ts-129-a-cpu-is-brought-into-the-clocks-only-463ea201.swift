@@ -8,13 +8,13 @@ enum DecisionTS129ACpuIsBroughtIntoThe463EA201 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A CPU is brought into the clocks only after its counter is shown to share the boot CPU's epoch. `CounterExchange` (`tarwin-time/Sources/TarwinTime/CounterExchange.swift`) is the mailbox both CPUs use: the asking CPU brackets the peer's read between two of its own (`CounterRendezvous`) twice, at least `minimumTicks` apart, and the verdict is `common` only when both peer reads fall inside their brackets and the second follows the first by no less than the asking CPU's counter moved less the bracket; otherwise `outsideBracket`, `notAdvancing` or `noAnswer`. The exchange is three atomic words, allocates nothing and is `@AnyContext`; rounds only increase, so an answer to an earlier round is never taken for a later one. `HostedTimekeeper.checkPeerCounter` and `answerCounterCheck` run it on the hosted machine's per-CPU counters.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.1 has one `Monotonic` for the system, and the time page is read on every CPU with that CPU's counter: a CPU whose counter is offset (an unsynchronized TSC, a `CNTVOFF` left by firmware) would read a different time from the same page. The logic existed only in the bare-metal probe's test source (`tests/SMPClock.swift`); in the core it is in the kernel profile, where a kernel can call it; the probe still carries its own copy.
         """#)
 

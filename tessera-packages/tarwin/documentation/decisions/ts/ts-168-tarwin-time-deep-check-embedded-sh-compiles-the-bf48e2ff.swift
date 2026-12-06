@@ -8,13 +8,13 @@ enum DecisionTS168TarwinTimeDeepCheckEmbeddedShBF48E2FF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarwin-time/deep/check-embedded.sh` compiles the deep-timekeeping composition as freestanding Embedded Swift on all three kernel targets and instantiates every architecture-gated comparator veneer in `check/Instance.swift`. Host tests prove the portable compare rules, while this target compile is the conformance boundary for instruction veneers that cannot execute on the host. The scheduler kernel check likewise instantiates `applyThermalReaction`, because generic kernel operations are not fully allocation-checked until instantiated.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Architecture-gated kernel code otherwise has no host execution coverage, and generic Embedded Swift can hide allocation or memory-safety diagnostics behind uninstantiated operations. Compile-time instantiation is not a substitute for target probes, but it is the exact portable boundary available before booting each machine.
         """#)
 

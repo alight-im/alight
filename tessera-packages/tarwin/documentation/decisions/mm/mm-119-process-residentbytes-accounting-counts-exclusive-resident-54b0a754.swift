@@ -8,13 +8,13 @@ enum DecisionMM119ProcessResidentbytesAccountingCountsExclusiveResident54B0A754 
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Process `residentBytes` accounting counts exclusive resident frames only, deduplicated by object page across overlapping mappings in one address space. File leases, clone-shared frames, compressed blocks, swap slots and holes contribute zero; shared slices resolve to their backing entry before the exclusivity check. This supersedes the committed-window sum in MM-072.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 defines footprint as resident private memory. Summing committed classifications counted shared file cache memory and duplicated the same frame once per alias, inflating both ProcessInfo and jetsam input; physical memory must be counted once per process and only while exclusively owned.
         """#)
 

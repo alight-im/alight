@@ -8,13 +8,13 @@ enum DecisionLD007RepresentTrustedCpuFeaturesToTheF3C0F181 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Represent trusted CPU features to the dispatch loader in the existing wire feature-set encoding. Dispatch selects the first candidate whose feature names are all present. x64/rv64 store the rebased entry; AArch64 signs each slot and referencing v2 field separately with a caller-supplied process-key signer and the storage modifier from TVISA section 17.4. Stage all AArch64 signatures before writing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 7.3 requires trusted CPU features and exactly one selection but does not define the loader-facing representation; reusing the wire encoding avoids a second feature namespace. Staging prevents a partially selected dispatch state after malformed input, address overflow or signing failure.
         """#)
 

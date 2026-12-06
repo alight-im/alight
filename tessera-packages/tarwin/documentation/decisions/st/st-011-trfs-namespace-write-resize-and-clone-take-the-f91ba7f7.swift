@@ -8,13 +8,13 @@ enum DecisionST011TrfsNamespaceWriteResizeAndCloneF91BA7F7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TRFS namespace write, resize and clone take the composing system's maximum file size as an explicit capability-bound input. A positional write whose concatenated end would exceed the limit fails OutOfRange before any page publication; resize and clone likewise publish nothing.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera names OutOfRange beyond Limits.maxFileSize but Tarwin does not fix one numeric file-size limit for every device class. Making the limit an explicit composition input preserves the enforcement boundary without inventing a global constant. Although short writes are legal at media/API level, an operation already known to cross the hard limit has a specified error and cannot usefully commit a prefix that the caller did not independently request.
         """#)
 

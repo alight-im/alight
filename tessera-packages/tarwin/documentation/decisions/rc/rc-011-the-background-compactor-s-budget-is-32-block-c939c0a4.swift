@@ -8,13 +8,13 @@ enum DecisionRC011TheBackgroundCompactorSBudgetIsC939C0A4 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The background compactor's budget is 32 block operations per idle pass, constant rather than scaled (`compactorPassBudget`). Recompression of long-unused pages is planned before compaction of segments, and compaction only when the victim's utilization is at or below half.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A 16 KiB page at zstd level 1 costs microseconds, so 32 operations is a few hundred microseconds of idle-time work: enough to drain fragmentation steadily, small enough that a fault burst never waits behind a meaningful queue. Recompression shrinks blocks in place and needs no free space, so it strictly precedes moves; above half utilization moving blocks repays less memory than the copies cost.
         """#)
 

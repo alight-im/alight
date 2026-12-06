@@ -8,13 +8,13 @@ enum DecisionPR059ProbeVerificationTrustIsComposedDirectly4F56D00C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Probe verification trust is composed directly over validated canonical train revocation bytes: the adapter borrows pinned device public-key halves, external secure-element/TPM this-device evidence and the exact device-key certificate serial, binary-searches build identifiers in the `RevocationWireList`, and checks the serial in the device signer namespace. It never parses revocations into a heap representation and never derives provenance or revocation from bytes in the signed probe.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.3 requires train revocation and section 27.4 device-key probe authentication, but neither defines how probe verification reaches those facts without allocation. Keeping the canonical wire as the lookup representation makes verification cost logarithmic in the current train's entries and independent of probe history, while externally supplied provenance preserves the rule that signatures and certificates are evidence, not self-authenticating policy.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionAH017OwnershipOfAHostPageFor4D470881 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ownership of a host page for section 18.5 is decided by the machine: `kernel` when the page lies in a range passed to `declareKernelMemory`, else `userOnly` when at least one `HostedAddressSpace` maps it, else `unknown`. The machine keeps the user mappings of every host page (space identity and user address), which `userMappers` and `retirePage` return so the kernel can terminate the processes. An uncorrected error in a `kernel`, `unknown` or unlocated page is a panic.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Containment needs proof that only user mappings hold the page; the hosted port owns the address spaces, so it can give that proof instead of leaving a reverse map to every test. Host memory the kernel uses is ordinary process memory the port cannot classify by itself, hence the declaration.
         """#)
 

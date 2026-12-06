@@ -8,13 +8,13 @@ enum DecisionPR002AProbeDeclaresAtMost64DB0E5D2D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A probe declares at most 64 maps. Attachment compares the authenticated declaration and resolved map objects exactly, in order, and accounts all per-CPU copies against one composition-supplied byte quota before verification is pinned.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27 limits entries per map but is silent on map count and aggregate memory. A small fixed count keeps attachment bounded without weakening the per-map limit; exact shape comparison is the only meaning of “declared maps match.”
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTS184EveryClockRefreshCompositionLaneRefresh212CA92B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every clock-refresh composition — lane refresh, the UTC step/slew/leap lane and machine forms, the target-CPU rendezvous service, sleep resume and all interrupt-safe forms — carries a `DeepClockRefreshRepublish` closure that republishes the lane's external deadline projections inside the same kernel-clock snapshot as the lane-owned republication, after it and before the single comparator replan. Its result is part of `publicationsCurrent`, so a failed external projection is uncertainty rather than silent completion, and the interrupt-safe forms hold the mask across the external republication exactly as across the lane-owned half. The default closure publishes nothing and is correct only for lanes carrying no external wall-clock sources.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-182 and TS-183 made machine completion evidence exact for lane-owned Monotonic and Boot deadlines, but a UTC step, slew or leap smear changes the Boot projection of every wall-clock deadline without touching those queues, and the lane cannot republish sources it does not own. Without the hook a target CPU could refresh, reprogram its comparator from the pre-transition UTC projection and acknowledge — completion evidence for timer state the machine does not have, leaving wall-clock timers firing at the stale instant on every CPU. Resume carries the same hook because the counter epoch is re-established there even though a pure UTC projection is invariant across the sleep itself. Tests: `DeepClockTransitionTests` projection ordering, stale-evidence, failure and interrupt-mask cases plus the resume case; `DeepClockRefreshRendezvousTests.testTargetServiceRepublishesUTCProjectionBeforeAcknowledging`.
         """#)
 

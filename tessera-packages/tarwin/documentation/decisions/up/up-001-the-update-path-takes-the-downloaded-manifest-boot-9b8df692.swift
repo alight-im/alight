@@ -8,13 +8,13 @@ enum DecisionUP001TheUpdatePathTakesTheDownloaded9B8DF692 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The update path takes the downloaded manifest, boot set and delta as byte ranges and reaches TRFS, the boot-set store, protected slot state, the platform key chain, DeviceKit's driver registry, the TPM and the lifecycle service only through protocols declared in `tarwin-update` (`SystemSnapshotStore`, `BootSetStore`, `TrainAuthority`, `RequiredDriverInventory`, `LiveActivationPlatform`, `SoftRebootPlatform`) plus TarwinBoot's `ProtectedSlotStore`. Transport is not part of the kernel package.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §29.1 names the steps, not the carriers; generic protocols keep the package allocation-free and make integration a linking exercise.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionBO148EveryProductionBytesourceAndBytebufferWitness024894C5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Every production `ByteSource` and `ByteBuffer` witness in `TarwinBoot` declares the same `@AnyContext` contract as the requirement it implements. These witnesses are bounded reads and ordered bounded writes of caller-pinned memory; none allocates, sleeps or owns a machine transaction. The annotated conformances are the measurement digest and label/storage bytes, the re-based windowed source and the TPM FIFO and CRB command scratches. `TpmPort.submit` deliberately remains outside the decision because it is a machine transaction and firmware-backed ports using the same protocol outside the kernel may block.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 8.1's kernel profile already proved the requirement boundary nonblocking, but leaving the concrete methods unannotated made the checker treat the witnesses as sleepable and left TarwinBoot context diagnostics in the recovery composition. Annotating the exact byte-storage conformances makes the profile enforceable where the witnesses are defined without falsely claiming that TPM machine transactions are nonblocking byte storage.
         """#)
 

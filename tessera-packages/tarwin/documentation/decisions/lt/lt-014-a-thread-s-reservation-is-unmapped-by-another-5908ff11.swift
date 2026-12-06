@@ -8,13 +8,13 @@ enum DecisionLT014AThreadSReservationIsUnmapped5908FF11 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A thread's reservation is unmapped by another thread, never by itself: `threadExit(code:runtime:)` pushes the thread's record on a lock-free list and exits; the next spawn, or `reclaimExitedThreads`, polls each listed thread with `Object.wait` for `terminated` and unmaps only those the kernel reports gone, putting the others back. A detached thread is watched through its own handle, a joinable one through a Wait-only duplicate LibTessera keeps, so the caller closing its handle cannot strand the stack.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A thread cannot unmap the stack it is running on, and unmapping before the kernel has stopped the thread would let it run on freed memory. The cost of a reclaim pass follows the number of exited threads, not of live ones.
         """#)
 

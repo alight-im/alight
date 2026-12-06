@@ -8,13 +8,13 @@ enum DecisionSW001NonAllocatingEmbeddedSwiftInIrq5D39A014 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Non-allocating Embedded Swift in IRQ, guest-exit, probe-hit and panic paths; Embedded Swift for the kernel; regular Swift for tvmm, compiler analysis, exporter, controller and tests.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         No Foundation or hosted runtime in a kernel target. Host build and freestanding code generation are distinct checks.
         """#)
 

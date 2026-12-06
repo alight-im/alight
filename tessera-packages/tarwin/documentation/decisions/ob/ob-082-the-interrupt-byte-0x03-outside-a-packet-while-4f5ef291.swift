@@ -8,13 +8,13 @@ enum DecisionOB082TheInterruptByte0x03OutsideA4F5EF291 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The interrupt byte (0x03) outside a packet, while the machine runs, makes `DebugTransport.receive` return `interrupted`; the composition stops the machine and reports it with `machineStopped`. While the machine is stopped, or before a debugger is connected, the byte is ignored; inside a packet it is data.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The remote protocol defines the byte and gives it no reply of its own; the stop reply is the only answer, and it can be sent only once every processor is held.
         """#)
 

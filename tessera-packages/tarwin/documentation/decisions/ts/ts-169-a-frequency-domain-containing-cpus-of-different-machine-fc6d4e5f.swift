@@ -8,13 +8,13 @@ enum DecisionTS169AFrequencyDomainContainingCpusOfFC6D4E5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A frequency domain containing CPUs of different machine-reference capacities measures section 12.7 utilization as exact capacity-weighted execution time: each member's elapsed window is weighted by that CPU's machine capacity, not merely counted as one CPU. The exact numerator and denominator are accumulated as 192-bit fixed-point integers and divided without floating point or premature scaling. Performance-state coordination's `clusterHeads`/`nextCPU` output is therefore persistent caller-pinned membership storage after a successful build, not just scratch, and the energy package carries a separate capacity-weighted `ClusterFrequencyGovernor` beside tarwin-sched's unweighted governor embedded in `ClusterFrequencyControl`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.7 says cluster frequency follows decayed utilization but does not define the aggregate on a heterogeneous cluster. Counting a little CPU and a big CPU alike would raise frequency for half the machine's capacity class when only a small core is busy, defeating the section 12 energy model. Machine-capacity weighting is the same unit in which coordinated points express capacity demand. Persistent chain storage lets one frequency pass cost only its own cluster's members instead of scanning unrelated CPUs; the exact wide arithmetic makes heterogeneous ratios truthful at every machine size representable by the chain and across the full capacity range. Tests: `EnergyCoordinatorTests` heterogeneous utilization/frequency behavior; benchmark: `EnergyScaleBenchmarkTests.testCapacityWeightedUtilizationCostIsIndependentOfMachineSize`.
         """#)
 

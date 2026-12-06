@@ -8,13 +8,13 @@ enum DecisionAA083TheAarch64MairEncodingOfMemorycachepolicy9E1AADEC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The aarch64 MAIR encoding of `MemoryCachePolicy` is index 0 normal write-back, index 1 Device-nGnRE for device memory, index 2 normal non-cacheable for write-combining and index 3 normal non-cacheable for uncached ordinary RAM. Write-combining and uncached share the same architected memory type because AArch64 has no write-combining type, but keep separate AttrIndx values so exact encoding comparison still observes the object-policy mutation. This supersedes the aarch64 encoding half of MM-050.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin.md section 19.3 names Device-nGnRE, not the stronger nGnRnE type, for MMIO, and section 13.3's uncached Memory policy is a policy of ordinary RAM, not device memory. The previous encoding gave device translations the wrong architected type and gave uncached RAM device-memory access and ordering semantics it did not ask for; normal non-cacheable is the weakest ordinary-memory type that satisfies uncached, while retaining distinct indexes avoids losing exact cache-policy evidence even though the two normal-memory encodings are the same byte. Host tests cover the MAIR bytes and the leaf indexes of all four policies.
         """#)
 

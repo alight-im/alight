@@ -8,13 +8,13 @@ enum DecisionEX071WhenAZeroWindowPreventsScheduling76DBB556 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         When a zero window prevents scheduling and no TCP flight already probes it, the session assigns one byte to that subflow's persist queue. The initial MP_CAPABLE mapping remains reserved for the first subflow until that byte is actually published. While persist is active, only its deadline drives retransmission; the ordinary flight and loss-probe deadlines resume when the window opens.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 9293 requires zero-window probing when data is pending. A one-byte mapping preserves exact DSS accounting without admitting repeated new bytes into a closed window, and a dormant retransmission deadline must not cause a busy loop while the persist timer owns probing.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionHV002RequireConfidentialGuestAttestationRequireIndependent211C74D2 
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Require confidential-guest attestation; require independent support for the combination of nested and confidential.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Having each mode separately does not prove the combination is isolated.
         """#)
 

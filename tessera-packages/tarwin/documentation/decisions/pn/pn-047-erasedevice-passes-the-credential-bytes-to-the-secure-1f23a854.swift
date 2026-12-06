@@ -8,13 +8,13 @@ enum DecisionPN047ErasedevicePassesTheCredentialBytesTo1F23A854 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `eraseDevice` passes the credential bytes to the secure element and nowhere else, records its verdict in the session, and runs the session's steps in order. A step the device reports failed stops the erase at that step with the session still mid-erase (nothing else runs, PN-023); `continueErase` retries from it. An erase cut by a reset is not resumed: the session is gone, and the erase is started again from the credential check, which an erase that got as far as removing the enrollment passes with no credential enrolled.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §30.3 "after confirming the user's credential". Steps are idempotent (PN-023), so retrying the failed one is safe, and keys are destroyed first, so a stopped erase never leaves readable user data.
         """#)
 

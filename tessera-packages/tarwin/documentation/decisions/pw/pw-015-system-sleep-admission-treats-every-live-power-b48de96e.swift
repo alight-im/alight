@@ -8,13 +8,13 @@ enum DecisionPW015SystemSleepAdmissionTreatsEveryLiveB48DE96E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         System-sleep admission treats every live `Power.scheduleWake` alarm whose post-deadline tolerance window has ended as a pending wake source and refuses admission until the serialized alarm queue drains it. An alarm inside that window does not block admission because the platform can still program its window end as the low-power wake. This check is in addition to the separate connected-standby proof that the named maintenance registration is live, periodic and future.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.2 makes wake timers wake sources. Entering suspend after the latest representable wake instant can leave no future timer interrupt to wake the machine, while permitting the slack window preserves timer coalescing and draining first preserves the exact deadline-order completion semantics. The general queue-head check is constant-time and does not weaken the distinct maintenance-wake validation required for connected standby.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX133WaitqueuecontextMonotonicIsAnAnycontextRequirement8F65D19A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `WaitQueueContext.monotonic` is an `@AnyContext` requirement, and the wait providers hand the queue its clock and word reads as closure literals, never as method references.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The wait queue reads the clock inside its critical section to decide a passed deadline, so EX-131's rule for callbacks under a queue lock applies to it. A method reference passed as a function value is a partial application: it hid the call from the context checker, and once the provider was specialized for a concrete context under `-no-allocations` it needed a heap box and failed to compile. The user-trap probe compiles the composed providers that way on the three ISAs, which is what showed it.
         """#)
 

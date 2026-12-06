@@ -8,13 +8,13 @@ enum DecisionEX053AChecksumFailureOnTheSole9E8A09AF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A checksum failure on the sole remaining subflow schedules an ACK carrying MP_FAIL with the exact failing DSN; the subflow stays open and failed payload remains withheld. This applies to a joined subflow as well as the initial one. Publication failure leaves the ACK pending ahead of ordinary subflow output. The sender, not the checksum receiver, must decide whether outstanding data permits an infinite mapping.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.7 specifies an MP_FAIL ACK when there is one path and reserves the contiguity decision to the sender. A joined subflow can be the sole remaining path after earlier paths fail, so its origin does not change the receiver's signaling obligation.
         """#)
 

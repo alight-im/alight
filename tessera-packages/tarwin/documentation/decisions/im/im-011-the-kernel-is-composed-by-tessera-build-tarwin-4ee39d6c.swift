@@ -8,13 +8,13 @@ enum DecisionIM011TheKernelIsComposedByTessera4EE39D6C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel is composed by `tessera/build/tarwin-kernel/build-kernel.sh`: every kernel package compiled as one Embedded Swift module per package with `-no-allocations`, the architecture package's assembly, one `ld.lld -pie` link under `kernel.ld`, then `tarwin-image-link`. A package that fails the kernel profile fails the build; `TARWIN_KERNEL_PARTIAL=1` links without it and records it in `tarwin-kernel-<arch>.excluded`. rv64 assembly is assembled soft-float (`-mabi=lp64`) to match the Swift objects; aarch64 modules are compiled `-mstrict-align`; the composition module is compiled with loop-idiom recognition off because it defines `memcpy`, `memmove`, `memset` and `memcmp`.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §7.5 names the image, not its build. One module per package keeps package boundaries visible to the linker. aarch64 is entered with the MMU off, where data accesses are device accesses and an unaligned one faults. A memory primitive whose loop is turned back into a call to itself never returns.
         """#)
 

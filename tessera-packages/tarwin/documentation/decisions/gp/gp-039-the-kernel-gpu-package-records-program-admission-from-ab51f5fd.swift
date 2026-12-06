@@ -8,13 +8,13 @@ enum DecisionGP039TheKernelGpuPackageRecordsProgramAB51F5FD {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel GPU package records program admission from a verified-module record (verifier identity, digest, family, revision, one engine bit) and does not itself verify device binaries; a program belongs to exactly one of the render or compute classes and one engine class.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Ember.md sections 2, 23 and 25 forbid unverified code in drivers and give compilation to trusted backends; Tarwin.md section 25 gives verification to the loader. The spec does not say where the result meets the driver, so the registry is that meeting point and nothing else.
         """#)
 

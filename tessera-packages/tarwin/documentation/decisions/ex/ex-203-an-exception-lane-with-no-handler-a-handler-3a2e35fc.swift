@@ -8,13 +8,13 @@ enum DecisionEX203AnExceptionLaneWithNoHandler3A2E35FC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An exception lane with no handler, a handler that cannot take the message, or an answer of unhandled passes control to the next lane. A thread told to stop while waiting ends exception delivery as thread termination, not as a handler answer and not as an unhandled crash. The edge oracle treats a missing event for a declared lane as a failed offer so conformance evidence is total, but production routing still decides the real offer failure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.4 says delivery proceeds until a handler resumes or terminates the thread but does not say what a dead or full handler means; leaving the faulting thread asleep behind one would let a broken handler suspend crash processing forever. The stopped-thread distinction follows section 11.5: an already terminating thread is not a second crash. Cost is bounded by the lanes up to the answer (`ExceptionEdgeBenchmarks`), never by unrelated processes or exception history.
         """#)
 

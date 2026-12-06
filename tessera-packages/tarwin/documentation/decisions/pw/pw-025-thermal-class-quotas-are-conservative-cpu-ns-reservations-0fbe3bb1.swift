@@ -8,13 +8,13 @@ enum DecisionPW025ThermalClassQuotasAreConservativeCpu0FBE3BB1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Thermal class quotas are conservative CPU-ns reservations in a fixed window. Work charged to Background/Utility or UserInitiated while its class is uncapped in a cooler band remains charged if the band escalates within that window; usage already above the newly active cap means zero remaining allowance, computed by saturation rather than unsigned subtraction. Unused reservations are not refunded and window phase does not realign merely because a band changes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.4 orders frequency and class restrictions but does not specify reservation accounting across band transitions. Counting recent work is conservative because that work already contributed heat and was admitted under the earlier policy; saturating an exhausted allowance prevents a thermal escalation from crashing the dispatcher or manufacturing new capacity, while retaining the window phase avoids extending throttling merely because sensor state changed.
         """#)
 

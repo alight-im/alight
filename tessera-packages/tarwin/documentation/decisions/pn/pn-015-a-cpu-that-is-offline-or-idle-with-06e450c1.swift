@@ -8,13 +8,13 @@ enum DecisionPN015ACpuThatIsOfflineOr06E450C1 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A CPU that is offline, or idle with its tick stopped, is not monitored. While the system is suspended or stopped in the kernel debugger nothing is monitored, and on resume no stall is measured from before the resume.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Such a CPU neither schedules nor takes timer interrupts by design. Without the exemptions every long idle or suspend would panic a healthy system.
         """#)
 

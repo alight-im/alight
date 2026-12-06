@@ -8,13 +8,13 @@ enum DecisionTS056ProcesscpuCheckpointToMonotonicConversionDivides67F495E3 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ProcessCpu checkpoint-to-Monotonic conversion divides the remaining consumed-CPU nanoseconds by the number of threads in that process currently executing, rounding up to the first representable instant; ThreadCpu uses one consumer. The owner recomputes at every scheduling transition, so preemption can only delay the actual accounting delivery. This refines TS-053's continuous-execution conversion for parallel processes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TS-053 did not account for several threads of one process consuming ProcessCpu simultaneously. Treating the aggregate clock as advancing one nanosecond per real nanosecond programs the architectural deadline after the process has already crossed it; dividing by the current concurrency is the earliest instant consistent with the measured clock while delivery still retests consumed CPU time.
         """#)
 

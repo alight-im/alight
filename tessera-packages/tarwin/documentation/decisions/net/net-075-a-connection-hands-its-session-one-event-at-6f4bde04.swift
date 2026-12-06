@@ -8,19 +8,19 @@ enum DecisionNET075AConnectionHandsItsSessionOne6F4BDE04 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A connection hands its session one event at a time. What a subflow reports to its MPTCP session is taken with `takeMultipathInbound`, `takeMultipathControl(into:)` (the option's body written through a `PacketWriter`), `takeMultipathChecksumFailure`, `takeMultipathAckFact`, `takeTcpRst` and `takeMultipathDataAckCandidate`, each giving the oldest event of its kind or nil; the mappings the peer has acknowledged are dropped by `removeMultipathSubflowAcked`, which gives each data sequence number to a closure; and `discardMultipathEvents` drops every event and every acknowledged mapping in one call, for a session that is closed or resetting the subflow. The pipe consumes these in its loops. The `drain…` forms that return arrays are an extension in `LegacyArrayForms.swift` built on the `take` forms, kept for the tests. `tests/TarwinNetTests/MpScheduler.swift` checks the order of taking, that a discard leaves nothing and that the subflow reports again afterwards, and measures receiving and taking a report against the number held; `MpSubflowEvents.swift` checks the growing queue through its `take` forms.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel profile (AC-008, NET-036) allows no array. Each drain made an array on every segment of every session subflow, seven of them when only to be thrown away, although the converted queue (NET-066) already gives its events one at a time and the pipe reads them once in order.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Give the pipe the queue itself (it would reach inside the connection's state); a single `take` returning an enum of every kind (the pipe handles the kinds in a fixed order, not arrival order, and the integrity machine is consulted between them); keep the arrays and convert the pipe first (the pipe cannot be converted while its subflows return arrays).
         """#)
 

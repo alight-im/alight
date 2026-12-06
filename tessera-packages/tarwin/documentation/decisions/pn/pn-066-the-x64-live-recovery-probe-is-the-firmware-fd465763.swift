@@ -8,13 +8,13 @@ enum DecisionPN066TheX64LiveRecoveryProbeIsFD465763 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The x64 live recovery probe is the firmware of QEMU's q35 machine: a 4 MiB ROM ending at 4 GiB whose reset page enters protected mode, copies the probe's linked image into RAM at 1 MiB, and enters long mode with the first 4 GiB identity-mapped. The program is polled and takes no interrupts; its serial link is the machine's ISA 16550 at port 0x3f8, and `restart` is the chipset's reset-control port. The composition's RAM begins at 16 MiB and ends where the machine's 1 GiB ends, so low memory, the probe image, the null page and addresses beyond the machine are outside the device layout.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         PN-057 puts recovery's closed serial-program run on aarch64 and rv64; x64 needs the same evidence. x64 has no firmware-independent `-kernel` handoff for such an image, and recovery must not depend on boot services after reset, so the probe is the firmware, as the x64 panic probe is (PN-040). The 16 MiB origin keeps the harness's device layout clear of the ROM-copy destination and of low-memory holes while remaining inside the gigabyte the emulated machine has.
         """#)
 

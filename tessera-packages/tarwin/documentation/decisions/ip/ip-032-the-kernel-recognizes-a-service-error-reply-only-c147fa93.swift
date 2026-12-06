@@ -8,13 +8,13 @@ enum DecisionIP032TheKernelRecognizesAServiceErrorC147FA93 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The kernel recognizes a service error reply only when RESPONSE and ERROR are set, the nonzero transaction header is valid, the body is exactly one 16-byte Error, and the error code is nonzero. Such an error is copied with its service subsystem, flags and detail into the Channel.call completion; malformed ERROR-tagged messages remain ordinary response payload for client wire validation, and no result handles are installed for a nonzero completion error.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         LibTessera section 10.2 requires copying the service error but does not define malformed-error handling. Strict recognition only at the error-copying boundary avoids the kernel inventing a protocol-policing role for all service messages, while section 5.2 states that a nonzero completion error adds no result object; carrying handles anyway would make service-level failure observable as successful handle transfer.
         """#)
 

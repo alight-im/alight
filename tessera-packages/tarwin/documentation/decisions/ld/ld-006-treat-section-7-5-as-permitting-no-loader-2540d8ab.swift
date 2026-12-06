@@ -8,13 +8,13 @@ enum DecisionLD006TreatSection75AsPermitting2540D8AB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Treat section 7.5 as permitting no loader-applied state other than relative relocations in a kernel image: authenticated, import, runtime, dispatch, TLS and feature tables are empty, and the GPU entry count is zero.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `tarboot` runs before the kernel loader exists, so no entity can resolve or initialize those records; accepting them would execute with stale file bytes or zero slots.
         """#)
 

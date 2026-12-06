@@ -8,13 +8,13 @@ enum DecisionPW021SystemSleepAdmissionRequiresTheFolded304B1A2C {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         System-sleep admission requires the folded `systemSleepAdmission` result alongside the folded `TimerWakePlan`. `.refuseMonotonicWakeSource` maps to `.blocked`, not `.unsupported`: cancelling, draining or unmarking that timer can make a later suspend cycle admissible, while the sleep mode itself remains supported.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §17.2 says wake-marked timers wake the system, but §17.1 defines Monotonic as not advancing during sleep. tarwin-time owns the exact resolution of that tension and exposes it separately from the programmable Boot wake plan; passing both pieces of evidence prevents power admission from treating a monotonic wake-source timer's `.none` plan as absence of a wake-source constraint.
         """#)
 

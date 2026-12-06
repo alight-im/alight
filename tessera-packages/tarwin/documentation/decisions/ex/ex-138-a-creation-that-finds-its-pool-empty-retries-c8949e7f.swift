@@ -8,13 +8,13 @@ enum DecisionEX138ACreationThatFindsItsPoolC8949E7F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A creation that finds its pool empty retries while destroyed objects are still waiting for readers to leave, for at most four reclaim passes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A grace period starts on one reclaim pass and ends on a later one, so the single pass made before reported `OutOfMemory` for a pool whose every slot was already destroyed. The bound keeps a stuck reader from holding a creator.
         """#)
 

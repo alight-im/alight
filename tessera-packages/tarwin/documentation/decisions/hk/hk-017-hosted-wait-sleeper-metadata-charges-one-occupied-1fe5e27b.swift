@@ -8,13 +8,13 @@ enum DecisionHK017HostedWaitSleeperMetadataChargesOne1FE5E27B {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Hosted wait-sleeper metadata charges one occupied `AddressSleeper` stride for each pending continuation to the live process whose syscall is blocked. The sleeper belongs to exactly one continuation whether it parks in the address-wait or object-wait queue; wake, timeout, cancellation and process termination remove the pending continuation and release the charge. The wait key, observed object, destination port and donation target do not own this storage, and unused queue capacity remains kernel slack.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §13.13 includes kernel memory in process footprint, while §15 requires bounded blocking state for sync, object and port waits but does not assign sleeper storage to a process. A pending continuation is created only after the sleeper arm succeeds and is removed with that same blocked operation, so continuation-process ownership is the narrowest lifetime-exact rule. Charging any target object would confuse the reason for waiting with the memory held while the caller cannot run.
         """#)
 

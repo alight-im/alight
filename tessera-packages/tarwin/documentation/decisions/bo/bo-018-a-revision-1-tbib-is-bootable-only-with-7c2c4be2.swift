@@ -8,13 +8,13 @@ enum DecisionBO018ARevision1TbibIsBootable7C2C4BE2 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A revision-1 TBIB is bootable only with a valid nonzero YY.M.W producer train and a nonzero upper-half kernel virtual base and a kernel physical base. Both bases must be at least 4 KiB aligned; zero remains a representable physical base because placement is random among suitable memory. Architecture-specific placement may require a larger alignment (16 KiB on aarch64).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Sections 6.6, 7.5 and 7.6 make both randomized bases mandatory handoff state but do not define the portable byte-level minimum. Rejecting a zero, lower-half or misaligned virtual base and a misaligned physical base fails closed before the kernel consumes its entry state, without reducing x64/rv64 placement to aarch64's larger page size or excluding a legitimate physical page zero.
         """#)
 

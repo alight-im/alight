@@ -8,13 +8,13 @@ enum DecisionTS048JobThawReportsCompleteReleasedOr03532DED {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Job thaw reports `complete(released)` or `pending(released, unreleased)`. Stops still frozen through another ancestor are neither released nor counted as unreleased; because the job-word thaw is idempotent, repeating thaw is the retry path even after that word has cleared.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 11.1 requires frozen threads to stay stopped until thaw but does not define partial scheduler-release failure. A bare count makes a retry-required stop indistinguishable from an empty thaw; explicit pending state preserves fail-closed visibility without re-freezing the job or rolling back threads already released.
         """#)
 

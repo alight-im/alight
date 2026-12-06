@@ -8,7 +8,7 @@ enum DecisionPD110UsbCcidSpecificsTheDevicekitSpecADA495AB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision and rationale").docHeading(1).tocID("decision-and-rationale")
 
-        DocText(#"""
+        DocMarkdown(#"""
         USB CCID specifics the DeviceKit spec leaves open. One CCID command is on the bus at a time whichever slot it is for (readers declare bMaxCCIDBusySlots, commonly 1); slots take turns. Answers are matched by slot and sequence number; an answer to a command given up earlier is skipped and counted. A command unanswered for `responseMilliseconds` (re-armed by each time extension, at most `extensionLimit` of them) is given up with `transport`; `failureLimit` commands lost in a row fail the driver. A reader without an interrupt endpoint, or whose interrupt endpoint keeps failing, is asked GetSlotStatus every `pollMilliseconds`. A slot the reader reports as present and changed counts as a new card even when the reader only repeats itself, which costs the client a reset and never lets a swapped card pass for the old one.
         """#)
 

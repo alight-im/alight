@@ -8,13 +8,13 @@ enum DecisionDV021DriverPackageValidationRejectsEmptyOr68F5C922 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Driver-package validation rejects empty or duplicate driver names, empty executables, duplicate family names and duplicate firmware paths in addition to the explicitly required kind, driver-profile modules, license, source record, API version and per-driver match dictionaries. GPU and display offerings make the `shared` process model invalid at package validation, not merely at launch. Firmware hash verification uses package-pipeline evidence outside the manifest shape validator.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §7.1 defines these fields as identities and lists but does not state malformed-value handling. Duplicate names or paths would make bootstrap, firmware lookup and status ambiguous, and empty identities cannot name the executable or driver being bound. Because §8.6 says the GPU and display families forbid `shared`, rejecting at packaging prevents an installable package whose first use is guaranteed to fail.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPW035PowerSchedulewakeChecksTesseraPowerWake4933312F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `Power.scheduleWake` checks `tessera.power.wake`, then the port handle, then reserves one completion on the port, then registers the alarm with the kernel's reference to the port rather than the caller's handle. Delivery takes due alarms earliest first, at most a caller-given number per pass, and hands each to the kernel composition, which resumes or relaunches the process and posts the reserved completion. Cancelling through the port returns the reservation.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The wake must outlive the process (LibTessera §18.2), so nothing the alarm holds may be a name in the process's handle table, and the completion it owes must already have room. Bounding one delivery pass keeps a resume with many overdue alarms from running unbounded in the timer path.
         """#)
 

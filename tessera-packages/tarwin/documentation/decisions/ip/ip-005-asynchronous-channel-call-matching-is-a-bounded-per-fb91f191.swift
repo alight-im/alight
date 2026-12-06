@@ -8,13 +8,13 @@ enum DecisionIP005AsynchronousChannelCallMatchingIsAFB91F191 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Asynchronous `Channel.call` matching is a bounded per-endpoint transaction table supplied with fixed slot storage by its owner. The table matches only nonzero response transaction ids, rejects duplicate live ids, uses generation-checked cancellation tokens, and returns timeout, port/key cancellation and peer-close victims one at a time. Response-byte copying, handle installation and completion construction remain with the syscall provider, which owns the user memory and handle tables.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.5 requires many outstanding calls and exact transaction matching but does not fix an outstanding-call quota or say where response copying lives. Caller-supplied fixed storage makes the quota explicit and avoids unbounded kernel buffering. Removing the transaction before provider-side copying gives timeout, cancellation and peer close one winner without making the matcher depend on process memory or handle-table internals.
         """#)
 

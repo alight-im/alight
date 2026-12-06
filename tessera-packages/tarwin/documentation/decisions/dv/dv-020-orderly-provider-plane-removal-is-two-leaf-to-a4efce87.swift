@@ -8,13 +8,13 @@ enum DecisionDV020OrderlyProviderPlaneRemovalIsTwoA4EFCE87 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Orderly provider-plane removal is two leaf-to-root phases: every `prepareForRemoval` in leaf-to-root order, then every `stop(.Removed)` in that same order. Surprise removal skips preparation and contains only leaf-to-root stops. Removal ordering is deterministic in ascending sibling identifier order, and an unknown root produces no steps.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §8.7 names the leaf-up direction and says preparation happens before stop, but does not say whether those operations interleave per node. Two complete phases are the narrow reading that never prepares or stops a provider while its children still depend on it. Deterministic sibling order is required for reproducible manager behavior; the specification assigns no meaning to removing a node absent from the registry.
         """#)
 

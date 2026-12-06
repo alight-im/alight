@@ -8,13 +8,13 @@ enum DecisionSE016SealBootMeasurementKeysToThe372BE6EB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Seal boot-measurement keys to the complete five-measurement boot state, not to one selected PCR or an aggregate label. Unsealing requires equality of every independent §6.4 measurement.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.7 says keys are sealed to boot measurements without selecting a subset. Complete equality is the fail-closed boundary: a boot with different early-process or system software must not release a key merely because its boot-set measurement still matches.
         """#)
 

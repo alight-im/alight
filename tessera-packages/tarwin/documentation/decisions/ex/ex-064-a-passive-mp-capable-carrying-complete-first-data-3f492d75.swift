@@ -8,13 +8,13 @@ enum DecisionEX064APassiveMpCapableCarryingComplete3F492D75 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A passive MP_CAPABLE carrying complete first data is validated using the negotiated checksum and treated as the initial data mapping. If it arrives on the handshake-completing ACK, its mapping and bytes transfer into the session during automatic adoption. An incomplete mapping does not advance TCP receive sequence until mapping-spanning reassembly exists.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         RFC 8684 §3.1 permits first data to carry MP_CAPABLE instead of DSS, including retransmission after a lost final ACK, and requires the receiver to acknowledge that mapping at data level. Dropping the mapping at listener promotion or acknowledging a partial unverified mapping loses data.
         """#)
 

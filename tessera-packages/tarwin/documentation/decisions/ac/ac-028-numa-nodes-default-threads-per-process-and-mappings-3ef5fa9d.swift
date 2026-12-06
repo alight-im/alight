@@ -8,13 +8,13 @@ enum DecisionAC028NumaNodesDefaultThreadsPerProcess3EF5FA9D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         NUMA nodes, default threads per process and mappings per process have no guest case.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         No kernel package on main holds a mechanism enforcing them (only the policy ceiling for threads exists), so there is nothing to drive; per AC-026 those keys stay NOT VERIFIED until the owning subsystem lands the mechanism.
         """#)
 

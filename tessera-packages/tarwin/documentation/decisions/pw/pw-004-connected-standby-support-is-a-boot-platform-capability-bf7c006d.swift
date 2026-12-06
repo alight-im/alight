@@ -8,13 +8,13 @@ enum DecisionPW004ConnectedStandbySupportIsABootBF7C006D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Connected-standby support is a boot/platform capability supplied to the power composer. Admitting `connectedStandby` without it is unsupported rather than a fallback to suspend-to-idle; `suspendToIdle` remains the only sleep mode on non-mobile hardware, and no hibernation mode exists.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §26.1 scopes connected standby to mobile devices but does not say how the kernel learns the form factor. A trusted platform capability is the narrowest composition input; silently substituting another state would misrepresent wake behavior to the power service.
         """#)
 

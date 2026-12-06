@@ -8,13 +8,13 @@ enum DecisionEX121ComposeIndependentSyscallProvidersWithABAD38E90 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Compose independent syscall providers with a compile-time binary router that can be nested; a number claimed by two providers is hidden as a composition error, and tail user-word copying is routed by call number to the owning provider.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.2 requires one dispatcher across the train-generated numbers but does not define how independent domain providers are combined. Type-safe nesting avoids heap allocation and type erasure in kernel composition; hiding duplicates fails closed, and number-aware copying prevents register-only providers from breaking extended arguments of later providers.
         """#)
 

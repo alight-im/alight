@@ -8,13 +8,13 @@ enum DecisionIP064BlockingchannelcallStartActiveservicecallsSubmittrackedF0E46A4
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `BlockingChannelCall.start`, `ActiveServiceCalls.submitTracked` and `ServiceWaiters.submitCall` take `direct:`; with false the request takes the ordered channel path even when a receiver is parked on the caller's CPU, and that receiver is woken. `KernelServiceSpace` passes false when the donation directory has no room.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The channel path is always a valid delivery (§16.4 rule 3 names it for larger messages), so the call degrades to a queued call instead of failing. Which tables are held is IP-065.
         """#)
 

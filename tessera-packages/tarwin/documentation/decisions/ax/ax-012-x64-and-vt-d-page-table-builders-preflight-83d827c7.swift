@@ -8,13 +8,13 @@ enum DecisionAX012X64AndVtDPageTable83D827C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 and VT-d page-table builders preflight the complete walk and count every missing intermediate table before writing one. A failed insertion is non-mutating: it consumes no backing page, leaves no partial branch, and cannot prevent a later smaller large-page insertion in a different subtree.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §1.4 forbids placeholder or partial behavior and VT-d's domain contract explicitly says an error changes neither tables nor arena capacity. The architecture serializers own contiguous backing metadata, so capacity is knowable before mutation; preflighting is the root fix rather than a rollback that would itself write protected page tables.
         """#)
 

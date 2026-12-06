@@ -8,13 +8,13 @@ enum DecisionHS015SwiftProfilesFollowTarwinMdSection771FD870 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Swift profiles follow Tarwin.md section 8.1: the gate stub and task-host entry are non-allocating Embedded Swift; the task host is Embedded Swift; `tarwind`, the hosted drivers and Tessera.app are regular Swift.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TarwinHosted.md section 3
         """#)
 

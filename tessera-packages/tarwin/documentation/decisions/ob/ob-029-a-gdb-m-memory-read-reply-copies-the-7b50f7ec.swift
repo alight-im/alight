@@ -8,13 +8,13 @@ enum DecisionOB029AGdbMMemoryReadReply7B50F7EC {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A GDB `m` memory-read reply copies the complete requested range into one fixed 1,024-byte inline snapshot before emitting `$`, then frames only that snapshot. Accessor failure during the copy produces a complete `E01` reply; no memory byte is reread after framing begins.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.5 requires debugger memory access through the stopped-machine composition but does not define unstable translation/accessor behavior. Validation followed by a second read can fail after the packet header has been emitted, producing a torn frame, or can observe different bytes across the range even though every CPU is stopped. Copy-then-send preserves all-or-nothing framing and one coherent evidence snapshot with fixed bounded kernel stack storage; the existing 1,024-byte command limit bounds the copy.
         """#)
 

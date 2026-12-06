@@ -8,13 +8,13 @@ enum DecisionIP069ACallerWhoseCallWasQueued204471F0 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A caller whose call was queued (no donation) sleeps on the object wait table keyed by its channel end, for READABLE or PEER_CLOSED, and collects when woken; while a message that is not its reply is at the head of its end it waits for PEER_CLOSED and its deadline only. The call holds a reference to its end from start to end. A thread makes one synchronous call at a time.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The reply of a queued call arrives as a channel message, which already raises READABLE through the object wait path; no second wake mechanism is needed, and the reference keeps the end valid if the handle is closed during the call.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD076DecodeFdeContentUnderTheLinked2C1B7EAB {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Decode FDE content under the linked CIE's pointer encoding: `initial_location` and `address_range` must both decode inside the FDE record extent using the encoding named by the CIE augmentation `R` letter (plain absptr when the CIE carries no `R`). The `z` augmentation data must also hold complete, decodable fields for the data-bearing letters `P`, `L` and `R` in letter order; letters without data (`S`, `T`, `B`, `G`) consume nothing and unrecognized letters end the walk because the length prefix exists to skip them.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DWARF CFI defines FDE layout relative to its CIE: without decodable location and range fields an FDE cannot name any function extent, so the table entry is meaningless. TVISA §14.6.1 requires unwind entries for every function, which presumes decodable entries.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionLD099ApplyThe182DayLeafValidityAA2CE6C7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Apply the 182-day leaf-validity ceiling only when independent signer evidence classifies the chain as developer-signed. Generic certificate-chain validation takes that classification as an explicit input; it never infers signer class from certificate subjects, key algorithms or image-controlled bytes. Release, device and enrolled-platform chains still require ordinary time validity but do not acquire the developer-only ceiling.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin §25.3 limits developer certificates to at most 182 days but does not impose that duration on the other signer classes. Making the ceiling unconditional rejects conforming non-developer chains, while deriving class from certificate contents would let the evidence classify itself; explicit independent classification is the narrow boundary.
         """#)
 

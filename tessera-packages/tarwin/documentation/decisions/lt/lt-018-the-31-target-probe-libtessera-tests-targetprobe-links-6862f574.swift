@@ -8,13 +8,13 @@ enum DecisionLT018The31TargetProbeLibtesseraTests6862F574 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The §31 target probe (`libtessera/Tests/TargetProbe`) links its process image from LibTessera's generated gate object alone inside the registered library range and reuses the machine bring-up of `tarwin-syscall/tests/UserTrapProbe` (boot code, page tables, trap entry, start-up stub) by path; the kernel half composes the handle, log, time and system-information providers behind the real trap decoders.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §34 asks for behaviour on all three instruction sets, and §10.1 makes the origin check part of that behaviour: with only the gate inside the range, a LibTessera call made from anywhere else in the image would end the process and fail the run. A second copy of the boot code would be a second thing to keep correct; the providers chosen are the ones that need no scheduler or address-space manager in the kernel half.
         """#)
 

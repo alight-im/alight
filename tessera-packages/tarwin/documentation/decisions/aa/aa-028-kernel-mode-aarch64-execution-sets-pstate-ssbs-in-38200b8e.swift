@@ -8,13 +8,13 @@ enum DecisionAA028KernelModeAarch64ExecutionSetsPstate38200B8E {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel-mode aarch64 execution sets PSTATE.SSBS in the boot, secondary and exception-entry shims before their first kernel memory access. Exception return restores the interrupted user value from SPSR; there is no separate user-policy decision in the architecture shim.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA aarch64.base makes FEAT_SSBS mandatory and section 25.8 requires architectural speculative-execution mitigations at the user-to-kernel boundary, but neither says who owns the bit. Hardware does not force SSBS on exception entry, so without an explicit transition the kernel would inherit user-controlled speculative store-bypass state. Setting it only for kernel execution preserves the user value exactly while closing that inheritance window.
         """#)
 

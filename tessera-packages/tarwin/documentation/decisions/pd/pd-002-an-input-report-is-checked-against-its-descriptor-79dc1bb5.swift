@@ -8,13 +8,13 @@ enum DecisionPD002AnInputReportIsCheckedAgainst79DC1BB5 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         An input report is checked against its descriptor before delivery: an undeclared report ID or a report shorter than declared is refused and not counted as a loss; bytes beyond the declared size are passed through unchanged. Values outside a field's logical range read as the HID null state.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit §13.2 requires reports to pass unchanged but does not say what happens to a report the descriptor does not describe. The input service must never index past a short report; padding to the packet size is common and harmless.
         """#)
 

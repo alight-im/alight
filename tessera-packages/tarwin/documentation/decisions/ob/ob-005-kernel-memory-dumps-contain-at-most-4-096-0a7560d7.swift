@@ -8,13 +8,13 @@ enum DecisionOB005KernelMemoryDumpsContainAtMost0A7560D7 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel memory dumps contain at most 4,096 sorted, disjoint extents in a commit-last polled-partition stream: extent table, contiguous payload, CRC32 and final commit. Capacity and layout are preflighted before the first write. The stream encoding is superseded by the block format of OB-063 (`tarwin-trace/decisions.md`).
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 28.4 requires full dumps but no partition encoding. Bounding the table keeps validation finite, while preflight and commit-last prevent a partial new dump from being accepted as evidence.
         """#)
 

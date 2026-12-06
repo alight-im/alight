@@ -8,13 +8,13 @@ enum DecisionTS058ProcesscpuTimerProgrammingSnapshotsConsumedCpu88F66D59 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         ProcessCpu timer programming snapshots consumed CPU time and active consumer concurrency in one serialized lane scan. When that count is zero, the CPU-time checkpoint programs no architectural wake: the process clock cannot advance while no lane executes, and the scheduling transition that starts a consumer recomputes the conversion before the clock can move. Missing or inconsistent accounting evidence remains unavailable rather than dropped.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 17.2 does not define how execution-time timers interact with tickless idle programming. TS-053 and TS-056 already make consumed CPU time authoritative and require reconversion at scheduling transitions; treating a stopped process clock as no current wake is the narrow consequence, while an unavailable result for missing evidence prevents a timer from being silently lost.
         """#)
 

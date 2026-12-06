@@ -8,13 +8,13 @@ enum DecisionSE001RepresentEveryKernelKeyByAn75AABBEF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Represent every kernel key by an opaque non-exported hardware/keyring reference. Crypto callbacks receive the reference inside the kernel or secure element; user space can receive only operation results.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 25.7 makes non-exportability the security boundary. A handle alone would not prove that bytes cannot leave.
         """#)
 

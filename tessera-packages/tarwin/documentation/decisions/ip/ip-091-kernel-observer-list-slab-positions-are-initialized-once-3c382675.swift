@@ -8,13 +8,13 @@ enum DecisionIP091KernelObserverListSlabPositionsAre3C382675 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Kernel observer-list slab positions are initialized once with empty noncopyable `SignalObservers` values and later rebound or emptied by assignment. The list's object pointer is optional internally so the empty value is total; every operation that evaluates signals resolves the bound object or traps if an owner used an unbound list. The observer space still initializes records, buckets and lists once at boot, but no observer-list position is dynamically initialized, overwritten while initialized or deinitialized while the space exists.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin requires fixed observer pools but does not choose the storage representation for a list whose object binding changes as pooled records are reused. Compiler-owned assignment makes destruction and replacement explicit under the record lock, while keeping the object optional inside the list avoids a sentinel object pointer that could be dereferenced. `ObserverSpaceTests` proves pooling, reuse, concurrent arming/signalling and object lifetime; `ObserverSpaceBenchmarkTests` shows constant cost at 16 and 16,384 observed objects.
         """#)
 

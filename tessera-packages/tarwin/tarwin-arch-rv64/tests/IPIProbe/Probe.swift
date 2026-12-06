@@ -15,6 +15,8 @@
 //    the lock is released and then runs all three oldest first;
 // 4. a reschedule IPI waits for the end of a section held under the
 //    ordinary mask (`Rv64OrdinaryInterruptMask`), and only for that;
+//    bring-up also proves dense logical-processor publication and the
+//    native-probe current-frame slot through each hart's real tp block;
 // 5. a hart waiting in the Zawrs protocol wakes when the wake word is
 //    signalled;
 // 6. stop goes through that mask while the reschedule it holds back stays
@@ -50,6 +52,7 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_queue_address") func queueAddress() -> UInt64
 @_extern(c, "probe_calls_address") func callsAddress() -> UInt64
 @_extern(c, "probe_boot_block_address") func bootBlockAddress() -> UInt64
+@_extern(c, "probe_native_slots_address") func nativeSlotsAddress() -> UInt64
 @_extern(c, "probe_secondary_start_address") func secondaryStartAddress() -> UInt64
 @_extern(c, "probe_secondary_entry_address") func secondaryEntryAddress() -> UInt64
 @_extern(c, "probe_physical") func physical(_ address: UInt64) -> UInt64
@@ -189,6 +192,24 @@ func bringUpThisHart(_ hart: UInt64) -> UInt64 {
   else { return 2 }
   guard rvInstallKernelIPIs() else { return 3 }
   guard pendingKernelIPIs() == 0 else { return 4 }
+
+  // Native-probe publication is exact hart-local evidence: the dense number
+  // is this hart's logical index, malformed tables change nothing, and the
+  // exported helper reads only this hart's precomputed slot through tp.
+  guard unsafe rvCurrentLogicalProcessor() == hart else { return 5 }
+  let slots = nativeSlotsAddress()
+  guard unsafe !rvPublishProbeFrameTable(base: slots + 4, slots: 2),
+    unsafe !rvPublishProbeFrameTable(base: slots, slots: 0),
+    unsafe rvPublishProbeFrameTable(base: slots, slots: 2)
+  else { return 6 }
+  let slot = slots + hart * RvNativeProbe.frameSlotBytes
+  // Invariant: Boot.S reserves exactly two aligned zeroed pointer slots at
+  // `probe_native_slots`; each hart writes only the slot its dense number
+  // indexes, as the probe dispatcher does for its helper frame word.
+  unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(slot))!.pointee = slot
+  let frame = unsafe rvProbeCurrentFrame()
+  guard frame == UnsafeMutableRawPointer(bitPattern: UInt(slot)) else { return 7 }
+
   rv64EnableInterruptSources(Rv64InterruptEnable.external)
   return 0
 }

@@ -8,13 +8,13 @@ enum DecisionRC005TheCompressedPoolIsAFixed25B4D7EF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The compressed pool is a fixed set of segments under a directory (`CompressedPoolDirectory`) that owns policy and accounting — where pages store, how full segments are, which segment compaction empties, which segments swap — while tarwin-mm's `CompressedSegment` owns the bytes. The directory never reads segment storage; every operation costs the pool's own records, never a scan of memory. Totals are maintained incrementally from the segments' own reported live bytes so reporting is constant-time and a lost update cannot drift.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         One segment cannot be the pool of section 13.6 because under pressure the pool must hold what the machine's cold anonymous memory is, not what one buffer fits. Neither the spec nor tarwin-mm fixed how many segments exist or how they are chosen; the split keeps byte-level invariants in the segment and machine-level policy in one tested place.
         """#)
 

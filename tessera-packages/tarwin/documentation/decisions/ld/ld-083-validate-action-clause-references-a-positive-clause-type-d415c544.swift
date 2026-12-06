@@ -8,13 +8,13 @@ enum DecisionLD083ValidateActionClauseReferencesAPositiveD415C544 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Validate action-clause references: a positive clause (type index + 1) must not exceed the LSDA type count, and every negative clause's filter index must name a 4-byte filter-table entry inside the `.tirlsda` section, the filter table beginning after the type table.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TVISA §14.4 defines positive clauses as one-based type-table indexes and negative clauses as negated one-based filter indexes; a reference beyond its table names no type and no filter function, so the personality routine could not match it.
         """#)
 

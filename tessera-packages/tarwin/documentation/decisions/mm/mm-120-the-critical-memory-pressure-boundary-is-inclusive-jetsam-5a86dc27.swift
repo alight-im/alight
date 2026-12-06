@@ -8,13 +8,13 @@ enum DecisionMM120TheCriticalMemoryPressureBoundaryIs5A86DC27 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The critical memory-pressure boundary is inclusive: jetsam termination or panic starts when free memory is less than or equal to the critical threshold.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         §13.10 requires reclamation to keep free memory above the critical threshold. Equality is not above the threshold, so treating it as safe would leave the system exactly at the critical line without taking the mandated jetsam action.
         """#)
 

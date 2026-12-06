@@ -8,13 +8,13 @@ enum DecisionTS152KernelschedulerExportsSection1211MeasurementsAFAF89CF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `KernelScheduler` exports section 12.11 measurements through the platform boundary rather than owning meter storage: a composition that wraps a processor machine in `SchedulerTargetMachine` answers `KernelSchedulerPlatform.targetMeter(on:)`; `targetReport` reads one processor and `collectTargetMeasures` folds every meter into caller-pinned aggregate storage. Locked forms are for callers already serialized with the scheduler; unlocked forms take and release the scheduler lock. The preemption-off counters of section 12.9 remain the existing `processorCounts`/`counters` snapshots.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.11 requires the measured latency targets to be exported read-only, but does not name the kernel-internal readout or storage owner. The meter itself is large and per-CPU, so the scheduler composition cannot copy it into a fixed kernel global; the machine adapter already writes it under the scheduler lock, making that lock the correct read serialization. Aggregation into caller-pinned storage preserves the no-allocation rule and lets a sysctl caller choose the lifetime of the aggregate.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionPD088TheDriverBindsAControllerBy46ED0D0A {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The driver binds a controller by one of two nodes. A device whose device descriptor is class E0/01/01 is driven through the device's node, with the whole device in its session's reach, and takes commands addressed to the device (`bmRequestType` 0x20, `wIndex` 0), as the USB transport defines it; its interface nodes are declined, since a session scoped to interfaces may not send a class request to the device. A controller that is one function of a composite device (interface class E0/01/01 under another device class) is driven through its first interface's node and takes commands addressed to that interface (0x21, `wIndex` the interface number) as the transport defines it for a controller inside a composite device. The second, isochronous interface is never a controller of its own.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         DeviceKit.md 10.2 publishes a node per device and per interface and leaves to a class driver which it binds; the `UsbDevice` ring's scope rules decide what each node's session can reach.
         """#)
 

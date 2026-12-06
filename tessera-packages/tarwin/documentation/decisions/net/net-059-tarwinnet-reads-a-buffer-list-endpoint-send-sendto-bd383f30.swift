@@ -8,19 +8,19 @@ enum DecisionNET059TarwinnetReadsABufferListEndpointBD383F30 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinNet` reads a buffer list (`Endpoint.send`, `sendTo`, `receive`, `receiveFrom`, and the list each `Datagram` of `sendMany` and `receiveMany` points at) at 16 bytes an entry, the layout of LT-023: the address in the first eight bytes, the length in the next eight, little-endian (`bufferEntryBytes`, `decodeBufferVector` in `EndpointCalls.swift`). It read 24 before, taking LibTessera.md section 2.1's width of `Buffer` in a Kira caller for the layout in memory, and refused a list unless eight zero bytes followed each entry. A length above 2^30, a list totalling above 2^31 and a nonzero length at address 0 are refused as before.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Tarwin.md gives the list no layout; LibTessera encodes 16 and `TarwinKernelCalls.EndpointIoCalls` admits `count * 16` bytes at entry, so the stack read past what the entry check had validated and with the wrong stride: a list of more than one buffer was refused or misread (`spec-audit.md` section 31, 'Disagreement between two kernel readers of a buffer list'). The kernel is Swift (TW-023) and a kernel word is 64 bits; there is no 16-byte `UNumber` to carry.
         """#)
 
         DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Keeping 24 and changing the entry check and LibTessera: three readers changed for a width no caller has. Accepting both strides by inspecting the bytes: a list is then ambiguous whenever the third word of an entry is zero.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionEX214TarwinchannelcallsIsPartOfTheSystemEAC31F11 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         `TarwinChannelCalls` is part of the system-call layer's kernel-profile gate on all three architectures, and `TarwinArmBootstrap` is part of it on aarch64. `TarwinIPC` and `TarwinIPCChannels` enter that compilation as serialized module interfaces only; their implementations remain held by `tarwin-ipc`'s own gate.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The channel write/read and peek providers are kernel syscall code just as the object, synchronization and kernel providers are, so EX-131's evidence was incomplete while they compiled only in host tests. The first-entry constructor is architecture-specific composition code and cannot be compiled for x64 or rv64. Reusing the IPC module interfaces keeps one implementation owner and one profile owner rather than checking a copy.
         """#)
 

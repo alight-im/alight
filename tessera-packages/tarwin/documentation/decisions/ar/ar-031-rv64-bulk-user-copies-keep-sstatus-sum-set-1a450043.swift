@@ -8,13 +8,13 @@ enum DecisionAR031Rv64BulkUserCopiesKeepSstatus1A450043 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         rv64 bulk user copies keep sstatus.SUM set around the whole copy and mirror the aarch64 conservative shape: head bytes align both sides only when their low three address bits agree, qword chunks perform the aligned copy, tail bytes finish it, and otherwise every user access remains byte granular. Their recoverable boundary is four exact access labels per direction (head, chunk, tail and byte fallback) plus the two single-word primitives, published link-order as fourteen machine words. Input shape failure returns before setting SUM; a user-access fault resumes only at the matching fixup, which clears SUM and returns failure.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.3 requires user accesses bracketed by sstatus.SUM with exact fault recovery but does not choose the bulk-copy shape. RISC-V does not guarantee ordinary supervisor doubleword access to unaligned addresses: an implementation may trap or emulate it, breaking both performance and the exact fault boundary. Byte fallback for incompatible relative alignments is therefore the only portable correctness baseline, while same-alignment copies still use doubleword chunks.
         """#)
 

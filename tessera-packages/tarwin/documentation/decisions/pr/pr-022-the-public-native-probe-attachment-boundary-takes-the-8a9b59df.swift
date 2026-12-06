@@ -8,13 +8,13 @@ enum DecisionPR022ThePublicNativeProbeAttachmentBoundary8A9B59DF {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         The public native probe-attachment boundary takes the pinned resource object and boot resource directory directly. It is the only public attach entry; scalar-boolean manifest/image attach helpers are module-internal implementation and conformance seams. The exact Probe resource is authenticated before the first image byte is read, and only then does the internal signed ELF/manifest state machine run.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 27.4 makes the Probe resource a condition of attachment. A public boolean native API could not distinguish the singleton resource object from a caller-supplied claim, while validating the image before authority did unauthenticated work and invited composition mistakes. Object identity is already the kernel's authority model, so the boundary consumes it directly; keeping the older helpers internal preserves focused state-machine tests without exposing a bypass.
         """#)
 

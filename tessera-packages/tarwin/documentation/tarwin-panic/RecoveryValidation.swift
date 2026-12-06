@@ -12,7 +12,7 @@ enum RecoveryValidation {
         DocText("Host and scale evidence").docHeading(1).tocID("host-scale")
 
         DocText(#"""
-        `TarwinPanicTests` and `TarwinPanicRecoveryTests` are the behavioral host suites. They prove state machines, panic-cause encoding, watchdog and lockup policy, recovery-session ordering, host wire behavior, media validation and error handling against controlled models. They do not prove that a kernel entered, that firmware preserved memory or that a physical UART or USB function carries the session.
+        `TarwinPanicTests` and `TarwinPanicRecoveryTests` are the behavioral host suites. They prove state machines, panic-cause encoding, watchdog and lockup policy, recovery-session ordering, host wire behavior, media validation and error handling against controlled models. `DirectMapDiagnosticsTests` additionally proves the physical-map boundary arithmetic and translation rules; `SecureElementEraseTests` proves canonical destruction-inventory completion, incomplete-retry ordering and separation of credential/data steps against a mailbox-wire model. They do not prove that a kernel entered, that firmware preserved memory or that a physical UART, USB function or secure element carries the session.
         """#)
 
         DocText(#"""
@@ -60,7 +60,7 @@ enum RecoveryValidation {
         DocText("Minimum validation for a change").docHeading(1).tocID("minimum")
 
         DocText(#"""
-        For recovery protocol or media changes, run the focused host tests and the relevant benchmark rows. Diagnostic rendering changes require `RecoveryInspectTests` and the inspection rows of `tarwin-recovery-bench`, which grow recovery and measurement logs sixteen-fold and reject superlinear cost growth. For serial framing changes, include serial-link model tests and at least one live probe when equipment exists. For recovery-kernel entry, memory-map or machine discovery changes, include the architecture's boot-set harness; for x64 that means `run-uefi.sh`, not the bare q35 probe. For panic-evidence format or validation changes, include exact export/inspection behavior and a boot harness that exercises boot-chain provenance where available.
+        For recovery protocol or media changes, run the focused host tests and the relevant benchmark rows. Diagnostic-memory changes require `DirectMapDiagnosticsTests`, embedded compilation and the architecture boot-set harness affected by the map; secure-element erase changes require `SecureElementEraseTests` plus the erase-ordering host tests. Diagnostic rendering changes require `RecoveryInspectTests` and the inspection rows of `tarwin-recovery-bench`, which grow recovery and measurement logs sixteen-fold and reject superlinear cost growth. For serial framing changes, include serial-link model tests and at least one live probe when equipment exists. For recovery-kernel entry, memory-map or machine discovery changes, include the architecture's boot-set harness; for x64 that means `run-uefi.sh`, not the bare q35 probe. For panic-evidence format or validation changes, include exact export/inspection behavior and a boot harness that exercises boot-chain provenance where available.
         """#)
 
         DocText(#"""

@@ -8,13 +8,13 @@ enum DecisionAX028X64BulkUserCopiesKeepAc49FE1E5F {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         x64 bulk user copies keep AC set around the whole copy and use ordinary qword MOV chunks after aligning the user side, without requiring the kernel side to share that alignment. Their recoverable fault boundary is therefore three exact access labels per direction (head byte, qword chunk and tail byte) plus the two single-word primitives, published link-order as twelve machine words. Input shape failure returns before STAC; a user-access fault resumes only at the matching fixup, which clears AC and returns failure, while a kernel-side fault is never an expected copy fault.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 10.3 requires all user memory access to use copy routines bracketed by STAC/CLAC with exact fault recovery but does not choose the bulk-copy shape. Unlike aarch64 and rv64, x64 ordinary supervisor MOV is architecturally valid unaligned, so forcing byte copies whenever relative alignments differ would multiply common IPC cost without buying correctness. Separating the user-access instruction from the kernel-side instruction preserves the essential invariant that only a user access can redirect to a fixup.
         """#)
 

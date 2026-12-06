@@ -8,13 +8,13 @@ enum DecisionTS090WorkIntervalCorePlacementUsesThe03419AC8 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Work-interval core placement uses the interval's remaining-work demand as a floor over the member's independent demand: the maximum of the two, never their sum. A wake composition that names an interval refuses a nonmember; multiple concurrent intervals are folded by their owner as a maximum before the single-interval composition.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         Section 12.4 requires the scheduler to use interval history to choose cores but does not define composition with independent thread demand or multiple intervals. The interval estimate and independent demand describe the same member's execution, so summing would double-count work and overprovision cores; the maximum is the smallest energy-aware floor consistent with both. Refusing a nonmember prevents a caller error from silently degrading to interval-unaware placement.
         """#)
 

@@ -8,13 +8,13 @@ enum DecisionTJ004SwiftqExecutesJobsByForkExec3C457F56 {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
-        DocText(#"""
+        DocMarkdown(#"""
         swiftq executes jobs by fork+exec of the exact submitted argv, never through a shell
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")
 
-        DocText(#"""
+        DocMarkdown(#"""
         A shell string re-parse would make quoting part of the wire contract and corrupt commands at the exact boundary the queue exists to make safe; exact argv with the caller's environment and working directory is the only faithful execution. `exec` failure exits 127 as a shell would, so drop-in behavior is preserved even in the failure case
         """#)
 
