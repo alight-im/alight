@@ -1,16 +1,21 @@
 import KCore
 
-// PAT entry assignment for object cache policies. Entries 0 (WB) and 3 (UC)
-// are the architected reset types; entry 6 is reprogrammed from UC- to WC
-// because the reset PAT carries no write-combining type. x64 has no stronger
-// uncacheable normal-memory type than UC, so device and uncached share it;
-// device exclusion is the mapping's job, not the memory type's. PAT MSR
-// bytes: 0=WB(6) 1=WT(4) 2=UC-(7) 3=UC(0) 4=WB(6) 5=WP(5) 6=WC(1) 7=UC(0).
-public let x64CachePat: UInt64 = 0x0001_0506_0007_0406
+/// PAT entry assignment for object cache policies. Entries 0 (WB) and 3 (UC)
+/// are the architected reset types; entry 6 is reprogrammed from UC- to WC
+/// because the reset PAT carries no write-combining type. x64 has no stronger
+/// uncacheable normal-memory type than UC, so device and uncached share it;
+/// device exclusion is the mapping's job, not the memory type's. PAT MSR
+/// bytes: 0=WB(6) 1=WT(4) 2=UC-(7) 3=UC(0) 4=WB(6) 5=WT(4) 6=WC(1) 7=UC(0); only entry 6 differs from reset.
+///
+/// Every leaf encoding in this file is valid only after the executing CPU has
+/// exact evidence for this image; `x64PublishPageAttributeTable` is the model
+/// operation and the kernel/AP entry assembly performs the target-machine
+/// publication before composition code runs.
+public let x64CachePat: UInt64 = 0x0001_0406_0007_0406
 
-// Tarwin's PAT-index assignment. Index 6 is WC after the boot PAT write;
-// index 3 is the architected-reset UC entry shared by uncached and device
-// mappings. Write-back uses index zero.
+/// Tarwin's PAT-index assignment. Index 6 is WC after exact PAT publication;
+/// index 3 is the architected-reset UC entry shared by uncached and device
+/// mappings. Write-back uses index zero.
 @_semantics("tarwin.context.any")
 public func x64CachePatIndex(_ policy: MemoryCachePolicy) -> UInt64 {
   switch policy {

@@ -32,7 +32,7 @@ public struct ServiceMessage {
     to area: ServiceArea, sender: inout HandleTable, receiver: inout HandleTable,
     invalidate: (UInt64) -> Void
   ) -> Bool {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe deliver(to: area, sender: &sender, peer: $0, invalidate: invalidate)
     }
   }
@@ -259,7 +259,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe reply(
         transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
         sender: &sender, peer: $0, invalidate: invalidate, retire: retire, notify: notify)

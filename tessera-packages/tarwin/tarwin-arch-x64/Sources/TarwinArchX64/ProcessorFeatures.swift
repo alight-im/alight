@@ -79,6 +79,10 @@ public struct X64TargetFeatures: Sendable {
   /// is instruction presence only: frequency, synchronization and conversion
   /// evidence remain time-composition facts.
   public let timestampCounter: Bool
+  /// CPUID.1:EDX[16], the page attribute table. Tarwin's user, kernel and
+  /// device leaf encodings rely on exact PAT memory types, so a processor
+  /// without the mechanism cannot be admitted as a Tarwin x64 CPU.
+  public let pageAttributeTable: Bool
   public let hasX2APICAndTSC: Bool
   /// IA32_PRED_CMD.IBPB availability from the Intel architectural leaf or
   /// the AMD extended feature leaf. This is mechanism availability, not a
@@ -106,7 +110,7 @@ public struct X64TargetFeatures: Sendable {
   /// Every non-virtualization CPU fact §5.1 makes mandatory for x64.
   @_semantics("tarwin.context.any")
   public var nonVirtualizationMandatoryComplete: Bool {
-    namedBaseline && invariantCounter && deadlineTimer && hasX2APICAndTSC
+    namedBaseline && invariantCounter && deadlineTimer && pageAttributeTable && hasX2APICAndTSC
   }
 
   /// The complete §5.1 x64 admission decision. Virtualization evidence is
@@ -136,6 +140,7 @@ public struct X64TargetFeatures: Sendable {
     invariantCounter = has(23, 1 << 8)
     deadlineTimer = has(10, 1 << 24)
     timestampCounter = has(11, 1 << 4)
+    pageAttributeTable = has(11, UInt64(1) << 16)
     hasX2APICAndTSC = has(10, 1 << 21) && has(11, (1 << 4) | (1 << 5) | (1 << 9))
     // CPUID.7.0:EDX[26] is the Intel IBRS/IBPB enumeration; AMD's original
     // enumeration is CPUID.80000008:EBX[12]. The fixed mandatory snapshot's

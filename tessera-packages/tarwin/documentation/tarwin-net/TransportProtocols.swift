@@ -64,7 +64,7 @@ enum TarwinNetTransportGuide {
         """#)
 
         DocText(#"""
-        The pipe's state is fixed-memory mechanism state: readable bytes, reassembly bytes, scheduler chunks, per-subflow integrity and facts, control events, address echoes and session records all occupy storage fixed at pipe creation. Full memory is explicit backpressure. `MpPipeLayout` now supplies that whole-pipe owner image; what remains is conversion of pump/worker object ownership. Protocol behavior is otherwise ahead of kernel-memory conversion.
+        The pipe's state is fixed-memory mechanism state: readable bytes, reassembly bytes, scheduler chunks, per-subflow integrity and facts, control events, address echoes and session records all occupy storage fixed at pipe creation. Full memory is explicit backpressure. `MpPipeLayout` supplies that whole-pipe owner image. Subflow service now consumes control options as fixed inline bodies rather than array scratch, and inbound mappings feed the receive plane directly from the subflow receive ring, including the ring's wrap split, instead of copying payload into temporary arrays. Session records are traversed as typed fixed tuples; array and set renderings live in `MpPipeHosted.swift` as compatibility adapters. What remains is separation of the pipe object and pump/worker owner graph from hosted allocation and collection ownership. Protocol behavior is otherwise ahead of kernel-memory conversion.
         """#)
 
         DocText("Evidence limits").docHeading(1).tocID("evidence-limits")

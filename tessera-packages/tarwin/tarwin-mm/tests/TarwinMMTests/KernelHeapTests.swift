@@ -282,6 +282,108 @@ private struct WaitingKernel: ReclamationWaitMachine {
   #expect(kernel.waits == 2)
 }
 
+private func fillKernelHeap(
+  _ heap: Handle, type: UInt64, size: UInt64 = 4_096, alignment: UInt64 = 16
+) -> [UnsafeMutableRawPointer] {
+  var held: [UnsafeMutableRawPointer] = []
+  while let pointer = heap.allocate(size: size, alignment: alignment, type: type, flags: .anyContext) {
+    held.append(pointer)
+  }
+  return held
+}
+
+/// The heap handle is the allocation owner kernel subsystems actually hold,
+/// so every object-producing §14.1 entry needs the same reclamation-waiting
+/// behavior as raw allocation. These are native-argument forms; reclamation
+/// itself runs outside the heap lock inside `WaitingKernel`.
+@Test func kernelHeapSleepableCountedAndUniqueEntriesWaitForReclamation() throws {
+  let fixture = try #require(HeapFixture(bytes: 1 << 20))
+  let heap = fixture.handle
+  var kernel = WaitingKernel(heap: heap, reclaimable: fillKernelHeap(heap, type: 52, size: 64))
+
+  #expect(
+    heap.allocateCounted(
+      size: 64, alignment: 16, descriptor: descriptor, type: 52,
+      flags: .anyContext, waitingOn: &kernel) == nil)
+  #expect(kernel.waits == 0)
+  let counted = try #require(
+    heap.allocateCounted(
+      size: 64, alignment: 16, descriptor: descriptor, type: 52,
+      flags: .sleepable, waitingOn: &kernel))
+  #expect(kernel.waits == 1)
+  heap.release(counted)
+  #expect(fixture.world.destroyed == [UInt(bitPattern: counted)])
+
+  kernel.reclaimable = fillKernelHeap(heap, type: 52, size: 64)
+  let unique = try #require(
+    heap.allocateUnique(
+      size: 64, alignment: 16, descriptor: descriptor, type: 52,
+      flags: .sleepable, waitingOn: &kernel))
+  #expect(kernel.waits == 2)
+  heap.free(unique)
+  #expect(fixture.world.destroyed == [UInt(bitPattern: counted), UInt(bitPattern: unique)])
+}
+
+/// A sleepable reallocation is atomic at every retry: the failed immediate
+/// attempt preserves the old allocation and bytes, while the retry after
+/// reclamation copies them into zero-filled replacement storage exactly once.
+@Test func kernelHeapSleepableReallocationRetriesAtomicallyAfterReclamation() throws {
+  let fixture = try #require(HeapFixture(bytes: 4 << 20))
+  let heap = fixture.handle
+  let original = try #require(
+    heap.allocate(size: 65_537, alignment: 4_096, type: 60, flags: .anyContext))
+  original.storeBytes(of: UInt64(0x5aa5), as: UInt64.self)
+  var kernel = WaitingKernel(
+    heap: heap,
+    reclaimable: fillKernelHeap(heap, type: 60, size: 80_000, alignment: 4_096))
+  #expect(!kernel.reclaimable.isEmpty)
+
+  #expect(
+    heap.reallocate(original, size: 80_000, alignment: 4_096, flags: .anyContext, waitingOn: &kernel)
+      == nil)
+  #expect(kernel.waits == 0)
+  #expect(original.load(as: UInt64.self) == 0x5aa5)
+
+  let grown = try #require(
+    heap.reallocate(original, size: 80_000, alignment: 4_096, flags: .sleepable, waitingOn: &kernel))
+  #expect(kernel.waits == 1)
+  #expect(grown.load(as: UInt64.self) == 0x5aa5)
+  #expect(grown.load(fromByteOffset: 65_537, as: UInt8.self) == 0)
+  heap.free(grown)
+}
+
+/// Request-shaped entries use the context carried by the request itself:
+/// `.anyContext` remains exactly one non-sleeping attempt, while `.sleepable`
+/// retries only after the pressure machine frees memory.
+@Test func kernelHeapSleepableRequestEntriesUseTheRequestContext() throws {
+  let fixture = try #require(HeapFixture(bytes: 1 << 20))
+  let heap = fixture.handle
+  let immediate = try #require(
+    KernelAllocationRequest(size: 4_096, alignment: 16, type: 57, context: .anyContext))
+  let sleepable = try #require(
+    KernelAllocationRequest(size: 4_096, alignment: 16, type: 57, context: .sleepable))
+  var kernel = WaitingKernel(heap: heap, reclaimable: fillKernelHeap(heap, type: 57))
+
+  #expect(heap.allocate(immediate, waitingOn: &kernel) == nil)
+  #expect(kernel.waits == 0)
+  let raw = try #require(heap.allocate(sleepable, waitingOn: &kernel))
+  #expect(kernel.waits == 1)
+  heap.free(raw)
+
+  kernel.reclaimable = fillKernelHeap(heap, type: 57)
+  let counted = try #require(
+    heap.allocateCounted(sleepable, descriptor: descriptor, waitingOn: &kernel))
+  #expect(kernel.waits == 2)
+  heap.release(counted)
+
+  kernel.reclaimable = fillKernelHeap(heap, type: 57)
+  let unique = try #require(
+    heap.allocateUnique(sleepable, descriptor: descriptor, waitingOn: &kernel))
+  #expect(kernel.waits == 3)
+  heap.free(unique)
+  #expect(fixture.world.destroyed.count == 2)
+}
+
 /// kcore's collections allocate through the heap as any `KernelAllocator`.
 @Test func kernelHeapBacksKCoreCollections() throws {
   let fixture = try #require(HeapFixture(bytes: 4 << 20))

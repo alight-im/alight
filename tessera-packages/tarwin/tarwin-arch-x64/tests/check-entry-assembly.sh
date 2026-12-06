@@ -26,9 +26,15 @@ llvm_objdump=$(llvm_tool llvm-objdump)
 
 x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
+x64_swiftq_compile clang --target=x86_64-none-elf -c \
+  "$root/Sources/TarwinArchX64Asm/Cache.S" -o "$out/Cache.o"
+x64_swiftq_compile clang --target=x86_64-none-elf -c \
+  "$root/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
 
 defined="$out/defined"
 "$llvm_nm" --defined-only "$out/Entry.o" >"$defined"
+"$llvm_nm" --defined-only "$out/Cache.o" >>"$defined"
+"$llvm_nm" --defined-only "$out/Memory.o" >>"$defined"
 for symbol in \
   tarwin_x64_kernel_entry \
   tarwin_x64_activate_shadow_stack \
@@ -554,4 +560,24 @@ publish = initial.index('mov $TARWIN_X64_MSR_PL3_SSP, %ecx')
 if not arm < publish:
     raise SystemExit('first user entry does not arm IA32_U_CET before IA32_PL3_SSP')
 PY
+
+# PAT publication is architectural evidence, not a cache-policy preference:
+# both the boot CPU's kernel entry and the common application-processor tail
+# write the complete IA32_PAT image only after CPUID evidence and require
+# exact EDX:EAX readback before composition may use leaf-encoded WC memory.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'CHECKPAT'
+import sys
+text = open(sys.argv[1]).read()
+for required in (
+    '.equ TARWIN_X64_PAT_IMAGE_LO, 0x00070406',
+    '.equ TARWIN_X64_PAT_IMAGE_HI, 0x00010406'):
+    if required not in text:
+        raise SystemExit('missing PAT image constant ' + required)
+for required in (
+    'bt $16, %edx', 'mov $0x277, %ecx', 'wrmsr', 'rdmsr',
+    'cmp $TARWIN_X64_PAT_IMAGE_LO, %eax', 'cmp $TARWIN_X64_PAT_IMAGE_HI, %edx'):
+    count = text.count(required)
+    if count < 2:
+        raise SystemExit('PAT publication is not replicated on boot and AP paths: ' + required)
+CHECKPAT
 echo "x64 entry assembly: cross-assembled and link boundary checked"

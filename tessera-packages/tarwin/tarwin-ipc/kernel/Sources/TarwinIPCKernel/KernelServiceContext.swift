@@ -485,7 +485,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     // commit consumes that one prepared token.
     var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
     if copyOnWrite {
-      let read = withUnsafeMutableBytes(of: &head) { raw in
+      let read = unsafe withUnsafeMutableBytes(of: &head) { raw in
         unsafe calls.readWords(
           from: parameters.requestAddress, into: raw.bindMemory(to: UInt64.self))
       }
@@ -501,7 +501,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
         + parameters.requestHandleCount * 8,
       bytes: copyOnWrite ? nil : byteSpan
     ) { names, bytes in
-      withUnsafeBytes(of: &head) { headerBytes in
+      unsafe withUnsafeBytes(of: &head) { headerBytes in
         let messageBytes: UnsafeRawBufferPointer
         if copyOnWrite {
           unsafe messageBytes = headerBytes
@@ -789,7 +789,7 @@ extension KernelServiceContext: ServiceReceiveContext {
           pageSize: serviceTransfers.pageSize)
         var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
         if copyOnWrite {
-          let read = withUnsafeMutableBytes(of: &head) { raw in
+          let read = unsafe withUnsafeMutableBytes(of: &head) { raw in
             unsafe calls.readWords(from: replying.bytes, into: raw.bindMemory(to: UInt64.self))
           }
           guard read else { return done() }
@@ -804,7 +804,7 @@ extension KernelServiceContext: ServiceReceiveContext {
           names: replying.handles..<replying.handles + UInt64(replying.handleCount) * 8,
           bytes: copyOnWrite ? nil : byteSpan
         ) { replyNames, replyBytes in
-          withUnsafeBytes(of: &head) { headerBytes in
+          unsafe withUnsafeBytes(of: &head) { headerBytes in
             let messageBytes: UnsafeRawBufferPointer
             if copyOnWrite {
               unsafe messageBytes = headerBytes
@@ -1112,7 +1112,7 @@ extension KernelServiceContext: ServiceReplyContext {
       pageSize: serviceTransfers.pageSize)
     var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
     if copyOnWrite {
-      let read = withUnsafeMutableBytes(of: &head) { raw in
+      let read = unsafe withUnsafeMutableBytes(of: &head) { raw in
         unsafe calls.readWords(from: response, into: raw.bindMemory(to: UInt64.self))
       }
       guard read else {
@@ -1129,7 +1129,7 @@ extension KernelServiceContext: ServiceReplyContext {
       names: responseHandles..<responseHandles + UInt64(responseHandleCount) * 8,
       bytes: copyOnWrite ? nil : byteSpan
     ) { names, bytes in
-      withUnsafeBytes(of: &head) { headerBytes in
+      unsafe withUnsafeBytes(of: &head) { headerBytes in
         let messageBytes: UnsafeRawBufferPointer
         if copyOnWrite {
           unsafe messageBytes = headerBytes

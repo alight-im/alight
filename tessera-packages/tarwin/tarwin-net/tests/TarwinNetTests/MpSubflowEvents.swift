@@ -29,7 +29,25 @@ final class MpSubflowEventsTests: XCTestCase {
     body.withUnsafeBytes { events.appendControl(subtype: subtype, body: PacketBytes($0)) }
   }
 
-  private func takeControl(_ events: MpSubflowEvents, room: Int = 38) -> (UInt8, [UInt8])? {
+  /// Drain through the fixed inline primitive, rendering bytes only for
+  /// XCTest's equality surface. The implementation under test never uses
+  /// this array.
+  private func takeControl(_ events: MpSubflowEvents) -> (UInt8, [UInt8])? {
+    guard let taken = events.takeControl() else { return nil }
+    var bytes: [UInt8] = []
+    taken.body.withBytes { body in
+      var index = 0
+      while index < body.count {
+        bytes.append(body[index])
+        index += 1
+      }
+    }
+    return (taken.subtype, bytes)
+  }
+
+  /// Drain through the writer compatibility adapter, preserving its exact
+  /// short-room behavior as a hosted contract.
+  private func takeControlWriter(_ events: MpSubflowEvents, room: Int) -> (UInt8, [UInt8])? {
     var body = [UInt8](repeating: 0xee, count: room)
     let taken: (UInt8, Int)? = body.withUnsafeMutableBytes { bytes in
       var writer = PacketWriter(bytes)
@@ -111,9 +129,9 @@ final class MpSubflowEventsTests: XCTestCase {
         appendControl(events, 3, [UInt8](repeating: 1, count: MpSubflowEvents.controlBodyLimit + 1)))
       XCTAssertTrue(events.isEmpty(.control))
       XCTAssertTrue(appendControl(events, 4, [9, 8, 7, 6]))
-      XCTAssertNil(takeControl(events, room: 3))
+      XCTAssertNil(takeControlWriter(events, room: 3))
       XCTAssertEqual(events.count(.control), 1)
-      let taken = takeControl(events, room: 4)
+      let taken = takeControlWriter(events, room: 4)
       XCTAssertEqual(taken?.0, 4)
       XCTAssertEqual(taken?.1, [9, 8, 7, 6])
     }

@@ -349,7 +349,7 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
       else { return portError(1) }
       var raw = InlineArray<6, UInt64>(repeating: 0)
       guard
-        withUnsafeMutableBytes(
+        unsafe withUnsafeMutableBytes(
           of: &raw, {
             // Invariant: `$0` is the initialized storage of the fixed local
             // word array and is passed only to the fault-recoverable copy.
@@ -376,7 +376,7 @@ public struct PortCalls<C: PortNamespace>: CallProvider {
       }
       var raw = InlineArray<8, UInt64>(repeating: 0)
       guard
-        withUnsafeMutableBytes(
+        unsafe withUnsafeMutableBytes(
           of: &raw, {
             // Invariant: `$0` is the initialized storage of the fixed local
             // word array and is passed only to the fault-recoverable copy.

@@ -145,7 +145,7 @@ public struct ChannelPair: ~Copyable {
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe directCall(
         service: service, from: end, waiting: waiting, transaction: transaction,
         deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,

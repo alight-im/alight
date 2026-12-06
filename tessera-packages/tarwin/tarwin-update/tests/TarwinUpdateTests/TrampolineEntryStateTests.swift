@@ -59,15 +59,28 @@ import Testing
   }
 
   /// CET, address-space separation, supervisor and user protection keys,
-  /// supervisor access protections, process-context identifiers and global
-  /// translations must not cross the x64 trampoline's root switch, while the
-  /// long-mode enables of the machine remain architectural state.
+  /// supervisor access protections, write enforcement, process-context
+  /// identifiers and global translations must not cross the x64 trampoline's
+  /// root switch, while the long-mode enables of the machine remain
+  /// architectural state.
   @Test func x64NeutralStateIsExact() {
-    let architectural: UInt64 = 1 << 5  // PAE
-    #expect(SoftRebootTrampolineEntryControl.x64Neutral(cr4: architectural))
+    let architecturalCR4: UInt64 = 1 << 5  // PAE
+    let architecturalCR0: UInt64 = 0x8000_0001  // PG and PE, with WP clear.
+    let flags: UInt64 = 0x2
+    #expect(
+      SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: architecturalCR0, cr4: architecturalCR4, rflags: flags))
     for bit in [7, 11, 17, 20, 21, 22, 23, 24, 27] {
-      #expect(!SoftRebootTrampolineEntryControl.x64Neutral(cr4: architectural | (UInt64(1) << bit)))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: architecturalCR0, cr4: architecturalCR4 | (UInt64(1) << bit), rflags: flags))
     }
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: architecturalCR0 | (1 << 16), cr4: architecturalCR4, rflags: flags))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: architecturalCR0, cr4: architecturalCR4, rflags: flags | (1 << 18)))
   }
 
   /// rv64's unrelated environment and floating-point/vector state survive;

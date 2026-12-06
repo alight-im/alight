@@ -36,7 +36,21 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
     default: return nil
     }
   }
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+  /// Copy an Appendix A.3 argument tail through the same fault-recoverable
+  /// byte input the trace record fields use. The present train arities fit
+  /// the reference architectures' direct registers, but the provider is
+  /// architecture-neutral and must not silently mis-gather a tail on a
+  /// narrower entry contract; the dispatcher has already proved the tail's
+  /// alignment and user-range containment.
+  // Invariant: `into` is dispatcher-owned kernel scratch. A user address is
+  // never made a pointer here; every byte comes through the context's copy.
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe copyTailWordsThroughBytes(from: address, into: destination) { from, bytes in
+      unsafe context.readBytes(from: from, into: bytes)
+    }
+  }
 
   private static func error(_ code: UInt32) -> CallResult {
     CallResult(status: syscallStatus(code, 1))

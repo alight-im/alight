@@ -45,10 +45,11 @@ public struct ParavirtualStealEvidence: Equatable, Sendable {
 /// pinned, readable and registered or host-discovered for the lane's whole
 /// lifetime; the unsafe initializer is where the composition makes that
 /// memory-lifetime promise once. Construction validates machine shape and the
-/// virtual alignment implied by the architecture's physical-placement rules,
-/// but it cannot prove that a virtual pointer translates to the registered
-/// physical address: that correspondence remains the composition's mapping
-/// invariant.
+/// virtual alignment implied by the architecture's physical-placement rules.
+/// The registration compositions also require exact virtual-to-physical
+/// translation evidence before mutation; continuing translation stability and
+/// pin lifetime remain the composition's unsafe memory invariant because a
+/// lane cannot prove that the caller will not later remap or reuse the page.
 @safe
 public struct ParavirtualStealLane: Equatable, @unchecked Sendable {
   public let cpu: UInt64
@@ -121,6 +122,9 @@ public struct ParavirtualStealLane: Equatable, @unchecked Sendable {
 /// visible. `.invalidRecord` means the caller's virtual mapping does not
 /// satisfy the record alignment invariant; it is validated before the
 /// architecture-specific mutation so it never leaves a hidden registration.
+/// `.untranslatedRecord` and `.translationMismatch` are also pre-MSR proof
+/// failures: the memory the guest would read is missing or is not the physical
+/// record being registered.
 public enum X64ParavirtualStealLaneOutcome: Equatable, Sendable {
   case bound(ParavirtualStealLane)
   case invalidCPU
@@ -130,10 +134,14 @@ public enum X64ParavirtualStealLaneOutcome: Equatable, Sendable {
   case readbackUnavailable
   case readbackMismatch(UInt64)
   case invalidRecord
+  case untranslatedRecord
+  case translationMismatch(UInt64)
 }
 
 /// Why executing one rv64 steal-time lane setup did not produce a lane.
-/// `.refused` preserves the exact nonzero SBI completion word.
+/// `.refused` preserves the exact nonzero SBI completion word. Translation
+/// outcomes occur before any ECALL and mean the virtual memory being bound is
+/// not proven to be the physical record whose address would be registered.
 public enum Rv64ParavirtualStealLaneOutcome: Equatable, Sendable {
   case bound(ParavirtualStealLane)
   case invalidCPU
@@ -141,6 +149,8 @@ public enum Rv64ParavirtualStealLaneOutcome: Equatable, Sendable {
   case invalidPlacement
   case refused(UInt64)
   case invalidRecord
+  case untranslatedRecord
+  case translationMismatch(UInt64)
 }
 
 /// Why executing one aarch64 steal-time discovery and mapping did not
@@ -187,15 +197,18 @@ public enum ParavirtualStealLanes {
 
   /// Register and bind the x64 steal-time record of the virtual CPU executing
   /// this call. `address` is the guest-physical address of the same memory
-  /// `record` addresses virtually. Machine-shape validation precedes feature
-  /// evidence; placement validation precedes the MSR write; exactly one write
-  /// and, after it succeeds, exactly one readback are made. The lane exists
-  /// only for `.completed` registration evidence and an aligned virtual
-  /// record.
+  /// `record` addresses virtually, and `translate` is the architecture
+  /// memory-management proof of that correspondence. Machine-shape validation
+  /// precedes feature evidence; placement and memory-shape validation precede
+  /// translation; a shape-valid record is translated exactly once before the
+  /// MSR write. Exactly one write and, after it succeeds, exactly one readback
+  /// are made. The lane exists only for `.completed` registration evidence and
+  /// an aligned virtual record whose translation is exactly `address`.
   @_semantics("tarwin.context.any")
   @unsafe public static func x64ForCurrentCPU(
     cpu: UInt64, cpuCount: UInt64, address: UInt64, physicalBits: UInt8,
     record: UnsafeRawPointer, hypervisor: ParavirtualHypervisor?,
+    translate: (UnsafeRawPointer) -> UInt64?,
     writeMSR: (UInt32, UInt64) -> Bool, readMSR: (UInt32) -> UInt64?
   ) -> X64ParavirtualStealLaneOutcome {
     guard validCPU(cpu, cpuCount: cpuCount) else { return .invalidCPU }
@@ -206,6 +219,8 @@ public enum ParavirtualStealLanes {
     guard let lane = unsafe ParavirtualStealLane(
       cpu: cpu, cpuCount: cpuCount, format: .x64, record: record)
     else { return .invalidRecord }
+    guard let translated = unsafe translate(record) else { return .untranslatedRecord }
+    guard translated == address else { return .translationMismatch(translated) }
     switch X64ParavirtualRegistrationExecution.invokeStealTime(
       plan, writeMSR: writeMSR, readMSR: readMSR)
     {
@@ -218,13 +233,18 @@ public enum ParavirtualStealLanes {
   }
 
   /// Register and bind the rv64 SBI steal-time record of the hart executing
-  /// this call. The closure receives exactly the extension, function, address
-  /// and flag operands of the host contract. At most one ECALL is made, and
-  /// its nonzero a0 completion is preserved rather than interpreted.
+  /// this call. `translate` must prove that `record` is exactly the
+  /// guest-physical `address` being registered; a shape-valid record is
+  /// translated once before any ECALL so a pointer/address mismatch cannot
+  /// become a hidden host registration. The ECALL closure receives exactly
+  /// the extension, function, address and flag operands of the host contract.
+  /// At most one ECALL is made, and its nonzero a0 completion is preserved
+  /// rather than interpreted.
   @_semantics("tarwin.context.any")
   @unsafe public static func rv64ForCurrentCPU(
     cpu: UInt64, cpuCount: UInt64, address: UInt64, physicalBits: UInt8,
     record: UnsafeRawPointer, hypervisor: ParavirtualHypervisor?,
+    translate: (UnsafeRawPointer) -> UInt64?,
     ecall: (UInt64, UInt64, UInt64, UInt64, UInt64) -> (UInt64, UInt64)
   ) -> Rv64ParavirtualStealLaneOutcome {
     guard validCPU(cpu, cpuCount: cpuCount) else { return .invalidCPU }
@@ -235,6 +255,8 @@ public enum ParavirtualStealLanes {
     guard let lane = unsafe ParavirtualStealLane(
       cpu: cpu, cpuCount: cpuCount, format: .sbi, record: record)
     else { return .invalidRecord }
+    guard let translated = unsafe translate(record) else { return .untranslatedRecord }
+    guard translated == address else { return .translationMismatch(translated) }
     switch Rv64StealTimeRegistration.invoke(call, ecall: ecall) {
     case .completed:
       return .bound(lane)

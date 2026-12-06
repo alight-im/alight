@@ -213,6 +213,16 @@ final class Host: @unchecked Sendable {
     words.deallocate()
   }
 
+  /// The production object-lifecycle routing over this host's spaces, which
+  /// is what the machine's hooks forward to: the tests then exercise the
+  /// routing a kernel composition uses rather than a test duplicate of it.
+  var lifecycle: KernelObjectLifecycle {
+    KernelObjectLifecycle(
+      channels: UnsafePointer(channels), ports: UnsafePointer(ports),
+      observers: UnsafePointer(observers), timers: UnsafePointer(timers),
+      polling: polling.map { UnsafePointer($0) })
+  }
+
   func process(handles: Int) -> UnsafeMutablePointer<ProcessCallState> {
     let slots = slab(ThreadSlot.self, 4)
     slots.initialize(repeating: ThreadSlot())
@@ -455,36 +465,32 @@ final class Host: @unchecked Sendable {
       return copy.storeUserWord(object.pointee.koid, to: address) ? .written(8) : .fault
     }
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
-      if host.channels.pointee.destroy(header) { return }
-      if host.ports.pointee.destroy(header) { return }
-      if host.timers.pointee.destroy(header) { return }
+      if host.lifecycle.destroyedObject(header) { return }
       let koid = header.pointee.koid
       host.record { $0.destroyed.append(koid) }
     }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {
-      if kind == TarwinKind.channel { host.channels.pointee.lastHandleClosed(koid: koid) }
-      if kind == TarwinKind.port { host.ports.pointee.lastHandleClosed(koid: koid) }
+      host.lifecycle.lastHandleClosed(koid: koid, kind: kind)
       host.record { $0.lastClosed.append(koid) }
     }
     func invalidated(process: UInt64, name: UInt64) {
-      host.ports.pointee.invalidated(process: process, name: name)
+      host.lifecycle.invalidatedName(process: process, name: name)
       host.record { $0.invalidatedNames.append(name) }
     }
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
-      host.observers.pointee.signalsChanged(koid: object.pointee.koid)
+      host.lifecycle.objectSignalsChanged(object)
       host.record { $0.signalChanges += 1 }
     }
     func portEvent(_ event: PortQueueEvent) {
-      if case .rearm(_, let operation) = event { host.observers.pointee.consumed(operation) }
+      host.lifecycle.portQueueEvent(event)
       host.record { $0.portEvents.append(event) }
     }
     func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
-      host.observers.pointee.cancelled(operation)
-      host.timers.pointee.cancelled(operation)
+      host.lifecycle.cancelPortOperation(port: port, source: source, operation: operation)
       host.record { $0.cancelledOperations += 1 }
     }
     func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
-      host.observers.pointee.portClosed(operation)
+      host.lifecycle.disarmPortOperation(port: port, source: source, operation: operation)
       host.record { $0.disarmedOperations += 1 }
     }
     func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)

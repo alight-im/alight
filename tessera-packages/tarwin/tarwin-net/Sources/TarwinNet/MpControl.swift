@@ -368,11 +368,30 @@ public struct MpAddressEchoQueue {
     return true
   }
 
+  /// The oldest echo in fixed inline form, still queued. This is the
+  /// kernel composition surface: at most twenty bytes cross the queue
+  /// boundary, and they cross them without array or writer scratch.
+  public func peek() -> MpControlBody? {
+    guard count != 0 else { return nil }
+    let at = slot(Int(words[1]))
+    let length = Int(words[at])
+    var body = MpControlBody()
+    var index = 0
+    while index < length {
+      // Invariant: append checked `length <= bodyLimit`, which is below
+      // `MpControlBody.capacity`.
+      precondition(body.append(Self.byte(words[at + 1 + index / 8], at: index)))
+      index += 1
+    }
+    return body
+  }
+
   /// Write the oldest echo without removing it. False when none is owed
-  /// or the writer has no room.
-  public func peek(into body: inout PacketWriter) -> Bool {
+  /// or the writer has no room. This writer form is a compatibility
+  /// adapter over the fixed inline primitive.
+  public func peek(into writer: inout PacketWriter) -> Bool {
     guard count != 0 else { return false }
-    return self.body(at: Int(words[1]), into: &body)
+    return body(at: Int(words[1]), into: &writer)
   }
 
   /// Drop the oldest echo after publication succeeds.

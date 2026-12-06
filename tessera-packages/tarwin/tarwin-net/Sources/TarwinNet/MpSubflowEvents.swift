@@ -40,6 +40,68 @@ public struct MpAcknowledgmentFact: Equatable, Sendable {
   }
 }
 
+/// The wire body of one multipath control option held inline. Control
+/// bodies are at most thirty-eight octets (what a TCP option carries after
+/// kind and length), so copying one into this fixed value is exact and
+/// allocation-free. `withBytes` lends only the meaningful prefix as a
+/// packet view; the value itself remains the owner of the bytes.
+public struct MpControlBody {
+  public static var capacity: Int { MpSubflowEvents.controlBodyLimit }
+
+  public private(set) var count = 0
+  private var bytes = InlineArray<38, UInt8>(repeating: 0)
+
+  public init() {}
+
+  /// Append one octet. False, changing nothing, beyond the fixed capacity.
+  @discardableResult
+  public mutating func append(_ byte: UInt8) -> Bool {
+    guard count < Self.capacity else { return false }
+    bytes[count] = byte
+    count += 1
+    return true
+  }
+
+  public subscript(index: Int) -> UInt8 {
+    precondition(index >= 0 && index < count)
+    return bytes[index]
+  }
+
+  /// Write the body atomically through a packet writer over the inline
+  /// storage. False leaves the value empty; a successful write takes the
+  /// writer's exact count. This is how fixed-memory composition encodes a
+  /// control option without array scratch.
+  @discardableResult
+  public mutating func write(_ encode: (inout PacketWriter) -> Bool) -> Bool {
+    var written = 0
+    let ok = withUnsafeMutableBytes(of: &bytes) { raw in
+      var writer = PacketWriter(raw)
+      guard encode(&writer) else { return false }
+      written = writer.count
+      return true
+    }
+    guard ok else {
+      count = 0
+      return false
+    }
+    count = written
+    return true
+  }
+
+  /// Run `body` over the meaningful octets where they lie. The copy inside
+  /// this method is inline storage only; it exists because Swift's byte
+  /// view of a value needs a stable mutable binding for the call.
+  public func withBytes<R>(_ body: (PacketBytes) -> R) -> R {
+    var copy = self
+    return withUnsafeBytes(of: &copy.bytes) { raw in
+      // Invariant: `count <= capacity`, whose inline storage is exactly
+      // `raw.count` bytes. The view cannot escape because `body` is
+      // nonescaping and the copied storage dies with this call.
+      body(PacketBytes(UnsafeRawBufferPointer(rebasing: raw[0..<count])))
+    }
+  }
+}
+
 /// The kinds of fact a subflow reports to its session, each in a queue of
 /// its own.
 public enum MpSubflowEventKind: Int, Sendable {
@@ -331,9 +393,29 @@ public struct MpSubflowEvents {
     return true
   }
 
+  /// The oldest control option in inline form, removed. This is the kernel
+  /// composition surface: the body leaves the packed owner words exactly
+  /// once, in fixed inline storage, with no array or writer scratch.
+  public func takeControl() -> (subtype: UInt8, body: MpControlBody)? {
+    guard let at = first(.control) else { return nil }
+    let length = Int(truncatingIfNeeded: words[at] >> 8 & 0xff)
+    var body = MpControlBody()
+    var index = 0
+    while index < length {
+      // Invariant: an appended control body was checked against
+      // `controlBodyLimit`, which is `MpControlBody.capacity`.
+      precondition(body.append(UInt8(
+        truncatingIfNeeded: words[at + 1 + index / 8] >> UInt64(index % 8 * 8))))
+      index += 1
+    }
+    pop(.control)
+    return (UInt8(truncatingIfNeeded: words[at]), body)
+  }
+
   /// The oldest control option, removed: its subtype, and its body written
   /// to `body`. Nil, changing nothing, when there is none or `body` has no
-  /// room for it.
+  /// room for it. This writer-shaped form is a compatibility adapter over
+  /// the fixed inline primitive.
   public func takeControl(into body: inout PacketWriter) -> UInt8? {
     guard let at = first(.control) else { return nil }
     let length = Int(truncatingIfNeeded: words[at] >> 8 & 0xff)

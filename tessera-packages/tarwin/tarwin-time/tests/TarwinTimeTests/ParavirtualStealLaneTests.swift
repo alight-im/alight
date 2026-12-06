@@ -90,9 +90,14 @@ private final class LaneMSREndpoint {
     memory.publish(stolen: 1_234, preempted: true, format: .x64)
     let endpoint = LaneMSREndpoint()
 
+    var translations = 0
     let outcome = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
       cpu: 3, cpuCount: 8, address: 0x6000, physicalBits: 48,
       record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { pointer in
+        translations += 1
+        return pointer == UnsafeRawPointer(memory.memory) ? 0x6000 : nil
+      },
       writeMSR: endpoint.write, readMSR: endpoint.read)
 
     guard case .bound(let lane) = outcome else {
@@ -104,6 +109,7 @@ private final class LaneMSREndpoint {
     #expect(endpoint.writes.map { $0.0 } == [ParavirtualGuestABI.x64StealTimeMSR])
     #expect(endpoint.writes.map { $0.1 } == [0x6000 | 1])
     #expect(endpoint.reads == [ParavirtualGuestABI.x64StealTimeMSR])
+    #expect(translations == 1)
     #expect(
       lane.evidence(barrier: {})
         == ParavirtualStealEvidence(
@@ -114,9 +120,14 @@ private final class LaneMSREndpoint {
   @Test func x64SetupNeverInvokesMSRsForInvalidCPUOrMissingFeature() {
     let memory = LaneStealMemory()
     let endpoint = LaneMSREndpoint()
+    var translations = 0
     let invalidCPU = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
       cpu: 8, cpuCount: 8, address: 0x6000, physicalBits: 48,
       record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0x6000
+      },
       writeMSR: endpoint.write, readMSR: endpoint.read)
     #expect(invalidCPU == .invalidCPU)
 
@@ -126,10 +137,15 @@ private final class LaneMSREndpoint {
     let unavailable = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
       cpu: 0, cpuCount: 8, address: 0x6000, physicalBits: 48,
       record: UnsafeRawPointer(memory.memory), hypervisor: noSteal,
+      translate: { _ in
+        translations += 1
+        return 0x6000
+      },
       writeMSR: endpoint.write, readMSR: endpoint.read)
     #expect(unavailable == .unavailable)
     #expect(endpoint.writes.isEmpty)
     #expect(endpoint.reads.isEmpty)
+    #expect(translations == 0)
   }
 
   @Test func x64MisalignedVirtualMemoryIsRejectedBeforeAnyRegistration() {
@@ -138,11 +154,80 @@ private final class LaneMSREndpoint {
     // definitely a misaligned virtual record address.
     let offset = 1
     let endpoint = LaneMSREndpoint()
+    var translations = 0
     let outcome = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
       cpu: 0, cpuCount: 1, address: 0x6000, physicalBits: 48,
       record: UnsafeRawPointer(memory.memory.advanced(by: offset)), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0x6000
+      },
       writeMSR: endpoint.write, readMSR: endpoint.read)
     #expect(outcome == .invalidRecord)
+    #expect(endpoint.writes.isEmpty)
+    #expect(endpoint.reads.isEmpty)
+    #expect(translations == 0)
+  }
+
+  @Test func translationIsNotConsultedForInvalidPhysicalPlacement() {
+    let memory = LaneStealMemory()
+    let endpoint = LaneMSREndpoint()
+    var translations = 0
+    let x64 = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0, physicalBits: 5,
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0
+      },
+      writeMSR: endpoint.write, readMSR: endpoint.read)
+    #expect(x64 == .invalidPlacement)
+    #expect(endpoint.writes.isEmpty)
+
+    var calls = 0
+    let rv64 = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0, physicalBits: 5,
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0
+      },
+      ecall: { _, _, _, _, _ in
+        calls += 1
+        return (0, 0)
+      })
+    #expect(rv64 == .invalidPlacement)
+    #expect(calls == 0)
+    #expect(translations == 0)
+  }
+
+  @Test func x64MissingOrMismatchedTranslationIsRejectedBeforeAnyMSR() {
+    let memory = LaneStealMemory()
+    let endpoint = LaneMSREndpoint()
+    var translations = 0
+    let untranslated = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0x6000, physicalBits: 48,
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { pointer in
+        translations += 1
+        return pointer == UnsafeRawPointer(memory.memory) ? nil : 0x6000
+      },
+      writeMSR: endpoint.write, readMSR: endpoint.read)
+    #expect(untranslated == .untranslatedRecord)
+    #expect(translations == 1)
+    #expect(endpoint.writes.isEmpty)
+    #expect(endpoint.reads.isEmpty)
+
+    let mismatched = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0x6000, physicalBits: 48,
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0x7000
+      },
+      writeMSR: endpoint.write, readMSR: endpoint.read)
+    #expect(mismatched == .translationMismatch(0x7000))
+    #expect(translations == 2)
     #expect(endpoint.writes.isEmpty)
     #expect(endpoint.reads.isEmpty)
   }
@@ -154,6 +239,7 @@ private final class LaneMSREndpoint {
     let outcome = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
       cpu: 0, cpuCount: 1, address: 0x6000, physicalBits: 48,
       record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { _ in 0x6000 },
       writeMSR: endpoint.write, readMSR: endpoint.read)
     #expect(outcome == .readbackMismatch(0x6000))
     #expect(endpoint.writes.count == 1)
@@ -164,13 +250,18 @@ private final class LaneMSREndpoint {
     let memory = LaneStealMemory()
     memory.publish(stolen: 777, preempted: false, format: .sbi)
     var operands: [(UInt64, UInt64, UInt64, UInt64, UInt64)] = []
+    var translations = 0
     let outcome = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
       cpu: 5, cpuCount: 6, address: 0x8000_1000, physicalBits: 41,
-      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost
-    ) { a7, a6, a0, a1, a2 in
-      operands.append((a7, a6, a0, a1, a2))
-      return (0, 0)
-    }
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { pointer in
+        translations += 1
+        return pointer == UnsafeRawPointer(memory.memory) ? 0x8000_1000 : nil
+      },
+      ecall: { a7, a6, a0, a1, a2 in
+        operands.append((a7, a6, a0, a1, a2))
+        return (0, 0)
+      })
 
     guard case .bound(let lane) = outcome else {
       Issue.record("completed exact SBI registration did not bind a lane")
@@ -182,6 +273,7 @@ private final class LaneMSREndpoint {
     #expect(operands[0].2 == 0x8000_1000)
     #expect(operands[0].3 == 0 && operands[0].4 == 0)
     #expect(lane.cpu == 5 && lane.format == .sbi)
+    #expect(translations == 1)
     #expect(
       lane.evidence(barrier: {})
         == ParavirtualStealEvidence(
@@ -195,14 +287,55 @@ private final class LaneMSREndpoint {
     // definitely a misaligned virtual record address.
     let offset = 1
     var calls = 0
+    var translations = 0
     let outcome = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
       cpu: 0, cpuCount: 1, address: 0x8000_1000, physicalBits: 41,
-      record: UnsafeRawPointer(memory.memory.advanced(by: offset)), hypervisor: laneHost
-    ) { _, _, _, _, _ in
-      calls += 1
-      return (0, 0)
-    }
+      record: UnsafeRawPointer(memory.memory.advanced(by: offset)), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0x8000_1000
+      },
+      ecall: { _, _, _, _, _ in
+        calls += 1
+        return (0, 0)
+      })
     #expect(outcome == .invalidRecord)
+    #expect(calls == 0)
+    #expect(translations == 0)
+  }
+
+  @Test func rv64MissingOrMismatchedTranslationIsRejectedBeforeAnyEcall() {
+    let memory = LaneStealMemory()
+    var calls = 0
+    var translations = 0
+    let untranslated = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0x8000_1000, physicalBits: 41,
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { pointer in
+        translations += 1
+        return pointer == UnsafeRawPointer(memory.memory) ? nil : 0x8000_1000
+      },
+      ecall: { _, _, _, _, _ in
+        calls += 1
+        return (0, 0)
+      })
+    #expect(untranslated == .untranslatedRecord)
+    #expect(translations == 1)
+    #expect(calls == 0)
+
+    let mismatched = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0x8000_1000, physicalBits: 41,
+      record: UnsafeRawPointer(memory.memory), hypervisor: laneHost,
+      translate: { _ in
+        translations += 1
+        return 0x8000_2000
+      },
+      ecall: { _, _, _, _, _ in
+        calls += 1
+        return (0, 0)
+      })
+    #expect(mismatched == .translationMismatch(0x8000_2000))
+    #expect(translations == 2)
     #expect(calls == 0)
   }
 

@@ -133,6 +133,12 @@
  * WRSS, legacy interworking and NOTRACK all clear.
  */
 .equ TARWIN_X64_USER_CET_TARWIN, 5
+/* Tarwin's complete IA32_PAT image, split for WRMSR's EDX:EAX form.
+ * Entries are 0=WB, 1=WT, 2=UC-, 3=UC, 4=WB, 5=WT, 6=WC, 7=UC;
+ * entry 6 is the write-combining answer the kernel's leaf encodings require.
+ */
+.equ TARWIN_X64_PAT_IMAGE_LO, 0x00070406
+.equ TARWIN_X64_PAT_IMAGE_HI, 0x00010406
 
 .section .bss.tarwin_x64_boot_stack, "aw", @nobits
 .balign 4096
@@ -411,6 +417,28 @@ tarwin_x64_ap64_common:
     shr $32, %rdx
     mov $0xc0000101, %ecx         /* IA32_GS_BASE: kernel per-CPU base */
     wrmsr
+
+    /* IA32_PAT is per logical processor and entry 6 must be WC before any
+     * kernel or device leaf using Tarwin's cache-policy encoding is accessed.
+     * Machine-wide admission has already required the mechanism for this AP;
+     * write the complete image once and fail the CPU offline unless exact
+     * readback proves it. */
+    mov %rbx, %r9
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $16, %edx                 /* CPUID.1:EDX bit 16: PAT */
+    jnc tarwin_x64_ap_halt64
+    mov $0x277, %ecx             /* IA32_PAT */
+    mov $TARWIN_X64_PAT_IMAGE_LO, %eax
+    mov $TARWIN_X64_PAT_IMAGE_HI, %edx
+    wrmsr
+    rdmsr
+    cmp $TARWIN_X64_PAT_IMAGE_LO, %eax
+    jne tarwin_x64_ap_halt64
+    cmp $TARWIN_X64_PAT_IMAGE_HI, %edx
+    jne tarwin_x64_ap_halt64
+    mov %r9, %rbx
 
     /* IA32_S_CET: enable WRSS first, construct the end-of-stack restore
      * token, then publish Tarwin's complete supervisor-CET state before
@@ -920,6 +948,7 @@ tarwin_x64_kernel_entry:
     xor %edi, %edi              /* IA32_S_CET value */
     xor %eax, %eax
     cpuid
+    mov %eax, %r10d             /* maximum basic leaf; CPUID does not own r10 */
     cmp $7, %eax
     jb 1f
     mov $7, %eax
@@ -965,6 +994,31 @@ tarwin_x64_kernel_entry:
     mov $0x6a2, %ecx            /* IA32_S_CET */
     wrmsr
 3:
+    /* Publish the complete PAT image before any kernel code can use Tarwin's
+     * cache-policy leaf encodings.  A CPU without CPUID.1:EDX[16] is left
+     * unwritten so bootstrap admission can report the missing mandatory
+     * mechanism; a CPU whose write does not read back exactly cannot provide
+     * the memory-type contract at all and is kept offline. */
+    cmp $1, %r10d
+    jb 4f
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $16, %edx                 /* CPUID.1:EDX bit 16: PAT */
+    jnc 4f
+    mov $0x277, %ecx             /* IA32_PAT */
+    mov $TARWIN_X64_PAT_IMAGE_LO, %eax
+    mov $TARWIN_X64_PAT_IMAGE_HI, %edx
+    wrmsr
+    rdmsr
+    cmp $TARWIN_X64_PAT_IMAGE_LO, %eax
+    jne 5f
+    cmp $TARWIN_X64_PAT_IMAGE_HI, %edx
+    je 4f
+5:  cli
+6:  hlt
+    jmp 6b
+4:
     lea tarwin_x64_boot_stack_top(%rip), %rsp
     and $-16, %rsp
     xor %ebp, %ebp

@@ -793,10 +793,13 @@ attachment replaces the oldest same-identifier record before needing more —
 so correct pipe operation never reaches the full state, and what does not
 fit is refused exactly as the table specifies rather than lazily grown into.
 Pipe adoption happens at session birth, where the growing form holds the
-initial local address at most, so freezing is exact; the array-rendered
-queries (`subflows`, `observedPeerAddresses`, `advertisedPeerAddresses`) stay
-the hosted reading surface over the same fixed words, and composition sees
-no API change. When the pipe layout exists the session words become
+initial local address at most, so freezing is exact. The pipe session now
+exposes typed fixed-memory traversal (`forEachSubflow`,
+`forEachObservedPeerAddress`, `forEachAdvertisedPeerAddress`) as its
+mechanism surface. The array-rendered queries (`subflows`,
+`observedPeerAddresses`, `advertisedPeerAddresses`) are hosted adapters in
+`MpPipeHosted.swift` over those traversals, so hosted composition sees no
+API change. When the pipe layout exists the session words become
 composition owner supply like every other pipe store.
 
 NET-130 completes the pipe's memory ownership: `MpPipeLayout` measures one
@@ -809,22 +812,32 @@ stores are gone; `MpPipeMemoryOwner` only backs the hosted convenience
 initializer by allocating exactly that measured image, while kernel
 composition can supply the image directly. The layout itself is in the
 kernel-profile compiled set, keeping its measurement and slicing contract
-allocation-free. The pipe value's array/Set control surface is still hosted,
-but no pipe wire state allocates behind the owner.
+allocation-free. No pipe wire state allocates behind the owner.
 
-The first hosted-control separation after NET-130 is now explicit endpoint
-surface rather than protocol state. Kernel composition can write contiguous
-caller memory through `write(_: PacketBytes)`, copy the ordered receive
-prefix straight into caller memory with `read(upTo:into:)` or
-`peek(upTo:into:)`, and drain control evidence as fixed `MpControlEvent`
-values with `takeControl()`. The array-valued control event enum, event
-renderer, `drainControl` and array read/peek conveniences moved to
-`MpPipeHosted.swift`; they consume those primitives rather than holding
-independent mechanism state. This does not make `MpPipe` itself kernel
-profile: subflow service still renders several wire/control byte arrays and
-uses array/Set-shaped session queries. Those service surfaces are the next
-pipe-local conversion before the pump owner graph can consume a pipe
-object without reaching hosted forms.
+The first hosted-control separation after NET-130 was the explicit endpoint
+surface. Kernel composition can write contiguous caller memory through
+`write(_: PacketBytes)`, copy the ordered receive prefix straight into
+caller memory with `read(upTo:into:)` or `peek(upTo:into:)`, and drain
+control evidence as fixed `MpControlEvent` values with `takeControl()`.
+The array-valued control event enum, event renderer, `drainControl` and
+array read/peek conveniences live in `MpPipeHosted.swift`; they consume
+those primitives rather than holding independent mechanism state.
+
+The pipe-local subflow-service conversion is now explicit as well. Inbound
+control options leave subflow event storage as fixed inline `MpControlBody`
+values, ADD_ADDR echoes encode through that same inline body before entering
+the fixed echo queue, local withdrawal scans use fixed REMOVE_ADDR and
+subflow-list values rather than sets, and session queries traverse typed
+fixed tuples. Inbound mappings feed `MpPipeReceivePlane` as `PacketBytes`
+pieces directly from the subflow receive ring; a ring wrap becomes adjacent
+sequence positions instead of an array copy, and ordered output appends
+straight into the fixed endpoint ring. The receive-plane wrapper is in the
+kernel-profile compiled set. This still does not make `MpPipe` itself kernel
+profile: the pipe value currently carries the hosted `MpPipeMemoryOwner`
+lifetime reference for its convenience initializer, while the pump/worker
+owner graph remains dictionary/array composition. Separating that lifetime
+owner from the pipe object is the next conversion before the pump can
+consume a pipe without reaching hosted forms.
 
 ### Step 3: retire LegacyArrayForms
 

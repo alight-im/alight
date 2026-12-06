@@ -212,10 +212,11 @@ func busyWait(nanoseconds wait: UInt64) {
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
         tbibPhysical: block, codeSegmentIs64Bit: probe_evidence(6) & (1 << 21) != 0),
       loadedImageExtents: images, physicalMemory: PhysicalMemory())
-      // CET, the protection-key and supervisor access controls, PCIDE and
-      // PGE are the security and translation-caching state the trampoline
-      // clears.
-      && SoftRebootTrampolineEntryControl.x64Neutral(cr4: probe_evidence(3))
+      // CET, the protection-key, supervisor access and write-enforcement
+      // controls, PCIDE and PGE are the security and translation-caching
+      // state the trampoline clears.
+      && SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: probe_evidence(1), cr4: probe_evidence(3), rflags: probe_evidence(5))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }

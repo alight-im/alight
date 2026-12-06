@@ -122,7 +122,7 @@ public struct ServiceBindingTable: ~Copyable {
     guard slots.indices.contains(index), slots[index].endpoint != 0,
       objects[index].header != nil
     else { return nil }
-    return withUnsafeMutablePointer(to: &objects[index].header!) { unsafe $0 }
+    return unsafe withUnsafeMutablePointer(to: &objects[index].header!) { unsafe $0 }
   }
 
   /// The slot holding an endpoint's binding, below `capacity`: where an owner

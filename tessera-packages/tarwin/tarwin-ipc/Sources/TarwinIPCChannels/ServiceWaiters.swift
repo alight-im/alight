@@ -239,7 +239,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe directCall(
         service: service, pair: pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
@@ -279,7 +279,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
     direct: Bool = true
   ) -> ServiceSubmission<CPU> {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe submitCall(
         service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,

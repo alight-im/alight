@@ -76,7 +76,7 @@ private func writeLittleEndian<T: FixedWidthInteger>(
   _ value: T, at base: UnsafeMutableRawPointer, offset: Int
 ) {
   var little = value.littleEndian
-  withUnsafeBytes(of: &little) { bytes in
+  unsafe withUnsafeBytes(of: &little) { bytes in
     unsafe (base + offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
   }
 }

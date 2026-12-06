@@ -181,7 +181,7 @@ public struct KernelCallRouting {
     while true {
       var words: (UInt64, UInt64, UInt64) = (0, 0, 0)
       var readable = false
-      let transaction = withUnsafeMutableBytes(of: &words) { scratch -> UInt64? in
+      let transaction = unsafe withUnsafeMutableBytes(of: &words) { scratch -> UInt64? in
         guard let length = unsafe pair.peekPrefix(at: end, into: scratch, transfers: &transfers)
         else { return nil }
         readable = true

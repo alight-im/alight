@@ -125,7 +125,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
     var transfers = NoServicePageTransfers()
-    return withUnsafeMutablePointer(to: &receiver) {
+    return unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe start(
         service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
         cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
@@ -147,7 +147,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe start(
         service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
         cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
@@ -297,7 +297,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     pair: inout ChannelPair, at end: ChannelEnd, transaction: UInt64,
     transfers: inout Transfers
   ) -> Bool {
-    withUnsafeTemporaryAllocation(byteCount: 24, alignment: 8) { header in
+    unsafe withUnsafeTemporaryAllocation(byteCount: 24, alignment: 8) { header in
       guard let count = unsafe pair.peekPrefix(at: end, into: header, transfers: &transfers) else {
         return false
       }

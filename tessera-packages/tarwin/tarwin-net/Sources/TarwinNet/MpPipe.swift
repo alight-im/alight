@@ -1,3 +1,48 @@
+/// A fixed list of subflow identifiers. Pipe tables are sized for at most
+/// thirty-two live subflows, so this value carries every identifier one
+/// pipe operation can affect without turning a bounded scan into a set.
+/// Duplicate insertion is idempotent; insertion beyond the fixed bound is
+/// an owner-invariant violation because the bound is the table geometry.
+public struct MpSubflowList {
+  public static var capacity: Int { 32 }
+  public private(set) var count = 0
+  private var ids = InlineArray<32, UInt64>(repeating: 0)
+
+  public init() {}
+  public var isEmpty: Bool { count == 0 }
+
+  public subscript(index: Int) -> UInt64 {
+    precondition(index >= 0 && index < count)
+    return ids[index]
+  }
+
+  public func contains(_ id: UInt64) -> Bool {
+    var index = 0
+    while index < count {
+      if ids[index] == id { return true }
+      index += 1
+    }
+    return false
+  }
+
+  @discardableResult
+  public mutating func insert(_ id: UInt64) -> Bool {
+    if contains(id) { return true }
+    guard count < Self.capacity else { return false }
+    ids[count] = id
+    count += 1
+    return true
+  }
+
+  public func forEach(_ body: (UInt64) -> Void) {
+    var index = 0
+    while index < count {
+      body(ids[index])
+      index += 1
+    }
+  }
+}
+
 /// The session pipe: one MPTCP session's data path, binding scheduler,
 /// receive plane and subflow connections into a single ordered stream.
 /// Subflow TcpConnections stay owned by the pump/endpoint composition —
@@ -216,19 +261,19 @@ public struct MpPipe {
   private var receiveOccupancy: Int { readable.count + plane.heldBytes }
   private var receiveBufferRemaining: Int { max(0, receiveBufferLimit - receiveOccupancy) }
 
-  mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
+  mutating func setInitialLocalAddress(_ address: NetAddress) -> Bool {
     session.setInitialLocalAddress(address)
   }
-  mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
+  mutating func restrictPeerSourceJoins(address: NetAddress, port: UInt16) {
     session.restrictPeerSourceJoins(address: address, port: port)
   }
-  mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
+  mutating func reserveLocalAddress(_ address: NetAddress, id: UInt8) -> Bool {
     session.reserveLocalAddress(address, id: id)
   }
-  mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
+  mutating func joinParameters(localAddress: NetAddress) -> (nonce: UInt32, addressId: UInt8)? {
     session.joinParameters(localAddress: localAddress)
   }
-  mutating func attachSessionSubflow(_ subflow: MpSession.Subflow, id: UInt64) -> Bool {
+  mutating func attachSessionSubflow(_ subflow: MpSubflowTuple, id: UInt64) -> Bool {
     guard session.attach(subflow) else { return false }
     // Registration precedes attachment (the pump adds the subflow before
     // the session adopts it), so the facts entry exists here.
@@ -239,18 +284,19 @@ public struct MpPipe {
   /// address IDs. Scheduler membership ends immediately so no new mapping
   /// uses the dying path; failure semantics stay deferred until TCP itself
   /// proves the close cannot complete.
-  mutating func withdrawLocalAddresses(_ ids: Set<UInt8>) -> Set<UInt64> {
-    var affected: Set<UInt64> = []
+  mutating func withdrawLocalAddresses(_ ids: MpRemoveAddr) -> MpSubflowList {
+    var affected = MpSubflowList()
     // Collect before mutating: the scan reads the facts table while the
-    // marks write it, so the two never overlap in one access.
-    var matched: [UInt64] = []
+    // marks write it, so the two never overlap in one access. Both bounds
+    // are the pipe's fixed subflow geometry.
+    var matched = MpSubflowList()
     facts.forEach { subflow in
       if let localId = facts.localId(of: subflow), ids.contains(localId), hasSubflow(subflow) {
-        matched.append(subflow)
+        precondition(matched.insert(subflow))
       }
     }
-    for subflow in matched {
-      affected.insert(subflow)
+    matched.forEach { subflow in
+      precondition(affected.insert(subflow))
       _ = facts.mark(subflow, .withdrawalClosure)
       scheduler.removeSubflow(subflow)
     }
@@ -258,10 +304,12 @@ public struct MpPipe {
   }
   mutating func detachSessionSubflow(path: TcpPath) {
     _ = session.detach(
-      local: path.local, remote: path.remote, localPort: path.localPort, remotePort: path.remotePort)
+      local: path.localAddress, remote: path.remoteAddress, localPort: path.localPort, remotePort: path.remotePort)
   }
   /// Mint a join using the pipe-owned session's address and nonce state.
-  public mutating func mintJoin(localAddress: [UInt8], backup: Bool = false) -> MpJoinHandshake? {
+  /// The kernel surface takes the typed address directly; byte-array
+  /// conversion belongs to hosted composition adapters.
+  public mutating func mintJoin(localAddress: NetAddress, backup: Bool = false) -> MpJoinHandshake? {
     session.joinInitiator(localAddress: localAddress, backup: backup)?.handshake
   }
 
@@ -381,9 +429,11 @@ public struct MpPipe {
     // Remove every other path from scheduling immediately, return its
     // unacknowledged connection data to the survivor's schedulable set, and
     // owe a retryable plain TCP reset at that subflow's service point.
-    var others: [UInt64] = []
-    integrity.forEach { if $0 != id { others.append($0) } }
-    for other in others {
+    var others = MpSubflowList()
+    integrity.forEach {
+      if $0 != id { precondition(others.insert($0)) }
+    }
+    others.forEach { other in
       _ = pending.remove(other)
       scheduler.removeSubflow(other)
       scheduler.subflowFailed(other)
@@ -425,17 +475,6 @@ public struct MpPipe {
     return scheduler.write(data)
   }
 
-  /// Append connection-level data. False after the fin or fast-close, and
-  /// false when the endpoint SendBuffer budget cannot own every byte — the
-  /// caller writes only a prefix it already sized through
-  /// `sendBufferRemaining`, so accepting part of `data` here would hide the
-  /// exact backpressure boundary. Noncontiguous collections are the hosted
-  /// adapter path; kernel composition uses the `PacketBytes` form.
-  @discardableResult
-  public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
-    guard !fastClosed, data.count <= sendBufferRemaining else { return false }
-    return scheduler.write(data)
-  }
   @discardableResult
   public mutating func writeFin() -> Bool { !fastClosed && scheduler.writeFin() }
 
@@ -485,9 +524,9 @@ public struct MpPipe {
     readable.removeAll()
     // Collect before mutating: the scan reads the table while the insert
     // writes pipe state, so the two never overlap in one access.
-    var live: [UInt64] = []
-    integrity.forEach { live.append($0) }
-    for subflow in live { _ = facts.mark(subflow, .outboundFastCloseReset) }
+    var live = MpSubflowList()
+    integrity.forEach { precondition(live.insert($0)) }
+    live.forEach { _ = facts.mark($0, .outboundFastCloseReset) }
     return true
   }
 
@@ -652,11 +691,9 @@ public struct MpPipe {
       }
     }
     if !addressEchoes.isEmpty {
-      var echo = [UInt8](repeating: 0, count: MpAddressEchoQueue.bodyLimit)
-      let sent = echo.withUnsafeMutableBytes { room in
-        var writer = PacketWriter(room)
-        guard addressEchoes.peek(into: &writer) else { return false }
-        return connection.sendMultipathControl(body: writer.written, at: now, emit: emit)
+      guard var echo = addressEchoes.peek() else { return 0 }
+      let sent = echo.withBytes { body in
+        connection.sendMultipathControl(body: body, at: now, emit: emit)
       }
       guard sent else { return 0 }
       addressEchoes.dropFirst()
@@ -798,26 +835,45 @@ public struct MpPipe {
       guard memoryDelta <= receiveBufferRemaining,
         let event = connection.takeMultipathInbound()
       else { break }
-      var bytes: [UInt8] = []
+      // Feed the payload where it already lies in the subflow receive ring.
+      // The ring can split a contiguous mapping only at its wrap point, so
+      // adjacent piece ingestions are exactly the original mapping's byte
+      // positions; the DATA_FIN belongs to the final piece actually read.
+      // Ordered output goes straight into the fixed endpoint ring instead
+      // of a temporary array. Admission above charged exactly these bytes
+      // against the budget the ring storage was formatted to hold, so a
+      // refusal is impossible in correct geometry.
+      var output = readable
+      var completed = false
+      var position = event.dsn
+      var remaining = payloadLength
+      var finIngested = false
       if payloadLength > 0 {
-        _ = connection.read(upTo: payloadLength) { (piece: PacketBytes) in
-          bytes.append(contentsOf: piece.base)
+        _ = connection.read(upTo: payloadLength) { piece in
+          guard piece.count <= remaining else { return false }
+          remaining -= piece.count
+          let pieceFin = event.fin && remaining == 0
+          if plane.receive(
+            dsn: position, payload: piece, dataFin: pieceFin,
+            emit: { emitted in precondition(output.append(emitted.base)) })
+          {
+            completed = true
+          }
+          if pieceFin { finIngested = true }
+          position = position &+ UInt64(piece.count)
           return true
         }
       }
-      // A short read means the events and the byte stream diverged —
-      // a wire violation the plane tolerates by position, never by count.
-      let length = min(bytes.count, payloadLength)
-      var emitted: [UInt8] = []
-      let completed = plane.receive(
-        dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin
-      ) { emitted.append(contentsOf: $0) }
-      // Admission above charged exactly these bytes against the budget the
-      // ring storage was formatted to hold, so a refusal is impossible in
-      // correct geometry: it means owner memory smaller than the budget.
-      if !emitted.isEmpty {
-        precondition(emitted.withUnsafeBytes { readable.append($0) })
+      if event.fin && !finIngested {
+        let empty = PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0))
+        if plane.receive(
+          dsn: position, payload: empty, dataFin: true,
+          emit: { emitted in precondition(output.append(emitted.base)) })
+        {
+          completed = true
+        }
       }
+      readable = output
       if completed { finDelivered = true }
     }
     // Fixed-memory admission is atomic before any destructive drain: every
@@ -835,33 +891,26 @@ public struct MpPipe {
       connection.overrideDataAck(plane.dataAck)
       return
     }
-    while true {
-      var controlBody = [UInt8](repeating: 0, count: MpSubflowEvents.controlBodyLimit)
-      let taken: (subtype: UInt8, count: Int)? = controlBody.withUnsafeMutableBytes { room in
-        var writer = PacketWriter(room)
-        guard let subtype = connection.takeMultipathControl(into: &writer) else { return nil }
-        return (subtype, writer.count)
-      }
-      guard let taken else { break }
-      controlBody.removeLast(controlBody.count - taken.count)
-      let event = (subtype: taken.subtype, body: controlBody)
+    while let event = connection.takeMultipathControl() {
       switch event.subtype {
       case 3:
-        if let decoded = MpAddAddr.decode(event.body[...]) {
+        if let decoded = event.body.withBytes({ MpAddAddr.decode($0) }) {
           // The HMAC proof is protocol mechanics, not policy: a forged
           // address never reaches composition. Echoes carry no proof by
           // wire definition — they surface unverified by design.
           if !decoded.echoing {
             let expect = mpAddAddrHmac(
               ownKey: session.peerKey, peerKey: session.localKey, addressId: decoded.addressId,
-              address: decoded.address, port: decoded.port, sha256: sha256)
-            guard decoded.truncatedHmac == expect else { break }
+              address: decoded.netAddress, port: decoded.port)
+            guard decoded.mac == expect else { break }
             let echo = MpAddAddr(
               echoing: true, addressId: decoded.addressId, address: decoded.netAddress,
-              port: decoded.port, mac: MpTruncatedMac()).encode()
-            precondition(echo.withUnsafeBytes { addressEchoes.append(PacketBytes($0)) })
+              port: decoded.port, mac: MpTruncatedMac())
+            var echoBody = MpControlBody()
+            precondition(echoBody.write { echo.write(to: &$0) })
+            precondition(echoBody.withBytes { addressEchoes.append($0) })
             guard session.recordPeerAdvertisement(
-              id: decoded.addressId, address: decoded.address, port: decoded.port,
+              id: decoded.addressId, address: decoded.netAddress, port: decoded.port,
               sourcePort: connection.path.remotePort)
             else { break }
           }
@@ -871,34 +920,39 @@ public struct MpPipe {
               echo: decoded.echoing))
         }
       case 4:
-        if let decoded = MpRemoveAddr.decode(event.body[...]) {
+        if let decoded = event.body.withBytes({ MpRemoveAddr.decode($0) }) {
           var removedEvent = MpRemoveAddr()
-          var removed: [UInt8] = []
           var removeIndex = 0
           while removeIndex < decoded.count {
             let addressId = decoded[removeIndex]
             if session.withdrawPeerAddress(id: addressId) {
-              removed.append(addressId)
               precondition(removedEvent.append(addressId))
             }
             removeIndex += 1
           }
-          if !removed.isEmpty {
-            let ids = Set(removed)
+          if removedEvent.count != 0 {
             // Collect before mutating: the scan reads the facts table
-            // while arming the probes writes it.
-            var probeSubflows: [UInt64] = []
+            // while arming the probes writes it. The table is bounded by
+            // the session geometry, never by the wire option.
+            var probes = InlineArray<32, UInt64>(repeating: 0)
+            var probeCount = 0
             facts.forEach { subflow in
-              if let peerId = facts.peerId(of: subflow), ids.contains(peerId) {
-                probeSubflows.append(subflow)
+              if let peerId = facts.peerId(of: subflow), removedEvent.contains(peerId) {
+                precondition(probeCount < 32)
+                probes[probeCount] = subflow
+                probeCount += 1
               }
             }
-            for subflow in probeSubflows { _ = facts.setProbe(subflow, .owed) }
+            var probeIndex = 0
+            while probeIndex < probeCount {
+              _ = facts.setProbe(probes[probeIndex], .owed)
+              probeIndex += 1
+            }
             publishControl(.addressRemoved(removedEvent))
           }
         }
       case 5:
-        if let decoded = MpPrio.decode(event.body[...]) {
+        if let decoded = event.body.withBytes({ MpPrio.decode($0) }) {
           // MP_PRIO is protocol mechanics, not policy: the peer's marking
           // of the subflow it arrived on binds this scheduler directly
           // (RFC 8684 §3.3.4 — absent an address id, the option speaks
@@ -907,7 +961,7 @@ public struct MpPipe {
           publishControl(.priority(backup: decoded.backup))
         }
       case 6:
-        if MpFail.decode(event.body[...]) != nil {
+        if event.body.withBytes({ MpFail.decode($0) }) != nil {
           // RFC 8684 §3.7 makes reverse MP_FAIL the peer's proof when we
           // initiated the checksum-fallback exchange. Without such a pending
           // exchange the same option is unsolicited proof of failure in the
@@ -933,15 +987,16 @@ public struct MpPipe {
       case 7:
         // The option carries the key WE declared — a forged key never
         // closes the session (RFC 8684 §3.5).
-        if !fastClosed, let decoded = MpFastClose.decode(event.body[...]),
+        if !fastClosed,
+          let decoded = event.body.withBytes({ MpFastClose.decode($0) }),
           decoded.receiverKey == session.localKey
         {
           fastClosed = true
           readable.removeAll()
           addressEchoes.removeAll()
-          var live: [UInt64] = []
-          integrity.forEach { live.append($0) }
-          for subflow in live { _ = facts.mark(subflow, .fastCloseReset) }
+          var live = MpSubflowList()
+          integrity.forEach { precondition(live.insert($0)) }
+          live.forEach { _ = facts.mark($0, .fastCloseReset) }
           publishControl(.fastClose)
         }
       default: break
@@ -1072,8 +1127,6 @@ public struct MpPipe {
 /// core compiled in the kernel profile remains the mechanism authority.
 public struct MpPipeSession {
   public typealias Role = MpSessionTable.Role
-  public typealias Subflow = MpSession.Subflow
-  public typealias PeerAdvertisement = MpSession.PeerAdvertisement
 
   private var core: MpSessionTable
   private let words: UnsafeMutableBufferPointer<UInt64>
@@ -1108,82 +1161,66 @@ public struct MpPipeSession {
   public mutating func drawNonce() -> UInt32? { core.drawNonce() }
 
   @discardableResult
-  public mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
-    guard let address = NetAddress(address) else { return false }
-    return core.setInitialLocalAddress(address, words)
+  public mutating func setInitialLocalAddress(_ address: NetAddress) -> Bool {
+    core.setInitialLocalAddress(address, words)
   }
-  mutating func restrictPeerSourceJoins(address: [UInt8], port: UInt16) {
-    guard let address = NetAddress(address) else { return }
+  mutating func restrictPeerSourceJoins(address: NetAddress, port: UInt16) {
     core.restrictPeerSourceJoins(address: address, port: port)
   }
-  func permitsPeerJoin(address: [UInt8], port: UInt16) -> Bool {
-    guard let address = NetAddress(address) else { return false }
-    return core.permitsPeerJoin(address: address, port: port, words)
+  func permitsPeerJoin(address: NetAddress, port: UInt16) -> Bool {
+    core.permitsPeerJoin(address: address, port: port, words)
   }
-  mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
-    guard let address = NetAddress(address) else { return false }
-    return core.reserveLocalAddress(address, id: id, words)
+  mutating func reserveLocalAddress(_ address: NetAddress, id: UInt8) -> Bool {
+    core.reserveLocalAddress(address, id: id, words)
   }
-  mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
-    guard let address = NetAddress(localAddress) else { return nil }
-    return core.joinParameters(localAddress: address, words)
+  mutating func joinParameters(localAddress: NetAddress) -> (nonce: UInt32, addressId: UInt8)? {
+    core.joinParameters(localAddress: localAddress, words)
   }
-  public mutating func joinInitiator(localAddress: [UInt8], backup: Bool = false)
+  public mutating func joinInitiator(localAddress: NetAddress, backup: Bool = false)
     -> (handshake: MpJoinHandshake, addressId: UInt8)?
   {
-    guard let address = NetAddress(localAddress) else { return nil }
-    return core.joinInitiator(localAddress: address, backup: backup, words)
+    core.joinInitiator(localAddress: localAddress, backup: backup, words)
   }
   @discardableResult
-  public mutating func attach(_ subflow: Subflow) -> Bool {
-    guard let local = NetAddress(subflow.local), let remote = NetAddress(subflow.remote) else {
-      return false
-    }
-    let tuple = MpSubflowTuple(
-      local: local, remote: remote, localPort: subflow.localPort,
-      remotePort: subflow.remotePort, localAddressId: subflow.localAddressId,
-      remoteAddressId: subflow.remoteAddressId, active: subflow.active)
-    return core.attach(tuple, words)
+  public mutating func attach(_ subflow: MpSubflowTuple) -> Bool {
+    core.attach(subflow, words)
   }
-  var subflows: [Subflow] {
-    var all: [Subflow] = []
-    core.forEachSubflow(words) {
-      all.append(
-        Subflow(
-          local: $0.local.bytes, remote: $0.remote.bytes, localPort: $0.localPort,
-          remotePort: $0.remotePort, localAddressId: $0.localAddressId,
-          remoteAddressId: $0.remoteAddressId, active: $0.active))
-    }
-    return all
+
+  /// Visit live subflow tuples in table order. Fixed-memory composition
+  /// consumes the typed values directly; array rendering is a hosted
+  /// adapter over this traversal.
+  public func forEachSubflow(_ body: (MpSubflowTuple) -> Void) {
+    core.forEachSubflow(words, body)
   }
-  public func observedPeerAddresses(for id: UInt8) -> [[UInt8]] {
-    var all: [[UInt8]] = []
-    core.forEachObservedPeerAddress(for: id, words) { all.append($0.bytes) }
-    return all
+
+  /// Visit source addresses observed on the wire for one peer address id,
+  /// in observation order, without rendering them into arrays.
+  public func forEachObservedPeerAddress(for id: UInt8, _ body: (NetAddress) -> Void) {
+    core.forEachObservedPeerAddress(for: id, words, body)
   }
-  public func advertisedPeerAddresses(for id: UInt8) -> [PeerAdvertisement] {
-    var all: [PeerAdvertisement] = []
-    core.forEachAdvertisedPeerAddress(for: id, words) {
-      all.append(PeerAdvertisement(address: $0.bytes, port: $1))
-    }
-    return all
+
+  /// Visit authenticated peer advertisements in table order. The callback
+  /// receives the typed address and the port composition uses when joining
+  /// it, exactly as the table stores them.
+  public func forEachAdvertisedPeerAddress(
+    for id: UInt8, _ body: (NetAddress, UInt16) -> Void
+  ) {
+    core.forEachAdvertisedPeerAddress(for: id, words, body)
   }
   mutating func recordPeerAdvertisement(
-    id: UInt8, address: [UInt8], port: UInt16?, sourcePort: UInt16
+    id: UInt8, address: NetAddress, port: UInt16?, sourcePort: UInt16
   ) -> Bool {
-    guard let address = NetAddress(address) else { return false }
-    return core.recordPeerAdvertisement(
+    core.recordPeerAdvertisement(
       id: id, address: address, port: port, sourcePort: sourcePort, words)
   }
   mutating func withdrawPeerAddress(id: UInt8) -> Bool {
     core.withdrawPeerAddress(id: id, words)
   }
   @discardableResult
-  public mutating func detach(local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16)
-    -> Bool
-  {
-    guard let local = NetAddress(local), let remote = NetAddress(remote) else { return false }
-    return core.detach(
+  public mutating func detach(
+    local: NetAddress, remote: NetAddress, localPort: UInt16, remotePort: UInt16
+  ) -> Bool {
+    core.detach(
       local: local, remote: remote, localPort: localPort, remotePort: remotePort, words)
   }
 }

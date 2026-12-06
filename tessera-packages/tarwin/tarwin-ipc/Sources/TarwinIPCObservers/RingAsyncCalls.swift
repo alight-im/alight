@@ -128,9 +128,9 @@ public struct PortRingAsyncCallTable: PortRingAsyncCallBackend, @unchecked Senda
     let slot = probe(call.call)
     guard slot >= 0, let entry = unsafe slots[slot].entry else { return .unsupported(call.call) }
     var outcome = RingCallOutcome.unsupported(call.call)
-    withUnsafeMutablePointer(to: &table) { tablePointer in
-      withUnsafeMutablePointer(to: &queue) { queuePointer in
-        withUnsafeMutablePointer(to: &outcome) { output in
+    unsafe withUnsafeMutablePointer(to: &table) { tablePointer in
+      unsafe withUnsafeMutablePointer(to: &queue) { queuePointer in
+        unsafe withUnsafeMutablePointer(to: &outcome) { output in
           unsafe entry.invoke(
             entry.context, process,
             call.key, call.call, call.deadline, call.operand0, call.operand1,

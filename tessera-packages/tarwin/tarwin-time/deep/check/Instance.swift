@@ -125,6 +125,9 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     let lane = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
       cpu: 0, cpuCount: 1, address: 0xa000, physicalBits: 48, record: record,
       hypervisor: hypervisor,
+      translate: { pointer in
+        unsafe (pointer == record) ? 0xa000 : nil
+      },
       writeMSR: { _, value in
         stealReadback = value
         return true
@@ -133,8 +136,11 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     if case .bound(let bound) = lane, bound.cpu == 0 { seen += 512 }
     let rvLane = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
       cpu: 0, cpuCount: 1, address: 0x8000, physicalBits: 41, record: record,
-      hypervisor: hypervisor
-    ) { _, _, _, _, _ in (0, 0) }
+      hypervisor: hypervisor,
+      translate: { pointer in
+        unsafe (pointer == record) ? 0x8000 : nil
+      },
+      ecall: { _, _, _, _, _ in (0, 0) })
     if case .bound = rvLane { seen += 1_024 }
     let armLane = unsafe ParavirtualStealLanes.armForCurrentCPU(
       cpu: 0, cpuCount: 1, intermediatePhysicalBits: 41, hypervisor: hypervisor,

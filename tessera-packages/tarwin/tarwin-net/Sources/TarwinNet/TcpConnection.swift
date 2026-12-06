@@ -570,6 +570,9 @@ private struct MpSubflowEventSlab: ~Copyable {
   }
   func takeDataAck() -> UInt64? { withEvents { $0.takeDataAck() } }
   func takeChecksumFailure() -> UInt64? { withEvents { $0.takeChecksumFailure() } }
+  func takeControl() -> (subtype: UInt8, body: MpControlBody)? {
+    withEvents { $0.takeControl() }
+  }
   func takeControl(into body: inout PacketWriter) -> UInt8? {
     withEvents { $0.takeControl(into: &body) }
   }
@@ -2488,10 +2491,18 @@ public struct TcpConnection: ~Copyable {
       + mpEvents.count(.checksumFailure)
   }
 
-  /// The oldest inbound control option (subtypes 3–7), in wire order: its
-  /// subtype, with its body written at `body`'s cursor. Nil, taking
-  /// nothing, when there is none or `body` has less room than
-  /// `MpSubflowEvents.controlBodyLimit`.
+  /// The oldest inbound control option (subtypes 3–7), in wire order, in
+  /// fixed inline form. This is the session pipe's kernel surface: no array
+  /// or writer scratch stands between the subflow's owner words and the
+  /// option decoder.
+  mutating func takeMultipathControl() -> (subtype: UInt8, body: MpControlBody)? {
+    mpEvents.takeControl()
+  }
+
+  /// The oldest inbound control option with its body written at `body`'s
+  /// cursor. Nil, taking nothing, when there is none or `body` has less
+  /// room than `MpSubflowEvents.controlBodyLimit`. This writer form is a
+  /// compatibility adapter over the fixed inline primitive.
   mutating func takeMultipathControl(into body: inout PacketWriter) -> UInt8? {
     guard body.remaining >= MpSubflowEvents.controlBodyLimit else { return nil }
     return mpEvents.takeControl(into: &body)

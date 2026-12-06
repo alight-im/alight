@@ -161,9 +161,13 @@ private let nativePassThroughMetadata = [
   ".tirgpu", ".ridlmeta", ".tirdeps", ".tirbridge", ".tirrt",
 ]
 
+/// Layout evidence returned by the native-image producer. `extents` is the
+/// role-independent protection-class shape; the §7.6 kernel byte ceiling is
+/// enforced while linking a kernel, not by making every other role borrow the
+/// kernel's lattice constraint.
 public struct KernelImageLayout: Equatable, Sendable {
   public let entry: UInt64
-  public let extents: KernelImageExtents
+  public let extents: NativeImageExtents
   public let relativeRelocationCount: Int
 }
 
@@ -633,7 +637,9 @@ public func linkKernelImage(
     throw .layout("code must start above the first page, which holds no image content")
   }
   let imageEnd = (previousEnd + page - 1) / page * page
-  guard imageEnd <= kernelImageByteLimit else { throw .layout("image exceeds the kernel limit") }
+  if metadata.role == .kernel {
+    guard imageEnd <= kernelImageByteLimit else { throw .layout("image exceeds the kernel limit") }
+  }
   var nonRelativeRecords: InputLoaderRecordTables?
   if let inputLoaderRecords {
     let lower = Int(inputLoaderRecords.offset)
@@ -654,7 +660,7 @@ public func linkKernelImage(
   let readOnlyEnd = loads[.readOnly].map { pageUp($0.memoryEnd) } ?? codeEnd
   let relocatedEnd = loads[.relocated].map { pageUp($0.memoryEnd) } ?? readOnlyEnd
   guard
-    let extents = KernelImageExtents(
+    let extents = NativeImageExtents(
       architecture: architecture, codeStart: code.start, codeEnd: codeEnd,
       readOnlyEnd: readOnlyEnd, relocatedEnd: relocatedEnd, imageEnd: imageEnd)
   else { throw .layout("segments are not ascending page-aligned extents") }
@@ -1031,8 +1037,11 @@ public func linkKernelImage(
   out.replaceSubrange(0..<head.count, with: head)
 
   // Build identifier over the final bytes with its own descriptor zero,
-  // then prove the artifact against the loader that will consume it.
+  // then prove the artifact against the loader that will consume it. Only a
+  // kernel borrows the §7.6 byte ceiling; other roles are validated at the
+  // same role-dependent ceiling `verifyImageArtifact` independently applies.
   let machine = architecture.machine
+  let artifactAddressLimit: UInt64 = metadata.role == .kernel ? kernelImageByteLimit : .max
   var buildID: [UInt8] = []
   var accepted = false
   out.withUnsafeBytes { raw in
@@ -1055,7 +1064,7 @@ public func linkKernelImage(
       let writeCount = loaderWriteSetEntryCount(
         directory, section: recordBytes, imageSize: imageEnd),
       let minimumCount = unsignedInspectionScratchCount(
-        raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+        raw, machine: machine, addressLimit: artifactAddressLimit, finalized: false,
         requiresEntry: metadata.role.hasEntry)
     else { return }
     let scratch = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: minimumCount)
@@ -1063,7 +1072,7 @@ public func linkKernelImage(
     scratch.initialize(repeating: zeroChainingValue)
     guard
       inspectUnsignedArtifact(
-        raw, machine: machine, addressLimit: kernelImageByteLimit, finalized: false,
+        raw, machine: machine, addressLimit: artifactAddressLimit, finalized: false,
         requiresEntry: metadata.role.hasEntry, scratch: scratch) != nil,
       // The loader's general ELF proof intentionally leaves PT_TLS to the
       // consumer that reserves a thread block. This producer is that image's

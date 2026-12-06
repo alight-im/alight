@@ -64,6 +64,9 @@ private func validate(
       #expect(admission.options == .none)
       #expect(admission.kernelVirtualPosition == 7)
       #expect(admission.framebufferBytes == 0)
+      #expect(admission.slot == .a)
+      #expect(!admission.security.secureBoot)
+      #expect(admission.policy.options == .none)
     case .failure(let rejection):
       Issue.record("complete handoff rejected: \(rejection)")
     }
@@ -78,9 +81,40 @@ private func validate(
     info.options = UInt64(1) << KernelCommandOptionBit.keepEarlyConsole.rawValue
     #expect(validate(info, handoffRegions()) == .failure(.debugCommandOptionOnNonDebugImage))
     info.security = 2
-    if case .failure(let rejection) = validate(info, handoffRegions()) {
+    switch validate(info, handoffRegions()) {
+    case .success(let admission):
+      #expect(admission.security.debugImage)
+      #expect(admission.policy.earlyConsoleRetainedAfterDisplayHandoff)
+    case .failure(let rejection):
       Issue.record("a signed debug-image option state was rejected: \(rejection)")
     }
+  }
+
+  @Test func validationIsOnePassAcrossLargeMemoryMaps() {
+    var regions = handoffRegions()
+    regions[0] = PhysicalRegion(base: 0x2_0000, length: 0xa000, kind: 8, attributes: 0)
+    for index in 0..<1024 {
+      regions.append(
+        PhysicalRegion(
+          base: 0x10_0000 + UInt64(index) * 0x1000, length: 0x1000, kind: 1, attributes: 0))
+    }
+    regions.sort { $0.base < $1.base }
+
+    var copy = handoffInfo()
+    copy.mapCount = UInt64(regions.count)
+    var regionReads = 0
+    let result = validateKernelHandoffStructure(
+      info: copy, geometry: testGeometry(), blockAddress: testBlockAddress,
+      regionCount: UInt64(regions.count),
+      regionAt: { index in
+        regionReads += 1
+        return index < UInt64(regions.count) ? regions[Int(index)] : nil
+      })
+    guard case .success = result else {
+      Issue.record("large valid memory map rejected")
+      return
+    }
+    #expect(regionReads == regions.count)
   }
 
   @Test func anEmptyEntropySeedIsFatalToTheHandoff() {

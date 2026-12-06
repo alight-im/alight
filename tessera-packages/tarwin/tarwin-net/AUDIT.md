@@ -718,14 +718,27 @@ facts as fixed `MpControlEvent` values with `takeControl()`. The
 array-shaped `ControlEvent` rendering, `drainControl`, and array `read` and
 `peek` conveniences are hosted adapters in `MpPipeHosted.swift` over those
 primitives. This removes the endpoint data/control surface as a reason for
-kernel composition to enter hosted forms; it does not convert the pipe's
-subflow-service surface, which still renders wire/control bytes and several
-session queries in array or set shapes.
+kernel composition to enter hosted forms.
+
+The pipe-local subflow-service surface has since crossed the same line.
+Inbound control options leave `MpSubflowEvents` as fixed inline
+`MpControlBody` values rather than writer scratch rendered into arrays;
+ADD_ADDR echoes are encoded in that inline body before entering the fixed
+echo queue. REMOVE_ADDR scans use the fixed wire identifier value and fixed
+`MpSubflowList` results rather than sets. Session attachment and duplicate
+detection consume typed `MpSubflowTuple` values and fixed table traversal;
+array/Set renderings remain only in `MpPipeHosted.swift` for the hosted API.
+The receive plane now accepts `PacketBytes`: pipe input feeds adjacent
+pieces where the subflow receive ring already holds them, so a ring wrap is
+a split view rather than a copied payload array, and ordered emission
+appends synchronously into the fixed endpoint ring. `MpPipeReceiveHosted`
+(despite its inherited filename) is in the kernel-profile compiled set.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets) and the MPTCP pipe value's
-remaining hosted service surface. Pipe wire-state memory is owner-supplied
-and the layout is kernel-profile-compiled through NET-130, but the pipe
-object itself and the pump/worker owner graph remain outside the kernel
-profile. They reach converted code through `LegacyArrayForms.swift`.
+connections, mailboxes and queued packets) and the MPTCP pipe object/lifetime
+boundary. Pipe wire-state memory is owner-supplied and the layout is
+kernel-profile-compiled through NET-130, but the pipe value still carries a
+hosted `MpPipeMemoryOwner` reference for its convenience initializer and the
+pump/worker owner graph remains outside the kernel profile. They reach
+converted code through `LegacyArrayForms.swift` and `MpPipeHosted.swift`.
