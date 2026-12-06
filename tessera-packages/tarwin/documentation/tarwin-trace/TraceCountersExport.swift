@@ -52,6 +52,12 @@ enum TraceCountersExport {
     The object record owns the persistent producer and a kernel reference to that Memory object. Starting the session publishes its hardware token into a direct-mapped token-to-session index before any CPU can adopt the counter; stopping or destroying the session withdraws exactly that token generation. The counter interrupt therefore resolves a token in bounded arithmetic, takes the same nonwaiting object exclusion a system call uses, selects the statistical-extension or interrupted-PC backend, validates target scope and writes through the persistent producer. Destruction drops that producer before releasing the kernel Memory reference. A user handle can keep already-published bytes alive afterward, but no new kernel write can appear in a destroyed session's ring.
     """#)
 
+    DocText("Interrupt bridge").docHeading(1).tocID("interrupt-bridge")
+
+    DocText(#"""
+    `performanceCounterOverflow` is the one architecture-port join between the PMU and session sampling. The machine owns counter exclusion through `withCpuCounters`; the counter space owns token lookup, object admission and transport writes. The bridge runs the CPU's overflow acknowledgment once, serializes every token and optional statistical-extension sample while the interrupted context is still present, and returns an exact partition of stored, non-sampling, invalid, writer-busy and ring-full outcomes. It never scans sessions, allocates or waits: contended and full transports become explicit sample-ring loss, while a zero report tells the architecture that the interrupt was not recognized counter evidence.
+    """#)
+
     DocText("Sample export").docHeading(1).tocID("sample-export")
 
     DocText(#"""

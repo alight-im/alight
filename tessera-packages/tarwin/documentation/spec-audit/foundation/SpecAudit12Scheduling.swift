@@ -11,7 +11,7 @@ enum SpecAudit12Scheduling {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 17352–18263. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 17352–18263. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "17352-18263")
@@ -29,6 +29,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "17354-17360")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15910, 15957, 15978, 16010 and 16147; read,
@@ -47,6 +49,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "17362-17374")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15794, TS-169; read, not run), §12.6
@@ -65,6 +69,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "17376-17388")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15570; read, not run), §12.6 evidence.
@@ -75,6 +81,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "17390-17394")
 
         DocMarkdown(#"""
         Folded at 15557 (the change of 15549; read, not run), §12.6 with
@@ -90,6 +98,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "17396-17405")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15413 and 15513; read, not run),
@@ -110,6 +120,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "17407-17421")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15390; read, not run), §12.10 and
@@ -124,6 +136,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "17422-17430")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14935, TS-158; read, not run):
@@ -139,6 +153,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "17432-17441")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13734; read, not run), §12.11's
@@ -154,6 +170,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "17444-17453")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13367, 13418, 13439, 13452, 13492, 13536
@@ -176,6 +194,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "17455-17471")
 
         DocMarkdown(#"""
         TS-136, TS-137, §12.7, §12.8, §17.2 (composition): `tarwin-sched/sched-kernel`
@@ -196,6 +216,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "17473-17487")
 
         DocMarkdown(#"""
         Read against its sources at 7531 (the entry above, written by the
@@ -210,6 +232,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "17488-17496")
 
         DocMarkdown(#"""
         §12.8 ("and periodically within clusters"), closed by TS-140: the
@@ -225,6 +249,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "17497-17506")
 
         DocMarkdown(#"""
         §12.5 and §16.4 (scheduling-context donation, direct switch),
@@ -251,6 +277,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "17507-17527")
 
         DocMarkdown(#"""
         §12.2 rule 3 (QoS propagation), closed by TS-145:
@@ -265,6 +293,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "17528-17536")
 
         DocMarkdown(#"""
         §12.7 rule 2 (idle governor), closed by TS-139: `idle()` computes
@@ -278,6 +308,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "17537-17544")
 
         DocMarkdown(#"""
         §12.7 rule 1 (frequency per cluster), closed by TS-140: the same
@@ -293,6 +325,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "17545-17554")
 
         DocMarkdown(#"""
         **§12.9** ("MUST NOT exceed 20 µs"): this is the first non-test
@@ -315,6 +349,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "17555-17571")
 
         DocMarkdown(#"""
         §12.2: fairness and starvation bound
@@ -322,6 +358,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "17572-17573")
 
         DocMarkdown(#"""
         §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
@@ -332,6 +370,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "17574-17578")
 
         DocMarkdown(#"""
         **Gap, §12.3 rule 3** ("a job's policy can cap the total budget its
@@ -352,6 +392,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "17579-17593")
 
         DocMarkdown(#"""
         **Gap, §12.9** ("Preemption is disabled only while a spinlock is held and
@@ -373,6 +415,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "17594-17609")
 
         DocMarkdown(#"""
         §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
@@ -448,6 +492,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "17610-17679")
 
         DocMarkdown(#"""
         §25.8 core scheduling: sibling run queues share
@@ -461,6 +507,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "17680-17687")
 
         DocMarkdown(#"""
         §8.3 kernel stack: the run queue is initialized and borrowed in place
@@ -470,6 +518,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "17688-17691")
 
         DocMarkdown(#"""
         §12.11: the scheduler measures its own side (TS-125). A run queue stamps
@@ -485,6 +535,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "17692-17701")
 
         DocMarkdown(#"""
         Gaps: §12.11 targets are unmet as far as anyone knows: no run on the
@@ -506,6 +558,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "17702-17717")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2524 against `tarwin-sched/Sources/TarwinSched/`.
@@ -543,6 +597,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "17719-17750")
 
         DocMarkdown(#"""
         At 2594 (AH-031, landed at 2588), §12.6 rule 1, §12.7 rule 1 and §26.4
@@ -567,6 +623,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "17751-17769")
 
         DocMarkdown(#"""
         At 2636 (TS-121), §12.6 rule 1, §12.7 rule 1 and §26.4 rule 1: the
@@ -593,6 +651,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "17770-17790")
 
         DocMarkdown(#"""
         At 2674 (TS-122), §8.3 against §12.6: the coordinator is some 57 KiB
@@ -612,6 +672,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "17791-17804")
 
         DocMarkdown(#"""
         At 2718, §8.3: closed. `tests/StackFrames.swift` now also instantiates
@@ -625,6 +687,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "17805-17812")
 
         DocMarkdown(#"""
         At 2719 (TS-123), §12.7 rule 1 and §26.4 rule 1: a thermal zone caps a
@@ -647,6 +711,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "17813-17829")
 
         DocMarkdown(#"""
         After 2721 (TS-124), §26.4 rule 1 and §12.1: the class caps reach every
@@ -667,6 +733,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "17830-17844")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 3778. No gap closed.
@@ -683,6 +751,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "17845-17855")
 
         DocMarkdown(#"""
         **The compositions.** The linked kernel compiles `TarwinSched` and
@@ -705,6 +775,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "17856-17872")
 
         DocMarkdown(#"""
         **§12.1 and §12.3, the calls.** `Thread.setQos` and
@@ -719,6 +791,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "17873-17881")
 
         DocMarkdown(#"""
         **No caller** outside `tarwin-sched` for: `SchedulerSMPCoordinator`,
@@ -742,6 +816,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "17882-17899")
 
         DocMarkdown(#"""
         **§12.4.** The one `WorkInterval` outside the scheduler is the
@@ -752,6 +828,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "17900-17904")
 
         DocMarkdown(#"""
         **§12.2 rule 2.** Creation takes a priority and a slice and refuses
@@ -760,6 +838,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "17905-17907")
 
         DocMarkdown(#"""
         **§12.2 rule 3 and §12.5.** `SchedulerHeart.propagateQoS`
@@ -770,6 +850,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "17908-17912")
 
         DocMarkdown(#"""
         **§12.10 rule 1** ("Kernel code outside `@KernelFloatingPoint` is
@@ -781,6 +863,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "17913-17918")
 
         DocMarkdown(#"""
         **§12.10 rule 3** ("a thread's switch mask contains only units it
@@ -823,6 +907,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "17919-17955")
 
         DocMarkdown(#"""
         Folded at 4111 (AC-036, the change of 4029; read, not run), §12.9:
@@ -842,6 +928,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "17956-17969")
 
         DocMarkdown(#"""
         §12 in the linked kernel at 5274 (IM-026 to IM-032, the change of
@@ -855,6 +943,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "17970-17977")
 
         DocMarkdown(#"""
         What runs. One `BootCPU`
@@ -872,6 +962,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "17978-17989")
 
         DocMarkdown(#"""
         **§12.9 ("The kernel is fully preemptible."), first evidence in a
@@ -891,6 +983,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "17990-18003")
 
         DocMarkdown(#"""
         §12.7 rule 2 ("The kernel is tickless when a CPU is idle and when it
@@ -903,12 +997,16 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "18004-18010")
 
         DocMarkdown(#"""
         **Gaps that remain, all of §12 beyond one processor's queue:**
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "18011-18011")
 
         DocMarkdown(#"""
         The queue is the single-processor bootstrap queue: the README
@@ -922,6 +1020,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "18012-18019")
 
         DocMarkdown(#"""
         Every thread is created at `SchedClass.normal` (`BootCPU.start`,
@@ -933,6 +1033,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "18020-18025")
 
         DocMarkdown(#"""
         §12.7 rule 2 ("The idle governor chooses CPU idle states"): the
@@ -941,6 +1043,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "18026-18028")
 
         DocMarkdown(#"""
         §12.9's bound ("MUST NOT exceed 20 µs"): the stage masks
@@ -950,6 +1054,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "18029-18032")
 
         DocMarkdown(#"""
         §12.10: contexts are switched whole by the architecture package's
@@ -958,6 +1064,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "18033-18035")
 
         DocMarkdown(#"""
         A thread cannot end: an entry that returns is a panic
@@ -967,6 +1075,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "18036-18039")
 
         DocMarkdown(#"""
         Status stays Mechanism: the status word's "no linked kernel runs
@@ -975,6 +1085,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "18040-18042")
 
         DocMarkdown(#"""
         Read at 9418: the three items above closed by TS-139 to TS-142
@@ -990,6 +1102,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "18043-18052")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 10588 (round 66; last
@@ -1007,6 +1121,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "18053-18064")
 
         DocMarkdown(#"""
         **The "No caller" list of 3778 stands whole.** No source outside
@@ -1031,6 +1147,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "18065-18083")
 
         DocMarkdown(#"""
         **`SchedulerMachine`.** Its conformers outside tests, probes and
@@ -1053,6 +1171,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "18084-18100")
 
         DocMarkdown(#"""
         **§12.1 and §12.3, the calls.** `Thread.setQos` and
@@ -1072,6 +1192,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "18101-18114")
 
         DocMarkdown(#"""
         **§12.2 rule 3 and §12.5.** `DonationScheduler`
@@ -1088,6 +1210,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "18115-18125")
 
         DocMarkdown(#"""
         **§12.3 rule 3.** `JobLimits`
@@ -1099,6 +1223,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "18126-18131")
 
         DocMarkdown(#"""
         **§12.4 and §12.2 rule 2.** The one `WorkInterval` outside the
@@ -1110,6 +1236,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "18132-18137")
 
         DocMarkdown(#"""
         **§12.9.** No source outside `tarwin-sched` and the guest case
@@ -1119,6 +1247,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "18138-18141")
 
         DocMarkdown(#"""
         **§12.10 rule 1** ("Kernel code outside `@KernelFloatingPoint` is
@@ -1135,6 +1265,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "18142-18152")
 
         DocMarkdown(#"""
         **The linked kernel** (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift`,
@@ -1150,6 +1282,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "18153-18162")
 
         DocMarkdown(#"""
         Timed and untimed sleep of a kernel thread:
@@ -1166,6 +1300,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "18163-18173")
 
         DocMarkdown(#"""
         A second standing thread: the startup thread creates the
@@ -1175,6 +1311,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "18174-18177")
 
         DocMarkdown(#"""
         Each switch is traced (`traceContextSwitch`, `:229`) and each
@@ -1185,6 +1323,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "18178-18182")
 
         DocMarkdown(#"""
         Folded at 13119 (IM-048, the change of 13099; read, not booted), §12.7's
@@ -1203,6 +1343,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "18184-18196")
 
         DocMarkdown(#"""
         Folded at 13161 (TS-152, the change of 13161; read, tests not run),
@@ -1221,6 +1363,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "18198-18210")
 
         DocMarkdown(#"""
         Folded at 13202 (LT-056, the change of 13202; read, tests not run),
@@ -1241,6 +1385,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "18212-18226")
 
         DocMarkdown(#"""
         Folded at 13267 (TS-153, the change of 13267; read and the x64 probe run
@@ -1263,6 +1409,8 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "18227-18243")
 
         DocMarkdown(#"""
         Folded at 15123 (TS-157, the change of 14598; read, tests not run),
@@ -1287,5 +1435,7 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "18245-18263")
     }
 }

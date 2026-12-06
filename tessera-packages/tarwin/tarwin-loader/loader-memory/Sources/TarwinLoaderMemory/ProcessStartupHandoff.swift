@@ -9,15 +9,24 @@ import TarwinMM
 
 /// The exact loader facts a thread machine needs to construct the initial
 /// user thread. `threadPointer` is the control block of the already mapped
-/// main-thread TLS area; `entry` is the admitted startup PC, bootstrap
+/// main-thread TLS area; `stack` is the accessible descending-stack extent
+/// whose upper bound becomes the initial stack pointer; `guardRange` is its
+/// inaccessible guard; `entry` is the admitted startup PC, bootstrap
 /// argument, fixed type tag and system-call interval. The register placement
 /// and user-mode transfer remain machine evidence outside this value.
 public struct ProcessInitialThread: Equatable, Sendable {
   public let threadPointer: UInt64
+  public let stack: Range<UInt64>
+  public let guardRange: Range<UInt64>
   public let entry: UserProcessEntry
 
-  public init(threadPointer: UInt64, entry: UserProcessEntry) {
+  public init(
+    threadPointer: UInt64, stack: Range<UInt64>, guardRange: Range<UInt64>,
+    entry: UserProcessEntry
+  ) {
     self.threadPointer = threadPointer
+    self.stack = stack
+    self.guardRange = guardRange
     self.entry = entry
   }
 }
@@ -33,6 +42,11 @@ public enum ProcessInitialThreadPreparation: Equatable {
   /// The main-thread area could not be made or validated. The associated
   /// value is never `.made`; `.alreadyMade` is accepted as retry evidence.
   case areaNotMade(ProcessMainThreadAreaPreparation)
+  /// The descending initial stack could not be made or validated. The
+  /// associated value is never `.made`; `.alreadyMade` is accepted as retry
+  /// evidence. Since initializers run on this thread's stack, initializer
+  /// invocation does not begin before this step succeeds.
+  case stackNotMade(ProcessThreadStackResult)
   /// Initializer driving stopped before completion. The process cursor still
   /// names the first initializer not consumed, so a resource refusal can be
   /// retried without skipping or repeating a successful call.
@@ -53,8 +67,10 @@ extension ProcessImageMemoryInstaller {
   ///
   ///   1. make (or, on a retry, recognize) the main-thread TLS area from the
   ///      frozen initial image set;
-  ///   2. invoke every process-main-thread initializer in loader order;
-  ///   3. admit `_tarwin_process_start` using the executable's installed
+  ///   2. make (or recognize) the descending stack those initializers and
+  ///      `_tarwin_process_start` run on;
+  ///   3. invoke every process-main-thread initializer in loader order;
+  ///   4. admit `_tarwin_process_start` using the executable's installed
   ///      immutable file, final protection plan and binder machine.
   ///
   /// The executable's file, `InspectedImage`, machine and protection plan are
@@ -71,10 +87,16 @@ extension ProcessImageMemoryInstaller {
   /// true. If it refuses, a later call recognizes `.alreadyMade`, resumes the
   /// same cursor and never repeats an initializer whose invocation completed.
   ///
-  /// The returned value does not create the thread, choose a stack, place
-  /// registers or enter user mode. It proves that those machine steps are now
-  /// acting on exact TLS, initializer and entry facts rather than reconstructing
-  /// them independently. Preparation performs no allocation; its cost is the
+  /// `base` is the TLS area base the caller drew. `stackBase` is the first
+  /// accessible byte of the separately drawn initial stack; `requestedStackBytes`
+  /// uses `defaultStackBytes` when zero, following the process-creation contract.
+  /// Both placements remain caller evidence because section 13.9 owns random
+  /// user-address placement.
+  ///
+  /// The returned value does not create the thread, place registers or enter
+  /// user mode. It proves that those machine steps are now acting on exact
+  /// TLS, stack, initializer and entry facts rather than reconstructing them
+  /// independently. Preparation performs no allocation; its cost is the
   /// one-time TLS template copy plus one constant-time step per initializer.
   public func prepareInitialThread(
     process: inout ProcessImageSet<Self>,
@@ -82,6 +104,10 @@ extension ProcessImageMemoryInstaller {
     imageScratch: UnsafeMutableBufferPointer<ProcessTLSImage>,
     base: UInt64,
     area: UnsafeMutablePointer<ProcessThreadArea>,
+    requestedStackBytes: UInt64,
+    defaultStackBytes: UInt64,
+    stackBase: UInt64,
+    stack: UnsafeMutablePointer<ProcessThreadStack>,
     scratch: UnsafeMutableRawBufferPointer,
     bootstrapChannel: UInt64,
     invoke: (ProcessImageInitializer) -> Bool
@@ -103,6 +129,26 @@ extension ProcessImageMemoryInstaller {
       return .areaNotMade(areaPreparation)
     }
 
+    let stackResult = ProcessMainThreadStack.make(
+      requestedBytes: requestedStackBytes, defaultBytes: defaultStackBytes,
+      space: space, base: stackBase, objects: objects, stack: stack)
+    let stackRange: Range<UInt64>
+    let guardRange: Range<UInt64>
+    switch stackResult {
+    case .made:
+      stackRange = stack.pointee.range
+      guardRange = stack.pointee.guardRange
+    case .alreadyMade:
+      // As with the TLS area, retry evidence is the already published record,
+      // never a second stack. Initializers may therefore resume on the same
+      // committed memory after a transient invocation-resource refusal.
+      guard stack.pointee.isMade else { return .stackNotMade(stackResult) }
+      stackRange = stack.pointee.range
+      guardRange = stack.pointee.guardRange
+    default:
+      return .stackNotMade(stackResult)
+    }
+
     let initializerRun = process.runInitializers(on: .processMainThread, invoke: invoke)
     guard case .completed = initializerRun else {
       return .initializersNotRun(initializerRun)
@@ -121,7 +167,9 @@ extension ProcessImageMemoryInstaller {
       bootstrapChannel: bootstrapChannel)
     {
     case .admitted(let entry):
-      return .prepared(ProcessInitialThread(threadPointer: threadPointer, entry: entry))
+      return .prepared(
+        ProcessInitialThread(
+          threadPointer: threadPointer, stack: stackRange, guardRange: guardRange, entry: entry))
     case .refused(let refusal):
       return .entryRefused(refusal)
     }

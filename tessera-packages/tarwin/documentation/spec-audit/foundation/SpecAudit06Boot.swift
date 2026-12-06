@@ -11,7 +11,7 @@ enum SpecAudit06Boot {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 12691–13728. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 12691–13728. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "12691-13728")
@@ -34,6 +34,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "12693-12704")
 
         DocMarkdown(#"""
         Folded at 17235 (the change of 17226; read, not run), §6.5 with §29
@@ -52,6 +54,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "12706-12718")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16201 and 16204; read, not run), §6.3 and
@@ -69,6 +73,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "12720-12731")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15922, 15929, 15974, 16002, 16125, 16134,
@@ -89,6 +95,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "12733-12747")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15760, AR-076; read, not run),
@@ -103,6 +111,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "12749-12757")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15615, 15617, 15646 and 15656; read,
@@ -121,6 +131,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "12759-12771")
 
         DocMarkdown(#"""
         Folded at 15557 (the changes of 15543, 15553 and 15547; read, not
@@ -140,6 +152,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "12773-12786")
 
         DocMarkdown(#"""
         Folded at 15526 (the change of 15464; read, not run), the §6.4
@@ -155,6 +169,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "12788-12797")
 
         DocMarkdown(#"""
         Folded at 15432 (the changes of 15333, 15345/15401 and 15374; read,
@@ -174,6 +190,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "12799-12812")
 
         DocMarkdown(#"""
         Folded at 15365 (the changes of 15284, 15288 and 15301; read, not
@@ -193,6 +211,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "12814-12827")
 
         DocMarkdown(#"""
         Folded at 15225 (the changes of 15160 and 15185; read, not run).
@@ -217,6 +237,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "12830-12848")
 
         DocMarkdown(#"""
         Folded at 14948 (the changes of 14910 and 14922; read, not run): the
@@ -229,6 +251,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "12850-12856")
 
         DocMarkdown(#"""
         Folded at 14905 (the changes of 14801 and 14822; read, not run): the
@@ -244,6 +268,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "12858-12867")
 
         DocMarkdown(#"""
         Folded at 14593 (the change of 14535, AA-082; `swift test --filter
@@ -267,6 +293,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "12870-12887")
 
         DocMarkdown(#"""
         Folded at 13808 (the changes of 13764 and 13796; read, not run), §6.7
@@ -289,6 +317,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "12889-12905")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13716, E2E-005; read, not run): the
@@ -306,6 +336,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "12907-12918")
 
         DocMarkdown(#"""
         Folded at 13693 (the change of 13665, BO-092; read, not run): tarboot's
@@ -324,6 +356,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "12920-12932")
 
         DocMarkdown(#"""
         Folded at 13659 (the changes of 13624 and 13634, E2E-004; read, not run):
@@ -338,6 +372,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "12934-12942")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13450, 13467, 13503, 13507 and 13567;
@@ -360,6 +396,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "12944-12960")
 
         DocMarkdown(#"""
         Folded at 13072 (BO-091, the change of 13014; read, not run), §6.6's
@@ -377,6 +415,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "12962-12973")
 
         DocMarkdown(#"""
         §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
@@ -457,6 +497,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "12974-13048")
 
         DocMarkdown(#"""
         §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
@@ -465,6 +507,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "13049-13051")
 
         DocMarkdown(#"""
         §6.4: PCR 8 and 9 `tarboot/Sources/Tarboot/ProtectedBootAdmission.swift:112`;
@@ -488,6 +532,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "13052-13069")
 
         DocMarkdown(#"""
         §6.5: tries and success flag `tarwin-boot/Sources/TarwinBoot/Slots.swift:4`,
@@ -517,6 +563,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "13070-13093")
 
         DocMarkdown(#"""
         §6.2 rule 3, read at 2453: recovery by key combination, failed-boot
@@ -531,12 +579,16 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "13094-13102")
 
         DocMarkdown(#"""
         §6.6: entropy fields `tarwin-boot/Sources/TarwinBoot/BootInfo.swift:16`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "13103-13103")
 
         DocMarkdown(#"""
         §6.7: PSCI `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCIStart.swift:24`;
@@ -547,6 +599,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "13104-13108")
 
         DocMarkdown(#"""
         Evidence on a target: one fixed, single-CPU Arm debug run entered the
@@ -555,12 +609,16 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "13109-13111")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2645. What stands beside the entries above:
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "13112-13112")
 
         DocMarkdown(#"""
         §6.1 ("boot-critical drivers, memory, scheduler", "starts the early
@@ -571,6 +629,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "13113-13117")
 
         DocMarkdown(#"""
         §6.2 rule 1 ("built for each architecture as a PE32+ UEFI application
@@ -584,6 +644,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "13118-13125")
 
         DocMarkdown(#"""
         §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,
@@ -606,6 +668,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "13126-13142")
 
         DocMarkdown(#"""
         §6.3 slot rule: `tarboot/Sources/Tarboot/BootConfiguration.swift:57`,
@@ -614,6 +678,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "13143-13145")
 
         DocMarkdown(#"""
         §6.4 rule 1, DICE: `deriveDiceCompoundID` is called by
@@ -627,6 +693,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "13146-13153")
 
         DocMarkdown(#"""
         §6.4 rule 2 ("The kernel extends PCR 10 with each early process's
@@ -642,6 +710,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "13154-13163")
 
         DocMarkdown(#"""
         §6.4 rule 3: `measureSoftRebootBootSet` behind
@@ -650,6 +720,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "13164-13166")
 
         DocMarkdown(#"""
         §6.5 rule 2 ("`tessera.init` sets the success flag once the system
@@ -661,6 +733,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "13167-13172")
 
         DocMarkdown(#"""
         §6.5 rule 3: the floor is read and raised by
@@ -669,6 +743,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "13173-13175")
 
         DocMarkdown(#"""
         §6.6, the block's contents: every field the paragraph lists is in
@@ -682,6 +758,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "13176-13183")
 
         DocMarkdown(#"""
         §6.7 ("Each CPU enables its security features ... before it runs any
@@ -700,6 +778,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "13184-13196")
 
         DocMarkdown(#"""
         Folded at 3525 (QE-008 to QE-011, the change of 3100; BO-069, the
@@ -726,6 +806,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "13197-13217")
 
         DocMarkdown(#"""
         The steps between admission and kernel entry are credited, not
@@ -744,6 +826,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "13218-13230")
 
         DocMarkdown(#"""
         The composed aarch64 kernel entered this way idles at `memory` and
@@ -756,6 +840,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "13231-13237")
 
         DocMarkdown(#"""
         What stands in: the firmware's reported UEFI and ACPI versions (the
@@ -768,6 +854,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "13238-13244")
 
         DocMarkdown(#"""
         The harness has not followed tarboot to the other architectures:
@@ -786,6 +874,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "13245-13257")
 
         DocMarkdown(#"""
         §6.6, §6.7 at 5274 (IM-026; read at 5284, nothing run). The composed
@@ -796,6 +886,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "13258-13262")
 
         DocMarkdown(#"""
         **Gap (evidence):** the end-to-end harness decodes stages 1 to 4 and
@@ -811,6 +903,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "13263-13272")
 
         DocMarkdown(#"""
         `tarboot/soc/qemu/tarwin.sh` passed only on `stage 3` until 5447 and
@@ -822,6 +916,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "13273-13278")
 
         DocMarkdown(#"""
         rv64, §5.1 "Zicfiss and Zicfilp in supervisor mode": until 6113
@@ -870,6 +966,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "13279-13321")
 
         DocMarkdown(#"""
         §6.7: no secondary processor is started
@@ -878,6 +976,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "13322-13324")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 5516 (last re-read at
@@ -888,6 +988,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "13325-13329")
 
         DocMarkdown(#"""
         §6.1 ("boot-critical drivers, memory, scheduler"): the linked
@@ -899,6 +1001,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "13330-13335")
 
         DocMarkdown(#"""
         §6.1, the composed image on rv64: `build-kernel.sh rv64` with
@@ -920,6 +1024,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "13336-13351")
 
         DocMarkdown(#"""
         §6.1, the harness against the tree: `conformance/e2e/run.sh:483`
@@ -933,6 +1039,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "13352-13359")
 
         DocMarkdown(#"""
         §6.2 rule 2 and §6.5 rule 1, wording (TW-046, corrected here): the
@@ -949,6 +1057,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "13360-13370")
 
         DocMarkdown(#"""
         §6.2 rule 2, the order ("reads the slot state, selects a slot,
@@ -964,6 +1074,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "13371-13380")
 
         DocMarkdown(#"""
         §6.2 rule 3 ("when a key combination, a failed-boot counter or a
@@ -981,6 +1093,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "13381-13392")
 
         DocMarkdown(#"""
         §6.3 ("kernel options allowed by the image's signature"; Appendix
@@ -1004,6 +1118,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "13393-13410")
 
         DocMarkdown(#"""
         §6.3 ("canonical JSON"): closed, ordered and byte-exact (BO-010).
@@ -1014,6 +1130,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "13411-13415")
 
         DocMarkdown(#"""
         §6.5 rule 1 ("in a protected firmware variable (or the SoC's
@@ -1025,6 +1143,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "13416-13421")
 
         DocMarkdown(#"""
         §6.5 rule 2 ("`tarboot` decrements the counter before booting an
@@ -1042,6 +1162,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "13422-13433")
 
         DocMarkdown(#"""
         §6.5 rule 4: the entry above ("no image contains a program that
@@ -1054,6 +1176,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "13434-13440")
 
         DocMarkdown(#"""
         §6.6, the paragraph on the block (corrected here to agree with
@@ -1066,12 +1190,16 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "13441-13447")
 
         DocMarkdown(#"""
         §6.6, who writes the security state (A.1 offset 176; BO-077):
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "13448-13448")
 
         DocMarkdown(#"""
         bit 0 (Secure Boot): the UEFI composition sets it after its
@@ -1080,6 +1208,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "13449-13451")
 
         DocMarkdown(#"""
         bit 1 (debug image): the `debug` flag of the signed boot
@@ -1087,6 +1217,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "13452-13453")
 
         DocMarkdown(#"""
         bit 2 (developer mode): byte 11 of the protected slot object,
@@ -1101,6 +1233,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "13454-13462")
 
         DocMarkdown(#"""
         bit 3 (standard installation): the boot set verified under the
@@ -1119,6 +1253,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "13463-13475")
 
         DocMarkdown(#"""
         bit 4 (soft reboot): `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:171`.
@@ -1129,6 +1265,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "13476-13480")
 
         DocMarkdown(#"""
         §6.6 ("the address of the previous kernel's panic record, if there
@@ -1165,6 +1303,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "13481-13511")
 
         DocMarkdown(#"""
         §6.6, who reads the block. The linked kernel reads the train, the
@@ -1181,6 +1321,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "13512-13522")
 
         DocMarkdown(#"""
         §6.6 ("the framebuffer description (for the early console on debug
@@ -1213,6 +1355,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "13523-13549")
 
         DocMarkdown(#"""
         §6.6, entry state, aarch64 ("data and instruction caches clean to
@@ -1223,6 +1367,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "13550-13554")
 
         DocMarkdown(#"""
         §6.7 ("PAN, BTI, PAC keys, CET, Zicfiss and Zicfilp, SMEP, SMAP,
@@ -1237,6 +1383,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "13555-13563")
 
         DocMarkdown(#"""
         Folded at 9032 (AH-065, the change of 8736; read), §6.6 (the entry state,
@@ -1260,6 +1408,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "13565-13582")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AH-065: no `CPU_OFF` (a CPU
@@ -1268,6 +1418,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "13583-13585")
 
         DocMarkdown(#"""
         **Gap that stands.** No source outside `tarwin-arch-hosted` calls
@@ -1280,6 +1432,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "13586-13592")
 
         DocMarkdown(#"""
         Folded at 9247 (AH-067, the change of 9058; read), §4.2 ("early
@@ -1302,6 +1456,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "13593-13609")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AH-067: the stride counts
@@ -1320,6 +1476,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "13610-13622")
 
         DocMarkdown(#"""
         **Gap that stands.** No source outside `tarwin-arch-hosted` names
@@ -1332,6 +1490,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "13623-13629")
 
         DocMarkdown(#"""
         Folded at 9247 (PN-059, the change of 9244; read, not run), §6.5
@@ -1351,6 +1511,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "13630-13643")
 
         DocMarkdown(#"""
         **Gaps that stand** (stated by `tarwin-panic/README.md:380` to
@@ -1362,6 +1524,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "13644-13649")
 
         DocMarkdown(#"""
         Read at 9418: the entry above on the panic record region and TBIB
@@ -1372,6 +1536,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "13650-13654")
 
         DocMarkdown(#"""
         Folded at 11326 (BO-086, the change of 11298; read, the UEFI scripts
@@ -1391,6 +1557,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "13656-13669")
 
         DocMarkdown(#"""
         Folded at 12537 (QE-018 and QE-019, the changes of 12451 and 12500;
@@ -1408,6 +1576,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "13671-13682")
 
         DocMarkdown(#"""
         Folded at 12609 (the change of 12605; read, the scenario not run),
@@ -1428,6 +1598,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "13684-13698")
 
         DocMarkdown(#"""
         Folded at 13138 (the change of 13138; read, not run), evidence for the
@@ -1444,6 +1616,8 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-source-lines", "13700-13710")
 
         DocMarkdown(#"""
         Folded at 15123 (the change of 14656; read, the boot chain not run),
@@ -1466,5 +1640,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-source-lines", "13712-13728")
     }
 }

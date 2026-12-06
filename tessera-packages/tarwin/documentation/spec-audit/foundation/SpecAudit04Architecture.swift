@@ -11,7 +11,7 @@ enum SpecAudit04Architecture {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11825–12040. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11825–12040. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "11825-12040")
@@ -30,12 +30,16 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "11827-11834")
 
         DocMarkdown(#"""
         §4.2 (what is in the kernel): each listed subsystem has a package.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "11836-11836")
 
         DocMarkdown(#"""
         §4.3 rule 2 (authority as handles to resources): the ten resource kinds are
@@ -43,6 +47,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "11837-11838")
 
         DocMarkdown(#"""
         Composition: `tessera/build/tarwin-kernel` links the kernel packages into
@@ -50,6 +56,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "11839-11840")
 
         DocMarkdown(#"""
         Gap: after the bootstrap only the page allocator is started (since
@@ -60,6 +68,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "11841-11845")
 
         DocMarkdown(#"""
         §4.2 ("Every device driver" in user space): fifteen driver packages under
@@ -82,6 +92,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "11846-11862")
 
         DocMarkdown(#"""
         Re-read at 2557, the boot-critical drivers of §4.2 one by one. Present
@@ -101,6 +113,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "11863-11876")
 
         DocMarkdown(#"""
         **Gap, §4.2 ("the TPM 2.0 interfaces (CRB, TIS, firmware TPMs)"):** TIS
@@ -113,6 +127,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "11877-11883")
 
         DocMarkdown(#"""
         **Gap, §4.2 ("the SoC secure element's mailbox"):** the code that needs
@@ -125,6 +141,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "11884-11890")
 
         DocMarkdown(#"""
         **Gap, §4.2 ("UEFI runtime services"):** no kernel package calls a
@@ -133,12 +151,16 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "11891-11893")
 
         DocMarkdown(#"""
         Re-read at 5495, clause by clause (last at 2557).
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "11895-11895")
 
         DocMarkdown(#"""
         §4.1 and the left column of §4.2, row by row. Each kernel subsystem
@@ -162,6 +184,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "11896-11913")
 
         DocMarkdown(#"""
         **The gap bullet above ("after the bootstrap only the page
@@ -181,6 +205,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "11914-11927")
 
         DocMarkdown(#"""
         §4.2, right column, "Every device driver: storage controllers,
@@ -202,6 +228,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "11928-11943")
 
         DocMarkdown(#"""
         §4.2 ("Every device driver" in user space) and §4.3 rule 1 ("A
@@ -228,6 +256,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "11944-11964")
 
         DocMarkdown(#"""
         §4.2, right column, "DNS resolution, TLS, QUIC, VPN protocols,
@@ -243,6 +273,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "11965-11974")
 
         DocMarkdown(#"""
         §4.2, the boot-critical row, the three gaps of 2557 searched for
@@ -279,6 +311,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "11975-12005")
 
         DocMarkdown(#"""
         §4.3 rule 2 ("receive it as handles to privileged resources ...
@@ -294,6 +328,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "12006-12015")
 
         DocMarkdown(#"""
         §4.3 rule 3 states no rule of its own beyond sections 6.4 and
@@ -301,12 +337,16 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "12016-12017")
 
         DocMarkdown(#"""
         Status stays Mechanism.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "12018-12018")
 
         DocMarkdown(#"""
         Folded at 7347 (AH-059, the change of 7341; read, tests not run),
@@ -315,6 +355,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "12020-12022")
 
         DocMarkdown(#"""
         The hosted machine has a model of the firmware's side:
@@ -331,6 +373,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "12023-12033")
 
         DocMarkdown(#"""
         AH-059 records that authenticated variables are checked with
@@ -339,6 +383,8 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "12034-12036")
 
         DocMarkdown(#"""
         **Gaps that stand.** This is the firmware the tests of a caller
@@ -348,5 +394,7 @@ enum SpecAudit04Architecture {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "12037-12040")
     }
 }

@@ -11,7 +11,7 @@ enum SpecAudit10SystemCalls {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 15908–16693. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 15908–16693. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "15908-16693")
@@ -34,6 +34,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "15910-15921")
 
         DocMarkdown(#"""
         Folded at 17235 (the change of 17230; read, not run), hosted user-mode
@@ -52,6 +54,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "15923-15935")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16202 and 16203; read, not run), §10.2 and
@@ -65,6 +69,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "15937-15944")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15916, 15956, 15966, 15968, 16005, 16141 and
@@ -80,6 +86,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "15946-15955")
 
         DocMarkdown(#"""
         Folded at 15783 (the changes of 15747, 15750, 15756 and 15780;
@@ -107,6 +115,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "15957-15978")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15698, EX-200; read, not run), §10.1.
@@ -119,6 +129,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "15981-15987")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15572, EX-199; read, not run), §10.1.
@@ -130,6 +142,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "15989-15994")
 
         DocMarkdown(#"""
         Folded at 15557 (the change of 15545; read, not run), §10.1. The
@@ -140,6 +154,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "15996-16000")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15392; read, not run), §10.1 and
@@ -155,6 +171,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "16002-16011")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15292; read, not run), §10.4. Exact
@@ -166,6 +184,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "16013-16018")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15269; read, not run), §10.1. The
@@ -180,6 +200,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "16021-16029")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15172, EX-196 to EX-198; read, not
@@ -199,12 +221,16 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "16032-16045")
 
         DocMarkdown(#"""
         §10.1: `tarwin-loader/Sources/TarwinLoader/PlainImageBindingInstallation.swift:295`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "16048-16048")
 
         DocMarkdown(#"""
         §10.2: per-architecture traps
@@ -214,6 +240,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "16049-16052")
 
         DocMarkdown(#"""
         §10.3: `tarwin-syscall/Sources/TarwinSyscall/UserCopy.swift`; over the
@@ -222,12 +250,16 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "16053-16055")
 
         DocMarkdown(#"""
         §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "16056-16056")
 
         DocMarkdown(#"""
         §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
@@ -276,6 +308,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "16057-16099")
 
         DocMarkdown(#"""
         On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
@@ -296,6 +330,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "16100-16114")
 
         DocMarkdown(#"""
         Gap: that probe's entry code is its own. The linked kernel installs each
@@ -309,6 +345,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "16115-16122")
 
         DocMarkdown(#"""
         Gap, read at 2430: a call provider under
@@ -363,6 +401,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "16123-16171")
 
         DocMarkdown(#"""
         Narrowed by EX-134: `KernelCallContext`
@@ -399,6 +439,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "16172-16202")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2550. Present and unchanged: §10.2 the three
@@ -423,6 +465,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "16203-16221")
 
         DocMarkdown(#"""
         **Gap, §10.1 ("The loader records the address range of LibTessera's code
@@ -441,6 +485,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "16222-16234")
 
         DocMarkdown(#"""
         **Gap, §10.1 ("terminates the process with `TARWIN-S0001`"):** the
@@ -454,6 +500,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "16235-16242")
 
         DocMarkdown(#"""
         **Gap, §10.3 ("only through copy routines that use unprivileged loads and
@@ -477,6 +525,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "16243-16260")
 
         DocMarkdown(#"""
         **Gap, §10.2 rule 4 ("generated ... by the build"):** see above; a stale
@@ -484,6 +534,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "16261-16262")
 
         DocMarkdown(#"""
         **Gap, §10.4 ("mapped into every process"):** `PublishedClocks`
@@ -496,6 +548,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "16263-16269")
 
         DocMarkdown(#"""
         §10.5 and Appendix A.4: a port's ring pair carries any number of
@@ -505,6 +559,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "16270-16273")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 4254. Where an entry
@@ -512,6 +568,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "16274-16275")
 
         DocMarkdown(#"""
         **The linked kernel.** `build-kernel.sh` compiles `TarwinSyscall`,
@@ -530,6 +588,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "16276-16288")
 
         DocMarkdown(#"""
         **The machine boundary.** `CallMachine`
@@ -546,6 +606,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "16289-16299")
 
         DocMarkdown(#"""
         **The provider contexts, recounted** by matching each protocol name
@@ -580,6 +642,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "16300-16328")
 
         DocMarkdown(#"""
         **Two providers for one call number.** The call layers of the
@@ -618,6 +682,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "16329-16361")
 
         DocMarkdown(#"""
         §10.1, unchanged: `ImageLoadRegistration.systemCallRange`
@@ -641,6 +707,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "16362-16379")
 
         DocMarkdown(#"""
         §10.2, unchanged. The two `CallNumbers.swift` are byte for byte the
@@ -658,6 +726,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "16380-16391")
 
         DocMarkdown(#"""
         §10.3, unchanged: `ArchUserCopy` conforms to `UserCopyPrimitive` on
@@ -671,6 +741,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "16392-16399")
 
         DocMarkdown(#"""
         §10.4, unchanged: `PublishedClocks` is constructed by the W1
@@ -683,6 +755,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "16400-16406")
 
         DocMarkdown(#"""
         §10.5, unchanged: `PortRingBackend` and `PortRingAsyncCallBackend`
@@ -697,6 +771,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "16407-16415")
 
         DocMarkdown(#"""
         Not rerun in this round: the two target probes
@@ -708,6 +784,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "16416-16421")
 
         DocMarkdown(#"""
         Folded at 5363 (AH-050, the change of 5296; read, tests not run),
@@ -726,6 +804,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "16423-16435")
 
         DocMarkdown(#"""
         Folded at 8572 (EX-164, the change of 8462; read, tests run here),
@@ -745,6 +825,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "16437-16450")
 
         DocMarkdown(#"""
         Folded at 9418 (AH-069, the change of 9344; read), §10.2 (the table
@@ -767,6 +849,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "16451-16467")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AH-069: that the hosted
@@ -776,6 +860,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "16468-16471")
 
         DocMarkdown(#"""
         **Gap that stands.** No source outside `tarwin-arch-hosted` names
@@ -788,6 +874,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "16472-16478")
 
         DocMarkdown(#"""
         Folded at 9418 (IP-083, the change of 9414; read), §10.5 rule 1 ("in
@@ -807,6 +895,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "16479-16492")
 
         DocMarkdown(#"""
         Not in the specification, chosen by IP-083: how the kernel holds
@@ -820,6 +910,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "16493-16500")
 
         DocMarkdown(#"""
         **Gap that stands.** `PortRingMapping` and `PortRingMemoryGate`
@@ -833,6 +925,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "16501-16508")
 
         DocMarkdown(#"""
         Full re-read at 11150 (round 68), against Tarwin.md lines 413–453 and
@@ -843,6 +937,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "16510-16514")
 
         DocMarkdown(#"""
         §10.2 rule 4: the generated call table is still exact on both sides.
@@ -857,6 +953,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "16515-16523")
 
         DocMarkdown(#"""
         **Gap that stands, narrowed.** Rule 4 says "generated into both
@@ -872,12 +970,16 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "16524-16533")
 
         DocMarkdown(#"""
         New or materially completed mechanisms since 4254:
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "16534-16534")
 
         DocMarkdown(#"""
         The Time providers are composed in the conformance guest:
@@ -889,6 +991,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "16535-16540")
 
         DocMarkdown(#"""
         `ThreadSpawnMachine` and `KernelTaskContext: ThreadSpawnContext` now
@@ -900,6 +1004,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "16541-16546")
 
         DocMarkdown(#"""
         `SystemInfoMachine` publishes the five machine-wide topics once in a
@@ -909,6 +1015,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "16547-16550")
 
         DocMarkdown(#"""
         `CrashReporterMachine` asks the machine for the exact signed-note
@@ -917,6 +1025,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "16551-16553")
 
         DocMarkdown(#"""
         `DebugBreakMachine` supplies caller state and `KernelTaskContext:
@@ -926,6 +1036,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "16554-16557")
 
         DocMarkdown(#"""
         The eight Presence calls have provider argument tables in
@@ -937,6 +1049,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "16558-16563")
 
         DocMarkdown(#"""
         `Log.write` and the six Trace calls now have concrete kernel ring
@@ -948,6 +1062,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "16564-16569")
 
         DocMarkdown(#"""
         `Process.launch` has a kernel-side Launcher transport:
@@ -960,6 +1076,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "16570-16576")
 
         DocMarkdown(#"""
         The §10.5 port-ring memory mechanism folded at 9418 remains present:
@@ -969,6 +1087,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "16577-16580")
 
         DocMarkdown(#"""
         **Composition gap, narrowed but still decisive.** Every new native path
@@ -992,6 +1112,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "16581-16598")
 
         DocMarkdown(#"""
         Narrowed at 11853 (the change of 11804; read; the package's host
@@ -1025,6 +1147,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "16599-16626")
 
         DocMarkdown(#"""
         **Linked-kernel composition gap that stands.** The linked kernel's module
@@ -1039,6 +1163,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "16627-16635")
 
         DocMarkdown(#"""
         **Resolved defect: duplicate incompatible `Random.fill` providers.**
@@ -1053,6 +1179,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "16636-16644")
 
         DocMarkdown(#"""
         **§10.1 gap that stands, narrowed.** The dispatcher does implement the
@@ -1074,6 +1202,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "16645-16660")
 
         DocMarkdown(#"""
         **§10.2 rule 3 evidence remains partial.** The architecture entry
@@ -1085,6 +1215,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "16661-16666")
 
         DocMarkdown(#"""
         **§10.3 evidence improved but incomplete.** The new implementations do
@@ -1097,6 +1229,8 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "16667-16673")
 
         DocMarkdown(#"""
         **§34.1 consequence.** The "System calls" row requires every call with
@@ -1110,12 +1244,16 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "16674-16681")
 
         DocMarkdown(#"""
         Status stays **Mechanism**.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "16682-16682")
 
         DocMarkdown(#"""
         Folded at 11326 (AH-075, the change of 11275; read, tests not run),
@@ -1131,5 +1269,7 @@ enum SpecAudit10SystemCalls {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "16684-16693")
     }
 }

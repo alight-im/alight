@@ -256,6 +256,28 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// One startup-controller entry does not carry the admitted inventory's
   /// exact hardware and ACPI identities at the same immutable index.
   case processorInventoryIdentityMismatch(inventoryIndex: Int)
+  /// Startup-controller admission requires the typestate proof that the
+  /// architecture entry path freshly established the §6.6 processor-hold
+  /// invariant. Without it, the composition has only a firmware inventory,
+  /// not evidence that every secondary was still held when the kernel was
+  /// handed control.
+  case secondaryProcessorHoldNotAdmitted
+  /// The machine's one processor-hold artifact already exists. The proof is
+  /// live entry evidence, so a second artifact cannot replace the answer the
+  /// machine gave at handoff.
+  case secondaryProcessorHoldAlreadyAdmitted
+  /// The hold artifact was gathered for another processor family than the
+  /// firmware inventory or startup controller it is presented with.
+  case secondaryProcessorHoldFamilyMismatch(hold: ProcessorFamily, startup: ProcessorFamily)
+  /// The hold artifact covers a different processor population than the
+  /// admitted immutable firmware inventory.
+  case secondaryProcessorHoldPopulationMismatch(holdProcessors: Int, admittedProcessors: Int)
+  /// The hold artifact's immutable inventory fingerprint is not the admitted
+  /// inventory's exact hardware/ACPI identity sequence in firmware order.
+  case secondaryProcessorHoldInventoryMismatch
+  /// The startup controller names a different boot processor than the one
+  /// the handoff hold evidence proved running or started.
+  case secondaryProcessorHoldBootMismatch(holdBootHardwareID: UInt64, startupBootHardwareID: UInt64)
   /// x64 publication over the ACPI multiprocessor-wakeup mailbox transport
   /// requires the mailbox binding artifact. Startup over a doorbell whose
   /// ownership and first-use state were never proven is not exact evidence.
@@ -699,6 +721,12 @@ public struct EarlyBootComposition {
   /// measured geometry is what completes the ownership proof handoff
   /// admission begins for the first 4 KiB.
   public private(set) var kernelImageExtent: KernelImageExtent?
+  /// Typestate evidence that the architecture entry path freshly established
+  /// §6.6's processor-hold invariant for the admitted immutable inventory.
+  /// The artifact is immutable entry evidence: the boot processor was the
+  /// one running processor and every secondary remained in its architecture's
+  /// held state at handoff. It is not permission to start anything later.
+  public private(set) var secondaryProcessorHoldEvidence: SecondaryProcessorHold?
   /// Whether the seed words of the immutable admitted block have been
   /// proven nonzero. Validation is one-shot and changes no machine state,
   /// so it is not an IM-044 phase, but heap establishment cannot occur
@@ -1840,6 +1868,43 @@ public struct EarlyBootComposition {
     }
   }
 
+  /// Bind the architecture entry path's fresh secondary-processor hold proof
+  /// to the admitted immutable firmware inventory. The hold artifact is
+  /// produced by the architecture-specific admission functions in
+  /// `SecondaryProcessorHold.swift` from live PSCI, x64 startup-control or SBI
+  /// HSM evidence; this composition admission does not interrogate firmware
+  /// again. It proves instead that the artifact's architecture tag, population
+  /// and immutable inventory fingerprint are exactly the inventory the handoff
+  /// selected, then records the answer exactly once. Validation failure is a
+  /// caller or substitution refusal and consumes nothing because hold admission
+  /// itself writes no machine or composition state.
+  public mutating func admitSecondaryProcessorHold(
+    _ hold: SecondaryProcessorHold
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard secondaryProcessorHoldEvidence == nil else {
+      return .failure(.secondaryProcessorHoldAlreadyAdmitted)
+    }
+    let inventory: CompositionProcessorInventory
+    switch admittedProcessorInventory(for: hold.family) {
+    case .failure(let failure): return .failure(failure)
+    case .success(let selected): inventory = selected
+    }
+    guard inventory.family == hold.family else {
+      return .failure(
+        .secondaryProcessorHoldFamilyMismatch(hold: hold.family, startup: inventory.family))
+    }
+    guard hold.processorCount == inventory.entries.count else {
+      return .failure(
+        .secondaryProcessorHoldPopulationMismatch(
+          holdProcessors: hold.processorCount, admittedProcessors: inventory.entries.count))
+    }
+    guard hold.inventoryFingerprint == secondaryProcessorInventoryFingerprint(inventory.entries)
+    else { return .failure(.secondaryProcessorHoldInventoryMismatch) }
+    secondaryProcessorHoldEvidence = hold
+    return .success(())
+  }
+
   /// Admit the composition's one startup controller with write-nothing
   /// scratch ownership. Unlike direct `CPUStartupController` construction,
   /// this transition first proves the whole mutable state buffer disjoint
@@ -1883,6 +1948,22 @@ public struct EarlyBootComposition {
       let presented = processors[index]
       guard admitted.hardwareID == presented.hardwareID && admitted.acpiUID == presented.acpiUID
       else { return .failure(.processorInventoryIdentityMismatch(inventoryIndex: index)) }
+    }
+    // The inventory comparison alone does not prove the entry-state half of
+    // §6.6: firmware can enumerate processors that were already running at
+    // handoff. Require the exact typestate artifact the entry path collected,
+    // bound above to this same immutable inventory, before controller
+    // admission is allowed to write even one startup-state byte.
+    guard let hold = secondaryProcessorHoldEvidence else {
+      return .failure(.secondaryProcessorHoldNotAdmitted)
+    }
+    guard hold.family == family else {
+      return .failure(.secondaryProcessorHoldFamilyMismatch(hold: hold.family, startup: family))
+    }
+    guard hold.bootHardwareID == bootHardwareID else {
+      return .failure(
+        .secondaryProcessorHoldBootMismatch(
+          holdBootHardwareID: hold.bootHardwareID, startupBootHardwareID: bootHardwareID))
     }
     guard let stateMemory = compositionElementExtent(
       UnsafeRawPointer(states.baseAddress), count: states.count,

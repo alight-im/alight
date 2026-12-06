@@ -11,7 +11,7 @@ enum SpecAudit15Synchronization {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 19613–20019. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 19613–20019. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "19613-20019")
@@ -30,6 +30,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "19615-19622")
 
         DocMarkdown(#"""
         Folded at 15783 (the changes of 15720 and 15777, SY-034; read, not
@@ -47,6 +49,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "19624-19635")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15774, SY-035; read, not run),
@@ -60,6 +64,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "19637-19644")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15622; read, not run). kcore gains
@@ -72,6 +78,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "19647-19653")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15559; read, not run), §15.1. The
@@ -82,6 +90,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "19655-19659")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15439, 15475 and 15520; read, not
@@ -105,6 +115,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "19661-19678")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15340; read, not run), §15.1. kcore
@@ -117,6 +129,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "19680-19686")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15199; read, not run), §15.2 evidence.
@@ -132,6 +146,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "19688-19697")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14923, KC-029; read, not run): kcore's
@@ -147,6 +163,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "19699-19708")
 
         DocMarkdown(#"""
         §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
@@ -158,12 +176,16 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "19711-19716")
 
         DocMarkdown(#"""
         §15.2: `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:17`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "19717-19717")
 
         DocMarkdown(#"""
         Re-read at 2443, no new gap in the mechanism: adaptive spinning and owner
@@ -175,6 +197,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "19718-19723")
 
         DocMarkdown(#"""
         Re-read at 2501. **Gap, §15.1** ("Debug images build the kernel with
@@ -210,6 +234,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "19724-19753")
 
         DocMarkdown(#"""
         **Gap, §15.1** (`Mutex`, `RwLock`, `WaitQueue`, `Completion` as
@@ -225,6 +251,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "19754-19763")
 
         DocMarkdown(#"""
         Re-read at 2904, caller by caller: each primitive of the §15.1 table
@@ -235,6 +263,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "19765-19769")
 
         DocMarkdown(#"""
         `SpinLock`: `tarwin-sync`'s `KernelSpinLock` is the lock the composed
@@ -257,6 +287,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "19770-19786")
 
         DocMarkdown(#"""
         **Gap, §15.1** ("variants that also mask interrupts"): both families
@@ -277,6 +309,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "19787-19801")
 
         DocMarkdown(#"""
         **Gap, §15.1** (`Mutex`, `RwLock`, `SeqLock`, `WaitQueue`,
@@ -296,6 +330,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "19802-19815")
 
         DocMarkdown(#"""
         `Epoch`: in use. The call kernel, `TarwinIPCKernel`,
@@ -321,6 +357,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "19816-19835")
 
         DocMarkdown(#"""
         `tarwin-sync` also carries a `TranslationShootdown`
@@ -330,6 +368,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "19836-19839")
 
         DocMarkdown(#"""
         Lock-order validation: unchanged since 2654. `TARWIN_LOCK_ORDER` is
@@ -340,6 +380,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "19840-19844")
 
         DocMarkdown(#"""
         §15.2 ("queue waiters on a hash of the physical page and offset"):
@@ -355,6 +397,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "19845-19854")
 
         DocMarkdown(#"""
         §15.2 ("the waiter's scheduling context is propagated to the
@@ -397,6 +441,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "19855-19891")
 
         DocMarkdown(#"""
         `Sync.requeue` (LibTessera section 7.4, call 105) is implemented in
@@ -408,6 +454,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "19892-19897")
 
         DocMarkdown(#"""
         The entry the change of 3115 wrote above (§15.2, `TarwinWaitDonation`,
@@ -424,6 +472,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "19898-19908")
 
         DocMarkdown(#"""
         At 6174 the section was re-read clause by clause, caller by caller
@@ -432,6 +482,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "19910-19912")
 
         DocMarkdown(#"""
         §15.1, table row "Spin lock ... interrupts disabled where the lock
@@ -449,6 +501,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "19913-19924")
 
         DocMarkdown(#"""
         §15.1, rows "Mutex", "Reader-writer lock", "Sequence lock", "Wait
@@ -461,6 +515,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "19925-19931")
 
         DocMarkdown(#"""
         §15.1, row "Epoch reclamation": unchanged; kcore's
@@ -468,6 +524,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "19932-19933")
 
         DocMarkdown(#"""
         §15.1 "Debug images build the kernel with lock-order validation":
@@ -480,6 +538,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "19934-19940")
 
         DocMarkdown(#"""
         §15.2, wait on address: the conformance guest builds an
@@ -491,6 +551,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "19941-19946")
 
         DocMarkdown(#"""
         §15.2, the hosted kernel
@@ -510,6 +572,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "19947-19960")
 
         DocMarkdown(#"""
         §15.2, donation: the statement above that `WaitDonation` is named
@@ -524,6 +588,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "19961-19969")
 
         DocMarkdown(#"""
         At 12358 the section was re-read clause by clause, caller by caller
@@ -531,6 +597,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "19970-19971")
 
         DocMarkdown(#"""
         The kernel image's build script now lives at
@@ -549,6 +617,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "19972-19984")
 
         DocMarkdown(#"""
         §15.2, the native call context: `KernelCallContext` now conforms
@@ -567,6 +637,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "19985-19997")
 
         DocMarkdown(#"""
         §15.1, row "Mutex": narrowed. kcore's `KernelMutex` now has
@@ -587,6 +659,8 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "19998-20012")
 
         DocMarkdown(#"""
         §15.1, the interrupt-masking variants, the debug lock-order
@@ -599,5 +673,7 @@ enum SpecAudit15Synchronization {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "20013-20019")
     }
 }

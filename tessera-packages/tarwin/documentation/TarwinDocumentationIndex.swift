@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 333 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 334 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -808,6 +808,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         x64 memory types and PAT publication (`tarwin/arch-x64/memory-types`) — `tarwin-arch-x64/X64MemoryTypeGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 VT-d device isolation (`tarwin/arch-x64/vtd-isolation`) — `tarwin-arch-x64/X64VtdIsolationGuide.swift`.
         """#)
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")

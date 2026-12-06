@@ -188,6 +188,7 @@ func instanceLoadProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   {
     completed += 1
   }
+
   return completed
 }
 
@@ -322,6 +323,7 @@ func launchProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   {
     completed += 1
   }
+
   return completed
 }
 
@@ -356,6 +358,16 @@ func tlsProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
     completed += 1
   }
   if ProcessMainThreadArea.discard(space: space, area: area, machine: &machine) {
+    completed += 1
+  }
+  let stack = probeMutable(ProcessThreadStack.self, 0x49000)
+  if ProcessMainThreadStack.make(
+    requestedBytes: 0, defaultBytes: 65536, space: space, base: 0, objects: objects,
+    stack: stack) == .made
+  {
+    completed += 1
+  }
+  if ProcessMainThreadStack.discard(space: space, stack: stack, machine: &machine) {
     completed += 1
   }
   return completed
@@ -467,6 +479,21 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
     installed: closureInstalled, closureRecords: publicationRecords,
     context: .processMainThread)
   {
+    completed += 1
+  }
+
+  // Startup preparation composes the TLS area, initial stack, initializer
+  // cursor and executable-entry admission. Its invocation edge is specialized
+  // here as false-before-entry, proving the retry path allocation-free too.
+  let startupArea = probeMutable(ProcessThreadArea.self, 0x49000)
+  let startupStack = probeMutable(ProcessThreadStack.self, 0x4a000)
+  let startupImages = probeBuffer(ProcessTLSImage.self, 0x4b000, count: 1)
+  let startupScratch = probeRawBuffer(0x4c000, count: 1)
+  if case .prepared = installer.prepareInitialThread(
+    process: &process, executable: 0, imageScratch: startupImages, base: 0,
+    area: startupArea, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: 0,
+    stack: startupStack, scratch: startupScratch, bootstrapChannel: 0
+  ) { _ in false } {
     completed += 1
   }
   return completed

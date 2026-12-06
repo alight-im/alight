@@ -11,7 +11,7 @@ enum SpecAudit01StatusScopeAndRules {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11763–11808. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11763–11808. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "11763-11808")
@@ -31,6 +31,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "11765-11773")
 
         DocMarkdown(#"""
         §1.4 rule 3 ("A section is implemented when its conformance tests (section
@@ -38,6 +40,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "11774-11775")
 
         DocMarkdown(#"""
         §1.4 rule 1 (choices recorded in Appendix B format): met,
@@ -47,6 +51,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "11776-11779")
 
         DocMarkdown(#"""
         §1.4 rule 2, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
@@ -56,12 +62,16 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "11780-11783")
 
         DocMarkdown(#"""
         Packages not named in §36.1's table: see §36.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "11784-11784")
 
         DocMarkdown(#"""
         Re-read at 2583, with the rules numbered as the section numbers them
@@ -76,6 +86,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "11785-11793")
 
         DocMarkdown(#"""
         `trfs/Sources/TRFSAesAsm/{Aarch64,Rv64,X64}.S` (ST-051): the AES
@@ -84,6 +96,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "11794-11796")
 
         DocMarkdown(#"""
         `tarwin-update/trampoline/{aarch64,rv64,x64}.S` (UP-021): the
@@ -92,6 +106,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "11797-11799")
 
         DocMarkdown(#"""
         `tarboot/soc/aarch64/Entry.S`, `tarboot/soc/qemu/kernel/Entry.S` and
@@ -102,6 +118,8 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "11800-11804")
 
         DocMarkdown(#"""
         `tarwin-task/Sources/CTarwinTaskGate/Policy.c` and `Entry.S`: C over
@@ -111,5 +129,7 @@ enum SpecAudit01StatusScopeAndRules {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "11805-11808")
     }
 }

@@ -19,10 +19,22 @@ final class Unit {
   var selections: [CounterSelection?]
   var values: [UInt64]
   var running: [Bool]
+  /// Whether this test unit can interrupt on overflow. The default machine
+  /// can; tests that need the no-interrupt admission rule can clear it.
+  var hasOverflowInterrupt = true
+  /// Counter slots whose overflow interrupt is pending in the test machine.
+  var overflowPending: UInt64 = 0
+  /// Whether this test unit models a statistical profiling extension.
+  var hasStatisticalSampling = false
+  var detachedSampling: [Bool]
+  var samplingPending: UInt64 = 0
+  var preciseSamples: [[PreciseSample]]
   init(count: Int) {
     selections = Array(repeating: nil, count: count)
     values = Array(repeating: 0, count: count)
     running = Array(repeating: false, count: count)
+    detachedSampling = Array(repeating: false, count: count)
+    preciseSamples = Array(repeating: [], count: count)
   }
   var claimed: Int { selections.count { $0 != nil } }
   func run(_ events: UInt64, kernel: Bool) {
@@ -38,7 +50,7 @@ final class Unit {
 struct UnitHardware: CounterHardware {
   let unit: Unit
   var slots: UInt8 { UInt8(unit.values.count) }
-  var overflowInterrupt: Bool { false }
+  var overflowInterrupt: Bool { unit.hasOverflowInterrupt }
   func width(_ slot: UInt8) -> UInt8 { 64 }
   mutating func claim(_ selection: CounterSelection, busy: UInt64) -> UInt8? {
     for index in unit.values.indices where busy & (1 << UInt64(index)) == 0 {
@@ -53,8 +65,33 @@ struct UnitHardware: CounterHardware {
   }
   mutating func stop(_ slot: UInt8) { unit.running[Int(slot)] = false }
   func read(_ slot: UInt8) -> UInt64 { unit.values[Int(slot)] }
-  mutating func overflowed() -> UInt64 { 0 }
+  mutating func overflowed() -> UInt64 {
+    let pending = unit.overflowPending
+    unit.overflowPending = 0
+    return pending
+  }
   mutating func release(_ slot: UInt8) { unit.selections[Int(slot)] = nil }
+
+  mutating func detachSampling(
+    _ slot: UInt8, _ selection: CounterSelection, remaining: UInt64
+  ) -> Bool {
+    guard unit.hasStatisticalSampling else { return false }
+    unit.detachedSampling[Int(slot)] = true
+    return true
+  }
+  mutating func endSampling(_ slot: UInt8) {
+    unit.detachedSampling[Int(slot)] = false
+    unit.preciseSamples[Int(slot)].removeAll()
+  }
+  mutating func sampled() -> UInt64 {
+    let pending = unit.samplingPending
+    unit.samplingPending = 0
+    return pending
+  }
+  mutating func takeSample(_ slot: UInt8) -> PreciseSample? {
+    unit.preciseSamples[Int(slot)].isEmpty
+      ? nil : unit.preciseSamples[Int(slot)].removeFirst()
+  }
 }
 
 /// A machine around the native call context and the counter space, as a

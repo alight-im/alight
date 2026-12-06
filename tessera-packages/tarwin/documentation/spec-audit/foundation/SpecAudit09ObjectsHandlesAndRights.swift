@@ -11,7 +11,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 15423–15906. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 15423–15906. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "15423-15906")
@@ -27,6 +27,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "15425-15429")
 
         DocMarkdown(#"""
         Folded at 16161 (the change of 16115, RV-003; read, not run), §9.3 with
@@ -41,6 +43,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "15431-15439")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15793, RV-001 and RV-002; read, not
@@ -60,6 +64,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "15441-15454")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13330, GP-073; the section 22 entry has the
@@ -75,6 +81,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "15456-15465")
 
         DocMarkdown(#"""
         Folded at 13072 (EX-191, the change of 12996; read, not run), §9.3
@@ -91,12 +99,16 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "15467-15477")
 
         DocMarkdown(#"""
         §9.2: kind codes `tarwin-object/Sources/TarwinObject/ObjectKind.swift:24`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "15478-15478")
 
         DocMarkdown(#"""
         §9.3: handle value layout `tarwin-object/Sources/TarwinObject/Handle.swift:36`,
@@ -104,6 +116,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "15479-15480")
 
         DocMarkdown(#"""
         §9.4: `Resource.swift:4`. §9.5: `Entitlements.swift`,
@@ -111,12 +125,16 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "15481-15482")
 
         DocMarkdown(#"""
         §9.6: observers in arming order `SignalObservers.swift:77`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "15483-15483")
 
         DocMarkdown(#"""
         §31 row "Grants and presence": `ObjectHeader.swift:52` strips `Transfer`
@@ -124,6 +142,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "15484-15485")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2481 (files are in
@@ -178,6 +198,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "15486-15534")
 
         DocMarkdown(#"""
         Re-read clause by clause at 3607, caller by caller (searches outside
@@ -192,6 +214,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "15535-15543")
 
         DocMarkdown(#"""
         §9.1. Headers are now also constructed by the kernel call context:
@@ -220,6 +244,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "15544-15566")
 
         DocMarkdown(#"""
         §9.2, since EX-156: `TarwinKind.stream` is now created and checked by
@@ -229,6 +255,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "15567-15570")
 
         DocMarkdown(#"""
         §9.2. Repeated per type: `TarwinKind.stream` (14), `.wakeLock`
@@ -249,6 +277,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "15571-15585")
 
         DocMarkdown(#"""
         §9.3 rule 1. The expression is `Handle.swift:39` and
@@ -267,6 +297,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "15586-15598")
 
         DocMarkdown(#"""
         §9.3 rule 2. In the kernel call context a handle is resolved by
@@ -278,6 +310,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "15599-15604")
 
         DocMarkdown(#"""
         §9.3 rule 3. `JobPolicy.handlesPerProcess` and its default
@@ -288,12 +322,16 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "15605-15609")
 
         DocMarkdown(#"""
         §9.3 rule 4. As recorded.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "15610-15610")
 
         DocMarkdown(#"""
         §9.4. Two more kinds are checked through `ResourceDirectory`:
@@ -321,6 +359,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "15611-15632")
 
         DocMarkdown(#"""
         §9.5. The entry above ("not called outside tests") is out of date.
@@ -347,6 +387,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "15633-15653")
 
         DocMarkdown(#"""
         §9.6. Two observer sets exist. The one this entry cited,
@@ -382,12 +424,16 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "15654-15683")
 
         DocMarkdown(#"""
         Status stays Mechanism.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "15684-15684")
 
         DocMarkdown(#"""
         Folded at 4111 (IP-072, the change of 4047; read, tests not run),
@@ -412,6 +458,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "15685-15703")
 
         DocMarkdown(#"""
         Folded at 5363 (IP-075, the change of 5319; read, tests not run),
@@ -441,6 +489,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "15705-15728")
 
         DocMarkdown(#"""
         Re-read clause by clause at 10344, caller by caller, last re-read at
@@ -456,6 +506,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "15729-15738")
 
         DocMarkdown(#"""
         §9.1. The header is as recorded (`ObjectHeader.swift:28` to `:39`),
@@ -496,6 +548,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "15739-15773")
 
         DocMarkdown(#"""
         §9.2. Of the five types the entry of 3607 found named by nothing,
@@ -522,6 +576,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "15774-15794")
 
         DocMarkdown(#"""
         §9.3 rule 1. Unchanged: the expression `Handle.swift:39` and
@@ -539,6 +595,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "15795-15806")
 
         DocMarkdown(#"""
         §9.3 rules 2 to 4. As recorded: `pinWithinEpoch(name, kind:need:)`
@@ -551,6 +609,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "15807-15813")
 
         DocMarkdown(#"""
         §9.4. Eight of the ten kinds are now checked through
@@ -591,6 +651,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "15814-15848")
 
         DocMarkdown(#"""
         §9.5. The intersection is `ProcessExecution.effectiveEntitlements`
@@ -618,6 +680,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "15849-15870")
 
         DocMarkdown(#"""
         §9.6. Unchanged in kind. Observers are in a table keyed by the
@@ -637,6 +701,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "15871-15884")
 
         DocMarkdown(#"""
         Nothing in the section's text was found wrong or out of date; no
@@ -647,6 +713,8 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "15885-15889")
 
         DocMarkdown(#"""
         Narrowed by EX-188 and EX-189: `workInterval` (30) now has a
@@ -669,5 +737,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "15890-15906")
     }
 }

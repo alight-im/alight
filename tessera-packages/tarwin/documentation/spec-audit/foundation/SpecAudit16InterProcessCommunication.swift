@@ -11,7 +11,7 @@ enum SpecAudit16InterProcessCommunication {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 20021–20985. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 20021–20985. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "20021-20985")
@@ -31,6 +31,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "20023-20031")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15913, 15927, 15935, 15985, 15997, 15998 and
@@ -46,6 +48,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "20033-20042")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15744; read, not run), §16.1 and
@@ -60,6 +64,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "20044-20052")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15765, IP-100; read, not run),
@@ -75,6 +81,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "20054-20063")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15636, 15666 and 15692; read, not
@@ -92,6 +100,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "20066-20077")
 
         DocMarkdown(#"""
         Folded at 15604 (the changes of 15582 and 15595; read, not run),
@@ -112,6 +122,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "20079-20093")
 
         DocMarkdown(#"""
         Folded at 15557 (the change of 15547; read, not run), §16. Early
@@ -124,6 +136,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "20095-20101")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15425, 15451 and 15503; read, not
@@ -141,6 +155,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "20103-20114")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15284, IP-095 to IP-097; read, not
@@ -155,6 +171,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "20116-20124")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15176; read, not run). The portable IPC
@@ -170,6 +188,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "20127-20136")
 
         DocMarkdown(#"""
         Folded at 14593 (the change of 14579; the focused ring-object test run
@@ -184,6 +204,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "20139-20147")
 
         DocMarkdown(#"""
         Folded at 14096 (the changes of 14006 and 14096; the observer storage
@@ -202,6 +224,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "20149-20161")
 
         DocMarkdown(#"""
         Folded at 13693 (the changes of 13671 and 13677; read, not run):
@@ -212,6 +236,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "20163-20167")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13442, 13469, 13499, 13524 and 13552;
@@ -224,6 +250,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "20169-20175")
 
         DocMarkdown(#"""
         Folded at 13072 (the change of 13036; read, not run), §16.4 rule 3's
@@ -240,6 +268,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "20177-20187")
 
         DocMarkdown(#"""
         §16.1: queue limit `tarwin-ipc/Sources/TarwinIPCChannels/ChannelQueue.swift:46`;
@@ -247,12 +277,16 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "20188-20189")
 
         DocMarkdown(#"""
         §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "20190-20190")
 
         DocMarkdown(#"""
         §16.3: `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:9`.
@@ -262,6 +296,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "20191-20194")
 
         DocMarkdown(#"""
         §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
@@ -319,6 +355,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "20195-20246")
 
         DocMarkdown(#"""
         §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
@@ -329,6 +367,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "20247-20251")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2557. Present: §16.1 the 64 KiB and
@@ -343,6 +383,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "20252-20260")
 
         DocMarkdown(#"""
         **Gap, §16.1 ("for messages of 16 KiB or more whose buffers are
@@ -377,6 +419,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "20261-20289")
 
         DocMarkdown(#"""
         **Gap, §16.1 ("default 1,024 messages"):** `ChannelQueue.defaultMessages`
@@ -389,6 +433,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "20290-20296")
 
         DocMarkdown(#"""
         At 2593 (IP-057, landed at 2582): `tarwin-ipc/kernel` holds the native
@@ -406,6 +452,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "20297-20308")
 
         DocMarkdown(#"""
         At 2642 (IP-058, landed at 2597; lines of 2642), §16.3: `tarwin-ipc/kernel` now also
@@ -416,6 +464,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "20309-20313")
 
         DocMarkdown(#"""
         "Any thread may wait on a port; waiting threads form a work pool,
@@ -434,6 +484,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "20314-20326")
 
         DocMarkdown(#"""
         "optionally with rings (section 10.5)": at 2604 the context had no
@@ -443,6 +495,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "20327-20330")
 
         DocMarkdown(#"""
         **Gap (composition):** the port space, context and waiter are
@@ -452,6 +506,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "20331-20334")
 
         DocMarkdown(#"""
         `KernelPortContext.swift:392`'s comment and IP-058's rationale cite
@@ -460,6 +516,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "20335-20337")
 
         DocMarkdown(#"""
         Folded at 3525 (IP-070 with the revised IP-063, the change of 3064;
@@ -480,6 +538,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "20338-20352")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 4400 (last at 2557).
@@ -492,6 +552,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "20354-20360")
 
         DocMarkdown(#"""
         **Gap (composition), all of §16:** the linked kernel
@@ -516,6 +578,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "20361-20379")
 
         DocMarkdown(#"""
         §16.1 ("moves the handles, with their rights, out of the sender's
@@ -524,6 +588,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "20380-20382")
 
         DocMarkdown(#"""
         §16.1 ("default 1,024 messages"): unchanged. The hosted kernel still
@@ -537,6 +603,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "20383-20390")
 
         DocMarkdown(#"""
         §16.1 (copy-on-write from 16 KiB): unchanged since 2656. Every
@@ -553,6 +621,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "20391-20401")
 
         DocMarkdown(#"""
         §16.2: `Event.create` and `EventPair.create` are `EventCalls`
@@ -565,6 +635,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "20402-20408")
 
         DocMarkdown(#"""
         §16.4 rule 1 ("A `Service` object is bound to the server end of a
@@ -582,6 +654,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "20409-20420")
 
         DocMarkdown(#"""
         §16.4 rule 3 ("travel in registers and a per-thread message area,
@@ -605,6 +679,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "20421-20438")
 
         DocMarkdown(#"""
         §16.4 rule 4: no measurement on a reference device, as before; the
@@ -613,6 +689,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "20439-20441")
 
         DocMarkdown(#"""
         **Gap, §16.4 rule 5 ("LibTessera's RIDL channel transport chooses
@@ -627,6 +705,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "20442-20450")
 
         DocMarkdown(#"""
         §16.5: the call table (`tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift`:
@@ -638,6 +718,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "20451-20456")
 
         DocMarkdown(#"""
         §10.5 rule 2 with §9.6 and §17.2 at 4942 (IP-074, folded at 4943;
@@ -674,6 +756,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "20458-20488")
 
         DocMarkdown(#"""
         §10.5 rule 2 with §16.1 at 5955 (IP-076, landed at 5905; read,
@@ -716,6 +800,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "20490-20526")
 
         DocMarkdown(#"""
         No source outside `tarwin-ipc/kernel` and its tests names
@@ -730,6 +816,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "20527-20535")
 
         DocMarkdown(#"""
         `Channel.call` records (`PortSubmissions.swift:84`, completion
@@ -740,6 +828,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "20536-20540")
 
         DocMarkdown(#"""
         "or continuously when the port belongs to a process with a
@@ -763,6 +853,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "20541-20558")
 
         DocMarkdown(#"""
         A parked operation cancelled through `Port.cancel`, by the close of
@@ -775,6 +867,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "20559-20565")
 
         DocMarkdown(#"""
         Folded at 6370 (IP-077, the change of 6201; read, `CallSpaceTests`
@@ -800,6 +894,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "20566-20585")
 
         DocMarkdown(#"""
         Folded at 7069 (IP-078, the change of 6986; read, tests not run),
@@ -812,6 +908,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "20587-20593")
 
         DocMarkdown(#"""
         `KernelCallRouting`
@@ -830,6 +928,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "20594-20606")
 
         DocMarkdown(#"""
         Tests: `AsyncCallTests` (16 tests: reply, wake of a sleeper,
@@ -842,6 +942,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "20607-20613")
 
         DocMarkdown(#"""
         IP-078 decides what the specification leaves open: which thread
@@ -856,6 +958,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "20614-20622")
 
         DocMarkdown(#"""
         **Gaps that stand.** `ChannelCallMachine` has one conformer, in
@@ -868,6 +972,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "20623-20629")
 
         DocMarkdown(#"""
         Folded at 7724 (IP-079, the change of 7622; read, tests not run),
@@ -888,6 +994,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "20631-20645")
 
         DocMarkdown(#"""
         **Standing:** `KernelChannelSpace.accounts` is optional and
@@ -899,6 +1007,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "20646-20651")
 
         DocMarkdown(#"""
         The account is per process; §14.5's charge is to the job. It
@@ -910,6 +1020,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "20652-20657")
 
         DocMarkdown(#"""
         Folded at 8240 (IP-080, the change of 8221; read, tests run), §16.4
@@ -921,6 +1033,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "20659-20664")
 
         DocMarkdown(#"""
         `ServiceArea.transit`
@@ -939,6 +1053,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "20665-20677")
 
         DocMarkdown(#"""
         Not in the specification, chosen by IP-080 and recorded here: what
@@ -958,6 +1074,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "20678-20691")
 
         DocMarkdown(#"""
         Run here: `ServiceTransitTests` (3 passed),
@@ -969,6 +1087,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "20692-20697")
 
         DocMarkdown(#"""
         **Standing:** no source outside `tarwin-ipc` names
@@ -981,6 +1101,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "20698-20704")
 
         DocMarkdown(#"""
         Folded at 9032 (AC-043, the change of 8665, and IP-081, the change
@@ -989,6 +1111,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "20706-20708")
 
         DocMarkdown(#"""
         AC-043: the conformance guest's System calls suite now composes
@@ -1004,6 +1128,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "20709-20718")
 
         DocMarkdown(#"""
         IP-081: `TarwinIPCRoundTrip`
@@ -1017,6 +1143,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "20719-20726")
 
         DocMarkdown(#"""
         Folded at 9247 (IP-082, the change of 9241; read), §16.4 rules 1 and
@@ -1034,6 +1162,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "20727-20738")
 
         DocMarkdown(#"""
         Not in the specification, chosen by IP-082: the form itself. §16.4
@@ -1048,6 +1178,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "20739-20747")
 
         DocMarkdown(#"""
         **Gaps that stand.** The only `replyAndWait` that parks the
@@ -1062,6 +1194,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "20748-20756")
 
         DocMarkdown(#"""
         Folded at 10157 (LT-043, the change of 10086; read;
@@ -1085,6 +1219,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "20758-20775")
 
         DocMarkdown(#"""
         Read at 11170 (IP-085; `ServiceWaiterTests` run here, 3 passed),
@@ -1107,6 +1243,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "20777-20793")
 
         DocMarkdown(#"""
         Folded at 11782 (IP-086, the change of 11465; read;
@@ -1117,6 +1255,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "20795-20799")
 
         DocMarkdown(#"""
         The portable service path is transfer-aware. `ServiceMessage` now
@@ -1139,6 +1279,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "20800-20816")
 
         DocMarkdown(#"""
         The two tests prove the queue-token behaviour in both directions
@@ -1152,6 +1294,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "20817-20824")
 
         DocMarkdown(#"""
         **Narrowed, not closed (composition):** nothing outside
@@ -1166,6 +1310,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "20825-20833")
 
         DocMarkdown(#"""
         **Gap against §16.1's alternative ("or ... transfers the pages
@@ -1189,6 +1335,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "20834-20851")
 
         DocMarkdown(#"""
         Folded at 12129 (IP-088, the change of 12110; `KernelDirectSchedulerBridgeTests`
@@ -1209,6 +1357,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "20853-20867")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 12537 (last full
@@ -1217,6 +1367,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "20869-20871")
 
         DocMarkdown(#"""
         §16.1: the 64 KiB/64-handle wire limits, bounded queues, `ShouldWait`
@@ -1235,6 +1387,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "20872-20884")
 
         DocMarkdown(#"""
         §16.1 copy-on-write: **the precapture defect recorded after IP-086
@@ -1254,6 +1408,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "20885-20898")
 
         DocMarkdown(#"""
         §16.2: event and event-pair signal mechanism stands; composition is
@@ -1261,6 +1417,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "20899-20900")
 
         DocMarkdown(#"""
         §16.3: the conformance guest now also constructs `KernelPortSpace`,
@@ -1277,6 +1435,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "20901-20911")
 
         DocMarkdown(#"""
         §16.4: `KernelServiceSpace`, `KernelServiceContext`, direct handle
@@ -1296,6 +1456,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "20912-20925")
 
         DocMarkdown(#"""
         §16.4 rule 4: the Linux comparator and workload exist as recorded,
@@ -1305,6 +1467,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "20926-20929")
 
         DocMarkdown(#"""
         §16.5: reply/deadline/close state machines and asynchronous call
@@ -1317,6 +1481,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "20930-20936")
 
         DocMarkdown(#"""
         Folded at 13119 (the change of 13114; read, benchmark not run), §16.4.4's
@@ -1336,6 +1502,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "20938-20951")
 
         DocMarkdown(#"""
         Folded at 13173 and 13190 (both read). The 13173 benchmark extension is
@@ -1358,6 +1526,8 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "20953-20969")
 
         DocMarkdown(#"""
         Folded at 13234 and 13286 (both read, neither run), test evidence for
@@ -1378,5 +1548,7 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "20971-20985")
     }
 }

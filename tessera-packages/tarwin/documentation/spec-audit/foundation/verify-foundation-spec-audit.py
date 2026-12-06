@@ -2,8 +2,8 @@
 """Executable fidelity checker for the foundation specification-audit conversion.
 
 Reference implementation of the ledger check, node-boundary check, list-structure
-scan, provenance scan, shard-index scan, list-level metadata census, typed-list
-census and flat-node census documented in
+scan, node-provenance scan, provenance scan, shard-index scan, list-level metadata
+census, typed-list census and flat-node census documented in
 `FoundationSpecAuditConversionVerification.swift`. Run as
 `python3 verify-foundation-spec-audit.py` with the repository root as its default
 or explicit `--repo` argument. The checker exits nonzero and prints the first
@@ -23,6 +23,9 @@ The transformation rules applied to the markdown ledger before comparison:
 - continuation lines of a bullet are not transformed at all: their source
   indentation is part of the payload and is preserved;
 - blank markdown lines are dropped (they are layout separation, not content);
+- every payload node carries a one-based `audit-node-index` in page source scan
+  order and `audit-node-source-lines` metadata naming the one-based inclusive
+  markdown line span bounding that node;
 - inline markdown is not transformed at all. Code-span delimiters, emphasis
   delimiters, link labels, link targets, arithmetic asterisks and wildcard
   asterisks remain exact source text inside `DocMarkdown` payload nodes.
@@ -148,15 +151,18 @@ def fail(check, message):
     print(f"FAIL [{check}] {message}")
 
 
-def transform_body(body_lines):
+def transform_body(body_lines, first_line_number):
     """Transform markdown section body lines into payload nodes.
 
-    Returns a list of (zero_based_level_or_None, [payload_lines]) in source
-    scan order. Each bullet is one node, including nested bullets; continuation
-    lines append to the open node. An unbulleted informative body is a single
-    node with level None. Inline markdown remains exact. Only the structural
-    list indentation and dash marker are removed from the first line of a
-    bullet because they are represented by typed DocKit list metadata.
+    Returns a list of (zero_based_level_or_None, [payload_lines], source_start,
+    source_end) in source scan order. Each bullet is one node, including nested
+    bullets; continuation lines append to the open node. An unbulleted
+    informative body is a single node with level None. Inline markdown remains
+    exact. Only the structural list indentation and dash marker are removed
+    from the first line of a bullet because they are represented by typed
+    DocKit list metadata. The source positions are one-based inclusive line
+    numbers bounding the node; blank layout lines inside that bounding span are
+    still omitted from the payload comparison.
     """
     nodes = []
     cur = None
@@ -164,34 +170,35 @@ def transform_body(body_lines):
     def flush():
         nonlocal cur
         if cur is not None:
-            while cur[1] and not cur[1][-1].strip():
+            while cur[1] and not cur[1][-1][0].strip():
                 cur[1].pop()
             if cur[1]:
-                nodes.append((cur[0], cur[1]))
+                nodes.append((cur[0], cur[1], cur[1][0][1], cur[1][-1][1]))
             cur = None
 
-    for line in body_lines:
+    for offset, line in enumerate(body_lines):
+        line_number = first_line_number + offset
         if not line.strip():
             if cur is not None:
-                cur[1].append("")
+                cur[1].append(("", line_number))
             continue
         m = re.match(r"^( *)- (.*)$", line)
         if m and len(m.group(1)) % 2 == 0 and len(m.group(1)) // 2 in BULLET_LEVELS:
             level = len(m.group(1)) // 2
             flush()
-            cur = [level, [m.group(2)]]
+            cur = [level, [(m.group(2), line_number)]]
             continue
         if cur is None:
-            cur = [None, [line]]
+            cur = [None, [(line, line_number)]]
         else:
-            cur[1].append(line)
+            cur[1].append((line, line_number))
     flush()
 
     final = []
-    for level, lines in nodes:
-        transformed = [line for line in lines if line.strip()]
+    for level, lines, source_start, source_end in nodes:
+        transformed = [line for line, _ in lines if line.strip()]
         if transformed:
-            final.append((level, transformed))
+            final.append((level, transformed, source_start, source_end))
     return final
 
 
@@ -224,7 +231,8 @@ def section_spans(md_lines):
 def extract_swift_blocks(text):
     """Extract every `DocMarkdown` payload block.
 
-    Returns (zero_based_level_or_None, typed_doc_list_level_or_None, [lines]).
+    Returns (zero_based_level_or_None, typed_doc_list_level_or_None,
+    audit_node_index_or_None, audit_node_source_span_or_None, [lines]).
     Plain-string status nodes and `DocText` scaffolding are not payload and do
     not appear here.
     """
@@ -251,7 +259,15 @@ def extract_swift_blocks(text):
         tm = re.search(r'docListItem\(level: (\d+)\)', modifiers)
         if tm:
             typed_level = int(tm.group(1))
-        blocks.append((level, typed_level, [line for line in lines if line.strip()]))
+        node_index = None
+        im = re.search(r'docAttribute\("audit-node-index", "(\d+)"\)', modifiers)
+        if im:
+            node_index = int(im.group(1))
+        node_source_span = None
+        nm = re.search(r'docAttribute\("audit-node-source-lines", "(\d+)-(\d+)"\)', modifiers)
+        if nm:
+            node_source_span = (int(nm.group(1)), int(nm.group(2)))
+        blocks.append((level, typed_level, node_index, node_source_span, [line for line in lines if line.strip()]))
     return blocks
 
 
@@ -265,7 +281,7 @@ def check_section(num, md_lines, span, shard_dir):
 
     start, end = span
     body = md_lines[start:end]
-    md_nodes = transform_body(body)
+    md_nodes = transform_body(body, start + 1)
     payload = extract_swift_blocks(text)
 
     # Ledger check, node-boundary check and typed-list check.
@@ -275,7 +291,7 @@ def check_section(num, md_lines, span, shard_dir):
             f"§{num}: payload node count {len(payload)} != markdown node count {len(md_nodes)}",
         )
     else:
-        for i, ((mlvl, mlines), (slvl, typed_level, slines)) in enumerate(zip(md_nodes, payload)):
+        for i, ((mlvl, mlines, mstart, mend), (slvl, typed_level, node_index, node_source_span, slines)) in enumerate(zip(md_nodes, payload)):
             if mlvl != slvl:
                 fail(
                     "node-boundary",
@@ -286,6 +302,17 @@ def check_section(num, md_lines, span, shard_dir):
                 fail(
                     "list-structure",
                     f"§{num} node {i}: DocKit list level {typed_level} != expected {want_typed_level}",
+                )
+            want_node_index = i + 1
+            if node_index != want_node_index:
+                fail(
+                    "node-provenance",
+                    f"§{num} node {i}: audit-node-index {node_index} != expected {want_node_index}",
+                )
+            if node_source_span != (mstart, mend):
+                fail(
+                    "node-provenance",
+                    f"§{num} node {i}: audit-node-source-lines {node_source_span} != expected {(mstart, mend)}",
                 )
             if mlines != slines:
                 for j in range(max(len(mlines), len(slines))):
@@ -303,7 +330,7 @@ def check_section(num, md_lines, span, shard_dir):
     # The extraction pattern already guarantees the latter; these rows catch a
     # hand edit that reintroduces presentational bullets while still matching
     # the ledger by coincidence in a future source fold.
-    for i, (level, _, slines) in enumerate(payload):
+    for i, (level, _, _, _, slines) in enumerate(payload):
         if slines and re.match(r"^\s*[•◦▪] ", slines[0]):
             fail("list-structure", f"§{num} node {i}: visible substitute bullet residue: {slines[0]!r}")
         if level is not None and level not in BULLET_LEVELS:
@@ -372,12 +399,12 @@ def main():
         md_nodes, title, docpath, status = result
         page_meta[num] = (title, docpath, status)
         nnodes = len(md_nodes)
-        nlines = sum(len(lines) for _, lines in md_nodes)
-        ntop = sum(1 for level, _ in md_nodes if level == 0)
+        nlines = sum(len(lines) for _, lines, _, _ in md_nodes)
+        ntop = sum(1 for level, _, _, _ in md_nodes if level == 0)
         per_section[num] = (ntop, nlines, nnodes)
         total_nodes += nnodes
         total_lines += nlines
-        for level, _ in md_nodes:
+        for level, _, _, _ in md_nodes:
             if level is not None:
                 level_census[level] = level_census.get(level, 0) + 1
 
@@ -400,11 +427,16 @@ def main():
                     "shard-index",
                     f"§{num}: index visible link text {want_link_text!r} count != 1",
                 )
+        verification_destination = 'destination: "doc:tarwin/spec-audit/foundation/conversion-verification"'
+        if index_text.count(verification_destination) != 1:
+            fail("shard-index", "conversion-verification index destination count != 1")
 
     # List-level metadata and typed DocKit list censuses in the Swift sources
     # must equal the markdown-derived census.
     attr_census = {0: 0, 1: 0, 2: 0}
     typed_census = {1: 0, 2: 0, 3: 0}
+    node_index_count = 0
+    node_source_count = 0
     for num in sorted(SECTION_FILES):
         path = os.path.join(shard_dir, SECTION_FILES[num])
         if not os.path.exists(path):
@@ -415,6 +447,12 @@ def main():
             attr_census[int(lm.group(1))] += 1
         for tm in re.finditer(r'docListItem\(level: (\d+)\)', text):
             typed_census[int(tm.group(1))] += 1
+        node_index_count += len(re.findall(r'docAttribute\("audit-node-index", "\d+"\)', text))
+        node_source_count += len(re.findall(r'docAttribute\("audit-node-source-lines", "\d+-\d+"\)', text))
+    if node_index_count != total_nodes:
+        fail("node-provenance-census", f"{node_index_count} audit-node-index attributes != {total_nodes} payload nodes")
+    if node_source_count != total_nodes:
+        fail("node-provenance-census", f"{node_source_count} audit-node-source-lines attributes != {total_nodes} payload nodes")
     for level in (0, 1, 2):
         if attr_census[level] != level_census.get(level, 0):
             fail(
@@ -450,6 +488,14 @@ def main():
                         "verification-census",
                         f"documented level {level} census {documented[level]} != actual {level_census.get(level, 0)}",
                     )
+        pm = re.search(r"exactly (\d+) `audit-node-index`/`audit-node-source-lines` pairs", vtext)
+        if not pm:
+            fail("verification-census", "node-provenance census sentence missing from verification page")
+        elif int(pm.group(1)) != total_nodes:
+            fail(
+                "verification-census",
+                f"documented node-provenance pairs {pm.group(1)} != actual {total_nodes}",
+            )
         tm = re.search(r"(\d+) payload nodes and ([\d,]+) nonblank transformed payload lines", vtext)
         if not tm:
             fail("verification-census", "payload totals sentence missing from verification page")
@@ -524,6 +570,7 @@ def main():
         f"all checks pass: {total_nodes} payload nodes, {total_lines} nonblank payload lines, "
         f"list-level census {level_census[0]}/{level_census[1]}/{level_census[2]}, "
         f"typed list census {typed_census[1]}/{typed_census[2]}/{typed_census[3]}, "
+        f"node-provenance census {node_index_count}/{node_source_count}, "
         f"flat-node census {flat_pages} pages/{flat_nodes} nodes"
     )
     return 0

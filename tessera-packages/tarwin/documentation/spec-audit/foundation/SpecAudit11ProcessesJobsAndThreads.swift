@@ -11,7 +11,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 16695–17350. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 16695–17350. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "16695-17350")
@@ -34,6 +34,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "16697-16708")
 
         DocMarkdown(#"""
         Folded at 15783 (the changes of 15756 and 15780, EX-203, EX-206,
@@ -60,6 +62,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "16710-16730")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15616; read, not run), §11.4. The
@@ -74,6 +78,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "16733-16741")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15409 and 15427; read, not run),
@@ -89,6 +95,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "16743-16752")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15400; read, not run), §11.2, §11.5
@@ -105,6 +113,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "16754-16764")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15311; read, not run), §11.2 and
@@ -120,6 +130,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "16766-16775")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15260, TL-002; read, not run), §11.1.
@@ -132,6 +144,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "16777-16783")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15126, TL-001, plus the compile
@@ -153,6 +167,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "16785-16800")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13628, LT-058; read, not run), §11.2 and
@@ -169,6 +185,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "16803-16813")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13410; read, not run):
@@ -181,6 +199,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "16815-16821")
 
         DocMarkdown(#"""
         Correction at 2430 to the first pass: `tarwin-task` is not kernel code.
@@ -195,6 +215,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "16823-16831")
 
         DocMarkdown(#"""
         §11.1: the kernel's job tree is
@@ -221,6 +243,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "16832-16852")
 
         DocMarkdown(#"""
         §11.1, policy table read row by row at 2532 (which kernel code reads each
@@ -253,6 +277,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "16853-16879")
 
         DocMarkdown(#"""
         §11.2: the Launcher's operation is the private call `Process.create`
@@ -287,6 +313,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "16880-16908")
 
         DocMarkdown(#"""
         §11.3: guard of at least 64 KiB
@@ -315,6 +343,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "16909-16931")
 
         DocMarkdown(#"""
         §11.2 rule 3: five keys from the kernel generator, one bank per process
@@ -323,6 +353,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "16932-16934")
 
         DocMarkdown(#"""
         §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`), the
@@ -355,6 +387,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "16935-16961")
 
         DocMarkdown(#"""
         Not cited before 2532: `tarboot/tests/VHEProbe` (aarch64, one CPU at EL2
@@ -371,6 +405,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "16962-16972")
 
         DocMarkdown(#"""
         §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
@@ -394,6 +430,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "16973-16990")
 
         DocMarkdown(#"""
         Folded at 3525 (the changes of 3033 and 3034; read, not run).
@@ -409,6 +447,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "16991-17000")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 4230 (sources only;
@@ -416,6 +456,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "17001-17002")
 
         DocMarkdown(#"""
         §11.1: unchanged. `JobLimits.cpuShare` still has no window;
@@ -430,6 +472,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "17003-17011")
 
         DocMarkdown(#"""
         §11.2: LibTessera now has the Launcher's two calls
@@ -451,6 +495,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "17012-17027")
 
         DocMarkdown(#"""
         §11.3: unchanged. The shadow-stack sizes of rule 2 are still called
@@ -459,6 +505,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "17028-17030")
 
         DocMarkdown(#"""
         §11.4, rule 1 ("delivered as exception messages to the thread's
@@ -488,6 +536,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "17031-17054")
 
         DocMarkdown(#"""
         §11.4, rule 2 ("and the code in the trap-site table for TIR
@@ -503,6 +553,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "17055-17064")
 
         DocMarkdown(#"""
         §11.4, rule 3 ("When nothing handles an exception, the process
@@ -522,6 +574,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "17065-17078")
 
         DocMarkdown(#"""
         §11.4, rule 4 ("There are no signals"): nothing to find; no signal
@@ -529,6 +583,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "17079-17080")
 
         DocMarkdown(#"""
         §11.5 ("or by jetsam"). **Gap.** `ExitReason.outOfMemory` is passed
@@ -547,6 +603,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "17081-17093")
 
         DocMarkdown(#"""
         §11.3, the fused `Thread.spawn` (LibTessera 7.3), after EX-167 and
@@ -564,6 +622,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "17094-17105")
 
         DocMarkdown(#"""
         Narrowed at 11853 (the change of 11804; read; host evidence in the
@@ -582,6 +642,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "17106-17118")
 
         DocMarkdown(#"""
         Folded at 9247 (EX-169 and EX-170, the change of 9168; read), §11.4
@@ -603,6 +665,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "17119-17134")
 
         DocMarkdown(#"""
         Not in the specification, chosen by EX-169 and EX-170: where the
@@ -619,6 +683,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "17135-17145")
 
         DocMarkdown(#"""
         **Gaps that stand.** `CrashReporterMachine`
@@ -633,6 +699,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "17146-17154")
 
         DocMarkdown(#"""
         Read at 9247: the entry above on the fused `Thread.spawn` (EX-167,
@@ -641,6 +709,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "17155-17157")
 
         DocMarkdown(#"""
         Folded at 9418 (EX-172 and EX-173, the change of 9346; read), §11.4
@@ -660,6 +730,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "17158-17171")
 
         DocMarkdown(#"""
         Not in the specification, chosen by EX-172 and EX-173: what "an
@@ -671,6 +743,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "17172-17177")
 
         DocMarkdown(#"""
         **Gaps that stand.** `DebugBreakMachine` (`withCallerState`) has no
@@ -683,6 +757,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "17178-17184")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 10962 (round 67;
@@ -696,6 +772,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "17185-17192")
 
         DocMarkdown(#"""
         **Where the section is composed.** The linked kernel
@@ -719,6 +797,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "17193-17210")
 
         DocMarkdown(#"""
         §11.1, the tree and the table: unchanged in substance. `JobLimits`
@@ -733,6 +813,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "17211-17219")
 
         DocMarkdown(#"""
         §11.1, "Jetsam band", "CPU limit", "I/O ceiling". **Gap,
@@ -755,6 +837,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "17220-17236")
 
         DocMarkdown(#"""
         §11.1, "frozen processes use no CPU and are first in line for
@@ -769,6 +853,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "17237-17245")
 
         DocMarkdown(#"""
         §11.2 rule 1. **Gap, narrowed in the loader.** The loading part
@@ -795,6 +881,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "17246-17266")
 
         DocMarkdown(#"""
         §11.2 rule 2: unchanged; no Launcher service exists (the callers of
@@ -803,6 +891,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "17267-17269")
 
         DocMarkdown(#"""
         §11.2 rule 3: unchanged. `issueArmKeys`
@@ -812,6 +902,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "17270-17273")
 
         DocMarkdown(#"""
         §11.3 rules 1, 2 and 4: unchanged. `prepareThread`
@@ -827,6 +919,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "17274-17283")
 
         DocMarkdown(#"""
         §11.4 rule 1. **Out of date in the entry of 4230, item (b), and
@@ -853,6 +947,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "17284-17304")
 
         DocMarkdown(#"""
         §11.4 rule 2, "the code in the trap-site table for TIR traps".
@@ -865,6 +961,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "17305-17311")
 
         DocMarkdown(#"""
         §11.4 rule 3. **Out of date in the entry of 4230 and corrected
@@ -876,12 +974,16 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "17312-17317")
 
         DocMarkdown(#"""
         §11.4 rule 4: nothing to find, as before.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "17318-17318")
 
         DocMarkdown(#"""
         §11.5, "or by jetsam". **Gap, unchanged.** `ExitReason.outOfMemory`
@@ -901,6 +1003,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "17319-17332")
 
         DocMarkdown(#"""
         No text of the specification was changed; open questions 10 and 27
@@ -908,6 +1012,8 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "17333-17334")
 
         DocMarkdown(#"""
         Folded at 13134 (JT-004, the change of 13134; read, tests not run),
@@ -928,5 +1034,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "17336-17350")
     }
 }
