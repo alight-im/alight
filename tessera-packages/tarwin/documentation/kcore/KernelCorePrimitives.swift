@@ -60,6 +60,10 @@ enum KernelCorePrimitives {
         Byte primitives perform explicit-width little-endian and big-endian access without depending on host endianness or unaligned host loads. They are the only acceptable spelling when a kernel structure is a wire, firmware or device format. A byte-order helper never licenses an unvalidated buffer extent; callers prove the range first.
         """#)
 
+        DocText(#"""
+        validUTF8 is the trust-boundary text check: it decides well-formedness exactly as the Unicode standard's byte-sequence table states it, rejecting overlong forms, surrogate halves, stray continuations, truncated sequences and values above U+10FFFF without decoding, allocating or depending on a Unicode library. Kernel diagnostic names and other bounded metadata arriving from outside the kernel are validated before they are stored or compared, never repaired after the fact. The behavior is pinned against an independent table-driven reference over exhaustive short inputs and randomized mutations, because a validator written once and never compared is exactly the kind of parser a trust boundary cannot afford.
+        """#)
+
         DocText("Collections").docHeading(1).tocID("collections")
 
         DocText(#"""

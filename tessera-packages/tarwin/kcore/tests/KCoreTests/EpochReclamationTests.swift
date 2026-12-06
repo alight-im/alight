@@ -282,9 +282,12 @@ private final class SharedEpochReclamation: @unchecked Sendable {
     thread.start()
     threads.append(thread)
   }
-  for thread in threads {
-    while thread.isExecuting { sched_yield() }
-  }
+  // Join on the exact completion count rather than `Thread.isExecuting`: a
+  // thread that has been started but not yet scheduled is not executing, so
+  // the property check could otherwise reach the epoch advance before any
+  // producer has run, stamp retirements after it and make them permanently
+  // unreclaimable for a reason the queue contract never promised to cover.
+  while shared.finished.loadSeqCst() != UInt64(producers) { sched_yield() }
 
   let advancedBeforeConcurrentScan = fixture.domain.advanceEpoch()
   #expect(advancedBeforeConcurrentScan)
@@ -300,7 +303,10 @@ private final class SharedEpochReclamation: @unchecked Sendable {
     reclaimed += report.reclaimed
     if report.end == .consumerBusy { Issue.record("single consumer was reported busy") }
     if report.reclaimed == 0, report.end != .queueEmpty { sched_yield() }
-    if report.end == .queueEmpty { break }
+    // Queue-empty is terminal only when the scan requeued nothing: deferred
+    // nodes return to the shared chain after the scan, so an empty-chain end
+    // with requeues is a continuation point, not drainage.
+    if report.end == .queueEmpty, report.requeued == 0 { break }
   }
 
   var exact = reclaimed == total && shared.queue.outstandingCount() == 0

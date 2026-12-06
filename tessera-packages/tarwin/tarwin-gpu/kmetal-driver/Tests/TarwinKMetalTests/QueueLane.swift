@@ -345,6 +345,180 @@ final class KMetalUserQueueLaneTests: XCTestCase {
       }
     }
   }
+
+  func testActiveCommandsDrainInConsumptionOrderExactlyOnceAcrossQuarantine() {
+    withQueueLane(ownershipCapacity: 4) { client, device, commandMemory, _ in
+      submit(&client, seed: 60)
+      submit(&client, seed: 61)
+      submit(&client, seed: 62)
+      guard let first = consume(&device, seed: 60), let second = consume(&device, seed: 61),
+        let third = consume(&device, seed: 62)
+      else { return }
+
+      // Corrupt the shared positions after consumption. Private accepted-work
+      // ownership remains exact even though the rings can never be trusted again.
+      let head = commandMemory.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
+      head.pointee.store(65, ordering: .releasing)
+      device.quarantine()
+      XCTAssertEqual(device.activeCommands, 3)
+      XCTAssertFalse(device.transportDrained())
+
+      guard case .transferred(let drainedFirst) = device.takeActiveCommandForDrain()
+      else { return XCTFail("the first accepted command did not drain first") }
+      XCTAssertEqual(drainedFirst, first)
+      XCTAssertEqual(device.activeCommands, 2)
+      XCTAssertEqual(device.drainingLeases, 1)
+      XCTAssertFalse(device.transportDrained())
+      XCTAssertFalse(device.finishDrain(second), "a still-active token finished a drain lease")
+      XCTAssertTrue(device.finishDrain(first))
+      XCTAssertFalse(device.finishDrain(first), "a drain lease finished twice")
+
+      guard case .transferred(let drainedSecond) = device.takeActiveCommandForDrain(),
+        case .transferred(let drainedThird) = device.takeActiveCommandForDrain()
+      else { return XCTFail("later accepted commands did not drain in order") }
+      XCTAssertEqual(drainedSecond, second)
+      XCTAssertEqual(drainedThird, third)
+      XCTAssertEqual(device.takeActiveCommandForDrain(), .empty)
+      XCTAssertTrue(device.finishDrain(second))
+      XCTAssertTrue(device.finishDrain(third))
+      XCTAssertEqual(device.drainingLeases, 0)
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testRetainedCompletionDrainCopiesExactBytesWithoutRingPublication() {
+    withQueueLane(ownershipCapacity: 65) { client, device, _, _ in
+      var tokens: [KMetalQueueCommandToken] = []
+      for index in 0..<65 {
+        submit(&client, seed: UInt8(index + 1))
+        guard let token = consume(&device, seed: UInt8(index + 1)) else { return }
+        tokens.append(token)
+      }
+      for index in 0..<64 {
+        XCTAssertEqual(
+          complete(&device, tokens[index], seed: UInt8(index + 1)), .published)
+      }
+      XCTAssertEqual(complete(&device, tokens[64], seed: 65), .retained)
+      XCTAssertEqual(device.retainedCompletions, 1)
+      let interrupts = device.withInterrupt { $0.count }
+      device.quarantine()
+      XCTAssertFalse(device.transportDrained())
+
+      var drainedBytes = [UInt8](repeating: 0, count: 64)
+      let transfer = drainedBytes.withUnsafeMutableBytes {
+        device.takeRetainedCompletionForDrain(into: $0)
+      }
+      guard case .transferred(let drainedToken) = transfer
+      else { return XCTFail("the retained completion did not transfer") }
+      XCTAssertEqual(drainedToken, tokens[64])
+      XCTAssertEqual(drainedBytes, completionBytes(65))
+      XCTAssertEqual(device.retainedCompletions, 0)
+      XCTAssertEqual(device.drainingLeases, 1)
+      XCTAssertEqual(device.withInterrupt { $0.count }, interrupts)
+      XCTAssertFalse(device.transportDrained())
+      XCTAssertTrue(device.finishDrain(drainedToken))
+      XCTAssertTrue(device.transportDrained())
+      drainedBytes = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        drainedBytes.withUnsafeMutableBytes {
+          device.takeRetainedCompletionForDrain(into: $0)
+        }, .empty)
+    }
+  }
+
+  func testOutOfOrderCompletionAndDrainMatchAReferenceOwnershipModel() {
+    withQueueLane(ownershipCapacity: 32) { client, device, _, _ in
+      var active: [KMetalQueueCommandToken] = []
+      var leases: [KMetalQueueCommandToken] = []
+      var completed: [KMetalQueueCommandToken] = []
+      for index in 0..<32 {
+        submit(&client, seed: UInt8(index + 1))
+        guard let token = consume(&device, seed: UInt8(index + 1)) else { return }
+        active.append(token)
+      }
+      device.retire()
+
+      var random: UInt64 = 0x9e37_79b9_7f4a_7c15
+      func nextRandom() -> UInt64 {
+        random = random &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return random >> 32
+      }
+
+      for step in 0..<160 {
+        switch nextRandom() % 4 {
+        case 0 where !active.isEmpty:
+          let position = Int(nextRandom() % UInt64(active.count))
+          let token = active.remove(at: position)
+          XCTAssertEqual(
+            complete(&device, token, seed: UInt8(truncatingIfNeeded: step)),
+            .published, "reference-active token \(step) did not complete")
+          completed.append(token)
+        case 1 where !active.isEmpty:
+          let expected = active.removeFirst()
+          guard case .transferred(let token) = device.takeActiveCommandForDrain()
+          else { return XCTFail("reference-active ownership missing at step \(step)") }
+          XCTAssertEqual(token, expected)
+          leases.append(token)
+        case 2 where !leases.isEmpty:
+          let position = Int(nextRandom() % UInt64(leases.count))
+          XCTAssertTrue(device.finishDrain(leases.remove(at: position)))
+        default:
+          if let stale = completed.last { XCTAssertFalse(device.finishDrain(stale)) }
+        }
+        XCTAssertEqual(device.activeCommands, active.count)
+        XCTAssertEqual(device.drainingLeases, leases.count)
+      }
+
+      while !active.isEmpty {
+        let expected = active.removeFirst()
+        guard case .transferred(let token) = device.takeActiveCommandForDrain()
+        else { return XCTFail("final reference-active ownership did not drain") }
+        XCTAssertEqual(token, expected)
+        leases.append(token)
+      }
+      for lease in leases { XCTAssertTrue(device.finishDrain(lease)) }
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testDrainTransferRetiresOrdinaryCompletionAuthority() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 80)
+      guard let token = consume(&device, seed: 80) else { return }
+      device.retire()
+      guard case .transferred(let drained) = device.takeActiveCommandForDrain()
+      else { return XCTFail("retired active ownership did not transfer") }
+      XCTAssertEqual(drained, token)
+      XCTAssertEqual(complete(&device, token, seed: 80), .unowned)
+      XCTAssertEqual(device.activeCommands, 0)
+      XCTAssertTrue(device.finishDrain(token))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testLiveDrainIsRefusedAndNormalCompletionStaysTheOnlyOwnershipTransition() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 70)
+      guard let token = consume(&device, seed: 70) else { return }
+      XCTAssertEqual(device.takeActiveCommandForDrain(), .live)
+      var retained = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        retained.withUnsafeMutableBytes { device.takeRetainedCompletionForDrain(into: $0) },
+        .live)
+      XCTAssertEqual(complete(&device, token, seed: 70), .published)
+      device.retire()
+      XCTAssertEqual(device.takeActiveCommandForDrain(), .empty)
+      var short = [UInt8](repeating: 0, count: 63)
+      XCTAssertEqual(
+        short.withUnsafeMutableBytes { device.takeRetainedCompletionForDrain(into: $0) },
+        .malformed)
+      XCTAssertFalse(device.finishDrain(token), "a normally completed token became a drain lease")
+      var receipt = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
 }
 
 final class KMetalUserQueueLaneScaleBenchmarkTests: XCTestCase {
@@ -398,5 +572,77 @@ final class KMetalUserQueueLaneScaleBenchmarkTests: XCTestCase {
       print("kmetal user queue lifecycle: \(Double(second) / Double(batch)) ns; batches \(times)")
       XCTAssertLessThanOrEqual(second, first * 3)
     }
+  }
+
+  /// Cost of repeated accept/transfer/finish drain cycles at one fixed
+  /// ownership capacity. The active list makes the operation independent of
+  /// how much completion storage the lane provisioned.
+  private func drainCycleCost(ownershipCapacity: Int, iterations: Int) -> UInt64? {
+    guard let commandBytes = KMetalUserRing.byteCount(capacity: 64, slotBytes: 64),
+      let completionBytesCount = KMetalUserRing.byteCount(capacity: 64, slotBytes: 64)
+    else { return nil }
+    let commandMemory = makeRingBytes(commandBytes)
+    let completionMemory = makeRingBytes(completionBytesCount)
+    let backlog = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: ownershipCapacity * 64, alignment: 8)
+    let recordBuffer = UnsafeMutableBufferPointer<KMetalQueueCompletionRecord>.allocate(
+      capacity: ownershipCapacity)
+    for index in 0..<ownershipCapacity {
+      recordBuffer.baseAddress!.advanced(by: index).initialize(to: KMetalQueueCompletionRecord())
+    }
+    defer {
+      commandMemory.deallocate()
+      completionMemory.deallocate()
+      backlog.deallocate()
+      recordBuffer.baseAddress!.deinitialize(count: ownershipCapacity)
+      recordBuffer.deallocate()
+    }
+    guard
+      let clientCommands = KMetalUserRing.initialize(
+        memory: commandMemory, capacity: 64, slotBytes: 64, role: .producer),
+      let deviceCommands = KMetalUserRing(
+        opening: commandMemory, capacity: 64, slotBytes: 64, role: .consumer),
+      let deviceCompletions = KMetalUserRing.initialize(
+        memory: completionMemory, capacity: 64, slotBytes: 64, role: .producer),
+      let clientCompletions = KMetalUserRing(
+        opening: completionMemory, capacity: 64, slotBytes: 64, role: .consumer),
+      var client = KMetalUserQueueClient(
+        commands: clientCommands, completions: clientCompletions,
+        doorbell: CountingQueueHook()),
+      var device = KMetalUserQueueDevice(
+        commands: deviceCommands, completions: deviceCompletions,
+        completionRecords: recordBuffer, completionBytes: backlog,
+        interrupt: CountingQueueHook())
+    else { return nil }
+    device.retire()
+
+    var best = UInt64.max
+    for _ in 0..<8 {
+      let start = nanoseconds()
+      for iteration in 0..<iterations {
+        let command = queueBytes(UInt8(truncatingIfNeeded: iteration))
+        guard command.withUnsafeBytes({ client.submit($0) }) == .accepted else { return nil }
+        var scratch = [UInt8](repeating: 0, count: 64)
+        guard case .copied(let token) = scratch.withUnsafeMutableBytes({
+          device.nextCommand(into: $0)
+        }) else { return nil }
+        guard case .transferred(let drained) = device.takeActiveCommandForDrain(),
+          drained == token, device.finishDrain(token)
+        else { return nil }
+      }
+      best = min(best, nanoseconds() - start)
+    }
+    return best
+  }
+
+  func testDrainLeaseCostDoesNotGrowWithOwnershipCapacity() {
+    let iterations = 4_000
+    guard let few = drainCycleCost(ownershipCapacity: 64, iterations: iterations),
+      let many = drainCycleCost(ownershipCapacity: 2_048, iterations: iterations)
+    else { return XCTFail("drain benchmark setup refused") }
+    print(
+      "kmetal user queue drain: \(Double(few) / Double(iterations)) ns with 64 records, "
+        + "\(Double(many) / Double(iterations)) with 2,048")
+    XCTAssertLessThanOrEqual(many, few * 3, "drain cost grew from \(few) to \(many) ns")
   }
 }
