@@ -65,6 +65,9 @@ public enum UserLogLayout {
   }
 }
 
+// Invariant: The shared region is zeroed memory written only through these
+// atomic words, so its bytes are already bound to `Atomic<UInt64>` at every
+// directory offset the layouts define.
 @inline(__always)
 func sharedWord(_ base: UnsafeMutableRawPointer, _ offset: Int) -> UnsafeMutablePointer<Atomic<UInt64>> {
   unsafe (base + offset).assumingMemoryBound(to: Atomic<UInt64>.self)
@@ -224,6 +227,8 @@ public struct UserLogReader {
   /// only new records starts.
   public func head(ofRing ring: Int) -> UInt64 {
     guard ring >= 0, ring < rings else { return 0 }
+    // Invariant: The checked ring's directory page holds the head word at
+    // this offset inside the region.
     return unsafe sharedWord(ringBase(ring), UserLogLayout.headOffset).pointee.load(
       ordering: .sequentiallyConsistent)
   }
@@ -232,6 +237,8 @@ public struct UserLogReader {
   /// once more and sleeps only when all are empty: a record published after
   /// this store wakes it.
   public func announceWaiting() {
+    // Invariant: `base` is the directory page the layout gives the waiting
+    // word.
     unsafe sharedWord(base, UserLogLayout.waitingOffset).pointee.store(1, ordering: .sequentiallyConsistent)
   }
 

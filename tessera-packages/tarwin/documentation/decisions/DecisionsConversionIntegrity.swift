@@ -18,7 +18,13 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        The converted tree therefore holds 3,100 decision pages: 2,138 pages for the main Tarwin section, 953 logical LibTessera pages and 9 Tessera log pages. It also holds the two context pages `TarwinImplementationDecisionLedger` and `TesseraImplementationDecisionLog`, plus this integrity page. Decision pages are sharded into 49 directories named by the lowercased decision-identifier prefix, one file per page, so a later ledger addition is a new file in an existing or new shard rather than an edit to a shared page.
+        The converted tree therefore holds 3,100 decision pages: 2,138 pages for the main Tarwin section, 953 logical LibTessera pages and 9 Tessera log pages. It also holds the two context pages `TarwinImplementationDecisionLedger` and `TesseraImplementationDecisionLog`, this integrity page and 49 derived shard-navigation pages. Decision pages are sharded into 49 directories named by the lowercased decision-identifier prefix, one file per page, so a later ledger addition is a new file in an existing or new shard rather than an edit to a shared page.
+        """#)
+
+        DocText("Shard navigation").docHeading(1).tocID("shard-navigation")
+
+        DocText(#"""
+        The 49 navigation pages are root files named `DecisionShard<prefix>.swift` with page paths under `tarwin/decisions/shards`. Each links exactly the decision pages of its prefix shard in markdown-ledger source order. These pages are derived navigation only: their labels are ledger identifiers and they carry no compressed decision or rationale text, so the full-fidelity row pages remain the only converted ledger content. The Tarwin ledger context links the 48 Tarwin shards; the Tessera log context links the TJ shard as well as its nine row pages directly.
         """#)
 
         DocText("Fidelity rules").docHeading(1).tocID("fidelity-rules")
@@ -70,7 +76,11 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        Structural verification found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,103 Swift files in this decisions tree, and every decision page sits in the shard directory named by its decision-identifier prefix. The positional-heading audit found 3,029 decision pages with a separate Reason section exactly matching the rows with separate headed reason text and 71 pages with the combined decision-and-rationale section, with no page repeating a heading or table-of-contents identifier. A digest comparison at main sequence 20227 found all 3,091 Tarwin row digests and all 9 Tessera row digests unchanged byte-for-byte. All 3,103 files were parsed cleanly as Swift under `swiftc -parse` after those audits at main sequence 20227.
+        Structural verification of the conversion found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,103 Swift files then in this decisions tree, and every decision page sits in the shard directory named by its decision-identifier prefix. The positional-heading audit found 3,029 decision pages with a separate Reason section exactly matching the rows with separate headed reason text and 71 pages with the combined decision-and-rationale section, with no page repeating a heading or table-of-contents identifier. A digest comparison at main sequence 20227 found all 3,091 Tarwin row digests and all 9 Tessera row digests unchanged byte-for-byte. All 3,103 files were parsed cleanly as Swift under `swiftc -parse` after those audits at main sequence 20227.
+        """#)
+
+        DocText(#"""
+        After shard navigation was added, a repeat structural audit across all 3,152 Swift files in the tree found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles. Every one of the 49 navigation pages linked exactly the decision pages of its shard exactly once and in markdown-ledger source order, every navigation destination named an existing page path, the Tarwin ledger context linked all 48 Tarwin shards exactly once, and the Tessera log context linked the TJ shard plus all nine TJ row pages. The 49 navigation files and the three root context/integrity files parsed cleanly as Swift under `swiftc -parse`; combined with the earlier parse of the 3,100 row pages, every file in the present tree has been parsed.
         """#)
 
         DocText(#"""
@@ -78,7 +88,7 @@ enum DecisionsConversionIntegrity {
         """#)
 
         DocText(#"""
-        Extraction and catalog compilation through the portable DocKit page pipeline were verified with the same zero-dependency `DocPageExtractor`, `DocumentationSectionProjection` and `DocCatalogCompiler` sources used by the `dockit` executable. All 3,103 Swift files in this tree produced 3,103 documentation units, 18,732 flat nodes and 9,354 projected sections. Every unit path and every unit title was unique, extraction emitted zero diagnostics and catalog compilation emitted zero diagnostics.
+        Extraction and catalog compilation through the portable DocKit page pipeline were verified with the same zero-dependency `DocPageExtractor`, `DocumentationSectionProjection` and `DocCatalogCompiler` sources used by the `dockit` executable before shard navigation was added. The 3,103 Swift files then in this tree produced 3,103 documentation units, 18,732 flat nodes and 9,354 projected sections. Every unit path and every unit title was unique, extraction emitted zero diagnostics and catalog compilation emitted zero diagnostics. The 49 navigation pages use only the same `DocText` and `DocLink` surface; their source-parse and destination audit is recorded above.
         """#)
     }
 }

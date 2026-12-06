@@ -221,6 +221,7 @@ public struct StreamShape {
 /// The Memory objects of a ring, each with a reference the holder owns.
 @safe
 public struct StreamBuffers {
+  // Invariant: Storage of exactly the element type, initialized before any read.
   var headers = unsafe InlineArray<32, UnsafePointer<ObjectHeader>?>(repeating: nil)
   @_semantics("tarwin.context.any")
   init() {}
@@ -656,10 +657,15 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
   func transition(_ stream: Int, running: Bool, wanted: Bool, reserve: () -> IoReservation?)
     -> StreamStep
   {
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].lock.lock()
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     defer { unsafe records[stream].lock.unlock() }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     guard unsafe !records[stream].deviceGone else { return .failed(.deviceLost) }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     guard unsafe !records[stream].reconfiguring,
+      // Invariant: The value forms no pointer and escapes nothing; only the references already accounted move.
       unsafe (records[stream].state == 1) != running
     else { return .failed(.badState) }
     var reservation: IoReservation? = nil
@@ -667,8 +673,11 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
       guard let made = reserve() else { return .failed(.outOfMemory) }
       reservation = consume made
     }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].state = running ? 1 : 2
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     if !running { unsafe records[stream].run += 1 }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].events |= StreamRecord.stateEvent
     refresh(stream)
     return .done(reservation)
@@ -700,17 +709,28 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
   func reconfigure(_ stream: Int, wanted: InlineArray<12, UInt64>, reserve: () -> IoReservation?)
     -> StreamOutcome
   {
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].lock.lock()
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     defer { unsafe records[stream].lock.unlock() }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     guard unsafe !records[stream].deviceGone else { return .deviceLost }
+    // Invariant: Pinned kernel storage of the documented extent; no user-controlled index reaches the access.
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     guard unsafe records[stream].state != 1, unsafe !records[stream].reconfiguring,
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].queued + records[stream].held + records[stream].returned == 0
     else { return .badState }
     guard let reservation = reserve() else { return .outOfMemory }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].reconfigure = consume reservation
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].reconfiguring = true
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].answered = false
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].wanted = wanted
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].events |= StreamRecord.reconfigureEvent
     refresh(stream)
     return .submitted
@@ -919,32 +939,51 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
   func configure(_ stream: Int, shape: StreamShape?, buffers: inout StreamBuffers, status: UInt32)
     -> StreamOutcome
   {
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].lock.lock()
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     defer { unsafe records[stream].lock.unlock() }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     guard unsafe !records[stream].clientGone else { return .peerClosed }
+    // Invariant: Pinned kernel storage of the documented extent; no user-controlled index reaches the access.
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     guard unsafe records[stream].reconfiguring, unsafe !records[stream].answered,
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].reconfigure != nil
     else { return .badState }
     if let shape {
+      // Invariant: Pinned kernel storage of the documented extent; no user-controlled index reaches the access.
       guard unsafe shape.deviceClass == records[stream].klass else { return .invalidArgument }
       var slot = 0
       while slot < KernelStreamSpace.slotsPerStream {
         let i = at(stream, slot)
+        // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
         let old = unsafe slots[i].memory
+        // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
         unsafe slots[i].memory = slot < shape.bufferCount ? buffers.headers[slot] : nil
+        // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
         unsafe slots[i].owner = StreamSlot.fresh
+        // Invariant: The index stays below the inline array's fixed count, which the slot geometry never exceeds.
         unsafe buffers.headers[slot] = old
         slot += 1
       }
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].descriptor = shape.words
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].count = shape.bufferCount
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].filled = 0
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].state = 0
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].answer = 0
     } else {
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].answer = status
     }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].answered = true
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].events &= ~StreamRecord.reconfigureEvent
     refresh(stream)
     return .submitted
@@ -994,34 +1033,48 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
   public func destroy<M: StreamCallMachine>(_ header: UnsafePointer<ObjectHeader>, machine: M)
     -> Bool
   {
+    // Invariant: The address is only compared against the pool's cells, never followed without proof.
     guard let (stream, end) = unsafe locate(header) else { return false }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].lock.lock()
     if end == .client {
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].clientGone = true
     } else {
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].deviceGone = true
     }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     let both = unsafe records[stream].clientGone && records[stream].deviceGone
     // Every slot comes back: what was enqueued, and what the device held.
     let error: UInt32 = end == .client ? 26 : 70
     var slot = 0
+    // Invariant: Pinned kernel storage of the documented extent; no user-controlled index reaches the access.
     while unsafe slot < records[stream].count {
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       let owner = unsafe slots[at(stream, slot)].owner
       if owner == StreamSlot.queued || owner == StreamSlot.held {
         giveBack(stream, slot, error: error)
       }
       slot += 1
     }
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].head = -1
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].tail = -1
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].queued = 0
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].held = 0
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].events = 0
     refresh(stream)
+    // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
     unsafe records[stream].lock.unlock()
     settle(stream, machine: machine)
     if both {
       gate.lock()
+      // Invariant: The index is a validated stream or slot of the pinned slab; the cell is slab storage reached under the record's lock, never reallocated while the space lives.
       unsafe records[stream].next = retiredHead.load(ordering: .relaxed)
       retiredHead.store(stream, ordering: .relaxed)
       gate.unlock()

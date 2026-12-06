@@ -24,8 +24,10 @@ enum TesseraImplementationDecisionLog {
         DocText("Decision pages").docHeading(1).tocID("decision-pages")
 
         DocText(#"""
-        The nine links below are navigation to the additive row pages. Their labels are only the ledger identifiers; the full decision and reason text lives on the linked page and is not summarised here.
+        The nine links below are navigation to the additive row pages. Their labels are only the ledger identifiers; the full decision and reason text lives on the linked page and is not summarised here. The TJ shard page exposes the same row list through the shard-navigation shape used by the larger Tarwin ledger.
         """#)
+
+        DocLink(title: "TJ shard navigation", destination: "doc:tarwin/decisions/shards/tj").docListItem()
 
         DocLink(title: "TJ-001", destination: "doc:tarwin/decisions/tj/tj-001-trfs-journal-rejects-a-volume-geometry-smaller-than-18dceb6d").docListItem()
 

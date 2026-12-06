@@ -59,7 +59,7 @@ enum TarwinMemoryManagementGuide {
         """#)
 
         DocText(#"""
-        Sleepable allocation may wait on reclamation tickets. The pressure thread answers those tickets only after measurable work or exhaustion evidence, never merely because time passed. Non-sleepable allocation never waits and never invokes the pressure thread's sleeping operations. This separation is what lets memory pressure free user backing without turning every kernel allocation into a locking inversion.
+        Sleepable allocation may wait on reclamation tickets. The allocator exposes that behavior uniformly for raw, counted, unique and reallocate entries in both native-argument and request forms: `AnyContext` remains exactly one non-sleeping attempt, while `Sleepable` repeats the same allocator entry only after the pressure machine reports newly freed memory. Reallocation failure remains atomic for the caller, so a retry never turns an old live allocation into lost or half-copied storage. The pressure thread answers tickets only after measurable work or exhaustion evidence, never merely because time passed. This separation is what lets memory pressure free user backing without turning every kernel allocation into a locking inversion.
         """#)
 
         DocText("Evidence boundaries").docHeading(1).tocID("evidence-boundaries")

@@ -101,6 +101,8 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
   public mutating func join(_ interval: UInt64, thread: UInt64) -> WorkIntervalOutcome {
     // The interval is looked at first so its refusals come before the
     // thread's, in argument order.
+    // Invariant: The body reads nothing of the pinned header it is given,
+    // so resolution's own type-and-rights lookup is the whole contract here.
     if case .refused(let outcome) = unsafe resolve(
       interval, kind: TarwinKind.workInterval, need: TarwinRights.manage, { _ in () })
     {
@@ -111,6 +113,9 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
     case .refused(let outcome): return outcome
     case .value(let value): koid = value
     }
+    // Invariant: `use` settles and resolves under the table's own rules;
+    // the header the closure receives is the pinned one its contract
+    // states, which is what the space's `join` requires.
     return unsafe use(interval, need: TarwinRights.manage) { space, header, machine in
       unsafe space.join(header, thread: koid, machine: machine)
     }
@@ -118,6 +123,8 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
 
   /// `WorkInterval.leave`: the thread no longer works to them.
   public mutating func leave(_ interval: UInt64, thread: UInt64) -> WorkIntervalOutcome {
+    // Invariant: As `join`'s first lookup: the body reads nothing of the
+    // pinned header.
     if case .refused(let outcome) = unsafe resolve(
       interval, kind: TarwinKind.workInterval, need: TarwinRights.manage, { _ in () })
     {
@@ -128,6 +135,7 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
     case .refused(let outcome): return outcome
     case .value(let value): koid = value
     }
+    // Invariant: As `join`: the closure's header is the pinned one.
     return unsafe use(interval, need: TarwinRights.manage) { space, header, machine in
       unsafe space.leave(header, thread: koid, machine: machine)
     }
@@ -137,6 +145,7 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
   public mutating func begin(_ interval: UInt64, start: UInt64, deadline: UInt64)
     -> WorkIntervalOutcome
   {
+    // Invariant: As `join`: the closure's header is the pinned one.
     unsafe use(interval, need: TarwinRights.write) { space, header, machine in
       unsafe space.begin(header, start: start, deadline: deadline, machine: machine)
     }
@@ -144,6 +153,7 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
 
   /// `WorkInterval.complete`: mark the interval `epoch` complete.
   public mutating func complete(_ interval: UInt64, epoch: UInt64) -> WorkIntervalOutcome {
+    // Invariant: As `join`: the closure's header is the pinned one.
     unsafe use(interval, need: TarwinRights.write) { space, header, machine in
       unsafe space.complete(header, epoch: epoch, machine: machine)
     }

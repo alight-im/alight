@@ -1,0 +1,66 @@
+import DocKit
+
+/// Conceptual documentation for the exact edge at which a loaded Tarwin
+/// process becomes runnable: static TLS, initializers and the startup entry.
+@DocPage(title: "Tarwin process startup", path: "tarwin/loader/process-startup")
+enum TarwinProcessStartupGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Process startup is not the same event as image loading. Loading proves and writes bytes; startup is the first edge at which user-controlled control flow may exist. Tarwin therefore separates three kinds of evidence that must all be exact before `_tarwin_process_start` is published: the main thread's thread-pointer area must already exist, every process-main-thread initializer must have run in loader order, and the executable entry must be the signed fixed-tag local landing pad named by the startup ABI.
+        """#)
+
+        DocText("The thread-pointer area precedes user code").docHeading(1).tocID("thread-pointer-area")
+
+        DocText(#"""
+        TVISA code may read its thread pointer from its first instruction. The main thread cannot therefore bootstrap its own control block in user code, as later threads can through LibTessera. The loader-memory layer builds the initial thread control block and static TLS area as one anonymous memory object, copies every initial image's template from the process's relocated image data, writes the control block's self pointer, and only then maps the object read-write and non-executable with guard pages on both sides.
+        """#)
+
+        DocText(#"""
+        This ordering is security-relevant rather than ceremonial. A thread-local template may contain relocated pointers, so copying from the signed file would copy pre-relocation values. Copying from the process's written image data preserves the exact values the binding installer produced, while the protection proof refuses to source a template from executable or unwritten data. Scratch is zeroed after use because relocated pointers are process-local address evidence.
+        """#)
+
+        DocText("Initializers are invoked, not merely enumerated").docHeading(1).tocID("initializers")
+
+        DocText(#"""
+        A `.tirinit` plan is immutable signed evidence. Parsing proves canonical `(priority, function index)` order and proves every record's target as an aligned local function entry with the matching type tag and architecture landing pad. Loader writes, RELRO sealing and trap or unwind registration finish before the plan is sealed for execution. Only after that edge may `ProcessImageSet` expose final process addresses.
+        """#)
+
+        DocText(#"""
+        `runInitializers(on:invoke:)` is the reusable execution edge. It peeks one exact initializer, asks the thread machine to invoke that address and tag, and consumes the record only after successful invocation. If the thread machine cannot arrange the call before user code begins, it answers false and the record remains first; nothing is silently skipped. If user code faults after invocation begins, that is process termination evidence rather than a loader retry. This two-phase rule keeps resource refusal separate from partial user execution.
+        """#)
+
+        DocText(#"""
+        Ordering is deliberately not a global priority sort. Images run in process dependency order, so a framework establishes state before its dependents. Records run by priority only inside one image, exactly as their signed wire order requires. An initializer belonging to the other thread context produces `.waiting`; startup must not skip it, because doing so would make later initialization observe a process whose earlier invariant was never established.
+        """#)
+
+        DocText("The startup entry is signed ABI evidence").docHeading(1).tocID("startup-entry")
+
+        DocText(#"""
+        `_tarwin_process_start` has the fixed type tag `TarwinProcessEntry.typeTag`. `validUserProcessEntry` proves that the ELF entry is aligned, points to that tag inside an executable segment and begins with the architecture's required landing pad. A merely executable address is not enough: without the fixed tag, the checked entry mechanism cannot distinguish the startup ABI from arbitrary code in the same image.
+        """#)
+
+        DocText(#"""
+        Production launch validation performs this proof against the immutable authenticated file before the first mapping, cache attachment or entitlement write. The final protection plan is still checked for the entry page because structural signed evidence and final memory permissions are different facts: one says what the image means, the other says what this process may execute. Refusing either edge leaves no partial process, image-instance attachment, entitlement record or mapping.
+        """#)
+
+        DocText("Startup admission is the publication edge").docHeading(1).tocID("publication")
+
+        DocText(#"""
+        `admitInitialProcessEntry` combines the independent facts that must hold immediately before handoff: the executable belongs to the initial process, process-main-thread initializers are complete, the system-call range exists when the ABI requires it, the startup entry is structurally valid and the entry page's final protections are present, readable and executable. It returns the final entry PC, bootstrap-channel argument and system-call range rather than a boolean, so a caller cannot invent those values after admission succeeds.
+        """#)
+
+        DocText(#"""
+        A thread machine owns only the machine-specific act of entering user mode and making checked indirect calls. It does not re-sort initializers, infer the entry address, or treat missing TLS as a runtime-library problem. The loader's composition edge hands it exact ordering and admission evidence; the machine consumes that evidence once.
+        """#)
+
+        DocText("Scale and failure shape").docHeading(1).tocID("scale")
+
+        DocText(#"""
+        Initializer driving performs one constant-time record decode per initializer and advances each image cursor once. It never rescans a consumed record or scans another process. TLS template copying is bounded by template bytes and uses caller-pinned scratch in bounded chunks. Startup-entry validation decodes a fixed number of ELF words and uses the executable segment's existing program-header hint when available.
+        """#)
+
+        DocText(#"""
+        Failures remain in their owning domain. A malformed signed entry is `.noEntry`; an unfinished initializer sequence keeps startup admission closed; a thread-machine refusal leaves the same initializer first; an area-layout or template failure leaves no thread area. No layer repairs attacker input by reordering it, and no successful partial startup is visible to user code.
+        """#)
+    }
+}

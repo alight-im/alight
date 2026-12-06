@@ -51,6 +51,8 @@ enum LaunchDiagnosticsGuide {
 
         DocText(#"""
         Host tests cover launch validation, FIFO ordering, generation reuse, completion ownership, ring geometry, loss accounting, cursor preservation and enable filtering. The remaining high-value evidence is end-to-end: a real Launcher consuming `Process.launch`, a booted diagnostics service draining rings, and a target debugger/dump composition proving that failure paths retain evidence without deadlocking kernel execution.
+
+        The kernel halves of launch and diagnostics are kernel-profile modules: `tests/check-kernel-profile.sh` compiles `TarwinLaunchKernel` and `TarwinDiagnosticsKernel` — with the stream and work-interval kernel modules of the same layer — as freestanding Embedded Swift on all three reference ISAs and holds them to the section 8.1 rules, including the TARWIN-K0003 requirement that every `unsafe` expression carry the invariant that makes it sound (decision EX-222). The invariants name the precise proof each access leans on: record and slot cells of the pinned slab reached under the record's lock, grant headers held for the handle table's read epoch and dropped exactly once, and machine adapters that forward arguments unchanged to the machine they wrap.
         """#)
     }
 }

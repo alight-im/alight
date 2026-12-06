@@ -414,9 +414,46 @@ final class ImageProcessLaunchTests: XCTestCase {
     }
   }
 
+  /// Section 11.2 step 1 with the startup ABI: the entry is not merely an
+  /// executable address. It is the signed fixed-tag local landing pad the
+  /// process-start ABI names, proved before the loader writes anything.
+  func testACorruptStartupLandingPadIsNoEntryAndNothingIsLoaded() throws {
+    let world = try ImageLaunchWorld()
+    let protected = try protectedData()
+    try protected.machine.run(cpu: 0) {
+      let free = world.load.data.objects.pointee.freeOrdinaryPages()
+      let placement = try world.placement(1 << 20)
+      let base = placement.range.lowerBound
+      let space = try world.load.data.world.process(base: base, pages: 4)
+      let target = world.load.target(space, base: base)
+      var file = world.code.file
+      file[0x400c] ^= 1  // the startup type tag immediately before 0x4010
+      var machine = world.load.data.machine
+      let result = try file.withUnsafeBytes { bytes in
+        try world.withBinder { binder, _ in
+          protected.kernel.launchExecutable(
+            owner: 7, admission: world.admission(), jobCeiling: ~0,
+            file: bytes, code: world.code.segment, train: 26, plan: world.plan,
+            protection: world.protection, objects: world.load.data.objects,
+            storage: world.load.storage, target: target, placement: placement,
+            staging: world.load.data.staging, frame: world.load.data.world.frame,
+            machine: &machine, binder: &binder)
+        }
+      }
+
+      guard case .noEntry = result else { return XCTFail("corrupt startup entry loaded: \(result)") }
+      XCTAssertTrue(world.load.storage.isUnloaded)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+      XCTAssertEqual(protected.liveImageCount, 0)
+      XCTAssertNil(space.pointee.queryMapping(base + 3 * page))
+      XCTAssertEqual(world.load.data.objects.pointee.freeOrdinaryPages(), free)
+      XCTAssertTrue(world.load.data.staging.allSatisfy { $0 == 0 })
+    }
+  }
+
   /// Section 11.2 step 1: a process never starts at an address the image
-  /// did not make executable. The entry check is after binding, so the
-  /// refusal must undo the whole load and leave the instance reusable.
+  /// did not make executable. A nonexecutable address is also outside the
+  /// signed startup-entry contract, so it is refused before the load begins.
   func testAnEntryOutsideExecutablePagesUndoesTheWholeLaunch() throws {
     let world = try ImageLaunchWorld()
     let protected = try protectedData()

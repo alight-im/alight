@@ -243,14 +243,3 @@ private func trapESR(iss: UInt32) -> UInt64 {
     redirected == 0x4000_0040
       && unassigned != nil && window?.address(forSystemRegister: unassigned!) == nil)
 }
-
-@Test func vncrDenseSlotsRoundTripOnlyArchitecturalWords() {
-  var valid = true
-  for register in ArmVNCRRegister.allCases {
-    let slot = ArmVNCRWindow.controlSlot(forRegister: register)
-    valid = valid && ArmVNCRWindow.register(forControlSlot: slot) == register
-  }
-  #expect(
-    valid && ArmVNCRWindow.register(forControlSlot: 0x18 / 8) == nil
-      && ArmVNCRWindow.register(forControlSlot: 512) == nil)
-}

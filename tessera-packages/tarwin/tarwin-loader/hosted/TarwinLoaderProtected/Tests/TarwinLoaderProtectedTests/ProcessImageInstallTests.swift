@@ -607,6 +607,61 @@ final class ProcessImageInstallTests: XCTestCase {
     XCTAssertEqual(kernel.cache.holds, 0)
   }
 
+  func testTheInstallerMakesTheMainThreadTLSAreaFromTheRegisteredInitialImages() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("Kit", variant: 1, tls: true)
+    let executable = try kernel.executable(imports: [("Kit", "value")], tls: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      let made = process.launch(executable)
+      XCTAssertEqual(made.load, .loaded(first: 0, count: 2))
+      let image = try XCTUnwrap(made.image)
+      let kit = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: kit))
+
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let scratch = pins.bytes(24)
+      let tooSmall = UnsafeMutableBufferPointer(start: evidence.baseAddress, count: 0)
+      let areaBase: UInt64 = 1 << 41
+      XCTAssertEqual(
+        process.installer.makeMainThreadArea(
+          process: process.images, imageScratch: tooSmall, space: process.state.space,
+          base: areaBase, objects: kernel.objects, area: area, scratch: scratch),
+        .scratchTooSmall(required: 2))
+      XCTAssertFalse(area.pointee.isMade)
+
+      let prepared = process.installer.makeMainThreadArea(
+        process: process.images, imageScratch: evidence, space: process.state.space,
+        base: areaBase, objects: kernel.objects, area: area, scratch: scratch)
+      guard case .made(let pointer) = prepared else { return XCTFail("no main-thread area: \(prepared)") }
+      XCTAssertEqual(pointer % process.layout.pointee.threadPointerAlignment, 0)
+      XCTAssertEqual(try process.word(pointer), pointer)
+      XCTAssertEqual(
+        process.installer.makeMainThreadArea(
+          process: process.images, imageScratch: evidence, space: process.state.space,
+          base: areaBase, objects: kernel.objects, area: area, scratch: scratch),
+        .alreadyMade)
+
+      // Evidence is process load order: the framework first and the
+      // executable after it. Each block holds this process's relocated
+      // template, not the signed file's pre-relocation words.
+      let kitBlock = UInt64(Int64(pointer) + evidence[0].reservation.blockOffset)
+      let imageBlock = UInt64(Int64(pointer) + evidence[1].reservation.blockOffset)
+      XCTAssertEqual(
+        try process.word(kitBlock),
+        try process.base(of: kit) + CodeImageFixture.relativeTargetRVA)
+      XCTAssertEqual(
+        try process.word(imageBlock),
+        try process.base(of: image) + CodeImageFixture.relativeTargetRVA)
+      XCTAssertTrue(scratch.allSatisfy { $0 == 0 })
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+  }
+
   func testTheSlotsBoundTheImagesAProcessHasOpenAndNothingIsFoundBeyondThem() throws {
     let kernel = try InstallKernel()
     try kernel.framework("A", variant: 1)

@@ -17,7 +17,7 @@ enum LimitEvidence {
         """#)
 
         DocText(#"""
-        The strict `tarwin-limit-health` v2 prefix separates missing evidence from failed behavior. A missing or malformed capture is not verified. A complete capture whose boundary, cleanup, override or concurrency rows contradict the sealed definition fails even if its result row says pass. Default and policy/option forms are independently addressable rows so a job-policy override cannot be skipped behind the default case.
+        The strict `tarwin-limit-health` v3 prefix separates missing evidence from failed behavior. A missing or malformed capture is not verified. A complete capture whose boundary, cleanup, override or concurrency rows contradict the sealed definition fails even if its result row says pass. Default and policy/option forms are independently addressable rows so a job-policy override cannot be skipped behind the default case. The v3 prefix also names the machine's logical processor population and the number of simultaneous actors; the two must be equal, at least two and within section 32's machine maximum, so a partially started SMP machine cannot weaken the concurrency proof.
         """#)
 
         DocText("Coverage ladder").docHeading(1).tocID("coverage-ladder")

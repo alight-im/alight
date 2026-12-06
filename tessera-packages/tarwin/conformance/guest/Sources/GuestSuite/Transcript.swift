@@ -1,7 +1,7 @@
 import GuestPlatform
 import TarwinSecurity
 
-// The guest half of the `tarwin-qemu-suite` v1 contract (see the adapter's
+// The guest half of the `tarwin-qemu-suite` v2 contract (see the adapter's
 // Protocol.swift, which is the parser this must satisfy).
 //
 // The adapter gives the machine three firmware-configuration files: the
@@ -169,7 +169,9 @@ public func guestSuiteTrap(_ kind: UInt64, _ cause: UInt64, _ address: UInt64, _
 
 /// Runs the plan against `cases` and never returns: the machine powers off
 /// once the terminator has left the serial port.
-public func guestSuiteRun(build: StaticString, actors: Int, cases: [GuestCase]) -> Never {
+public func guestSuiteRun(
+  build: StaticString, machineProcessors: Int, actors: Int, cases: [GuestCase]
+) -> Never {
   guard let collection = guestFirmwareFile("opt/tarwin/collection", maximum: 64),
     let plan = guestFirmwareFile("opt/tarwin/plan", maximum: maximumPlanBytes),
     let definitions = guestFirmwareFile("opt/tarwin/definitions", maximum: maximumDefinitionBytes)
@@ -181,7 +183,7 @@ public func guestSuiteRun(build: StaticString, actors: Int, cases: [GuestCase]) 
     guestPowerOff()
   }
 
-  write("tarwin-qemu-suite\tv1\t26.11.1\ncollection\t")
+  write("tarwin-qemu-suite\tv2\t26.11.1\ncollection\t")
   write(collection)
   write("\narch\t")
   write(guestArchitecture)
@@ -191,6 +193,10 @@ public func guestSuiteRun(build: StaticString, actors: Int, cases: [GuestCase]) 
   writeDigest(of: plan)
   write("\ndefinitions-sha256\t")
   writeDigest(of: definitions)
+  write("\nmachine-processors\t")
+  write(decimal: machineProcessors)
+  write("\nstarted-processors\t")
+  write(decimal: actors)
   write("\nbegin\ttarwin-qemu-suite\n")
 
   guard let keys = planKeys(plan) else { finish("incomplete") }
@@ -199,7 +205,7 @@ public func guestSuiteRun(build: StaticString, actors: Int, cases: [GuestCase]) 
     guard let found = cases.first(where: { matches(key, $0.key) }) else { continue }
     var context = CaseContext(
       collection: collection, architecture: guestArchitecture, build: build, key: Array(key),
-      actors: actors)
+      machineProcessors: machineProcessors, actors: actors)
     runningKey = context.key
     found.run(&context)
     runningKey = nil

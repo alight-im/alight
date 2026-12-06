@@ -4,7 +4,7 @@ import TarwinSecurity
 // The emulator protocol is deliberately length-framed. A case capture is the
 // exact byte string the on-target conformance composition emitted; the adapter
 // must not reformat it into a stricter health header or invent missing rows.
-let qemuSuiteProtocolHeader = "tarwin-qemu-suite\tv1\t26.11.1"
+let qemuSuiteProtocolHeader = "tarwin-qemu-suite\tv2\t26.11.1"
 let qemuSuiteMaximumTranscriptBytes = 64 * 1024 * 1024
 let qemuSuiteMaximumCaseCaptureBytes = 4 * 1024 * 1024
 let qemuSuiteMaximumCaseCount = 4_096
@@ -122,6 +122,8 @@ struct QemuSuiteTranscript: Equatable, Sendable {
   let build: String
   let planSHA256: String
   let definitionsSHA256: String
+  let machineProcessors: Int
+  let startedProcessors: Int
   let cases: [QemuSuiteCaseFrame]
   let completion: QemuSuiteCompletion
 }
@@ -176,7 +178,8 @@ func parseQemuSuiteTranscript(
   }
   guard foundHeader,
     let collectionLine = line(), let archLine = line(), let buildLine = line(),
-    let planHashLine = line(), let definitionsHashLine = line()
+    let planHashLine = line(), let definitionsHashLine = line(),
+    let machineProcessorsLine = line(), let startedProcessorsLine = line()
   else { return nil }
 
   func single(_ line: String, _ name: String) -> String? {
@@ -190,6 +193,12 @@ func parseQemuSuiteTranscript(
     let build = single(buildLine, "build"), qemuSuiteSafeToken(build),
     let planHash = single(planHashLine, "plan-sha256"), validHash(planHash),
     let definitionsHash = single(definitionsHashLine, "definitions-sha256"), validHash(definitionsHash),
+    let machineProcessors = single(machineProcessorsLine, "machine-processors")
+      .flatMap(qemuSuiteDecimal),
+    let startedProcessors = single(startedProcessorsLine, "started-processors")
+      .flatMap(qemuSuiteDecimal),
+    machineProcessors >= 1, machineProcessors <= 4_096,
+    startedProcessors >= 1, startedProcessors <= machineProcessors,
     line() == "begin\ttarwin-qemu-suite"
   else { return nil }
 
@@ -224,7 +233,8 @@ func parseQemuSuiteTranscript(
   guard completion != nil, position == data.endIndex else { return nil }
   return QemuSuiteTranscript(
     collection: collection, arch: arch, build: build, planSHA256: planHash,
-    definitionsSHA256: definitionsHash, cases: frames, completion: completion!)
+    definitionsSHA256: definitionsHash, machineProcessors: machineProcessors,
+    startedProcessors: startedProcessors, cases: frames, completion: completion!)
 }
 
 // Binds the guest transcript to the controller's exact dynamic inputs and the
@@ -237,10 +247,12 @@ func validatedQemuSuiteTranscript(
   collection: UUID,
   planKeys: [String],
   planSHA256: String,
-  definitionsSHA256: String
+  definitionsSHA256: String,
+  processors: Int
 ) -> Bool {
   guard transcript.collection == collection, transcript.arch == arch, transcript.build == build,
     transcript.planSHA256 == planSHA256, transcript.definitionsSHA256 == definitionsSHA256,
+    transcript.machineProcessors == processors, transcript.startedProcessors == processors,
     !planKeys.isEmpty
   else { return false }
   var searchStart = 0

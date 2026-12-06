@@ -179,6 +179,10 @@ public struct ProcessImageInitializer: Equatable, Sendable {
   /// The type tag its entry carries.
   public let typeTag: UInt32
   public let priority: UInt16
+  /// The TVISA global function index of the signed record. It is part of the
+  /// initializer's identity because canonical order is exact even when two
+  /// records share an address, tag and priority.
+  public let functionIndex: UInt32
   /// The image, in load order.
   public let image: Int
 }
@@ -454,6 +458,72 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
     return .loaded(first: first, count: count - first)
   }
 
+  /// Translate one validated plan record of `entry` into the process. Nil
+  /// only when the final address cannot be represented; the signed record was
+  /// already proved inside the image when the plan was inspected.
+  private static func processInitializer(
+    _ entry: ProcessImageEntry<Image>, _ record: ImageInitializerRecord, image: Int
+  ) -> ProcessImageInitializer? {
+    let (address, overflow) = entry.base.addingReportingOverflow(record.imageOffset)
+    guard !overflow else { return nil }
+    return ProcessImageInitializer(
+      address: address, typeTag: record.typeTag, priority: record.priority,
+      functionIndex: record.functionIndex, image: image)
+  }
+
+  /// The next initializer for the thread `context` describes, without
+  /// consuming it. Images are in load order (an image after everything it
+  /// imports), each image's in its own priority order. `.waits` means the
+  /// next initializer belongs to the other thread context, or the plan cursor
+  /// can no longer be represented; neither case may be skipped.
+  ///
+  /// A thread machine uses this two-phase form when invocation itself is
+  /// fallible: prove that exactly this address, tag and image can be invoked,
+  /// invoke it, and only then consume it with `consumeInitializer`. The set's
+  /// process-image exclusion makes the peeked record stable across that edge.
+  public mutating func peekInitializer(on context: ImageInitializerContext)
+    -> ProcessImageInitializerStep
+  {
+    while initializing < count {
+      guard let entry = entries[initializing] else { return .done }
+      if entry.initializers.complete {
+        initializing += 1
+        continue
+      }
+      guard entry.initializers.context == context else { return .waits }
+      guard let record = entry.initializers.peek(),
+        let made = Self.processInitializer(entry, record, image: initializing)
+      else { return .waits }
+      return .run(made)
+    }
+    return .done
+  }
+
+  /// Consume exactly `candidate` after it was peeked and invoked. False when
+  /// it is not the next initializer of `context`: consuming anything else
+  /// would reorder or skip user code. True means the initializer will never
+  /// be emitted again, even if the user-mode invocation later faults; that
+  /// fault is process termination evidence, not a retryable loader outcome.
+  public mutating func consumeInitializer(
+    _ candidate: ProcessImageInitializer, on context: ImageInitializerContext
+  ) -> Bool {
+    while initializing < count {
+      guard var entry = entries[initializing] else { return false }
+      if entry.initializers.complete {
+        initializing += 1
+        continue
+      }
+      guard entry.initializers.context == context else { return false }
+      guard let record = entry.initializers.peek(),
+        let made = Self.processInitializer(entry, record, image: initializing),
+        made == candidate, entry.initializers.consumePeeked()
+      else { return false }
+      entries[initializing] = entry
+      return true
+    }
+    return false
+  }
+
   /// The next initializer for the thread `context` describes: images in
   /// load order (an image after everything it imports), each image's in its
   /// own priority order. An initializer is given out once; the thread runs
@@ -477,7 +547,7 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
       return .run(
         ProcessImageInitializer(
           address: address, typeTag: record.typeTag, priority: record.priority,
-          image: initializing))
+          functionIndex: record.functionIndex, image: initializing))
     }
     return .done
   }

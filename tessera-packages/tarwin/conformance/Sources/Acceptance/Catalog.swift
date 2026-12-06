@@ -171,15 +171,15 @@ func limitEvidenceFields(_ rule: String) -> String {
       "above-range-rejected", "non-power-rejected",
     ]
   let health = [
-    "override", "cleanup", "partial-success", "concurrent-actors", "concurrent-use",
-    "concurrent-overcommit", "concurrent-cleanup",
+    "override", "cleanup", "partial-success", "machine-processors", "concurrent-actors",
+    "concurrent-use", "concurrent-overcommit", "concurrent-cleanup",
   ]
   return (identity + numeric + health).joined(separator: ",")
 }
 
 func limitEvidenceRow(_ requirement: LimitRequirement) -> String {
   [
-    "limit-evidence", requirement.key, "tarwin-limit-health", "v2",
+    "limit-evidence", requirement.key, "tarwin-limit-health", "v3",
     limitEvidenceFields(requirement.rule),
   ].joined(separator: "\t")
 }

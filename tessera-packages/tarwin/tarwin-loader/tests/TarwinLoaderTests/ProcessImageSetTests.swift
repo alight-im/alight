@@ -564,6 +564,65 @@ final class ProcessImageSetTests: XCTestCase {
     XCTAssertEqual(process.loaded.nextInitializer(on: .processMainThread), .done)
   }
 
+  func testTheInitializerDriverInvokesInOrderAndNeverConsumesARefusal() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(
+      SetImage(
+        name: "app", imports: [call("ui", "draw")],
+        initializers: [(0x10, 0, 3)], executable: true))
+    installer.add(
+      SetImage(
+        name: "ui", exports: [function("draw")], imports: [call("core", "alloc")],
+        initializers: [(0x20, 1, 9), (0x10, 7, 2)]))
+    installer.add(
+      SetImage(name: "core", exports: [function("alloc")], initializers: [(0x10, 5, 1)]))
+    XCTAssertEqual(process.load("app"), .loaded(first: 0, count: 3))
+
+    // A thread-machine refusal before invocation leaves exactly the same
+    // initializer first. It must not be skipped or reordered.
+    guard case .run(let first) = process.loaded.peekInitializer(on: .processMainThread)
+    else { return XCTFail("no startup initializer") }
+    XCTAssertEqual(first.priority, 5)
+    var attempted: [UInt16] = []
+    let refused = process.loaded.runInitializers(on: .processMainThread) { initializer in
+      attempted.append(initializer.priority)
+      return false
+    }
+    XCTAssertEqual(refused, .notInvoked(initializer: first, ran: 0))
+    XCTAssertEqual(attempted, [5])
+    XCTAssertEqual(process.loaded.peekInitializer(on: .processMainThread), .run(first))
+
+    // Once invocation succeeds the driver consumes exactly the peeked record
+    // and the sequence is dependency order, then priority order within each
+    // image.
+    var ran: [UInt16] = []
+    let completed = process.loaded.runInitializers(on: .processMainThread) { initializer in
+      ran.append(initializer.priority)
+      return true
+    }
+    XCTAssertEqual(completed, .completed(ran: 4))
+    XCTAssertEqual(ran, [5, 1, 7, 0])
+    XCTAssertEqual(process.loaded.peekInitializer(on: .processMainThread), .done)
+  }
+
+  func testConsumingAnythingButThePeekedInitializerIsRefused() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(
+      SetImage(name: "app", initializers: [(0x10, 0, 1), (0x20, 1, 2)], executable: true))
+    XCTAssertEqual(process.load("app"), .loaded(first: 0, count: 1))
+    guard case .run(let first) = process.loaded.peekInitializer(on: .processMainThread)
+    else { return XCTFail("no initializer") }
+    let other = ProcessImageInitializer(
+      address: first.address + 0x10, typeTag: first.typeTag, priority: first.priority,
+      functionIndex: first.functionIndex, image: first.image)
+    XCTAssertFalse(process.loaded.consumeInitializer(other, on: .processMainThread))
+    XCTAssertEqual(process.loaded.peekInitializer(on: .processMainThread), .run(first))
+    XCTAssertTrue(process.loaded.consumeInitializer(first, on: .processMainThread))
+    XCTAssertNotEqual(process.loaded.peekInitializer(on: .processMainThread), .run(first))
+  }
+
   func testARefusedLoadGivesOutNoInitializer() {
     let process = SetProcess()
     let installer = process.installer

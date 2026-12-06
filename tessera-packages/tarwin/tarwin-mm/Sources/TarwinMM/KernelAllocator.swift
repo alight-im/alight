@@ -137,11 +137,13 @@ public struct KernelAllocatorEnvironment {
 /// with kcore's mutating protocol contract, composition serializes calls
 /// with the kernel lock discipline appropriate to the calling context.
 ///
-/// Every entry point is a single immediate attempt (MM-045). Sleepable
-/// waiting and reclaim are caller-composed outside allocator ownership: the
-/// caller reclaims or sleeps, then invokes the entry point again. This keeps
-/// exclusive metadata access finite and makes `AnyContext` exactly one
-/// non-sleeping attempt.
+/// Every underlying entry point is a single immediate attempt (MM-045). The
+/// `waitingOn` forms compose the §14.5 reclamation wait around those entries
+/// without changing their ownership discipline: allocator metadata is held
+/// only for one finite attempt, the caller's pressure machine reclaims and
+/// sleeps outside that ownership, and a later attempt re-enters the allocator
+/// from a clean boundary. This makes `AnyContext` exactly one non-sleeping
+/// attempt even when the waiting form is named.
 public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
   private var heap: HeapArena
   private var cache: PerCPUCaches
@@ -628,5 +630,94 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
   // answer for their own accesses.
   public func usesLargeStorage(_ pointer: UnsafeMutableRawPointer) -> Bool? {
     unsafe objects.usesLargeStorage(pointer)
+  }
+}
+
+extension TarwinKernelAllocator {
+  /// §14.1 raw allocation with the context behavior of §14.5 applied at the
+  /// allocator boundary. `.anyContext` is exactly the single immediate entry
+  /// attempt. `.sleepable` repeats that attempt only after the supplied
+  /// reclamation machine reports newly freed memory, and fails when the
+  /// machine reports honest exhaustion or interruption. The caller's lock is
+  /// held only inside each attempt, never across the sleep.
+  public mutating func allocate<Machine: ReclamationWaitMachine & ~Copyable>(
+    size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext,
+    waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe allocate(size: size, alignment: alignment, type: type, flags: flags)
+    }
+  }
+
+  /// Counted-object allocation with the same §14.5 waiting contract. The
+  /// descriptor is passed unchanged to every attempt; no object is published
+  /// or destroyed for an attempt that cannot allocate storage.
+  public mutating func allocateCounted<Machine: ReclamationWaitMachine & ~Copyable>(
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe allocateCounted(
+        size: size, alignment: alignment, descriptor: descriptor, type: type, flags: flags)
+    }
+  }
+
+  /// Unique-object allocation with the same §14.5 waiting contract. The
+  /// descriptor is passed unchanged to every attempt; no object is published
+  /// or destroyed for an attempt that cannot allocate storage.
+  public mutating func allocateUnique<Machine: ReclamationWaitMachine & ~Copyable>(
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe allocateUnique(
+        size: size, alignment: alignment, descriptor: descriptor, type: type, flags: flags)
+    }
+  }
+
+  /// Raw reallocation with the context behavior of §14.5 applied at the
+  /// allocator boundary. Each attempt is atomic for the caller: failure
+  /// leaves `pointer` and its bytes owned by the original allocation, while
+  /// success retires the old storage exactly once. A sleepable retry is made
+  /// only after reclamation evidence, never merely because time passed.
+  public mutating func reallocate<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
+    flags: KernelAllocationContext, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe reallocate(pointer, size: size, alignment: alignment, flags: flags)
+    }
+  }
+
+  /// Request-form raw allocation with §14.5 waiting. This is the same
+  /// operation as the protocol-shaped entry; the request carries the context
+  /// used both for the immediate attempt and for deciding whether waiting is
+  /// permitted at all.
+  public mutating func allocate<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ request: KernelAllocationRequest, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+      unsafe allocate(request)
+    }
+  }
+
+  /// Request-form counted allocation with §14.5 waiting.
+  public mutating func allocateCounted<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer,
+    waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+      unsafe allocateCounted(request, descriptor: descriptor)
+    }
+  }
+
+  /// Request-form unique allocation with §14.5 waiting.
+  public mutating func allocateUnique<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer,
+    waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+      unsafe allocateUnique(request, descriptor: descriptor)
+    }
   }
 }

@@ -387,6 +387,12 @@ extension KernelProtectedData {
     case .refused(let refusal): return .imageRefused(refusal)
     case .admitted(let admitted, _): image = admitted
     }
+    // The startup ABI entry is part of the signed image contract, not a
+    // page that can become valid by being mapped executable. Prove the
+    // fixed-tag local landing pad against the immutable authenticated file
+    // before the first mapping, cache attachment or entitlement write.
+    guard validUserProcessEntry(image: image, file: file, machine: binder.machine)
+    else { return .noEntry }
     let loaded = loadBoundProcess(
       image, file: file, code: code, train: train, plan: plan, protection: protection,
       objects: objects, storage: storage, target: target, placement: placement,
@@ -403,6 +409,7 @@ extension KernelProtectedData {
     let entryPage = image.entry / pageSize
     guard entryPage < UInt64(plan.count),
       ImagePageProtection(rawValue: plan[Int(entryPage)]).contains(.present),
+      ImagePageProtection(rawValue: plan[Int(entryPage)]).contains(.read),
       ImagePageProtection(rawValue: plan[Int(entryPage)]).contains(.execute)
     else {
       undo(&machine)

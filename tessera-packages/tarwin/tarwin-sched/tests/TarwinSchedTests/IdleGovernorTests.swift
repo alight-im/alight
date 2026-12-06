@@ -310,4 +310,51 @@ final class IdleGovernorTests: XCTestCase {
     }
   }
 
+  func testIdlePredictorExactLearningAndPerCPUIndependence() {
+    var predictor = SchedulerIdlePredictor()
+    XCTAssertNil(predictor.historyEstimateNS)
+    predictor.recordIdleResidency(100)
+    predictor.recordIdleResidency(101)
+    XCTAssertEqual(predictor.historyEstimateNS, 101)
+    predictor.recordIdleResidency(0)
+    XCTAssertEqual(predictor.historyEstimateNS, 76)
+    XCTAssertEqual(predictor.predictedIdleDuration(now: 10, nextWakeAt: 60), 50)
+    XCTAssertEqual(predictor.predictedIdleDuration(now: 60, nextWakeAt: 60), 0)
+
+    var first = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+    var second = SchedulerHeart(now: 0, identity: 2, machine: IdleMachine())
+    XCTAssertTrue(first.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(second.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(first.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(second.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(first.blockRunning(now: 10), .enteredIdle(from: 1))
+    XCTAssertEqual(first.wake(1, now: 20), .leftIdle(to: 1))
+    XCTAssertEqual(first.idlePredictor.completedIntervals, 1)
+    XCTAssertEqual(second.idlePredictor.completedIntervals, 0)
+    XCTAssertEqual(first.predictedIdleDuration(now: 20, nextWakeAt: nil), 10)
+    XCTAssertEqual(second.predictedIdleDuration(now: 20, nextWakeAt: nil), .max)
+  }
+
+  func testIdleStateSelectionRejectsLatencyOverflowAndBreaksEqualPowerTowardFastWake() {
+    let shallow = IdleState(power: 10, entryLatency: 5, exitLatency: 5, targetResidency: 20)
+    let deep = IdleState(power: 1, entryLatency: 30, exitLatency: 20, targetResidency: 80)
+    let overflowing = IdleState(power: 0, entryLatency: .max, exitLatency: 1, targetResidency: 0)
+    [shallow, deep, overflowing].withUnsafeBufferPointer { states in
+      XCTAssertEqual(selectIdleState(states, predictedIdleNS: 100, wakeLatencyToleranceNS: 60), 1)
+      XCTAssertEqual(selectIdleState(states, predictedIdleNS: 79, wakeLatencyToleranceNS: 60), 0)
+      XCTAssertEqual(selectIdleState(states, predictedIdleNS: 100, wakeLatencyToleranceNS: 49), 0)
+      XCTAssertNil(selectIdleState(states, predictedIdleNS: 19, wakeLatencyToleranceNS: 60))
+    }
+
+    let slowWake = IdleState(power: 7, entryLatency: 10, exitLatency: 20, targetResidency: 30)
+    let fastWake = IdleState(power: 7, entryLatency: 10, exitLatency: 10, targetResidency: 30)
+    let fastEntry = IdleState(power: 7, entryLatency: 5, exitLatency: 10, targetResidency: 30)
+    [slowWake, fastWake].withUnsafeBufferPointer { states in
+      XCTAssertEqual(selectIdleState(states, predictedIdleNS: 100, wakeLatencyToleranceNS: 100), 1)
+    }
+    [fastWake, fastEntry].withUnsafeBufferPointer { states in
+      XCTAssertEqual(selectIdleState(states, predictedIdleNS: 100, wakeLatencyToleranceNS: 100), 1)
+    }
+  }
+
 }

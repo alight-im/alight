@@ -261,7 +261,7 @@ private func observation(_ capture: inout Capture, _ name: StaticString, _ holds
 private func prefix(
   _ context: inout CaseContext, rule: StaticString, unit: StaticString, override: Bool
 ) {
-  context.capture.text("tarwin-limit-health\tv2\t26.11.1\n")
+  context.capture.text("tarwin-limit-health\tv3\t26.11.1\n")
   context.capture.row("collection", context.collection)
   context.capture.row("key", context.key)
   context.capture.row("arch", context.architecture)
@@ -279,12 +279,13 @@ func reportMaximum(
   _ result: LimitMeasurement, extra: [(StaticString, Bool)] = []
 ) {
   let cleanup = result.released && result.emptyAfterRelease && result.heapRestored
-  let concurrentUse = result.actors >= 2 && result.actorsRanTogether
+  let concurrentUse = result.actors == context.machineProcessors && result.actorsRanTogether
   let noOvercommit = result.concurrentTotalExact && result.concurrentRefusedBeyond
   prefix(&context, rule: "maximum", unit: unit, override: override)
   context.capture.row("cleanup", verdict(cleanup, "complete", "incomplete"))
   context.capture.row(
     "partial-success", verdict(result.refusalLeftStateUnchanged, "none", "present"))
+  context.capture.row("machine-processors", UInt64(context.machineProcessors))
   context.capture.row("concurrent-actors", UInt64(result.actors))
   context.capture.row("concurrent-use", verdict(concurrentUse, "exercised", "not-exercised"))
   context.capture.row("concurrent-overcommit", verdict(noOvercommit, "none", "present"))
@@ -301,7 +302,7 @@ func reportMaximum(
   observation(&context.capture, "everything admitted was released", result.released)
   observation(&context.capture, "the mechanism was empty after release", result.emptyAfterRelease)
   observation(&context.capture, "the heap returned to its starting state", result.heapRestored)
-  observation(&context.capture, "at least two processors ran actors together", concurrentUse)
+  observation(&context.capture, "every machine processor ran an actor together", concurrentUse)
   observation(
     &context.capture, "concurrent actors admitted exactly the boundary in total",
     result.concurrentTotalExact)
@@ -413,10 +414,11 @@ func measureRange(actors: Int, accepts: (UInt32) -> Bool) -> RangeMeasurement {
 
 func reportRange(_ context: inout CaseContext, unit: StaticString, _ result: RangeMeasurement) {
   let exact = result.contiguous && result.onlyPowersAccepted
-  let concurrentUse = result.actors >= 2 && result.actorsRanTogether
+  let concurrentUse = result.actors == context.machineProcessors && result.actorsRanTogether
   prefix(&context, rule: "inclusive-power-of-two-range", unit: unit, override: false)
   context.capture.row("cleanup", verdict(result.heapRestored, "complete", "incomplete"))
   context.capture.row("partial-success", verdict(exact, "none", "present"))
+  context.capture.row("machine-processors", UInt64(context.machineProcessors))
   context.capture.row("concurrent-actors", UInt64(result.actors))
   context.capture.row("concurrent-use", verdict(concurrentUse, "exercised", "not-exercised"))
   context.capture.row("concurrent-overcommit", verdict(result.actorsAgreed, "none", "present"))
@@ -434,7 +436,7 @@ func reportRange(_ context: inout CaseContext, unit: StaticString, _ result: Ran
     &context.capture, "no other count up to twice the upper bound is accepted",
     result.onlyPowersAccepted)
   observation(&context.capture, "the heap returned to its starting state", result.heapRestored)
-  observation(&context.capture, "at least two processors ran actors together", concurrentUse)
+  observation(&context.capture, "every machine processor ran an actor together", concurrentUse)
   observation(
     &context.capture, "every concurrent actor saw the same accepted set", result.actorsAgreed)
   if !(exact && result.heapRestored && concurrentUse && result.actorsAgreed) {

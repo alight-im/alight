@@ -473,7 +473,8 @@ func runQemuSuiteAdapter(
     collection: collection,
     planKeys: planKeys,
     planSHA256: planHash,
-    definitionsSHA256: definitionsHash)
+    definitionsSHA256: definitionsHash,
+    processors: smp)
   else {
     print("qemu-suite-adapter: guest transcript does not bind this collection and plan")
     return 1

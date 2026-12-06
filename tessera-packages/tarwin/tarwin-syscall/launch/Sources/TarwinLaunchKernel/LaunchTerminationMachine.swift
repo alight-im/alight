@@ -79,12 +79,17 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
   public func park(_ ticket: SleepTicket) -> WaitEnd { base.park(ticket) }
 
   @_semantics("tarwin.context.any")
+  // Invariant: `base` is the machine value this adapter wraps, stored at
+  // construction; the arguments reach it unchanged, which is exactly the
+  // contract its own implementation states.
   public func destroy(_ header: UnsafePointer<ObjectHeader>) { unsafe base.destroy(header) }
 
   public func objectInfo(
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
   ) -> ObjectInfoOutcome {
+    // Invariant: As every forwarding method of this adapter: `base` is the
+    // wrapped machine and the arguments reach it unchanged.
     unsafe base.objectInfo(object, version: version, address: address, bytesAvailable: bytesAvailable)
   }
 
@@ -100,16 +105,19 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
 
   @_semantics("tarwin.context.any")
   public func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.signalsChanged(object)
   }
 
   @_semantics("tarwin.context.any")
   public func kick(process: UnsafeMutablePointer<ProcessCallState>) {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.kick(process: process)
   }
 
   @_semantics("tarwin.context.any")
   public func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.stop(thread: thread, of: process)
   }
 
@@ -137,15 +145,18 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
     _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadPreparation {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.prepareThread(thread, launch: launch, of: process)
   }
 
   public func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.discardThread(thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
   public func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.started(thread: thread, of: process)
   }
 
@@ -154,6 +165,7 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.apply(policy, toThread: thread, of: process)
   }
 
@@ -161,6 +173,7 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
   public func ports() -> Ports { base.ports() }
 
   public func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    // Invariant: As every forwarding method of this adapter.
     unsafe base.permitsLaunch(of: process)
   }
 
