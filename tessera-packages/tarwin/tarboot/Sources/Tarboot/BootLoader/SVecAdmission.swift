@@ -1,7 +1,7 @@
 /// Process scalable-vector admission outcome. `incompatibleProcessVScale`
 /// carries the exact runtime report identity `TVISA-RT-0002`; malformed target
 /// evidence has no assigned runtime cause and is `invalid`.
-public enum LoaderSVecAdmissionResult: Equatable {
+public enum LoaderSVecAdmissionResult: Equatable, Sendable {
   case admitted
   case invalid
   case incompatibleProcessVScale

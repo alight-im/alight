@@ -822,6 +822,10 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     _ = lock()
     while true {
       let cpu = Platform.currentCPU()
+      // Architecture wake evidence that has to precede the no-work decision
+      // is observed before either migration pulling or the run-queue scan can
+      // make that decision. The hook is bounded machine state by contract.
+      Platform.prepareIdleWait(on: cpu)
       var again = false
       if unsafe heart(cpu).pointee.running == 0, unsafe environments[cpu].online {
         let outcome = unsafe coordinator.pointee.pullIntoIdleCPU(

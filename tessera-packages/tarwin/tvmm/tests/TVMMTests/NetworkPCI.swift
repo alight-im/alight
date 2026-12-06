@@ -212,6 +212,11 @@ private func netHeader(
   try #require(put(8, 4, 0) && put(12, 4, 1 << 13))
   #expect(!put(20, 1, 11))
 
+  // VLAN filtering and guest announcements are control-queue commands, so
+  // their feature bits cannot stand without the control queue itself.
+  try #require(put(8, 4, 0) && put(12, 4, (1 << 19) | (1 << 21)))
+  #expect(!put(20, 1, 11))
+
   // The exact dependencies together negotiate.
   try #require(
     put(8, 4, 0)

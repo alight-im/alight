@@ -3,11 +3,13 @@
 # Swift with heap allocation disabled and strict memory safety, for every
 # Tarwin target, each over its own architecture package, and hold the
 # result to the kernel profile (TARWIN-K0001 contexts, TARWIN-K0003 unsafe
-# invariants). The processor conformers are kernel code only, so a hosted
-# build does not compile them; this does. `check/Instance.swift` instantiates
-# the generic kernel floating-point machine over fixed check types and the
-# target's production lane, which is where forbidden allocation or a broken
-# architecture conformance would be found. It does not link or boot.
+# invariants). The processor conformers and idle-entry lanes are kernel code
+# only, so a hosted build does not compile them; this does.
+# `check/Instance.swift` instantiates the generic kernel floating-point
+# machine over fixed check types, each target's production floating-point
+# lane, and each target's scheduler idle table and production idle lane. That
+# is where forbidden allocation or a broken architecture conformance would be
+# found. It does not link or boot.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

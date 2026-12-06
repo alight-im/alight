@@ -49,14 +49,16 @@ public enum KernelBootPreparation {
   case securityFloorAdvanceFailed
   /// An authenticated early image is not unfinalized native code for this
   /// CPU target, or does not carry its role's required profile, kind and
-  /// entry-point shape. The refusal names the first failing inventory role.
-  case nativeImageRefused(BootSetMemberRole)
+  /// entry-point shape. The evidence names the first failing inventory role
+  /// and exact structural or policy boundary.
+  case nativeImageRefused(BootSetNativeImageRefusal)
   /// PCR/DICE measurement failed after authentication. The platform may
   /// already have altered measurement state, so this boot cannot continue.
   case measurementFailed
   /// The measured kernel member is not a valid boot-profile kernel image or
-  /// has no representable contiguous reservation geometry.
-  case kernelGeometryRefused
+  /// has no representable contiguous reservation geometry. The evidence names
+  /// exact member, structural or arithmetic failure.
+  case kernelGeometryRefused(MeasuredKernelGeometryRefusal)
   /// The platform could not reserve private memory and random placement for
   /// the exact measured geometry. Geometry-dependent allocation failure must
   /// never fall back to a reused or unmeasured address.
@@ -66,8 +68,9 @@ public enum KernelBootPreparation {
   /// exist before image bytes are installed. No kernel write was attempted.
   case handoffPreparationRefused
   /// Full image, signature, train, target-feature, loader-record or
-  /// relocation validation failed before installation.
-  case kernelInstallationRefused
+  /// relocation validation failed before installation. The evidence preserves
+  /// which exact admission boundary refused.
+  case kernelInstallationRefused(MeasuredKernelInstallationRefusal)
 }
 
 private struct ContiguousBootArchive: ByteSource {
@@ -205,16 +208,17 @@ private struct ContiguousBootArchive: ByteSource {
   {
   case .admitted:
     break
-  case .refused(let role):
-    return .nativeImageRefused(role)
+  case .refused(let refusal):
+    return .nativeImageRefused(refusal)
   }
   guard afterAdmission(admission) else { return .securityFloorAdvanceFailed }
 
   guard let measured = measureAdmittedBootSet(admission, archive: archive, measure: measure)
   else { return .measurementFailed }
-  guard let geometry = measuredKernelGeometry(
-    measured: measured, archive: archive, machine: machine)
-  else { return .kernelGeometryRefused }
+  var geometryRefusal: MeasuredKernelGeometryRefusal?
+  guard let geometry = measuredKernelGeometryAdmission(
+    measured: measured, archive: archive, machine: machine, refusal: &geometryRefusal)
+  else { return .kernelGeometryRefused(geometryRefusal ?? .inconsistentLoadImage) }
   guard geometry.bytes <= UInt64(Int.max),
     let reservation = reserveKernel(geometry),
     reservation.memory.count == Int(geometry.bytes),
@@ -222,7 +226,8 @@ private struct ContiguousBootArchive: ByteSource {
   else { return .kernelReservationUnavailable }
   guard beforeKernelInstallation(measured, geometry, reservation)
   else { return .handoffPreparationRefused }
-  guard let installed = installMeasuredKernel(
+  var installationRefusal: MeasuredKernelInstallationRefusal?
+  guard let installed = installMeasuredKernelAdmission(
     measured: measured,
     archive: archive,
     memory: reservation.memory,
@@ -233,7 +238,8 @@ private struct ContiguousBootArchive: ByteSource {
     architectureBaselineSupported: architectureBaselineSupported,
     trustedFeatures: trustedFeatures,
     processVScale: processVScale,
-    kernelAdmission: kernelAdmission)
-  else { return .kernelInstallationRefused }
+    kernelAdmission: kernelAdmission,
+    refusal: &installationRefusal)
+  else { return .kernelInstallationRefused(installationRefusal ?? .staging(.stagingValidationRefused)) }
   return .prepared(installed)
 }

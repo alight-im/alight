@@ -418,11 +418,12 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
     nativeMembers: bootSetNativeImageMembers(initProcess: [1, 2, 3]))
   var events: [String] = []
   var memory: [UInt8] = []
-  var refusedRole: BootSetMemberRole?
+  var refusal: BootSetNativeImageRefusal?
   withSoCKernelBootResult(fixture, events: &events, memory: &memory) { result in
-    if case .nativeImageRefused(let role) = result { refusedRole = role }
+    if case .nativeImageRefused(let exact) = result { refusal = exact }
   }
-  #expect(refusedRole == .initProcess)
+  #expect(refusal == .structuralInspection(.initProcess, .malformedSnapshot))
+  #expect(refusal?.role == .initProcess)
   #expect(events == ["signature"])
   #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
 }

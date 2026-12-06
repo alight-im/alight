@@ -200,6 +200,7 @@ public final class HostMachineControl: Sendable {
     var lane: Lane?
     var balloon: MemoryBalloon?
     var addCpu: (() -> Bool)?
+    var announceNetwork: (() -> Bool)?
   }
   private let attached = Mutex(Attached())
 
@@ -211,12 +212,13 @@ public final class HostMachineControl: Sendable {
 
   func attach(
     machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
-    addCpu: @escaping () -> Bool, snapshot: @escaping Snapshot
+    addCpu: @escaping () -> Bool, announceNetwork: (() -> Bool)?,
+    snapshot: @escaping Snapshot
   ) {
     attached.withLock {
       $0 = Attached(
         machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon,
-        addCpu: addCpu)
+        addCpu: addCpu, announceNetwork: announceNetwork)
     }
   }
 
@@ -228,6 +230,18 @@ public final class HostMachineControl: Sendable {
   @discardableResult public func addCpu() -> Bool {
     guard let add = attached.withLock({ $0.addCpu }) else { return false }
     return add()
+  }
+
+  /// Ask the guest to announce itself on its virtio network, normally after
+  /// the host moved its link or completed a migration. This raises the
+  /// virtio announcement status bit and sends its configuration-change
+  /// interrupt; the guest's acknowledgement clears the bit. False when the
+  /// machine has no running network, its driver did not negotiate the
+  /// feature or interrupt injection failed. Called from a thread that runs
+  /// none of the machine's vCPUs.
+  @discardableResult public func requestNetworkAnnouncement() -> Bool {
+    guard let announce = attached.withLock({ $0.announceNetwork }) else { return false }
+    return announce()
   }
 
   /// Ask the guest to give up `bytes` of its memory, a multiple of 4096
@@ -890,6 +904,7 @@ enum HostMachine {
     // it can use at once (VM-049); the guest says how many it takes.
     let pairs = min(count, VirtioNet.pairLimit)
     var link: (any NetworkDeviceLink)?
+    var announceNetwork: (() -> Bool)?
     defer { link?.stop() }
     if let network = configuration.network {
       var made: (any NetworkDeviceLink)?
@@ -929,6 +944,7 @@ enum HostMachine {
       else { return .failure(.network) }
       made.device = device
       guard bridge.install(device.function, slot: networkSlot) else { return .failure(.host) }
+      announceNetwork = { lane.serialized { device.requestGuestAnnouncement() } }
     }
 
     // What a snapshot holds of this machine: its RAM, every vCPU and the
@@ -1189,7 +1205,10 @@ enum HostMachine {
           return true
         }
       }
-      control.attach(machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu) { identifier, parent, stopping, volume, cancellation in
+      control.attach(
+        machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
+        announceNetwork: announceNetwork
+      ) { identifier, parent, stopping, volume, cancellation in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
         var states = [[UInt8]?](repeating: nil, count: limit)
         let result = hold.machine.withStoppedCpus(

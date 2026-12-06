@@ -18,7 +18,7 @@ extension LockClass {
 /// its ports, the answer about the launch entitlement and the way to tell
 /// the Launcher that a request waits.
 public protocol LaunchCallMachine: CallMachine {
-  associatedtype Ports: IoPorts & ~Copyable
+  associatedtype Ports: IoPorts
   /// The kernel's ports, by koid.
   @_semantics("tarwin.context.any") func ports() -> Ports
   /// Whether `process` may launch processes: its image's signed note grants
@@ -225,6 +225,58 @@ public struct KernelLaunchSpace: ~Copyable {
     if taken >= 0 { unsafe records[taken].previous = record }
     taken = record
     lock.unlock()
+  }
+
+  /// Take one unanswered request of `parent` out of the queue or the taken
+  /// list and make the caller its owner. The boolean is true when the record
+  /// came from the queue and therefore still holds the parent's startup
+  /// grants; one that the Launcher took holds no grants. Nil when no
+  /// unanswered request of the parent is in a state cancellation can own.
+  /// Records already being delivered or answered belong to those calls and
+  /// are finished by them.
+  ///
+  /// This is the launch side of process termination. The state transition is
+  /// made under the same lock as `dequeue` and `claim`, so exactly one of
+  /// cancellation, delivery and completion owns a record; every capability,
+  /// reservation and parent reference is still released exactly once.
+  // Invariant: As `allocate`; the scan only follows links written under the
+  // lock, and the caller becomes the record's sole owner before the lock is
+  // released.
+  @_semantics("tarwin.context.any")
+  mutating func cancelOne(parent: UnsafePointer<ObjectHeader>) -> (record: Int, queued: Bool)? {
+    lock.lock()
+    defer { lock.unlock() }
+
+    var previous = -1
+    var record = head
+    while record >= 0 {
+      if unsafe records[record].parent == parent {
+        let after = unsafe records[record].next
+        if previous >= 0 { unsafe records[previous].next = after } else { head = after }
+        if tail == record { tail = previous }
+        unsafe records[record].next = -1
+        unsafe records[record].state = LaunchRecord.completing
+        waiting.subtract(1, ordering: .relaxed)
+        return (record, true)
+      }
+      previous = record
+      record = unsafe records[record].next
+    }
+
+    record = taken
+    while record >= 0 {
+      if unsafe records[record].parent == parent {
+        let (before, after) = unsafe (records[record].previous, records[record].next)
+        if before >= 0 { unsafe records[before].next = after } else { taken = after }
+        if after >= 0 { unsafe records[after].previous = before }
+        unsafe records[record].previous = -1
+        unsafe records[record].next = -1
+        unsafe records[record].state = LaunchRecord.completing
+        return (record, false)
+      }
+      record = unsafe records[record].next
+    }
+    return nil
   }
 
   /// The request the Launcher took and names by `id`, now the caller's to

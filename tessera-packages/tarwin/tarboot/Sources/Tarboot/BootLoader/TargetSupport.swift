@@ -92,7 +92,7 @@ public func intersectCPUFeatureSets(
 /// CPU-feature admission outcome. `unsupportedCPUFeature` carries the exact
 /// runtime report identity `TVISA-RT-0004`; malformed target or trusted
 /// feature evidence has no assigned runtime cause and is `invalid`.
-public enum LoaderTargetFeatureAdmissionResult: Equatable {
+public enum LoaderTargetFeatureAdmissionResult: Equatable, Sendable {
   case admitted
   case invalid
   case unsupportedCPUFeature

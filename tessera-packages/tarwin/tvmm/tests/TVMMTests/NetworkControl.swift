@@ -32,9 +32,12 @@ final class NetDriver {
   static let plain: UInt64 = 0x11829
   static let control: UInt64 = 1 << 17
   static let receiveModes: UInt64 = 1 << 18
+  static let vlan: UInt64 = 1 << 19
+  static let guestAnnounce: UInt64 = 1 << 21
   static let multiqueue: UInt64 = 1 << 22
   static let stationAddress: UInt64 = 1 << 23
-  static let everything = plain | control | receiveModes | multiqueue | stationAddress
+  static let everything =
+    plain | control | receiveModes | vlan | guestAnnounce | multiqueue | stationAddress
 
   var controlQueue: Int { device.pairCount * 2 }
 
@@ -179,6 +182,13 @@ private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: U
     sourcePort: 53, destinationPort: port, mark: mark)
 }
 
+/// Add one outer VLAN tag to an Ethernet frame.
+private func tagged(_ frame: [UInt8], vlan: UInt16, type: UInt16 = 0x8100) -> [UInt8] {
+  Array(frame[0..<12]) + [
+    UInt8(type >> 8), UInt8(type & 255), UInt8(vlan >> 8), UInt8(vlan & 255),
+  ] + frame[12...]
+}
+
 @Test func virtioNetDriverChoosesItsPairsThroughTheControlQueue() throws {
   let driver = try NetDriver(pairs: 3)
   try driver.start()
@@ -211,6 +221,8 @@ private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: U
   #expect(driver.command(0, 0, [1]) == 1)
   #expect(driver.command(1, 0, [0, 0, 0, 0, 0, 0, 0, 0]) == 1)
   #expect(driver.command(1, 1, [2, 9, 9, 9, 9, 9]) == 1)
+  #expect(driver.command(2, 0, [1, 0]) == 1)
+  #expect(driver.command(3, 0, []) == 1)
   #expect(driver.device.mac == netStation && driver.device.activePairs == 1)
 
   // A driver that did not take the control queue has no such queue, and
@@ -219,7 +231,9 @@ private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: U
   try #require(plain.register(20, 1, 1) && plain.register(20, 1, 3))
   try #require(plain.register(8, 4, 0) && plain.register(12, 4, NetDriver.plain | NetDriver.multiqueue))
   try #require(plain.register(8, 4, 1) && plain.register(12, 4, 1))
-  try #require(plain.register(20, 1, 11))
+  // Multi-queue depends on the control queue; FEATURES_OK refuses the
+  // combination and neither additional nor control queues can be enabled.
+  #expect(!plain.register(20, 1, 11))
   for queue in [2, 4] {
     try #require(plain.register(22, 2, UInt64(queue)))
     try #require(
@@ -405,6 +419,78 @@ private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: U
   #expect(driver.frame(at: buffer, length: driver.usedLength(0, 0)) == inbound(port: 2, to: renamed))
 }
 
+@Test func virtioNetFiltersExactlyTheDriverAdmittedVlans() throws {
+  let driver = try NetDriver(pairs: 1)
+  try driver.start()
+  var received = 0
+  var spare = false
+  func reaches(_ frame: [UInt8]) -> Bool {
+    if !spare { driver.postReceive(0) }
+    driver.host.incoming = [frame]
+    driver.device.linkReady()
+    let got = driver.used(0) == received + 1
+    if got { received += 1 }
+    spare = !got
+    return got
+  }
+
+  let plainFrame = inbound(port: 1)
+  let admitted = tagged(inbound(port: 2), vlan: 0x123)
+  let other = tagged(inbound(port: 3), vlan: 0x124)
+  #expect(reaches(plainFrame))
+  // Negotiating CTRL_VLAN starts with an empty table: tagged traffic is
+  // dropped while untagged traffic is outside the filter.
+  #expect(!reaches(admitted) && !reaches(other))
+  #expect(driver.command(2, 0, [0x23, 0x01]) == 0)
+  #expect(reaches(admitted) && reaches(plainFrame) && !reaches(other))
+  // Only the low twelve TCI bits are the identifier; malformed widths and
+  // non-VLAN values change nothing.
+  #expect(driver.command(2, 0, [0x24]) == 1)
+  #expect(driver.command(2, 0, [0, 0x10]) == 1)
+  #expect(reaches(admitted))
+  #expect(driver.command(2, 1, [0x23, 0x01]) == 0)
+  #expect(!reaches(admitted))
+  // An 802.1ad outer tag is filtered by the same rule.
+  #expect(!reaches(tagged(inbound(port: 4), vlan: 0x123, type: 0x88a8)))
+  #expect(driver.command(2, 0, [0x23, 0x01]) == 0)
+  #expect(reaches(tagged(inbound(port: 4), vlan: 0x123, type: 0x88a8)))
+}
+
+@Test func virtioNetWithoutVlanFilterFeaturePassesTaggedFrames() throws {
+  let driver = try NetDriver(pairs: 1)
+  try driver.start(features: NetDriver.plain)
+  let buffer = driver.postReceive(0)
+  let frame = tagged(inbound(port: 9), vlan: 0xfff)
+  driver.host.incoming = [frame]
+  driver.device.linkReady()
+  #expect(driver.used(0) == 1)
+  #expect(driver.frame(at: buffer, length: driver.usedLength(0, 0)) == frame)
+}
+
+@Test func virtioNetGuestAnnouncementIsStatusUntilAcknowledged() throws {
+  let driver = try NetDriver(pairs: 1)
+  try driver.start()
+  #expect(!driver.device.guestAnnouncementPending)
+  #expect(driver.device.requestGuestAnnouncement())
+  #expect(driver.device.guestAnnouncementPending)
+  let raised = try #require(driver.device.function.read(256 + 6, 1))
+  #expect(raised & 2 == 2)
+  // The acknowledgement has no payload. A payload or wrong command is an
+  // error and cannot accidentally clear the request.
+  #expect(driver.command(3, 0, [0]) == 1)
+  #expect(driver.device.guestAnnouncementPending)
+  #expect(driver.command(3, 1, []) == 1)
+  #expect(driver.device.guestAnnouncementPending)
+  #expect(driver.command(3, 0, []) == 0)
+  #expect(!driver.device.guestAnnouncementPending)
+  let cleared = try #require(driver.device.function.read(256 + 6, 1))
+  #expect(cleared & 2 == 0)
+
+  let plain = try NetDriver(pairs: 1)
+  try plain.start(features: NetDriver.plain | NetDriver.control)
+  #expect(!plain.device.requestGuestAnnouncement())
+}
+
 @Test func virtioNetStoppedStateCarriesWhatTheDriverSet() throws {
   let driver = try NetDriver(pairs: 2)
   try driver.start()
@@ -414,6 +500,8 @@ private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: U
   #expect(driver.command(1, 1, renamed) == 0)
   #expect(driver.command(1, 0, [0, 0, 0, 0, 1, 0, 0, 0] + group) == 0)
   #expect(driver.command(0, 5, [1]) == 0)
+  #expect(driver.command(2, 0, [0x23, 0x01]) == 0)
+  #expect(driver.device.requestGuestAnnouncement())
   // A buffer the device has not looked at yet.
   let buffer = driver.postReceive(0, kick: false)
   let record = try #require(driver.device.function.stoppedState())
@@ -425,17 +513,22 @@ private func inbound(port: UInt16, to destination: [UInt8] = netStation, mark: U
     VirtioNet(queueSize: 16, vectors: 8, profile: netProfile(pairs: 2), host: host))
   try #require(device.function.restoreStoppedState(record))
   #expect(device.activePairs == 2 && device.mac == renamed)
+  #expect(device.guestAnnouncementPending)
   #expect(host.pinQueues.sorted() == [0, 1, 2, 3, 4])
 
-  // It filters as the first did, into the buffer posted before.
+  // It filters as the first did, including the admitted VLAN, into the
+  // buffer posted before.
+  let admittedGroup = tagged(inbound(port: 3, to: group), vlan: 0x123)
   host.incoming = [
     inbound(port: 1, to: netStation), inbound(port: 2, to: [UInt8](repeating: 0xff, count: 6)),
-    inbound(port: 3, to: group),
+    admittedGroup,
   ]
   device.linkReady()
   #expect(device.receivedFrames == [1, 0])
   #expect(host.incoming.isEmpty)
-  #expect(Array(host.bytes[(Int(buffer) + 12)..<(Int(buffer) + 62)]) == inbound(port: 3, to: group))
+  #expect(
+    Array(host.bytes[(Int(buffer) + 12)..<(Int(buffer) + 12 + admittedGroup.count)])
+      == admittedGroup)
 
   // A record cut short, or one for a device of another shape, is refused.
   let other = try #require(
@@ -453,14 +546,15 @@ private func controlTimerNanoseconds() -> UInt64 {
 }
 
 /// §1.3/workspace scale rule for §24.3 virtio-net multi-queue: steering a
-/// frame and passing it through the receive filter cost the same however
-/// many flows the guest has sent on and however full the address tables.
+/// frame and passing it through the receive and VLAN filters cost the same
+/// however many flows the guest has sent on and however full the tables.
 @Test func virtioNetSteeringAndFilterCostDoNotGrowWithFlows() {
   var steering = NetSteering()
   var filter = NetReceiveFilter()
   for index in 0..<NetReceiveFilter.tableLimit {
     filter.unicast.insert(0x0200_0000_0000 | UInt64(index))
   }
+  for identifier in 0...0xfff { filter.vlans.insert(UInt16(identifier)) }
   var times: [UInt64] = []
   var accepted = 0
   var steered = 0
@@ -471,12 +565,15 @@ private func controlTimerNanoseconds() -> UInt64 {
     let sent = datagram(
       to: netPeer, from: netStation, sourceAddress: address, destinationAddress: routerAddress,
       sourcePort: port, destinationPort: 53)
-    let answer = datagram(
-      to: netStation, from: netPeer, sourceAddress: routerAddress, destinationAddress: address,
-      sourcePort: 53, destinationPort: port)
+    let answer = tagged(
+      datagram(
+        to: netStation, from: netPeer, sourceAddress: routerAddress, destinationAddress: address,
+        sourcePort: 53, destinationPort: port), vlan: UInt16(flow & 0xfff))
     steering.sent(sent, pair: 1 + flow % 7)
     if steering.pair(for: answer, active: 8) == 1 + flow % 7 { steered += 1 }
-    if filter.accepts(answer, station: netStation) { accepted += 1 }
+    if filter.vlanAccepts(answer, filtering: true), filter.accepts(answer, station: netStation) {
+      accepted += 1
+    }
     if (flow + 1) % 10_000 == 0 {
       let end = controlTimerNanoseconds()
       times.append(end - start)

@@ -83,6 +83,8 @@ private func withPreparedKernelResult(
   memoryCount: Int = 0x3000,
   virtualBase: UInt64 = 0xffff_8000_0000_0000,
   physicalBase: UInt64 = 0x4000_0000,
+  trustedFeatureBytes: [UInt8] = kernelX64FeatureSet,
+  processVScale: UInt8? = 2,
   events: inout [String],
   memory: inout [UInt8],
   body: (KernelBootPreparation) -> Void
@@ -90,7 +92,7 @@ private func withPreparedKernelResult(
   memory = [UInt8](repeating: 0xa5, count: memoryCount)
   fixture.archive.data.withUnsafeBytes { archiveBytes in
     fixture.kernel.withUnsafeBytes { kernelBytes in
-      kernelX64FeatureSet.withUnsafeBytes { trusted in
+      trustedFeatureBytes.withUnsafeBytes { trusted in
         memory.withUnsafeMutableBytes { memoryBytes in
           fixture.nvme.withUnsafeBytes { first in
             fixture.ufs.withUnsafeBytes { second in
@@ -122,7 +124,7 @@ private func withPreparedKernelResult(
                     currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
                     architectureBaselineSupported: true,
                     trustedFeatures: trusted,
-                    processVScale: 2,
+                    processVScale: processVScale,
                     kernelAdmission: { file, notes in
                       events.append("kernel")
                       return file.count == kernelBytes.count && notes.signature != nil
@@ -273,7 +275,9 @@ private func withPreparedKernelResult(
   withPreparedKernelResult(
     fixture, virtualBase: 0xffff_8000_0000_0001, events: &events, memory: &memory,
     body: { result in
-      if case .kernelInstallationRefused = result { installationRefused = true }
+      if case .kernelInstallationRefused(.staging(.invalidKernelPlacement)) = result {
+        installationRefused = true
+      }
     })
   #expect(installationRefused)
   #expect(events == ["signature", "measure", "reserve", "kernel"])
@@ -281,19 +285,22 @@ private func withPreparedKernelResult(
 }
 
 @Test func measuredKernelPreparationRefusesNonNativeEarlyImagesBeforeMeasurement() {
-  let cases: [(members: [InventoryMember], role: BootSetMemberRole)] = [
-    (bootSetNativeImageMembers(initProcess: [1, 2, 3]), .initProcess),
+  let cases: [(members: [InventoryMember], refusal: BootSetNativeImageRefusal)] = [
+    (
+      bootSetNativeImageMembers(initProcess: [1, 2, 3]),
+      .structuralInspection(.initProcess, .malformedSnapshot)
+    ),
     (
       bootSetNativeImageMembers(deviceKitManager: kernelImageFixture(profile: [2, 0])),
-      .deviceKitManager
+      .wrongProfile(.deviceKitManager, actual: 2)
     ),
     (
       bootSetNativeImageMembers(libTessera: kernelImageFixture(profile: [1, 1])),
-      .libTessera
+      .wrongEntryPointShape(.libTessera, requiresEntry: false)
     ),
     (
       bootSetNativeImageMembers(driverImage: kernelImageFixture(profile: [2, 0])),
-      .bootDriver(0)
+      .wrongKind(.bootDriver(0), actual: 0)
     ),
   ]
 
@@ -301,14 +308,45 @@ private func withPreparedKernelResult(
     let fixture = PreparationFixture(nativeMembers: scenario.members)
     var events: [String] = []
     var memory: [UInt8] = []
-    var refusedRole: BootSetMemberRole?
+    var refusal: BootSetNativeImageRefusal?
     withPreparedKernelResult(fixture, events: &events, memory: &memory) { result in
-      if case .nativeImageRefused(let role) = result { refusedRole = role }
+      if case .nativeImageRefused(let exact) = result { refusal = exact }
     }
-    #expect(refusedRole == scenario.role)
+    #expect(refusal == scenario.refusal)
+    #expect(refusal?.role == scenario.refusal.role)
     #expect(events == ["signature"])
     #expect(memory.allSatisfy { $0 == 0xa5 })
   }
+
+  var missingFeatureSet = kernelX64FeatureSet
+  missingFeatureSet[0] -= 1
+  missingFeatureSet.removeLast(7)  // two length bytes plus the final `xsave` name
+  let featureFixture = PreparationFixture()
+  var featureEvents: [String] = []
+  var featureMemory: [UInt8] = []
+  var featureRefusal: BootSetNativeImageRefusal?
+  withPreparedKernelResult(
+    featureFixture, trustedFeatureBytes: missingFeatureSet,
+    events: &featureEvents, memory: &featureMemory
+  ) { result in
+    if case .nativeImageRefused(let exact) = result { featureRefusal = exact }
+  }
+  #expect(featureRefusal == .unsupportedCPUFeature(.initProcess))
+  #expect(featureEvents == ["signature"])
+  #expect(featureMemory.allSatisfy { $0 == 0xa5 })
+
+  var vectorEvents: [String] = []
+  var vectorMemory: [UInt8] = []
+  var vectorRefusal: BootSetNativeImageRefusal?
+  withPreparedKernelResult(
+    featureFixture, processVScale: 1,
+    events: &vectorEvents, memory: &vectorMemory
+  ) { result in
+    if case .nativeImageRefused(let exact) = result { vectorRefusal = exact }
+  }
+  #expect(vectorRefusal == .incompatibleProcessVScale(.initProcess))
+  #expect(vectorEvents == ["signature"])
+  #expect(vectorMemory.allSatisfy { $0 == 0xa5 })
 }
 
 private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 2, attrs: UInt64 = 8)

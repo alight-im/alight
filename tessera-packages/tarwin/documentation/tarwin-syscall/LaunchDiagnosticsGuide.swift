@@ -23,6 +23,10 @@ enum LaunchDiagnosticsGuide {
         `Launch.complete` finishes the transaction. Success moves the child process handle and the parent's end of the private channel out of the Launcher's table and into the parent's table, narrowing the process handle to Wait, Inspect, Manage and Duplicate. Error completion moves no success handles. Cancellation, a dead parent, a closed completion port and a full parent table are distinct implementation outcomes, but no outcome may duplicate or leak the moved grants. A generationed launch id prevents an old answer from being applied to a reused record.
         """#)
 
+        DocText(#"""
+        Process termination is part of the same ownership transaction, not an external cleanup pass. `LaunchTerminationMachine` is the composition adapter that intercepts the task space's once-only termination edge and scans the launch space before delegating machine teardown. Queued and taken records are claimed under the same lock that arbitrates `Launch.next` and `Launch.complete`; exactly one side therefore owns each record. Cancellation drops grants still held by a queued record, consumes its completion reservation with Cancelled when delivery is possible, repays the parent's pending-launch count and releases the parent reference. Records already being delivered or answered belong to those active Launcher calls and finish there. Termination must never leave a launch record pinning a dead parent or holding startup capabilities indefinitely.
+        """#)
+
         DocText("Kernel diagnostics rings").docHeading(1).tocID("diagnostics-rings")
 
         DocText(#"""

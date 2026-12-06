@@ -26,8 +26,11 @@ private func kernelX64TargetNote() -> [UInt8] {
     + kernelX64Features.flatMap(kernelWireText) + [1, 2]
 }
 
-let kernelX64FeatureSet = [UInt8(kernelX64Features.count), UInt8(kernelX64Features.count >> 8)]
-  + kernelX64Features.flatMap(kernelWireText)
+private func kernelFeatureSet(_ features: [String]) -> [UInt8] {
+  [UInt8(features.count), UInt8(features.count >> 8)] + features.flatMap(kernelWireText)
+}
+
+let kernelX64FeatureSet = kernelFeatureSet(kernelX64Features)
 
 // The rv64 baseline closure, exactly as `writeBaselineCPUFeatureSet` publishes
 // it for the machine: the same list the target note carries so the admitted
@@ -182,6 +185,11 @@ func bootSetNativeImageMembers(
     #expect(geometry?.bytes == 0x3000)
     #expect(geometry?.alignment == 0x1000)
     #expect(geometry?.machine == ElfMachine.x64)
+    var wrongMachineGeometryRefusal: MeasuredKernelGeometryRefusal?
+    #expect(measuredKernelGeometryAdmission(
+      measured: measured, archive: archiveBytes, machine: ElfMachine.aarch64,
+      refusal: &wrongMachineGeometryRefusal) == nil)
+    #expect(wrongMachineGeometryRefusal == .structuralInspection(.invalidImageHeader))
     #expect(measuredKernelGeometry(
       measured: measured, archive: archiveBytes, machine: ElfMachine.aarch64) == nil)
 
@@ -223,43 +231,80 @@ func bootSetNativeImageMembers(
 
     memory = [UInt8](repeating: 0xa5, count: 0x3000)
     let before = memory
+    var placementRefusal: MeasuredKernelInstallationRefusal?
     let refused = kernelX64FeatureSet.withUnsafeBytes { trusted in
       memory.withUnsafeMutableBytes {
-        installMeasuredKernel(
+        installMeasuredKernelAdmission(
           measured: measured, archive: archiveBytes, memory: $0,
           machine: ElfMachine.x64, virtualBase: virtual + 1, physicalBase: physical,
           currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
           architectureBaselineSupported: true, trustedFeatures: trusted, processVScale: 2,
-          kernelAdmission: { _, _ in true })
+          kernelAdmission: { _, _ in true }, refusal: &placementRefusal)
       }
     }
     #expect(refused == nil)
+    #expect(placementRefusal == .staging(.invalidKernelPlacement))
     #expect(memory == before)
 
+    var policyRefusal: MeasuredKernelInstallationRefusal?
     let unsignedRefused = kernelX64FeatureSet.withUnsafeBytes { trusted in
       memory.withUnsafeMutableBytes {
-        installMeasuredKernel(
+        installMeasuredKernelAdmission(
           measured: measured, archive: archiveBytes, memory: $0,
           machine: ElfMachine.x64, virtualBase: virtual, physicalBase: physical,
           currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
           architectureBaselineSupported: true, trustedFeatures: trusted, processVScale: 2,
-          kernelAdmission: { _, _ in false })
+          kernelAdmission: { _, _ in false }, refusal: &policyRefusal)
       }
     }
     #expect(unsignedRefused == nil)
+    #expect(policyRefusal == .kernelPolicyRefused)
     #expect(memory == before)
 
+    var baselineRefusal: MeasuredKernelInstallationRefusal?
     let unsupportedRefused = kernelX64FeatureSet.withUnsafeBytes { trusted in
       memory.withUnsafeMutableBytes {
-        installMeasuredKernel(
+        installMeasuredKernelAdmission(
           measured: measured, archive: archiveBytes, memory: $0,
           machine: ElfMachine.x64, virtualBase: virtual, physicalBase: physical,
           currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
           architectureBaselineSupported: false, trustedFeatures: trusted, processVScale: 2,
-          kernelAdmission: { _, _ in true })
+          kernelAdmission: { _, _ in true }, refusal: &baselineRefusal)
       }
     }
     #expect(unsupportedRefused == nil)
+    #expect(baselineRefusal == .architectureBaselineUnsupported)
+    #expect(memory == before)
+
+    let missingFeatures = kernelFeatureSet(Array(kernelX64Features.dropLast()))
+    var featureRefusal: MeasuredKernelInstallationRefusal?
+    let featureRefused = missingFeatures.withUnsafeBytes { trusted in
+      memory.withUnsafeMutableBytes {
+        installMeasuredKernelAdmission(
+          measured: measured, archive: archiveBytes, memory: $0,
+          machine: ElfMachine.x64, virtualBase: virtual, physicalBase: physical,
+          currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+          architectureBaselineSupported: true, trustedFeatures: trusted, processVScale: 2,
+          kernelAdmission: { _, _ in true }, refusal: &featureRefusal)
+      }
+    }
+    #expect(featureRefused == nil)
+    #expect(featureRefusal == .unsupportedCPUFeature)
+    #expect(memory == before)
+
+    var vectorRefusal: MeasuredKernelInstallationRefusal?
+    let vectorRefused = kernelX64FeatureSet.withUnsafeBytes { trusted in
+      memory.withUnsafeMutableBytes {
+        installMeasuredKernelAdmission(
+          measured: measured, archive: archiveBytes, memory: $0,
+          machine: ElfMachine.x64, virtualBase: virtual, physicalBase: physical,
+          currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
+          architectureBaselineSupported: true, trustedFeatures: trusted, processVScale: 1,
+          kernelAdmission: { _, _ in true }, refusal: &vectorRefusal)
+      }
+    }
+    #expect(vectorRefused == nil)
+    #expect(vectorRefusal == .incompatibleProcessVScale)
     #expect(memory == before)
   }
 }
@@ -293,6 +338,7 @@ private func placeFixtureOnSoC(
   admission: ProtectedBootSetAdmission,
   pinned: [SoCMemorySpan],
   words: [UInt64],
+  recordRefusal: ((SoCMeasuredKernelPlacementRefusal) -> Void)? = nil,
   calls: inout Int
 ) -> SoCMeasuredKernelPlacement? {
   let p: UInt64 = 4096
@@ -305,6 +351,7 @@ private func placeFixtureOnSoC(
   let virtualLength = imageBytes + (slots - 1) * p
   var wordIndex = 0
   var cuts = [UInt64](repeating: 0, count: 16)
+  var exactRefusal: SoCMeasuredKernelPlacementRefusal?
   let result: SoCMeasuredKernelPlacement? = archive.data.withUnsafeBytes { archiveBytes in
     guard let measured = measureAdmittedBootSet(admission, archive: archiveBytes, measure: { _, _ in true })
     else { return nil }
@@ -312,7 +359,7 @@ private func placeFixtureOnSoC(
       reservations.withUnsafeBufferPointer { reservationBuffer in
         pinned.withUnsafeBufferPointer { pinnedBuffer in
           cuts.withUnsafeMutableBufferPointer { cutBuffer in
-            placeMeasuredKernelOnSoC(
+            placeMeasuredKernelOnSoCAdmission(
               measured: measured,
               archive: archiveBytes,
               machine: ElfMachine.x64,
@@ -326,13 +373,15 @@ private func placeFixtureOnSoC(
               entropyWord: {
                 defer { wordIndex += 1 }
                 return wordIndex < words.count ? words[wordIndex] : nil
-              })
+              },
+              refusal: &exactRefusal)
           }
         }
       }
     }
   }
   calls = wordIndex
+  if let exactRefusal { recordRefusal?(exactRefusal) }
   return result
 }
 
@@ -425,14 +474,18 @@ private func placeFixtureOnSoC(
     let handoff = SoCMemorySpan(base: base + 3 * p, length: p)
     let treePin = SoCMemorySpan(base: base + 4 * p, length: p)
     var calls = 0
+    var refusals: [SoCMeasuredKernelPlacementRefusal] = []
     #expect(placeFixtureOnSoC(
       archive: archive, admission: admission,
-      pinned: [bootSet, handoff, treePin], words: [], calls: &calls) == nil)
+      pinned: [bootSet, handoff, treePin], words: [],
+      recordRefusal: { refusals.append($0) }, calls: &calls) == nil)
 
     let unsorted = [treePin, bootSet, handoff]
     #expect(placeFixtureOnSoC(
       archive: archive, admission: admission,
-      pinned: unsorted, words: [3, 11], calls: &calls) == nil)
+      pinned: unsorted, words: [3, 11],
+      recordRefusal: { refusals.append($0) }, calls: &calls) == nil)
+    #expect(refusals == [.virtualEntropyUnavailable, .physicalPlacementUnavailable])
   }
 }
 

@@ -43,6 +43,20 @@ enum TarbootBootImageAdmissionEvidenceGuide {
         Signature absence is evaluated after structural inspection because a signed-image API must first know that it is looking at a coherent Tessera image. `.missingSignature` therefore means the rest of the structural contract passed. It does not mean the image may execute unsigned; the unsigned diagnostic inspector has a separate self-contained build-ID rule and never grants launch authority.
         """#)
 
+        DocText("Propagation through boot composition").docHeading(1).tocID("composition-propagation")
+
+        DocText(#"""
+        Exact evidence does not stop at the ELF parser. Boot-set native-image admission returns `BootSetNativeImageRefusal`, which identifies the deterministic inventory role and separates archive-member substitution, structural ELF failure, wrong profile or kind bytes, malformed or unsupported CPU-feature evidence, scalable-vector incompatibility and executable/library entry-shape mismatch. `prepareMeasuredKernelBoot` carries that enum through `.nativeImageRefused` rather than reducing it to a role or boolean.
+        """#)
+
+        DocText(#"""
+        Measured-kernel preparation has two further exact boundaries. `measuredKernelGeometryAdmission` reports why the measured kernel cannot produce one contiguous private reservation, including structural evidence and unrepresentable extent arithmetic. `installMeasuredKernelAdmission` then orders train, architecture baseline, CPU-feature, scalable-vector and platform image-policy admission before nested `KernelImageInstallationRefusal` evidence for profile, placement, loader-record and relocation staging. The broad boot outcomes carry these payloads through both UEFI and raw-SoC composition.
+        """#)
+
+        DocText(#"""
+        The nil-returning geometry, raw-SoC placement and installation functions remain compatibility wrappers only. They must call the checked implementation, so old callers and exact callers cannot drift into different admission behavior. `SoCMeasuredKernelPlacementRefusal` likewise separates measured-geometry evidence, missing fresh entropy, impossible virtual geometry and physical-placement exhaustion. Composition must not use a broad refusal to retry with a different image, address or archive; exact evidence is diagnostic state for a terminal refusal of the authenticated bytes being considered.
+        """#)
+
         DocText("Testing expectations").docHeading(1).tocID("testing")
 
         DocText(#"""

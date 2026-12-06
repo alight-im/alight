@@ -40,6 +40,10 @@ enum TVMMArchitecture {
         The backend-independent `TVMMDevices` package keeps the same device state machines Foundation-free so they can run in simulations, conformance tests and future system-program composition. The hosted `TVMM` module contains the PCI composition and host integrations. Where both representations exist, behavior is pinned by tests against the same virtio wire contract rather than by sharing host-specific code.
         """#)
 
+        DocText(#"""
+        The virtio-net control plane is part of machine state rather than a pile of host preferences. Receive modes and address tables are exact control commands; automatic steering preserves flow ordering by queue; VLAN filtering starts empty when negotiated, admits only the twelve-bit identifiers the driver adds and never filters untagged traffic. A migration or link-move announcement is a real device status bit: the monitor raises it through a configuration-change notification, the device clears it only when the driver's virtio acknowledgement command completes, and stopped-state capture carries it with the rest of the driver-visible control state. Losing that bit would silently skip the gratuitous announcements a migrated guest owes its network peers.
+        """#)
+
         DocText("Boot and firmware").docHeading(1).tocID("boot-firmware")
 
         DocText(#"""

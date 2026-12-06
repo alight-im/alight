@@ -98,6 +98,7 @@ final class HostWorld: @unchecked Sendable {
   let targetStorage: UnsafeMutableBufferPointer<UInt64>
   let targetMeters: [SchedulerTargetMeter]
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
+  private var idleEvents: [(cpu: Int, prepared: Bool)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var ceiling = UInt64.max
   private var intervalDemand = UInt32(0)
@@ -164,9 +165,20 @@ final class HostWorld: @unchecked Sendable {
     defer { power.unlock() }
     return plans
   }
+  var idleEventOrder: [(cpu: Int, prepared: Bool)] {
+    power.lock()
+    defer { power.unlock() }
+    return idleEvents
+  }
+  func noteIdlePreparation(on cpu: Int) {
+    power.lock()
+    idleEvents.append((cpu, true))
+    power.unlock()
+  }
   func noteIdle(_ plan: IdleGovernorPlan, on cpu: Int) {
     power.lock()
     plans.append((cpu, plan))
+    idleEvents.append((cpu, false))
     power.unlock()
   }
   var frequencyRequests: [(cluster: UInt32, hz: UInt64)] {
@@ -511,6 +523,10 @@ enum HostPlatform: KernelSchedulerPlatform {
   }
 
   static var idleLatencyPolicy: IdleLatencyPolicy { HostContext.current.world.idleLatency }
+
+  static func prepareIdleWait(on cpu: Int) {
+    HostContext.current.world.noteIdlePreparation(on: cpu)
+  }
 
   static func waitForInterrupt(plan: IdleGovernorPlan) {
     let context = HostContext.current

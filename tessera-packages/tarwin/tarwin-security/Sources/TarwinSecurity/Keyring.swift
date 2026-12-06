@@ -28,7 +28,11 @@ public enum KeyringKeyClass: UInt8, Sendable {
   /// Seals and opens sealed-storage blobs. 32 bytes.
   case sealing = 7
 
-  var byteCount: Int { self == .storagePair ? 64 : 32 }
+  /// Bytes of clear key material the class holds. The keyring uses this as
+  /// the exact installation, generation, derivation and wrapped payload
+  /// length; secure hardware adapters use the same count when transferring a
+  /// hardware-sealed key into kernel custody.
+  public var byteCount: Int { self == .storagePair ? 64 : 32 }
 }
 
 /// Storage of one key. The kernel pins an array of these in memory that is

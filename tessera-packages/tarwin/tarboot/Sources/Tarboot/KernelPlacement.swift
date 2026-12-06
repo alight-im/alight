@@ -18,32 +18,84 @@ public struct MeasuredKernelGeometry: Equatable, Sendable {
   }
 }
 
+/// Exact reason measured-kernel reservation geometry cannot be derived.
+///
+/// Geometry derivation happens after archive authentication and measurement
+/// but before allocation. The cases therefore distinguish substitution of the
+/// authenticated member extent, structural ELF refusal of the exact measured
+/// bytes and arithmetic that cannot describe one contiguous private
+/// reservation. No memory is reserved or written while deriving this evidence.
+public enum MeasuredKernelGeometryRefusal: Equatable, Sendable {
+  /// The authenticated kernel member no longer resolves inside the pinned
+  /// measured archive.
+  case kernelMemberUnavailable
+  /// The measured kernel bytes are not a structurally admissible unfinalized
+  /// signed native image for the boot target.
+  case structuralInspection(ELFInspectionRefusal)
+  /// Structural inspection and the load-image cursor disagree about the same
+  /// immutable bytes. This is fail-closed evidence, never a reason to guess a
+  /// smaller reservation.
+  case inconsistentLoadImage
+  /// A segment extent or the rounded whole-image extent cannot be represented
+  /// in the target's 64-bit physical reservation arithmetic.
+  case unrepresentableImageExtent
+}
+
 /// Re-inspect the exact measured kernel member and compute the reservation
-/// it needs before placement. This performs no installation, writes nothing
-/// and does not replace the signature/complete-installation validation in
-/// `installMeasuredKernel`.
+/// it needs before placement, preserving exact refusal evidence. This performs
+/// no installation, writes nothing and does not replace the
+/// signature/complete-installation validation in `installMeasuredKernel`.
+@unsafe public func measuredKernelGeometryAdmission(
+  measured: MeasuredBootSet,
+  archive: UnsafeRawBufferPointer,
+  machine: UInt16,
+  refusal: inout MeasuredKernelGeometryRefusal?
+) -> MeasuredKernelGeometry? {
+  refusal = nil
+  func fail(_ why: MeasuredKernelGeometryRefusal) -> MeasuredKernelGeometry? {
+    refusal = why
+    return nil
+  }
+  guard let kernel = measured.bootSet.kernelBytes(in: archive) else {
+    return fail(.kernelMemberUnavailable)
+  }
+  var inspectionRefusal: ELFInspectionRefusal?
+  guard
+    let image = inspectELFAdmission(
+      kernel, target: machine, addressLimit: UInt64.max,
+      finalized: false, requiresEntry: true, requiresLoaderRecords: true,
+      refusal: &inspectionRefusal)
+  else { return fail(.structuralInspection(inspectionRefusal ?? .invalidImageHeader)) }
+  guard var cursor = ImageLoadCursor(image, file: kernel, addressLimit: UInt64.max) else {
+    return fail(.inconsistentLoadImage)
+  }
+  let page = imagePage(machine)
+  guard page != 0 else { return fail(.unrepresentableImageExtent) }
+  var end: UInt64 = 0
+  var alignment = page
+  while let segment = cursor.next() {
+    guard segment.memoryBytes <= UInt64.max - segment.virtualAddress else {
+      return fail(.unrepresentableImageExtent)
+    }
+    end = max(end, segment.virtualAddress + segment.memoryBytes)
+    alignment = max(alignment, segment.alignment)
+  }
+  guard end != 0, end <= UInt64.max - (page - 1) else {
+    return fail(.unrepresentableImageExtent)
+  }
+  return MeasuredKernelGeometry(
+    bytes: (end + page - 1) & ~(page - 1), alignment: alignment, machine: machine)
+}
+
+/// Erasing compatibility form of `measuredKernelGeometryAdmission`.
 @unsafe public func measuredKernelGeometry(
   measured: MeasuredBootSet,
   archive: UnsafeRawBufferPointer,
   machine: UInt16
 ) -> MeasuredKernelGeometry? {
-  guard let kernel = measured.bootSet.kernelBytes(in: archive),
-    let image = inspectELF(
-      kernel, target: machine, addressLimit: UInt64.max,
-      finalized: false, requiresEntry: true, requiresLoaderRecords: true),
-    var cursor = ImageLoadCursor(image, file: kernel, addressLimit: UInt64.max)
-  else { return nil }
-  let page = imagePage(machine)
-  var end: UInt64 = 0
-  var alignment = page
-  while let segment = cursor.next() {
-    guard segment.memoryBytes <= UInt64.max - segment.virtualAddress else { return nil }
-    end = max(end, segment.virtualAddress + segment.memoryBytes)
-    alignment = max(alignment, segment.alignment)
-  }
-  guard end != 0, end <= UInt64.max - (page - 1) else { return nil }
-  return MeasuredKernelGeometry(
-    bytes: (end + page - 1) & ~(page - 1), alignment: alignment, machine: machine)
+  var refusal: MeasuredKernelGeometryRefusal?
+  return measuredKernelGeometryAdmission(
+    measured: measured, archive: archive, machine: machine, refusal: &refusal)
 }
 
 /// Proof-carrying result of staging the measured kernel at its randomized
@@ -75,8 +127,59 @@ public struct InstalledMeasuredKernel {
   }
 }
 
+/// Exact reason the measured kernel member cannot be installed.
+///
+/// Installation evidence is ordered: immutable member presence and ELF
+/// structure first, then signed train, machine baseline, CPU-feature and
+/// scalable-vector admission, then the remaining platform image-policy
+/// closure and finally the all-or-nothing staging transaction. A refusal
+/// means no executable kernel was published from alternative or partially
+/// written bytes.
+public enum MeasuredKernelInstallationRefusal: Equatable, Sendable {
+  /// The authenticated kernel member no longer resolves inside the pinned
+  /// measured archive.
+  case kernelMemberUnavailable
+  /// The measured kernel bytes are not a structurally admissible unfinalized
+  /// signed native image for the boot target and reservation limit.
+  case structuralInspection(ELFInspectionRefusal)
+  /// The train note range captured by structural inspection cannot be read
+  /// inside the same immutable image.
+  case malformedTrainEvidence
+  /// The train note is malformed or internally outside the profile's TIR
+  /// window.
+  case invalidTrainNote
+  /// The image was built by a train newer than the booted device train, or a
+  /// kernel image does not name that train exactly.
+  case builtForAnotherTrain
+  /// The image's delivery unit expired before the current train.
+  case deliveryUnitExpired
+  /// Architecture evidence outside the TVISA feature names did not establish
+  /// the mandatory baseline.
+  case architectureBaselineUnsupported
+  /// The target note range captured by structural inspection cannot be read
+  /// inside the same immutable image.
+  case malformedTargetEvidence
+  /// The target note or trusted complete-machine feature evidence is
+  /// malformed.
+  case invalidCPUFeatureEvidence
+  /// The kernel explicitly requires a CPU feature absent from the admitted
+  /// complete-machine intersection (`TVISA-RT-0004`).
+  case unsupportedCPUFeature
+  /// The kernel's scalable-vector mode or fixed scale is malformed.
+  case invalidScalableVectorTarget
+  /// The kernel's fixed scalable-vector width is incompatible with the
+  /// process state tarboot admits (`TVISA-RT-0002`).
+  case incompatibleProcessVScale
+  /// The platform kernel-policy boundary refused signature, certificate,
+  /// entitlement or complete metadata admission for the exact image bytes.
+  case kernelPolicyRefused
+  /// Profile, placement, loader-record or relative-relocation staging failed;
+  /// the nested evidence is exact and no memory write was published.
+  case staging(KernelImageInstallationRefusal)
+}
+
 /// Inspect, stage and relocate exactly the authenticated kernel member of a
-/// measured boot set.
+/// measured boot set, preserving exact refusal evidence.
 ///
 /// The required `MeasuredBootSet` token makes verification and measurement
 /// precede image installation in composition, rather than relying on caller
@@ -95,14 +198,94 @@ public struct InstalledMeasuredKernel {
 /// the remaining image-policy boundary: before installation it must validate
 /// the hybrid signature and certificate chain in the same immutable kernel
 /// slice, entitlement grants against platform policy, and the complete loader
-/// metadata records required by `installKernelImage`. All loader validation
-/// and
-/// relocation arithmetic complete before memory is written inside
-/// `installKernelImage`; nil leaves the reservation unchanged.
+/// metadata records required by `installKernelImageAdmission`. All loader
+/// validation and relocation arithmetic complete before memory is written
+/// inside `installKernelImageAdmission`; nil leaves the reservation unchanged
+/// and stores exact first-failure evidence in `refusal`.
 ///
 /// This still does not create kernel page tables, establish architecture
 /// entry registers, stop secondary CPUs or transfer control. Those are the
 /// handoff composition's separate proofs.
+@unsafe public func installMeasuredKernelAdmission(
+  measured: MeasuredBootSet,
+  archive: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer,
+  machine: UInt16,
+  virtualBase: UInt64,
+  physicalBase: UInt64,
+  currentTrain: LoaderTrainVersion,
+  architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer,
+  processVScale: UInt8?,
+  kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
+  refusal: inout MeasuredKernelInstallationRefusal?
+) -> InstalledMeasuredKernel? {
+  refusal = nil
+  func fail(_ why: MeasuredKernelInstallationRefusal) -> InstalledMeasuredKernel? {
+    refusal = why
+    return nil
+  }
+  guard let kernel = measured.bootSet.kernelBytes(in: archive) else {
+    return fail(.kernelMemberUnavailable)
+  }
+  var inspectionRefusal: ELFInspectionRefusal?
+  guard
+    let image = inspectELFAdmission(
+      kernel, target: machine, addressLimit: UInt64(memory.count),
+      finalized: false, requiresEntry: true, requiresLoaderRecords: true,
+      refusal: &inspectionRefusal)
+  else { return fail(.structuralInspection(inspectionRefusal ?? .invalidImageHeader)) }
+  guard let trainRange = image.notes.train,
+    trainRange.lowerBound >= 0, trainRange.upperBound <= kernel.count
+  else { return fail(.malformedTrainEvidence) }
+  switch trainNoteAdmission(
+    UnsafeRawBufferPointer(rebasing: kernel[trainRange]), profile: 3, current: currentTrain)
+  {
+  case .admitted:
+    break
+  case .invalid:
+    return fail(.invalidTrainNote)
+  case .deliveryUnitExpired:
+    return fail(.deliveryUnitExpired)
+  case .builtForAnotherTrain:
+    return fail(.builtForAnotherTrain)
+  }
+  guard architectureBaselineSupported else { return fail(.architectureBaselineUnsupported) }
+  guard let targetRange = image.notes.target,
+    targetRange.lowerBound >= 0, targetRange.upperBound <= kernel.count
+  else { return fail(.malformedTargetEvidence) }
+  let target = UnsafeRawBufferPointer(rebasing: kernel[targetRange])
+  switch targetFeatureSetAdmission(target, machine: machine, trustedFeatures: trustedFeatures) {
+  case .admitted:
+    break
+  case .invalid:
+    return fail(.invalidCPUFeatureEvidence)
+  case .unsupportedCPUFeature:
+    return fail(.unsupportedCPUFeature)
+  }
+  switch targetSVecAdmission(target, machine: machine, processVScale: processVScale) {
+  case .admitted:
+    break
+  case .invalid:
+    return fail(.invalidScalableVectorTarget)
+  case .incompatibleProcessVScale:
+    return fail(.incompatibleProcessVScale)
+  }
+  guard kernelAdmission(kernel, image.notes) else { return fail(.kernelPolicyRefused) }
+  var stagingRefusal: KernelImageInstallationRefusal?
+  guard
+    let entry = installKernelImageAdmission(
+      image, file: kernel, memory: memory,
+      virtualBase: virtualBase, physicalBase: physicalBase,
+      refusal: &stagingRefusal)
+  else { return fail(.staging(stagingRefusal ?? .stagingValidationRefused)) }
+  return InstalledMeasuredKernel(
+    measured: measured, entryPhysical: entry,
+    virtualBase: virtualBase, physicalBase: physicalBase, machine: machine,
+    reservationBytes: UInt64(memory.count))
+}
+
+/// Erasing compatibility form of `installMeasuredKernelAdmission`.
 @unsafe public func installMeasuredKernel(
   measured: MeasuredBootSet,
   archive: UnsafeRawBufferPointer,
@@ -116,32 +299,13 @@ public struct InstalledMeasuredKernel {
   processVScale: UInt8?,
   kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool
 ) -> InstalledMeasuredKernel? {
-  guard let kernel = measured.bootSet.kernelBytes(in: archive),
-    let image = inspectELF(
-      kernel, target: machine, addressLimit: UInt64(memory.count),
-      finalized: false, requiresEntry: true, requiresLoaderRecords: true),
-    let trainRange = image.notes.train,
-    let targetRange = image.notes.target,
-    trainRange.lowerBound >= 0, trainRange.upperBound <= kernel.count,
-    targetRange.lowerBound >= 0, targetRange.upperBound <= kernel.count,
-    trainNoteIsAdmitted(
-      UnsafeRawBufferPointer(rebasing: kernel[trainRange]), profile: 3, current: currentTrain),
-    architectureBaselineSupported,
-    targetFeatureSetIsSupported(
-      UnsafeRawBufferPointer(rebasing: kernel[targetRange]), machine: machine,
-      trustedFeatures: trustedFeatures),
-    targetSVecIsAdmitted(
-      UnsafeRawBufferPointer(rebasing: kernel[targetRange]), machine: machine,
-      processVScale: processVScale),
-    kernelAdmission(kernel, image.notes),
-    let entry = installKernelImage(
-      image, file: kernel, memory: memory,
-      virtualBase: virtualBase, physicalBase: physicalBase)
-  else { return nil }
-  return InstalledMeasuredKernel(
-    measured: measured, entryPhysical: entry,
-    virtualBase: virtualBase, physicalBase: physicalBase, machine: machine,
-    reservationBytes: UInt64(memory.count))
+  var refusal: MeasuredKernelInstallationRefusal?
+  return installMeasuredKernelAdmission(
+    measured: measured, archive: archive, memory: memory, machine: machine,
+    virtualBase: virtualBase, physicalBase: physicalBase, currentTrain: currentTrain,
+    architectureBaselineSupported: architectureBaselineSupported,
+    trustedFeatures: trustedFeatures, processVScale: processVScale,
+    kernelAdmission: kernelAdmission, refusal: &refusal)
 }
 
 /// Whether a produced handoff carries the machine evidence the kernel's

@@ -185,12 +185,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     case slotMismatch
     case securityFloorUnavailable
     case securityFloorAdvanceFailed
-    case nativeImageRefused(BootSetMemberRole)
+    case nativeImageRefused(BootSetNativeImageRefusal)
     case measurementFailed
-    case kernelGeometryRefused
+    case kernelGeometryRefused(MeasuredKernelGeometryRefusal)
     case kernelReservationUnavailable
     case handoffPreparationRefused
-    case kernelInstallationRefused
+    case kernelInstallationRefused(MeasuredKernelInstallationRefusal)
     /// The complete TCG event log could not be copied into dedicated pinned
     /// pages before exit. Because measurement may already have extended PCRs,
     /// this is terminal rather than a retry of measured boot.
@@ -220,12 +220,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     case .slotMismatch: return .slotMismatch
     case .securityFloorUnavailable: return .securityFloorUnavailable
     case .securityFloorAdvanceFailed: return .securityFloorAdvanceFailed
-    case .nativeImageRefused(let role): return .nativeImageRefused(role)
+    case .nativeImageRefused(let refusal): return .nativeImageRefused(refusal)
     case .measurementFailed: return .measurementFailed
-    case .kernelGeometryRefused: return .kernelGeometryRefused
+    case .kernelGeometryRefused(let refusal): return .kernelGeometryRefused(refusal)
     case .kernelReservationUnavailable: return .kernelReservationUnavailable
     case .handoffPreparationRefused: return .handoffPreparationRefused
-    case .kernelInstallationRefused: return .kernelInstallationRefused
+    case .kernelInstallationRefused(let refusal): return .kernelInstallationRefused(refusal)
     }
   }
 
@@ -526,8 +526,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
         refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
       } else {
         switch preparation {
-        case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused,
-          .kernelGeometryRefused:
+        case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused(_),
+          .kernelGeometryRefused(_):
           refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
         default: break
         }
