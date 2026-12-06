@@ -45,6 +45,12 @@ struct SILValue: Equatable {
   /// value lets the context check follow it without guessing through the
   /// compiler-generated thunk's parameter.
   var captures: [SILValue] = []
+  /// When a function value is applied, the provenance it had before erasure.
+  /// Context discipline still treats the application as indirect; this fact
+  /// is for the closed-world recursion graph, where a locally formed value
+  /// can contribute the call edge it statically denotes without making the
+  /// context proof any less conservative.
+  var indirectOrigin: SILOrigin? = nil
   /// The SSA result that introduced this provenance node, or -1 for an
   /// unknown or synthesized value. It is identity for capture-graph traversal
   /// only; equality deliberately remains semantic so two aliases of one
@@ -54,6 +60,7 @@ struct SILValue: Equatable {
   static func == (left: SILValue, right: SILValue) -> Bool {
     left.origin == right.origin && left.noEscape == right.noEscape
       && left.isFunctionValue == right.isFunctionValue && left.captures == right.captures
+      && left.indirectOrigin == right.indirectOrigin
   }
 }
 
@@ -89,6 +96,29 @@ public struct SILFunction {
 
   /// A C or assembly symbol: nothing Swift mangled it.
   public var isForeign: Bool { !(symbol.hasPrefix("$s") || symbol.hasPrefix("$e")) }
+
+  /// A declaration of the compiler's Embedded Swift core library. Tarwin
+  /// links no other library, but the compiler may leave core declarations
+  /// body-less in one module's SIL even when it serializes many others. Such
+  /// declarations are the only body-less Swift functions outside the analysed
+  /// modules that may be assumed not to block: user-module manglings carry a
+  /// decimal module-name length immediately after `$s`/`$e`, while core type
+  /// abbreviations and explicit entities in the special `s` module do not.
+  /// `Synchronization` is the one compiler-supplied supplementary module
+  /// Tarwin admits to freestanding kernel code, and only its atomic symbols
+  /// are assumed here: the Embedded Swift form lowers those without a runtime
+  /// or a blocking primitive. A sleeping lock living in the same module would
+  /// not inherit the assumption merely from the module name.
+  public var isEmbeddedCoreLibrarySymbol: Bool {
+    guard symbol.hasPrefix("$s") || symbol.hasPrefix("$e"), symbol.utf8.count > 2 else {
+      return false
+    }
+    let utf8 = symbol.utf8
+    let thirdIndex = utf8.index(utf8.startIndex, offsetBy: 2)
+    let third = utf8[thirdIndex]
+    if third == 0x73 || (third >= 0x41 && third <= 0x5A) { return true }
+    return symbol.dropFirst(2).hasPrefix("15Synchronization") && symbol.contains("Atomic")
+  }
 }
 
 public struct SILProgram {
@@ -374,10 +404,10 @@ struct SILParser {
           result.events.append(.floatingPoint(position: result.position))
         }
         if firstBlock {
-          for id in SILParser.valueIDs(in: text, from: text.bytes.startIndex) {
-            var parameter = SILValue(origin: .parameter, noEscape: false)
-            parameter.provenanceID = id
-            values[id] = parameter
+          for parameter in SILParser.blockParameters(in: text) {
+            var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
+            value.provenanceID = parameter.id
+            values[parameter.id] = value
           }
           firstBlock = false
         }
@@ -412,6 +442,64 @@ struct SILParser {
       }
     }
     return ids
+  }
+
+  /// Entry-block parameters and whether each one's own SIL type says that it
+  /// cannot escape. Splitting on every comma would mistake commas inside a
+  /// tuple or generic function type for parameter separators, so the scan
+  /// carries the nesting depth of the type syntax. The closing parenthesis at
+  /// zero depth is the end of the basic block's parameter list.
+  static func blockParameters(in line: Line) -> [(id: Int, noEscape: Bool)] {
+    guard let open = line.find("(") else { return [] }
+    var result: [(id: Int, noEscape: Bool)] = []
+    var cursor = open + 1
+    while cursor < line.bytes.endIndex {
+      while cursor < line.bytes.endIndex, line.bytes[cursor] == 0x20 { cursor += 1 }
+      guard cursor < line.bytes.endIndex, line.bytes[cursor] == 0x25 else { break }
+      var id = 0
+      var cursorAfterID = cursor + 1
+      var anyDigit = false
+      while cursorAfterID < line.bytes.endIndex, line.bytes[cursorAfterID] >= 0x30,
+        line.bytes[cursorAfterID] <= 0x39
+      {
+        id = id * 10 + Int(line.bytes[cursorAfterID] - 0x30)
+        cursorAfterID += 1
+        anyDigit = true
+      }
+      guard anyDigit else { break }
+
+      var end = cursorAfterID
+      var parentheses = 0
+      var angles = 0
+      var squares = 0
+      while end < line.bytes.endIndex {
+        let byte = line.bytes[end]
+        if byte == 0x2C, parentheses == 0, angles == 0, squares == 0 { break }
+        if byte == 0x29 {
+          if parentheses == 0 { break }
+          parentheses -= 1
+        } else if byte == 0x28 {
+          parentheses += 1
+        } else if byte == 0x3C {
+          angles += 1
+        } else if byte == 0x3E, angles > 0,
+          end == line.bytes.startIndex || line.bytes[end - 1] != 0x2D
+        {
+          angles -= 1
+        } else if byte == 0x5B {
+          squares += 1
+        } else if byte == 0x5D, squares > 0 {
+          squares -= 1
+        }
+        end += 1
+      }
+      let typeText = line.string(cursorAfterID..<end)
+      result.append((id: id, noEscape: typeText.contains("@noescape")))
+      cursor = end
+      guard cursor < line.bytes.endIndex, line.bytes[cursor] == 0x2C else { break }
+      cursor += 1
+    }
+    return result
   }
 
   /// Floating-point and vector types of Tarwin section 8.1 rule 2.
@@ -624,14 +712,23 @@ struct SILParser {
     // These operations create or convert a function value. Its origin remains
     // useful for checking a non-escaping closure where it is written, but an
     // apply of the value itself is no longer a direct call under KC-021.
-    case "thin_to_thick_function", "convert_function", "convert_escape_to_noescape",
-      "copy_block":
+    case "thin_to_thick_function", "thick_to_thin_function", "convert_function",
+      "convert_escape_to_noescape", "copy_block", "copy_block_without_escaping",
+      "differentiable_function", "linear_function", "differentiable_function_extract",
+      "linear_function_extract":
       var value = operand()
       value.isFunctionValue = true
-      if opcode == "convert_escape_to_noescape" || text.find("@noescape", from: opcodeEnd) != nil
-        || text.find("[on_stack]", from: opcodeEnd) != nil
-      {
+      // Conversion instructions print their destination type after `to`.
+      // Only that type's `@noescape` is a fact about the result: scanning the
+      // whole instruction would confuse a non-escaping input or capture type
+      // with an escaping result. Other conversions preserve the operand's bit.
+      if opcode == "convert_escape_to_noescape" || text.find("[on_stack]", from: opcodeEnd) != nil {
         value.noEscape = true
+      } else if let marker = text.find(" to $", from: opcodeEnd) {
+        let typeEnd = text.find(", loc", from: marker) ?? commentStart
+        if let noEscape = text.find("@noescape", from: marker), noEscape < typeEnd {
+          value.noEscape = true
+        }
       }
       define(value)
     case "partial_apply":
@@ -662,7 +759,12 @@ struct SILParser {
         values[$0] ?? SILValue(origin: .unknown, noEscape: false)
       }
       var callee = values[calleeID] ?? SILValue(origin: .unknown, noEscape: false)
-      if callee.isFunctionValue { callee = SILValue(origin: .unknown, noEscape: callee.noEscape) }
+      if callee.isFunctionValue {
+        var indirect = SILValue(origin: .unknown, noEscape: callee.noEscape)
+        indirect.indirectOrigin = callee.origin
+        indirect.captures = callee.captures
+        callee = indirect
+      }
       function.events.append(
         .apply(
           callee: callee,

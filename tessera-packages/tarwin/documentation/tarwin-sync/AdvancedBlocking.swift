@@ -54,6 +54,16 @@ enum AdvancedBlocking {
         Wake evidence is frozen at the edge that creates it. A mutex handoff carries the waiter thread, its original context and the inherited context/precedence computed at handoff. Reader-writer wake evidence carries the grant kind and the same inherited scheduling state. A wait wake carries the exact waiting thread and context. The scheduler must consume this frozen evidence rather than re-querying primitive state after the gate has been released; re-querying can attach the wake to a later owner or to no owner at all.
         """#)
 
+        DocText("Exactly-once initialization").docHeading(1).tocID("exactly-once-initialization")
+
+        DocText(#"""
+        `KernelOnce` arbitrates initialization without running the initialization closure inside synchronization state. The first caller becomes the executor; later callers occupy fixed FIFO waiter slots. Successful execution calls `finish`, making completion permanent and granting every waiter completion evidence in FIFO order. A retryable attempt whose partial effects were never committed, or were rolled back, calls `abandon`: the oldest waiter becomes the next executor inside the same gate edge, so no new arrival can overtake that handoff. Abandonment after a committed initialization edge is a caller contract violation, not a primitive outcome.
+        """#)
+
+        DocText(#"""
+        Once waiting carries priority inheritance because every waiter depends on the one executor. Queued waiters use the same intrusive maximum-precedence heap discipline as the sleeping mutex while FIFO order decides execution handoff. Cancellation recomputes and publishes executor inheritance inside the primitive gate. Grant storage is not reusable when the publisher removes a waiter: completion and execution grants remain occupied until the woken owner consumes the grant or a losing timeout/cancellation consumes it while resolving the race. This is what lets the blocking adapter distinguish timeout-before-grant from grant-before-timeout without depending on the order in which scheduler threads happen to resume.
+        """#)
+
         DocText("Interrupt-safe composition").docHeading(1).tocID("interrupt-safe-composition")
 
         DocText(#"""

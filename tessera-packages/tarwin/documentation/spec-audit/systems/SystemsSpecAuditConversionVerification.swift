@@ -41,7 +41,7 @@ enum SystemsSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        The scan check then looks for conversion residue in the seventeen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, and the page title, leading status node and documentation comment carry the section title and status exactly. It also requires the shard index to name every section page exactly once with that same title, status and canonical path.
+        The scan check then looks for conversion residue in the seventeen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, whether or not a blank separator line follows that final line, and the page title, leading status node and documentation comment carry the section title and status exactly. It also requires the shard index to name every section page exactly once with that same title, status and canonical path.
         """#)
 
         DocText(#"""

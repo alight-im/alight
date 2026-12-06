@@ -72,6 +72,12 @@ refused witness TARWIN-K0001 "'Spin.lockSleeping()' runs in @AnyContext but call
 fixture value -DFUNCTION_VALUE
 refused value TARWIN-K0001 "calls a function value whose context is not declared"
 
+# Only a non-escaping parameter carries the caller-side closure proof. An
+# escaping parameter is opaque even when the concrete body would be safe.
+fixture escapingparameter -DESCAPING_PARAMETER
+refused escapingparameter TARWIN-K0001 \
+  "'breaksEscapingParameter(_:)' runs in @AnyContext but calls a function value whose context is not declared"
+
 # A property accessor is not its own sleepable root: reaching it from
 # @AnyContext code holds the accessor body to that context even when the
 # compiler does not mark the accessor transparent.
@@ -116,6 +122,12 @@ refused recursion TARWIN-K0002 "'unbounded(_:)' is recursive without a stated de
 
 fixture recursionone -DRECURSION_LIMIT_ONE
 refused recursionone TARWIN-K0002 "'limitedToOne(_:)' is directly recursive with a stated depth bound of one; direct recursion needs a bound above one"
+
+# Forming a local function value does not remove the recursion edge: context
+# checking treats the application as indirect, while the closed-world stack
+# graph still follows the value's static provenance.
+fixture indirectrecursion -DINDIRECT_RECURSION
+refused indirectrecursion TARWIN-K0002 "'indirectUnbounded()' is recursive without a stated depth bound"
 
 # A cycle through several functions is valid when every member states a
 # bound, including a stated bound of one (KC-026).

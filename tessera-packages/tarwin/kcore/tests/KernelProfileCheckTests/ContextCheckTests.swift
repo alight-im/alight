@@ -144,6 +144,118 @@ private func check(_ sil: String, annotations: String = "") -> [String] {
     ))
 }
 
+private func parameterApplicationModule(noEscape: Bool) -> String {
+  let marker = noEscape ? "@noescape " : ""
+  return """
+    sil_stage raw
+
+    // applyParameter(_:), loc "p.swift":2:6, scope 1
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M14applyParameteryyyXEF : $@convention(thin) (@guaranteed \(marker)@callee_guaranteed (Int, Int) -> (), Int) -> () {
+    bb0(%0 : @guaranteed $\(marker)@callee_guaranteed (Int, Int) -> (), %1 : $Int):
+      %2 = apply %0(%1, %1) : $\(marker)@callee_guaranteed (Int, Int) -> (), loc "p.swift":3:3, scope 1
+      %3 = tuple (), loc "p.swift":4:1, scope 1
+      return %3, loc "p.swift":4:1, scope 1
+    } // end sil function '$s1M14applyParameteryyyXEF'
+    """
+}
+
+@Test func onlyNonEscapingFunctionParametersMayRunInAnyContext() {
+  let escaping = check(parameterApplicationModule(noEscape: false))
+  #expect(escaping.count == 1)
+  #expect(
+    escaping.first
+      == "p.swift:3:3: error: TARWIN-K0001: 'applyParameter(_:)' runs in @AnyContext but calls a function value whose context is not declared")
+  #expect(check(parameterApplicationModule(noEscape: true)).isEmpty)
+}
+
+@Test func bodyLessSwiftModulesAreNotTheCoreLibrary() {
+  let sil = """
+    sil_stage raw
+
+    // missing(), loc "x.swift":1:6, scope 1
+    sil hidden_external [ossa] @$s7Missing6sleepsyyF : $@convention(thin) () -> ()
+
+    // coreAbbreviation(), loc "x.swift":2:6, scope 2
+    sil hidden_external [ossa] @$sSPsRi_zrlE7pointeexvlu : $@convention(thin) () -> ()
+
+    // coreEntity(), loc "x.swift":3:6, scope 3
+    sil hidden_external [ossa] @$ss17coreCompilerEntityyyF : $@convention(thin) () -> ()
+
+    // atomicOrdering(), loc "x.swift":4:6, scope 4
+    sil hidden_external [ossa] @$s15Synchronization20AtomicUpdateOrderingV7relaxedACvgZ : $@convention(thin) () -> ()
+
+    // blockingLock(), loc "x.swift":5:6, scope 5
+    sil hidden_external [ossa] @$s15Synchronization5MutexV4lockyyF : $@convention(thin) () -> ()
+
+    // root(), loc "x.swift":6:6, scope 6
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M4rootyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s7Missing6sleepsyyF : $@convention(thin) () -> (), loc "x.swift":6:3, scope 4
+      %1 = apply %0() : $@convention(thin) () -> (), loc "x.swift":6:3, scope 4
+      %2 = function_ref @$sSPsRi_zrlE7pointeexvlu : $@convention(thin) () -> (), loc "x.swift":7:3, scope 4
+      %3 = apply %2() : $@convention(thin) () -> (), loc "x.swift":7:3, scope 4
+      %4 = function_ref @$ss17coreCompilerEntityyyF : $@convention(thin) () -> (), loc "x.swift":8:3, scope 4
+      %5 = apply %4() : $@convention(thin) () -> (), loc "x.swift":8:3, scope 4
+      %6 = function_ref @$s15Synchronization20AtomicUpdateOrderingV7relaxedACvgZ : $@convention(thin) () -> (), loc "x.swift":9:3, scope 4
+      %7 = apply %6() : $@convention(thin) () -> (), loc "x.swift":9:3, scope 4
+      %8 = function_ref @$s15Synchronization5MutexV4lockyyF : $@convention(thin) () -> (), loc "x.swift":10:3, scope 4
+      %9 = apply %8() : $@convention(thin) () -> (), loc "x.swift":10:3, scope 4
+      %10 = tuple (), loc "x.swift":11:1, scope 4
+      return %10, loc "x.swift":11:1, scope 4
+    } // end sil function '$s1M4rootyyF'
+    """
+  #expect(
+    check(sil) == [
+      "x.swift:6:3: error: TARWIN-K0001: 'root()' runs in @AnyContext but calls 'missing()', which is @Sleepable",
+      "x.swift:10:3: error: TARWIN-K0001: 'root()' runs in @AnyContext but calls 'blockingLock()', which is @Sleepable",
+    ])
+}
+
+@Test func conversionChainsKeepNonEscapingClosureProvenance() {
+  let sil = """
+    sil_stage raw
+
+    // sleeps(), loc "c.swift":1:6, scope 1
+    sil hidden [ossa] @$s1M6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "c.swift":1:16, scope 1
+      return %0, loc "c.swift":1:16, scope 1
+    } // end sil function '$s1M6sleepsyyF'
+
+    // consume(_:), loc "c.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = tuple (), loc "c.swift":4:1, scope 2
+      return %1, loc "c.swift":4:1, scope 2
+    } // end sil function '$s1M7consumeyyyXEF'
+
+    // make(), loc "c.swift":6:6, scope 3
+    sil hidden [ossa] @$s1M4makeyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1M4makeyyFyyXEfU_ : $@convention(thin) () -> (), loc "c.swift":7:10, scope 3
+      %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> (), loc "c.swift":7:10, scope 3
+      %2 = thick_to_thin_function %1 to $@convention(thin) () -> (), loc "c.swift":7:10, scope 3
+      %3 = function_ref @$s1M7consumeyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "c.swift":7:3, scope 3
+      %4 = apply %3(%2) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "c.swift":7:3, scope 3
+      %5 = tuple (), loc "c.swift":8:1, scope 3
+      return %5, loc "c.swift":8:1, scope 3
+    } // end sil function '$s1M4makeyyF'
+
+    // closure #1 in make(), loc "c.swift":7:10, scope 4
+    sil private [ossa] @$s1M4makeyyFyyXEfU_ : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1M6sleepsyyF : $@convention(thin) () -> (), loc "c.swift":7:12, scope 4
+      %1 = apply %0() : $@convention(thin) () -> (), loc "c.swift":7:12, scope 4
+      return %1, loc "c.swift":7:20, scope 4
+    } // end sil function '$s1M4makeyyFyyXEfU_'
+    """
+  let diagnostics = check(sil)
+  #expect(diagnostics.count == 1)
+  #expect(
+    diagnostics.first
+      == "c.swift:7:12: error: TARWIN-K0001: 'closure #1 in make()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable")
+}
+
 @Test func annotationsRejectUnknownFacts() {
   #expect(
     ContextAnnotations(text: "# only a comment\n\nanycontext a  # why\nanycontext b\n") != nil)
@@ -314,6 +426,95 @@ private func function(
       "$s1S1f10yyF",
     ])
   #expect(checker.recursionBounds().map(\.activations) == [6, 2, 2, 1, 1, 1, 1])
+}
+
+private func recursionDiagnostics(in sil: String, module: String) -> [String] {
+  var program = SILProgram()
+  program.add(sil: sil)
+  return KernelContextChecker(program: program, modules: [module]).recursionDiagnostics()
+    .map(\.rendered)
+}
+
+@Test func witnessAndClassDispatchContributeRecursionEdges() {
+  func witnessModule(semantics: String) -> String {
+    """
+    sil_stage raw
+
+    // Concrete.spin(), loc "d.swift":1:8, scope 1
+    sil \(semantics)[ossa] @$s1D8ConcreteV4spinyyF : $@convention(method) (@inout Concrete) -> () {
+    bb0(%0 : $*Concrete):
+      %1 = witness_method $Concrete, #Recurring.spin : <Self where Self : Recurring> (inout Self) -> () -> () : $@convention(witness_method: Recurring) <τ_0_0 where τ_0_0 : Recurring> (@inout τ_0_0) -> (), loc "d.swift":2:5, scope 1
+      %2 = apply %1<Concrete>(%0) : $@convention(witness_method: Recurring) <τ_0_0 where τ_0_0 : Recurring> (@inout τ_0_0) -> (), loc "d.swift":2:5, scope 1
+      %3 = tuple (), loc "d.swift":3:1, scope 1
+      return %3, loc "d.swift":3:1, scope 1
+    } // end sil function '$s1D8ConcreteV4spinyyF'
+
+    sil_witness_table Concrete: Recurring module D {
+      method #Recurring.spin: <Self where Self : Recurring> (inout Self) -> () -> () : @$s1D8ConcreteV4spinyyF
+    }
+    """
+  }
+  #expect(
+    recursionDiagnostics(in: witnessModule(semantics: ""), module: "D") == [
+      "d.swift:1:8: error: TARWIN-K0002: 'Concrete.spin()' is recursive without a stated depth bound"
+    ])
+  #expect(
+    recursionDiagnostics(
+      in: witnessModule(semantics: "[_semantics \"tarwin.recursion.bound.2\"] "), module: "D")
+      .isEmpty)
+
+  func classModule(semantics: String) -> String {
+    """
+    sil_stage raw
+
+    // C.spin(), loc "v.swift":1:8, scope 1
+    sil \(semantics)[ossa] @$s1D1C4spinyyF : $@convention(method) (@guaranteed C) -> () {
+    bb0(%0 : @guaranteed $C):
+      %1 = class_method %0, #C.spin : (C) -> () -> (), $@convention(method) (@guaranteed C) -> (), loc "v.swift":2:5, scope 1
+      %2 = apply %1(%0) : $@convention(method) (@guaranteed C) -> (), loc "v.swift":2:5, scope 1
+      %3 = tuple (), loc "v.swift":3:1, scope 1
+      return %3, loc "v.swift":3:1, scope 1
+    } // end sil function '$s1D1C4spinyyF'
+
+    sil_vtable C {
+      #C.spin: (C) -> () -> () : @$s1D1C4spinyyF
+    }
+    """
+  }
+  #expect(
+    recursionDiagnostics(in: classModule(semantics: ""), module: "D") == [
+      "v.swift:1:8: error: TARWIN-K0002: 'C.spin()' is recursive without a stated depth bound"
+    ])
+  #expect(
+    recursionDiagnostics(
+      in: classModule(semantics: "[_semantics \"tarwin.recursion.bound.2\"] "), module: "D")
+      .isEmpty)
+}
+
+@Test func locallyFormedFunctionValuesContributeRecursionEdges() {
+  func module(semantics: String) -> String {
+    """
+    sil_stage raw
+
+    // f(), loc "i.swift":1:6, scope 1
+    sil \(semantics)[ossa] @$s1I1fyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1I1fyyF : $@convention(thin) () -> (), loc "i.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "i.swift":2:9, scope 1
+      %2 = apply %1() : $@callee_guaranteed () -> (), loc "i.swift":2:11, scope 1
+      %3 = tuple (), loc "i.swift":3:1, scope 1
+      return %3, loc "i.swift":3:1, scope 1
+    } // end sil function '$s1I1fyyF'
+    """
+  }
+  #expect(
+    recursionDiagnostics(in: module(semantics: ""), module: "I") == [
+      "i.swift:1:6: error: TARWIN-K0002: 'f()' is recursive without a stated depth bound"
+    ])
+  #expect(
+    recursionDiagnostics(
+      in: module(semantics: "[_semantics \"tarwin.recursion.bound.2\"] "), module: "I")
+      .isEmpty)
 }
 
 @Test func floatingPointOnlyWhereDeclared() {

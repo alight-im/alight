@@ -2689,6 +2689,19 @@ tarwin_x64_write_cr4:
     mov %rdi, %cr4
     ret
 
+/* One raw architectural timestamp-counter sample.  Ordering fences,
+ * frequency conversion and cross-CPU synchronization proof belong to the
+ * time composition, so this wrapper adds no ordering or scaling behavior.
+ */
+.balign 16
+.globl tarwin_x64_read_tsc
+.type tarwin_x64_read_tsc, @function
+tarwin_x64_read_tsc:
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+
 /* XCR0 is the machine's architectural XSAVE component control.  XGETBV and
  * XSETBV use ecx=0 for XCR0; the composition proves component support through
  * CPUID before setting optional bits.  XFD remains the per-thread lazy-AMX

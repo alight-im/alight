@@ -50,6 +50,10 @@ enum SynchronizationArchitecture {
         The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion and edge wait queue. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion and permanent completion cannot be revoked by a losing cancellation edge.
         """#)
 
+        DocText(#"""
+        `KernelOnce` covers exactly-once initialization at the same boundary. It selects one executor without running arbitrary initialization inside the primitive, queues later callers in fixed FIFO storage and makes successful completion permanent. A retryable uncommitted attempt can hand executor duty to the oldest waiter rather than thundering every waiter back into admission. Completion and execution grants are distinct evidence and remain occupied until the owner or a losing timeout consumes them; the blocking adapter therefore knows whether it must initialize or merely observe completion even when scheduler timeout and primitive grant race.
+        """#)
+
         DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")
 
         DocText(#"""

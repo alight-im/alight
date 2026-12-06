@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §19, Device access and the kernel side of DeviceKit. Status: Partial.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 22338–24154.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 22338–24155.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§19 Device access and the kernel side of DeviceKit — Partial", path: "tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit")
 enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {

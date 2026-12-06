@@ -27,6 +27,8 @@
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_write_cr4") private func writeCR4(_ value: UInt64)
   @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_read_tsc") private func readTSC() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_xgetbv0") private func xgetbv0() -> UInt64
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_xsetbv0") private func xsetbv0(_ value: UInt64)
@@ -246,6 +248,34 @@
   public func x64WriteControl3(_ value: UInt64) { writeCR3(value) }
   @_semantics("tarwin.context.any")
   public func x64WriteControl4(_ value: UInt64) { writeCR4(value) }
+
+  /// The current architectural timestamp counter. This is one unsynchronized
+  /// RDTSC sample with no fence, frequency conversion or cross-CPU ordering
+  /// claim; tarwin-time owns those clock proofs. The caller must already have
+  /// admitted CPUID.1:EDX[4] on this processor.
+  @_semantics("tarwin.context.any")
+  public func x64TimestampCounter() -> UInt64 { readTSC() }
+
+  /// The user timestamp-counter grant currently published in CR4.TSD.
+  @_semantics("tarwin.context.any")
+  public func x64UserCounterAccess() -> X64UserCounterAccess {
+    readCR4() & X64CounterControl.timestampDisableBit == 0 ? .timestampCounter : .disabled
+  }
+
+  /// Replace exactly CR4.TSD with the requested access and prove the complete
+  /// write by readback. Other CR4 controls keep their owners. Refusal happens
+  /// before any machine write when the feature evidence does not permit the
+  /// grant; a readback mismatch after the write is machine-ownership failure
+  /// evidence, never a partial-success result.
+  @_semantics("tarwin.context.any")
+  public func x64PublishUserCounterAccess(
+    _ access: X64UserCounterAccess, features: X64TargetFeatures
+  ) -> Bool {
+    guard x64UserCounterAccessPermitted(access, features: features) else { return false }
+    let write = x64CounterControlWriteValue(current: readCR4(), access: access)
+    writeCR4(write)
+    return readCR4() == write
+  }
 
   /// XCR0 machine control. Composition must prove every optional component
   /// through CPUID before setting it; this primitive validates only the

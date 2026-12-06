@@ -72,6 +72,10 @@ public struct X64TargetFeatures: Sendable {
   public let svm: Bool
   public let invariantCounter: Bool
   public let deadlineTimer: Bool
+  /// CPUID.1:EDX[4], the architectural timestamp-counter instructions. This
+  /// is instruction presence only: frequency, synchronization and conversion
+  /// evidence remain time-composition facts.
+  public let timestampCounter: Bool
   public let hasX2APICAndTSC: Bool
   /// IA32_PRED_CMD.IBPB availability from the Intel architectural leaf or
   /// the AMD extended feature leaf. This is mechanism availability, not a
@@ -124,6 +128,7 @@ public struct X64TargetFeatures: Sendable {
     svm = has(18, 1 << 2)
     invariantCounter = has(23, 1 << 8)
     deadlineTimer = has(10, 1 << 24)
+    timestampCounter = has(11, 1 << 4)
     hasX2APICAndTSC = has(10, 1 << 21) && has(11, (1 << 4) | (1 << 5) | (1 << 9))
     // CPUID.7.0:EDX[26] is the Intel IBRS/IBPB enumeration; AMD's original
     // enumeration is CPUID.80000008:EBX[12]. The fixed mandatory snapshot's

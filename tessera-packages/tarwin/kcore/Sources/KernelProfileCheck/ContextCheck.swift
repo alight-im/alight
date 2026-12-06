@@ -122,9 +122,13 @@ public struct KernelContextChecker {
       result = .sleepable
     } else if function.isForeign {
       result = annotations.anyContext.contains(function.symbol) ? .asserted : .sleepable
-    } else if !function.hasBody && !moduleTokens.contains(where: { function.symbol.contains($0) }) {
+    } else if !function.hasBody && !moduleTokens.contains(where: { function.symbol.contains($0) })
+      && function.isEmbeddedCoreLibrarySymbol
+    {
       // The Embedded Swift core library, the only other code linked into
-      // the kernel (section 8.2). Nothing in it blocks.
+      // the kernel (section 8.2). Nothing in it blocks. A body-less symbol
+      // from any other Swift module is not evidence: either that module's SIL
+      // must be part of this check, or the call remains sleeping.
       result = .asserted
     } else if !function.hasBody {
       // Declared by an analysed module whose SIL was not given: nothing
@@ -209,7 +213,18 @@ public struct KernelContextChecker {
             program.classMethods[key] ?? [], of: "class method '\(key)'", from: subject,
             at: place)
         case .parameter:
-          break
+          // Only a non-escaping parameter has its body checked where the
+          // caller hands it to this function. An escaping function parameter
+          // is just another opaque value: it may be invoked after the caller's
+          // obligation ended, so nothing declares the context of this call.
+          if !callee.noEscape {
+            found.append(
+              KernelDiagnostic(
+                code: "TARWIN-K0001", position: place,
+                message:
+                  "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
+              ))
+          }
         case .unknown:
           found.append(
             KernelDiagnostic(
@@ -565,10 +580,53 @@ public struct KernelContextChecker {
               bodies.append(target)
             }
           case .apply(let callee, _, _):
-            if case .function(let target) = callee.origin,
-              let callee = program.functions[target], callee.hasBody,
-              !KernelContextChecker.isClosure(callee)
-            {
+            // A closed Embedded Swift program names every witness-table and
+            // vtable implementation a dynamic dispatch can reach. Those edges
+            // are as real for recursion as a direct function_ref; omitting
+            // them would make dispatch a way to hide an unbounded cycle from
+            // TARWIN-K0002.
+            var targets: [String] = []
+            var targetSeen: Set<String> = []
+            var provenance = [callee]
+            var provenanceSeen: Set<Int> = []
+            while let value = provenance.popLast() {
+              if value.provenanceID >= 0, !provenanceSeen.insert(value.provenanceID).inserted {
+                continue
+              }
+              var origins = [value.origin]
+              if let indirect = value.indirectOrigin, indirect != value.origin {
+                origins.append(indirect)
+              }
+              for origin in origins {
+                let resolved: [String]
+                switch origin {
+                case .function(let target):
+                  resolved = [target]
+                case .witness(let key, let type):
+                  if let current = program.functions[body] {
+                    resolved = witnessTargets(key: key, type: type, in: current)
+                  } else {
+                    resolved = []
+                  }
+                case .classMethod(let key):
+                  resolved = program.classMethods[key] ?? []
+                case .parameter, .unknown:
+                  resolved = []
+                }
+                for target in resolved where targetSeen.insert(target).inserted {
+                  targets.append(target)
+                }
+              }
+              // A partial application carries the function values it may
+              // reinvoke. Following those captures is conservative and, unlike
+              // trusting the generated thunk alone, keeps a reabstracted local
+              // recursive closure visible to the closed-world call graph.
+              provenance.append(contentsOf: value.captures)
+            }
+            for target in targets {
+              guard let callee = program.functions[target], callee.hasBody,
+                !KernelContextChecker.isClosure(callee)
+              else { continue }
               out.append(target)
             }
           default:

@@ -14,7 +14,7 @@ enum CoverageEvidenceClasses {
         DocText("Purpose and extraction rule").docHeading(1).tocID("purpose-and-extraction-rule")
 
         DocText(#"""
-        Tarwin evidence is classified by what it does not prove. The coverage ledger states that classification sentence by sentence: bullets in the sequence supplements close with an explicit statement of the evidence class and the acceptance gate the evidence does not reach. This page indexes those terminal classification sentences verbatim so a reader can survey the evidence classes without folding one class into another. The index is mechanical: a sentence is indexed when it is the final sentence of a supplement bullet, joins an evidence-class word to an explicit negative and begins with a classification subject, meaning a pronoun subject such as "This", "These", "It", "They", "Both" or "All of this", or a subject of the form "The … evidence" or "The supplemental …". Sentences declaring what a supplement does not list are scope boilerplate rather than evidence classification and are not indexed. Sentences are grouped by the first open gate they name, so a sentence naming several gates appears once, under its first gate. Each sentence is followed by its source supplement range in parentheses; those parentheses are navigation metadata, not source text. Classification statements inside paragraphs, the requirement table and the closing evidence sections are not indexed here and remain canonical in their own pages.
+        Tarwin evidence is classified by what it does not prove. The coverage ledger states that classification sentence by sentence: bullets in the sequence supplements close with an explicit statement of the evidence class and the acceptance gate the evidence does not reach. This page indexes those terminal classification sentences verbatim so a reader can survey the evidence classes without folding one class into another. The index is mechanical: a sentence is indexed when it is the final sentence of a supplement bullet, joins an evidence-class word to an explicit negative and begins with a classification subject, meaning a pronoun subject such as "This", "These", "It", "They", "Both", "All of this" or "None of this", or a subject of the form "The … evidence" or "The supplemental …". Sentences declaring what a supplement does not list are scope boilerplate rather than evidence classification and are not indexed. Sentences are grouped by the first open gate they name, so a sentence naming several gates appears once, under its first gate. Each sentence is followed by its source supplement range in parentheses; those parentheses are navigation metadata, not source text. If the same sentence closes bullets in several supplements it appears once for each source range, so the count audits supplement instances rather than deduplicating reused boilerplate. Classification statements inside paragraphs, the requirement table and the closing evidence sections are not indexed here and remain canonical in their own pages.
         """#)
 
         DocText(#"""
@@ -24,7 +24,7 @@ enum CoverageEvidenceClasses {
         DocText("Index completeness").docHeading(1).tocID("index-completeness")
 
         DocText(#"""
-        At this conversion the index carries 76 verbatim classification sentences from the thirty-five sequence supplements. When a new supplement lands, its terminal classification sentences are indexed here in the same request; when a supplement is corrected, the affected sentence is corrected here in the same request. The count is an audit fact, not a cap.
+        At this conversion the index carries 99 verbatim classification-sentence instances from the thirty-five sequence supplements. When a new supplement lands, its terminal classification sentences are indexed here in the same request; when a supplement is corrected, the affected sentence is corrected here in the same request. The count is an audit fact, not a cap.
         """#)
 
         DocText("Not native or reference-ISA acceptance").docHeading(1).tocID("not-native-or-reference-isa-acceptance")
@@ -55,6 +55,10 @@ enum CoverageEvidenceClasses {
 
         DocText(#"""
         This is host-backend behavior, not a Tarwin-native network acceptance gate. (sequences 18863–18946).
+        """#).docListItem()
+
+        DocText(#"""
+        None of this is native acceptance evidence. (sequences 18863–18946).
         """#).docListItem()
 
         DocText(#"""
@@ -148,6 +152,14 @@ enum CoverageEvidenceClasses {
         """#).docListItem()
 
         DocText(#"""
+        These are host-composition facts with no physical-vCPU claim. (sequences 18996–19021).
+        """#).docListItem()
+
+        DocText(#"""
+        This closes the old-rate interval at the machine transition rather than at request publication, but no physical frequency or energy endurance result is implied. (sequences 18947–18995).
+        """#).docListItem()
+
+        DocText(#"""
         These are host and QEMU probe facts, not firmware or physical-hardware acceptance. (sequences 18947–18995).
         """#).docListItem()
 
@@ -173,6 +185,14 @@ enum CoverageEvidenceClasses {
 
         DocText(#"""
         These are QEMU machine-boundary facts, not physical-processor acceptance. (sequences 18789–18819).
+        """#).docListItem()
+
+        DocText(#"""
+        These are QEMU machine-boundary facts, not physical-processor acceptance. (sequences 18716–18788).
+        """#).docListItem()
+
+        DocText(#"""
+        These are QEMU machine-boundary facts, not physical-processor acceptance. (sequences 18649–18715).
         """#).docListItem()
 
         DocText(#"""
@@ -238,6 +258,10 @@ enum CoverageEvidenceClasses {
         """#).docListItem()
 
         DocText(#"""
+        These are host-validated loader and security facts; they do not yet constitute a complete signed userland launch on a booted kernel. (sequences 19053–19104).
+        """#).docListItem()
+
+        DocText(#"""
         These are concurrency-unit and compile/profile proofs, not linked-kernel or scheduler acceptance evidence. (sequences 19053–19104).
         """#).docListItem()
 
@@ -246,7 +270,15 @@ enum CoverageEvidenceClasses {
         """#).docListItem()
 
         DocText(#"""
+        This is a host-validated fail-closed artifact rule for boot-set assembly and consumption; it does not add a new boot result. (sequences 19035–19052).
+        """#).docListItem()
+
+        DocText(#"""
         These are hosted macOS process-supervision facts, not proof of the complete guest application launch path. (sequences 19035–19052).
+        """#).docListItem()
+
+        DocText(#"""
+        This strengthens evidence hygiene without itself adding a boot, conformance or performance verdict. (sequences 19035–19052).
         """#).docListItem()
 
         DocText(#"""
@@ -318,11 +350,43 @@ enum CoverageEvidenceClasses {
         """#).docListItem()
 
         DocText(#"""
+        This is a package benchmark, not the section 34 performance gate. (sequences 18820–18862).
+        """#).docListItem()
+
+        DocText(#"""
+        These strengthen or preserve the evidence already recorded without moving any release boundary. (sequences 18820–18862).
+        """#).docListItem()
+
+        DocText(#"""
+        These are harness facts; they move no requirement row. (sequences 18716–18788).
+        """#).docListItem()
+
+        DocText(#"""
         These are packaging-composition facts, not release acceptance. (sequences 18716–18788).
         """#).docListItem()
 
         DocText(#"""
+        These are fixed-storage/no-scan scale guards, not the release performance gate. (sequences 18540–18572).
+        """#).docListItem()
+
+        DocText(#"""
+        These are host scale guards for the fixed-storage/no-scan contract, not the release performance gate. (sequences 18487–18509).
+        """#).docListItem()
+
+        DocText(#"""
         These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17966–17985).
+        """#).docListItem()
+
+        DocText(#"""
+        These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17943–17965).
+        """#).docListItem()
+
+        DocText(#"""
+        These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17900–17942).
+        """#).docListItem()
+
+        DocText(#"""
+        These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17880–17899).
         """#).docListItem()
 
         DocText(#"""
@@ -338,6 +402,22 @@ enum CoverageEvidenceClasses {
         """#).docListItem()
 
         DocText(#"""
+        These remain development and host/emulator gates, not release acceptance evidence. (sequences 17697–17815).
+        """#).docListItem()
+
+        DocText(#"""
+        These remain development and host/emulator gates, not release acceptance evidence. (sequences 17645–17696).
+        """#).docListItem()
+
+        DocText(#"""
+        These remain development and host/emulator gates, not release acceptance evidence. (sequences 17593–17644).
+        """#).docListItem()
+
+        DocText(#"""
+        These remain development and host/emulator gates, not release acceptance evidence. (sequences 17543–17592).
+        """#).docListItem()
+
+        DocText(#"""
         These are development gates, not acceptance evidence. (sequences 17489–17542).
         """#).docListItem()
 
@@ -349,6 +429,18 @@ enum CoverageEvidenceClasses {
 
         DocText(#"""
         These are evidence hygiene and compile-profile facts, not additional machine behavior. (sequences 19105–19160).
+        """#).docListItem()
+
+        DocText(#"""
+        This strengthens evidence hygiene without adding a runtime verdict. (sequences 19053–19104).
+        """#).docListItem()
+
+        DocText(#"""
+        This keeps asynchronous notification and later `qThreadStopInfo` evidence the same without manufacturing a trap on every CPU. (sequences 18947–18995).
+        """#).docListItem()
+
+        DocText(#"""
+        These are harness wiring corrections, not new machine contracts. (sequences 18947–18995).
         """#).docListItem()
 
         DocText(#"""

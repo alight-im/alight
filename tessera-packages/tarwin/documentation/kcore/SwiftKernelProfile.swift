@@ -31,7 +31,7 @@ enum SwiftKernelProfile {
         DocText("TARWIN-K0001: blocking context").docHeading(1).tocID("context-rule")
 
         DocText(#"""
-        TARWIN-K0001 is the context and sleeping-allocation rule. @AnyContext code may call @AnyContext code, permitted Swift core routines, annotated foreign routines, an @AnyContext protocol requirement, or a function value that is one of its own parameters. It may not construct KernelAllocationContext.sleepable: forwarding a caller-supplied allocation context is allowed because the context is then the caller's provenance, but creating the sleeping value inside nonblocking code is the point at which sleeping allocation originates.
+        TARWIN-K0001 is the context and sleeping-allocation rule. @AnyContext code may call @AnyContext code, permitted Embedded Swift core routines, annotated foreign routines, an @AnyContext protocol requirement, or a non-escaping function parameter whose caller supplied the body under the checked closure rule. An escaping function parameter is not a declared context: it may outlive the call that supplied it, so invoking one in @AnyContext is refused exactly like invoking an unknown stored closure. It may not construct KernelAllocationContext.sleepable: forwarding a caller-supplied allocation context is allowed because the context is then the caller's provenance, but creating the sleeping value inside nonblocking code is the point at which sleeping allocation originates.
         """#)
 
         DocText(#"""
@@ -39,13 +39,13 @@ enum SwiftKernelProfile {
         """#)
 
         DocText(#"""
-        Function-value discipline is deliberately narrow. A direct function_ref call is a direct call even though SIL represents the callee as an SSA value. Once thin_to_thick_function, convert_function, convert_escape_to_noescape, partial_apply or copy_block forms a function value, applying that value is not a direct call. Unless the value is a parameter whose caller supplied the function under the checked non-escaping closure rule, the call is refused. Loading a function value back from memory has no declared provenance and is refused for the same reason. This prevents a sleeping callee from being laundered behind storage that the whole-program context proof cannot inspect.
+        Function-value discipline is deliberately narrow. A direct function_ref call is a direct call even though SIL represents the callee as an SSA value. Once thin_to_thick_function, thick_to_thin_function, convert_function, convert_escape_to_noescape, partial_apply, copy_block, copy_block_without_escaping or one of the differentiation function-value instructions forms a function value, applying that value is not a direct call. Provenance conversions preserve the non-escaping bit and the identity of the body written at the call site, so representation changes cannot launder a sleeping closure past the pass-site check. Unless the value is a parameter whose caller supplied the function under the checked non-escaping closure rule, the call is refused. Loading a function value back from memory keeps provenance only while the checker can prove one consistent store to a local slot whose address does not escape; an ambiguous or escaped slot is refused for the same reason. This prevents a sleeping callee from being laundered behind storage that the whole-program context proof cannot inspect.
         """#)
 
         DocText("TARWIN-K0002: recursion").docHeading(1).tocID("recursion-rule")
 
         DocText(#"""
-        TARWIN-K0002 rejects recursion without a stated static depth bound. Direct recursion needs a bound above one. A cycle through several functions is admissible only when every member states a bound; stack analysis charges each member's worst frame multiplied by that bound, so no interleaving can produce more activations than the certified charge. A cycle member with no stated bound invalidates the analysis rather than receiving an optimistic approximation.
+        TARWIN-K0002 rejects recursion without a stated static depth bound. Direct recursion needs a bound above one. A cycle through several functions is admissible only when every member states a bound; stack analysis charges each member's worst frame multiplied by that bound, so no interleaving can produce more activations than the certified charge. The call graph is closed-world rather than merely textual: witness-table and vtable dispatch contributes the implementations it can reach, and a locally formed function value contributes the target its provenance denotes even though context checking still treats applying the value as indirect. A cycle member with no stated bound invalidates the analysis rather than receiving an optimistic approximation.
         """#)
 
         DocText(#"""
@@ -95,7 +95,7 @@ enum SwiftKernelProfile {
         DocText("Interpreting evidence").docHeading(1).tocID("evidence")
 
         DocText(#"""
-        A package-local check-kernel-profile run proves that the checked sources satisfy the rules under the exact compiler invocation used. The whole-image tarwin-kernel-check run is stronger because contexts cross module boundaries: an @AnyContext function in one module is only as safe as the callee it reaches in another. Neither is proof that the kernel boots, that a production scheduler backend implements the required atomic wait semantics, or that hardware accepted the image.
+        A package-local check-kernel-profile run proves that the checked sources satisfy the rules under the exact compiler invocation used. The whole-image tarwin-kernel-check run is stronger because contexts cross module boundaries: an @AnyContext function in one module is only as safe as the callee it reaches in another. A body-less declaration from another user module is therefore treated as sleepable evidence debt, never as a core-library routine; only the compiler's Embedded Swift core-library manglings, including the nonblocking atomic symbols of the compiler's admitted freestanding Synchronization module, receive that assumption. If a diagnostic names a missing dependency module, the correct repair is to include that module's SIL in the check, not to annotate around it. Neither run is proof that the kernel boots, that a production scheduler backend implements the required atomic wait semantics, or that hardware accepted the image.
         """#)
 
         DocText(#"""
