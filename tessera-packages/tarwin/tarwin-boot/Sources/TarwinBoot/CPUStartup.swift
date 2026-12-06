@@ -326,6 +326,35 @@ public struct CPUStartupController {
       UInt(bitPattern: processorBase) % UInt(MemoryLayout<FirmwareProcessor>.alignment) == 0
     else { return .failure(.misalignedInventory) }
 
+    // Validation must stay proportional at the section 32 processor
+    // ceiling. The immutable inventory cannot carry parser links and the
+    // state scratch is only one byte per CPU, so duplicate detection uses
+    // this fixed 16,384-slot open-addressed index: at most two keys (the
+    // hardware identity and ACPI UID) are inserted for each of at most
+    // 4,096 processors, keeping the table at most half full. A slot carries
+    // the inventory index plus the key namespace, and every hit is confirmed
+    // against the inventory because equal hashes are not duplicate evidence.
+    var duplicateSlots = InlineArray<16384, UInt16>(repeating: 0)
+    func duplicateProbe(_ key: UInt64, tag: UInt16, inventoryIndex: Int) -> Bool {
+      var probe = Int(processorIdentityProbeHash(key, tag: tag) & 16_383)
+      while true {
+        let stored = duplicateSlots[probe]
+        if stored == 0 {
+          duplicateSlots[probe] = processorIdentitySlotValue(inventoryIndex: inventoryIndex, tag: tag)
+          return false
+        }
+        let other = processorIdentitySlotInventoryIndex(stored)
+        if processorIdentitySlotTag(stored) == tag {
+          if tag == processorIdentityHardwareTag {
+            if processors[other].hardwareID == key { return true }
+          } else if processors[other].acpiUID == UInt32(key) {
+            return true
+          }
+        }
+        probe = probe + 1 == 16_384 ? 0 : probe + 1
+      }
+    }
+
     var boot: Int?
     for i in processors.indices {
       let processor = processors[i]
@@ -339,14 +368,12 @@ public struct CPUStartupController {
         return .failure(
           .malformedHardwareID(inventoryIndex: i, hardwareID: processor.hardwareID))
       }
-      for j in 0..<i {
-        if processors[j].hardwareID == processor.hardwareID {
-          return .failure(
-            .duplicateProcessorHardwareID(inventoryIndex: i, hardwareID: processor.hardwareID))
-        }
-        if let uid = processor.acpiUID, processors[j].acpiUID == uid {
-          return .failure(.duplicateProcessorACPIUID(inventoryIndex: i, acpiUID: uid))
-        }
+      if duplicateProbe(processor.hardwareID, tag: processorIdentityHardwareTag, inventoryIndex: i) {
+        return .failure(
+          .duplicateProcessorHardwareID(inventoryIndex: i, hardwareID: processor.hardwareID))
+      }
+      if let uid = processor.acpiUID, duplicateProbe(UInt64(uid), tag: processorIdentityACPIUIDTag, inventoryIndex: i) {
+        return .failure(.duplicateProcessorACPIUID(inventoryIndex: i, acpiUID: uid))
       }
       if processor.hardwareID == bootHardwareID { boot = i }
     }

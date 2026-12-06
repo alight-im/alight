@@ -98,6 +98,30 @@ enum KernelCorePrimitives {
         KernelRemoteCallQueue is the per-processor remote-function-call transport. A request is caller-owned and pinned, posting claims it by compare-exchange, and the empty-to-non-empty transition tells the sender exactly when an inter-processor interrupt is needed. The receiver detaches the queue atomically and drains oldest first. Routine and argument are opaque words because a closed composition dispatch table is checkable kernel code while an arbitrary stored function value is not.
         """#)
 
+        DocText("Intrusive multi-producer queues").docHeading(1).tocID("intrusive-mpsc")
+
+        DocText(#"""
+        KernelIntrusiveMPSCQueue is the general constant-time transport for many producers and one serialized consumer. Producers publish caller-owned link cells with an atomic head exchange and predecessor-link release store; the consumer advances a private tail and can process a bounded quantum however deep the queue becomes. The queue distinguishes empty from a producer whose head claim is visible but whose link is not, because treating that transient state as empty would turn a correct producer into lost work.
+        """#)
+
+        DocText(#"""
+        Its permanent stub cell is a memory-lifetime mechanism rather than sentinel convenience. Before ownership of a real node transfers to the consumer, the queue tail advances beyond that node. The consumer may therefore destroy or free the object inside its callback without leaving the queue with a dangling predecessor link. Reuse is permitted only after this ownership transfer; a cell still linked in the queue is not spare storage.
+        """#)
+
+        DocText("Translation shootdown coordination").docHeading(1).tocID("translation-shootdown")
+
+        DocText(#"""
+        KernelTranslationShootdown is the machine-independent evidence state machine for section 18.3 TLB maintenance. It does not know how an architecture invalidates a translation, whether a broadcast instruction exists, or how an inter-processor interrupt is sent. Those operations stay in the architecture composition. kcore owns the parts that are easy to get subtly wrong: one generation reservation, exact target capture, mailbox publication before signalling, local invalidation before acknowledgment, completion only after every captured target, and exact withdrawal when memory ownership abandons a target.
+        """#)
+
+        DocText(#"""
+        Target residency is captured at start. The explicit-target form copies an already materialized CPU set into caller-pinned scratch, so start and completion cost the number of targets rather than unrelated processors; the predicate form is for compositions that do not already carry that set. Duplicate explicit entries are signalled as supplied but cannot impersonate another CPU because completion always reads the mailbox named by the entry. The target half, serveTarget, samples the exact ticket owed by its own CPU mailbox, performs the architecture invalidation first and only then acknowledges. A ticket superseded by abandonment or retry is explicit uncertainty, never evidence for either generation.
+        """#)
+
+        DocText(#"""
+        Broadcast invalidation is used only when it is synchronous completion evidence for every captured target. IPI delivery is merely acceptance of delivery: completion still requires per-CPU acknowledgment. Abandonment is therefore deliberately not success. It withdraws the exact ticket so memory ownership can retry instead of waiting forever behind a removed or nonresponsive CPU, while backing remains unsafe until the repair generation completes.
+        """#)
+
         DocText("Static stack analysis").docHeading(1).tocID("stack-analysis")
 
         DocText(#"""

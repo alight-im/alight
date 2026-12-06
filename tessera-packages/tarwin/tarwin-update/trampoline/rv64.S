@@ -40,6 +40,32 @@ tarwin_soft_reboot_trampoline:
     csrc senvcfg, t3
     li t3, 0x40000
     csrc sstatus, t3
+    /* Tarwin's rv64 profile requires the H extension and runs in HS-mode, so
+     * there is no VMXON-like enable to remove.  The residue is instead the
+     * replaced kernel's hypervisor control state.  Write hstatus exactly as
+     * a 64-bit virtual-supervisor baseline (VSXL = 2) with SPV, SPVP, GVA
+     * and every trap, access and endianness control clear: inherited SPV
+     * alone would make the entered kernel's first sret continue toward
+     * virtual-supervisor state it never installed.  Turn guest second-stage
+     * translation and its VMID off, invalidate the replaced machine's guest
+     * translations, and clear the delegation, interrupt, counter,
+     * environment, guest-external, time-delta, interrupt-pending and
+     * trap-vector controls before the entered kernel can
+     * mistake them for state it installed itself. */
+    li t3, 0x200000000
+    csrw hstatus, t3
+    hfence.vvma zero, zero
+    csrw hgatp, zero
+    hfence.gvma zero, zero
+    csrw hedeleg, zero
+    csrw hideleg, zero
+    csrw hvip, zero
+    csrw hie, zero
+    csrw hcounteren, zero
+    csrw henvcfg, zero
+    csrw hgeie, zero
+    csrw htimedelta, zero
+    csrw htvec, zero
     csrw satp, zero
     sfence.vma
     mv t2, a0
@@ -77,8 +103,10 @@ tarwin_soft_reboot_trampoline:
 tarwin_soft_reboot_trampoline_end:
 .size tarwin_soft_reboot_trampoline, . - tarwin_soft_reboot_trampoline
 
-/* void tarwin_soft_reboot_install(page): copy the trampoline to the reserved
- * trampoline page and synchronize the instruction stream. */
+/* void tarwin_soft_reboot_install(linear, physical): copy the trampoline
+ * through `linear` to the reserved page that executes at `physical`.
+ * This architecture needs no copy-dependent relocation, so `physical` is
+ * not used by the copy routine itself. The instruction stream is then synchronized. */
 .balign 4
 .globl tarwin_soft_reboot_install
 .type tarwin_soft_reboot_install,@function

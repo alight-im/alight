@@ -26,6 +26,7 @@ private func didConstruct<T: ~Copyable>(_ value: consuming T?) -> Bool {
 private func withProcessBacking(
   slotCount: Int = 2,
   cellCount: Int = 4,
+  processLimit: UInt32 = 1,
   _ body: (
     borrowing JobTree, UnsafeMutablePointer<ObjectHeader>,
     UnsafeMutableBufferPointer<ThreadSlot>, UnsafeMutableBufferPointer<HandleCell>
@@ -62,7 +63,7 @@ private func withProcessBacking(
       source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process,
       maximumRights: TarwinRights.defaultCreated)!)
   let limits = JobLimits(
-    processes: 1, threadsPerProcess: 2, handlesPerProcess: 32, footprint: 8192,
+    processes: processLimit, threadsPerProcess: 2, handlesPerProcess: 32, footprint: 8192,
     cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2, entitlements: .max,
     denials: 0, killOnClose: false)
   guard let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits)
@@ -122,6 +123,33 @@ final class HandleNamespaceTests: XCTestCase {
     }
   }
 
+  func testNilBackedPositiveStorageConsumesNoEntropy() {
+    withProcessBacking { tree, processObject, slots, _ in
+      let nilCells = UnsafeMutableBufferPointer<HandleCell>(start: nil, count: 1)
+      var entropy = ScriptedEntropy(words: [0xffff_ffff_ffff_ff77])
+      let constructed = didConstruct(ProcessExecution(
+        header: .init(processObject), job: tree.root, tree: tree,
+        slots: slots, cells: nilCells, entropy: &entropy))
+      XCTAssertFalse(constructed)
+      XCTAssertEqual(entropy.draws, 0)
+      return false
+    }
+  }
+
+  func testAttachmentRefusalAfterEntropyDrawPublishesNoProcess() {
+    withProcessBacking(processLimit: 0) { tree, processObject, slots, cells in
+      var entropy = ScriptedEntropy(words: [0x1200_0000_0000_0093])
+      let constructed = didConstruct(ProcessExecution(
+        header: .init(processObject), job: tree.root, tree: tree,
+        slots: slots, cells: cells, entropy: &entropy))
+      XCTAssertFalse(constructed)
+      XCTAssertEqual(entropy.draws, 1)
+      XCTAssertEqual(tree.usage(tree.root)?.processes, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, 0)
+      return false
+    }
+  }
+
   func testPolicyOversizedHandleBackingConsumesNoEntropy() {
     withProcessBacking(cellCount: 33) { tree, processObject, slots, cells in
       var entropy = ScriptedEntropy(words: [0xffff_ffff_ffff_ff77])
@@ -141,6 +169,9 @@ final class HandleNamespaceTests: XCTestCase {
     let empty = UnsafeMutableBufferPointer<HandleCell>(start: nil, count: 0)
     var entropy = ScriptedEntropy(words: [0x1234])
     XCTAssertFalse(didConstruct(HandleNamespaceRandomness.makeTable(storage: empty, entropy: &entropy)))
+    XCTAssertEqual(entropy.draws, 0)
+    let nilBacked = UnsafeMutableBufferPointer<HandleCell>(start: nil, count: 1)
+    XCTAssertFalse(didConstruct(HandleNamespaceRandomness.makeTable(storage: nilBacked, entropy: &entropy)))
     XCTAssertEqual(entropy.draws, 0)
 
     entropy.words = [nil]

@@ -76,6 +76,20 @@ enum TrfsServerVolumesGuide {
         `NinePAuthenticatedTransport` is the record-protection adapter a network service can put between that endpoint stream and the 9P client after it has run authenticated key establishment. Tarwin's architecture deliberately keeps TLS, QUIC and VPN protocols in user space; this object does not replace their peer authentication or key schedule. It consumes fresh directional session keys plus a 32-byte channel binding, protects stream bytes as ChaCha20/Poly1305 records, authenticates sequence and length with the channel binding, hides record boundaries from the exact-byte 9P client and terminates the stream after any authentication or transport failure. Reordered, replayed, reflected, truncated or edited records produce no plaintext prefix. Endpoint identity, certificates or other peer proof, endpoint selection, reconnect policy and key erasure remain composition responsibilities; putting them inside the volume would make an unauthenticated test transport look like a security boundary.
         """#)
 
+        DocText("9P network servers").docHeading(1).tocID("ninep-network-servers")
+
+        DocText(#"""
+        `NinePServer` is the reverse composition: it exports one `WritableVolume` over one connected ordered exact-byte transport for a client that may be Linux, QEMU, another Tarwin process or the production `NinePVolume` client. The hosting network service remains responsible for accepting endpoints, authenticating peers, establishing keys and choosing concurrency. The server therefore composes with the same authenticated record transport and has no socket, DNS, certificate or ambient-user policy of its own.
+        """#)
+
+        DocText(#"""
+        The server implements strict fid state rather than translating paths: attach creates the root fid, walks keep exact parent/name lineage for entry mutation, zero-component walks clone, create consumes the parent fid into the new open object, xattr write fids apply only an exactly complete byte stream at clunk, and base removal clunks even on failure. Qid paths are volume-local object ids and qid versions are mutation generations under the server's exclusive ownership of the volume. Directory byte streams are cached by namespace generation and bounded across directories, so positioned reads of a large directory do not rescan every entry for every fragment while every namespace mutation invalidates stale ordering.
+        """#)
+
+        DocText(#"""
+        Dialect support is truthful rather than emulated. Base 9P2000 serves version, attach, walk, open/create, read/write, clunk/remove, stat, same-directory metadata rename, resize and no-touch sync; operations the dialect cannot express are unsupported. 9P2000.L serves Linux open/create/mkdir, statfs, getattr/setattr-size, readdir, fsync, replacement and cross-directory rename, unlinkat, hard links, symlinks and xattr streams. Backing volume errors map to Linux errno in that dialect and to exact string errors in base 9P. Timestamps and permission mutation are not invented because `WritableVolume` carries no such truthful metadata.
+        """#)
+
         DocText("Writable FAT").docHeading(1).tocID("writable-fat")
 
         DocText(#"""

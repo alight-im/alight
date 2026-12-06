@@ -178,8 +178,10 @@ tarwin_soft_reboot_clean:
     ret
 .size tarwin_soft_reboot_clean, . - tarwin_soft_reboot_clean
 
-/* void tarwin_soft_reboot_install(page): copy the trampoline to the reserved
- * trampoline page and make the copy executable-coherent. */
+/* void tarwin_soft_reboot_install(linear, physical): copy the trampoline
+ * through `linear` to the reserved page that executes at `physical`.
+ * This architecture needs no copy-dependent relocation, so `physical` is
+ * not used by the copy routine itself. The copy is then made executable-coherent. */
 .balign 16
 .globl tarwin_soft_reboot_install
 .type tarwin_soft_reboot_install,%function

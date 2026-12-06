@@ -214,9 +214,9 @@ func busyWait(nanoseconds wait: UInt64) {
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
         tbibPhysical: block, codeSegmentIs64Bit: probe_evidence(6) & (1 << 21) != 0),
       loadedImageExtents: images, physicalMemory: PhysicalMemory())
-      // CET, the protection-key, supervisor access and write-enforcement
-      // controls, PCIDE and PGE are the security and translation-caching
-      // state the trampoline clears.
+      // CET, FRED event delivery, the protection-key, supervisor access and
+      // write-enforcement controls, PCIDE and PGE are the security and
+      // translation-caching state the trampoline clears.
       && SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: probe_evidence(1), cr4: probe_evidence(3), efer: probe_evidence(4),
         rflags: probe_evidence(5))
@@ -297,6 +297,15 @@ func busyWait(nanoseconds wait: UInt64) {
       // user-access state the reserved trampoline must leave clear.
       && SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: probe_evidence(4), sstatus: probe_evidence(3))
+      // The mandatory H extension has no VMXON-like global enable. The exact
+      // baseline is therefore VSXL=2 alone in hstatus, with no guest
+      // second-stage translation or inherited delegation, interrupt pending/enable,
+      // counter, environment, time or trap-vector control.
+      && SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
+        hstatus: probe_evidence(33), hgatp: probe_evidence(34), hedeleg: probe_evidence(35),
+        hideleg: probe_evidence(36), hvip: probe_evidence(37), hie: probe_evidence(38), hcounteren: probe_evidence(39),
+        henvcfg: probe_evidence(40), hgeie: probe_evidence(41), htimedelta: probe_evidence(42),
+        htvec: probe_evidence(43))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }

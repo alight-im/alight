@@ -244,7 +244,9 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   public var provider: Provider
   /// Which thread runs the initializers of the images installed from now
   /// on: the main thread for the images of process creation, the loading
-  /// thread afterwards.
+  /// thread afterwards. Process composition uses
+  /// `startLoadingThreadImages` for that transition so the exact initial
+  /// thread, completed initializers and startup entry are reproved first.
   public var context: ImageInitializerContext
   /// One page of scratch, the installer's during each call.
   public var frame: UnsafeMutableBufferPointer<UInt8>

@@ -23,6 +23,14 @@ public struct FirmwareProcessor {
   /// Whether the platform description proves supervisor-level AIA (Ssaia
   /// with IMSIC interrupt file and APLIC wired domain) for this hart.
   public internal(set) var supervisorAIA = false
+  /// Boot-only duplicate-index slots. Parser output uses the four slots per
+  /// staged element as one 4n-entry open-addressed table while discovery is
+  /// in progress, then clears them before the inventory is returned. They
+  /// are not processor evidence and are never meaningful outside the parser.
+  var duplicateIndex0: UInt16 = 0
+  var duplicateIndex1: UInt16 = 0
+  var duplicateIndex2: UInt16 = 0
+  var duplicateIndex3: UInt16 = 0
   /// The normative Tarwin physical-processor limit (section 32). Firmware
   /// inventories larger than this are malformed for Tarwin even when the
   /// caller supplied enough scratch to hold them.
@@ -63,20 +71,94 @@ private struct StagedCPUs {
   let storage: UnsafeMutableBufferPointer<FirmwareProcessor>
   var count = 0
 
-  mutating func append(_ id: UInt64, uid: UInt32?) -> Bool {
-    guard count < storage.count else { return false }
-    switch family {
-    case .arm64: guard id & ~UInt64(0xff00_ffffff) == 0 else { return false }
-    case .x64: guard id < UInt32.max else { return false }
-    case .rv64: guard id != .max else { return false }
+  /// Zero the boot-only index storage. The table lives in output scratch so
+  /// discovery needs no heap or unbounded stack, and every slot is cleared
+  /// again before the parser returns evidence to its caller.
+  mutating func beginDuplicateIndex() {
+    for index in storage.indices {
+      storage[index].duplicateIndex0 = 0
+      storage[index].duplicateIndex1 = 0
+      storage[index].duplicateIndex2 = 0
+      storage[index].duplicateIndex3 = 0
     }
-    for i in 0..<count
-    where storage[i].hardwareID == id || (uid != nil && uid == storage[i].acpiUID) {
-      return false
+  }
+
+  /// Clear every index slot after discovery. Payload fields are unaffected;
+  /// these four words are internal parser state, not firmware evidence.
+  mutating func endDuplicateIndex() {
+    beginDuplicateIndex()
+  }
+
+  private func duplicateIndex(at slot: Int) -> UInt16 {
+    switch slot & 3 {
+    case 0: return storage[slot >> 2].duplicateIndex0
+    case 1: return storage[slot >> 2].duplicateIndex1
+    case 2: return storage[slot >> 2].duplicateIndex2
+    default: return storage[slot >> 2].duplicateIndex3
     }
-    storage[count] = .init(hardwareID: id, acpiUID: uid)
-    count += 1
-    return true
+  }
+
+  private mutating func setDuplicateIndex(_ value: UInt16, at slot: Int) {
+    switch slot & 3 {
+    case 0: storage[slot >> 2].duplicateIndex0 = value
+    case 1: storage[slot >> 2].duplicateIndex1 = value
+    case 2: storage[slot >> 2].duplicateIndex2 = value
+    default: storage[slot >> 2].duplicateIndex3 = value
+    }
+  }
+
+
+  /// Write one payload without erasing duplicate-index slots that happen to
+  /// live in the same output element. Slots are spread over the fixed table
+  /// independently of firmware order, so payload assignment must explicitly
+  /// carry them through until `endDuplicateIndex` clears the boot-only state.
+  fileprivate mutating func writePayload(_ payload: FirmwareProcessor, at index: Int) {
+    let index0 = storage[index].duplicateIndex0
+    let index1 = storage[index].duplicateIndex1
+    let index2 = storage[index].duplicateIndex2
+    let index3 = storage[index].duplicateIndex3
+    storage[index] = payload
+    storage[index].duplicateIndex0 = index0
+    storage[index].duplicateIndex1 = index1
+    storage[index].duplicateIndex2 = index2
+    storage[index].duplicateIndex3 = index3
+  }
+
+  /// Probe one key in the open-addressed duplicate index. Tag 0 is the
+  /// hardware identity namespace and tag 1 the ACPI UID namespace, so equal
+  /// integers in different firmware namespaces never alias. The table has
+  /// four slots per output element while at most two keys are inserted per
+  /// processor, keeping it at most half full; every hit is confirmed against
+  /// the staged payload because a hash collision is not duplicate evidence.
+  fileprivate func duplicateKeyExists(_ key: UInt64, tag: UInt16) -> Bool {
+    let tableEntries = storage.count * 4
+    var probe = Int(processorIdentityProbeHash(key, tag: tag) % UInt64(tableEntries))
+    while true {
+      let stored = duplicateIndex(at: probe)
+      if stored == 0 { return false }
+      let other = processorIdentitySlotInventoryIndex(stored)
+      if processorIdentitySlotTag(stored) == tag {
+        if tag == processorIdentityHardwareTag {
+          if storage[other].hardwareID == key { return true }
+        } else if storage[other].acpiUID == UInt32(key) {
+          return true
+        }
+      }
+      probe = probe + 1 == tableEntries ? 0 : probe + 1
+    }
+  }
+
+  /// Publish one key after validation has already proved it unique and after
+  /// capacity has been proved for its payload. The second probe is constant
+  /// time for the same reason as the uniqueness probe: the fixed table never
+  /// passes half full.
+  fileprivate mutating func publishDuplicateKey(_ key: UInt64, tag: UInt16, processorIndex: Int) {
+    let tableEntries = storage.count * 4
+    var probe = Int(processorIdentityProbeHash(key, tag: tag) % UInt64(tableEntries))
+    while duplicateIndex(at: probe) != 0 {
+      probe = probe + 1 == tableEntries ? 0 : probe + 1
+    }
+    setDuplicateIndex(processorIdentitySlotValue(inventoryIndex: processorIndex, tag: tag), at: probe)
   }
 }
 
@@ -118,15 +200,18 @@ private func stageFirmwareProcessor(
   guard validID else {
     return .invalidProcessorHardwareID(recordType: recordType, offset: offset, hardwareID: id)
   }
-  for index in 0..<cpus.count {
-    let existing = cpus.storage[index]
-    if existing.hardwareID == id { return .duplicateProcessorHardwareID(hardwareID: id) }
-    if existing.acpiUID == uid { return .duplicateProcessorACPIUID(acpiUID: uid) }
+  if cpus.duplicateKeyExists(id, tag: processorIdentityHardwareTag) {
+    return .duplicateProcessorHardwareID(hardwareID: id)
+  }
+  if cpus.duplicateKeyExists(UInt64(uid), tag: processorIdentityACPIUIDTag) {
+    return .duplicateProcessorACPIUID(acpiUID: uid)
   }
   guard cpus.count < cpus.storage.count else {
     return .processorScratchTooSmall(processorIndex: cpus.count, provided: cpus.storage.count)
   }
-  cpus.storage[cpus.count] = FirmwareProcessor(hardwareID: id, acpiUID: uid)
+  cpus.publishDuplicateKey(id, tag: processorIdentityHardwareTag, processorIndex: cpus.count)
+  cpus.publishDuplicateKey(UInt64(uid), tag: processorIdentityACPIUIDTag, processorIndex: cpus.count)
+  cpus.writePayload(FirmwareProcessor(hardwareID: id, acpiUID: uid), at: cpus.count)
   cpus.count += 1
   return nil
 }
@@ -161,6 +246,7 @@ public func admitMADTProcessors<S: ByteSource>(
   guard sum == 0 else { return .failure(.checksumMismatch) }
 
   var cpus = StagedCPUs(family: family, storage: storage)
+  cpus.beginDuplicateIndex()
   var pos: UInt64 = 44
   while pos < end {
     guard end - pos >= 2 else {
@@ -245,6 +331,7 @@ public func admitMADTProcessors<S: ByteSource>(
     pos += n
   }
   guard cpus.count != 0 else { return .failure(.emptyInventory) }
+  cpus.endDuplicateIndex()
   return .success(cpus.count)
 }
 
@@ -313,13 +400,14 @@ private func stageDeviceTreeProcessor(
   case .rv64: validID = id != .max
   }
   guard validID else { return .malformedHardwareID(hardwareID: id) }
-  for index in 0..<cpus.count where cpus.storage[index].hardwareID == id {
+  if cpus.duplicateKeyExists(id, tag: processorIdentityHardwareTag) {
     return .duplicateProcessorHardwareID(hardwareID: id)
   }
   guard cpus.count < cpus.storage.count else {
     return .processorScratchTooSmall(processorIndex: cpus.count, provided: cpus.storage.count)
   }
-  cpus.storage[cpus.count] = FirmwareProcessor(hardwareID: id, acpiUID: nil)
+  cpus.publishDuplicateKey(id, tag: processorIdentityHardwareTag, processorIndex: cpus.count)
+  cpus.writePayload(FirmwareProcessor(hardwareID: id, acpiUID: nil), at: cpus.count)
   cpus.count += 1
   return nil
 }
@@ -359,6 +447,7 @@ public func admitTreeProcessors<S: ByteSource>(
   }
   guard family != .x64 else { return .failure(.unsupportedProcessorFamily) }
   var cpus = StagedCPUs(family: family, storage: storage)
+  cpus.beginDuplicateIndex()
   var c = openTree(s)
   var parent = false
   var found = false
@@ -504,6 +593,7 @@ public func admitTreeProcessors<S: ByteSource>(
   }
   guard found else { return .failure(.missingCPUsNode) }
   guard cpus.count != 0 else { return .failure(.emptyInventory) }
+  cpus.endDuplicateIndex()
   return .success(DeviceTreeProcessorInventory(processorCount: cpus.count, treeBytes: c.total))
 }
 

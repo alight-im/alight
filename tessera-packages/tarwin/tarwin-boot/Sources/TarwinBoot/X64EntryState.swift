@@ -10,7 +10,10 @@ public struct X64KernelEntryEvidence {
   /// Raw `CR3` root page-table physical address the entry page walker starts
   /// from; only the low 52-bit physical mask participates.
   public let cr3: UInt64
-  /// Raw `CR4`; bit 12 (SMAP) must be clear at handoff.
+  /// Raw `CR4`. Section 6.6 imposes no feature-bit contract on it at the
+  /// firmware-to-kernel boundary; kernel entry code owns later protection
+  /// enabling, so the value is evidence for diagnosis rather than an
+  /// admission invariant.
   public let cr4: UInt64
   /// Raw `IA32_EFER`; bits 8 (LME) and 10 (LMA) must both be set.
   public let efer: UInt64
@@ -94,31 +97,100 @@ private func x64ExtentIdentityMapped<S: ByteSource>(
   }
 }
 
-/// Validate the x64 §6.6 kernel-entry state. Tarwin's boot implementation
-/// chooses four-level paging; the walker accepts 4 KiB, 2 MiB and 1 GiB leaves
-/// and requires every byte of every caller-established loaded-image extent and
-/// the TBIB page to be identity mapped. The extents themselves are external
-/// evidence of what was loaded; page-table bytes never establish that fact.
+/// The exact reason one x64 kernel-entry state sample is not §6.6 evidence.
+/// Control-register values are included where they are the failing evidence;
+/// page-table refusals name whether the loaded image or the handoff block was
+/// being walked.
+public enum X64KernelEntryStateFailure: Error, Equatable, Sendable {
+  /// Independent code-segment evidence does not prove 64-bit mode.
+  case codeSegmentNot64Bit
+  /// CR0.PE is clear.
+  case protectedModeDisabled(cr0: UInt64)
+  /// CR0.PG is clear.
+  case pagingDisabled(cr0: UInt64)
+  /// IA32_EFER.LME is clear.
+  case longModeNotEnabled(efer: UInt64)
+  /// IA32_EFER.LMA is clear, so the processor is not executing in 64-bit mode.
+  case longModeNotActive(efer: UInt64)
+  /// RFLAGS.IF is set at the entry instruction.
+  case interruptsEnabled(rflags: UInt64)
+  /// The claimed boot-information-block physical base is not 4 KiB aligned.
+  case misalignedBootInformationBlock(address: UInt64)
+  /// The aligned boot-information-block base cannot carry its 4 KiB extent.
+  case bootInformationExtentOverflow(address: UInt64)
+  /// `rdi` does not carry the same physical block address.
+  case handoffRegisterMismatch(rdi: UInt64, tbibPhysical: UInt64)
+  /// No loaded-image extent was supplied for the identity-map proof.
+  case noLoadedImageExtents
+  /// One loaded-image extent is not wholly identity mapped by the entry root.
+  case loadedImageNotIdentityMapped(index: Int)
+  /// The boot-information-block page itself is not identity mapped.
+  case bootInformationNotIdentityMapped
+}
+
+/// Validate the x64 §6.6 kernel-entry state with exact failure evidence.
+/// Tarwin's boot implementation chooses four-level paging; the walker accepts
+/// 4 KiB, 2 MiB and 1 GiB leaves and requires every byte of every
+/// caller-established loaded-image extent and the TBIB page to be identity
+/// mapped. The extents themselves are external evidence of what was loaded;
+/// page-table bytes never establish that fact.
+///
+/// Section 6.6 does not require any particular CR4 feature state at the
+/// firmware-to-kernel boundary. In particular CR4 bit 12 is FSGSBASE, not
+/// SMAP (SMAP is bit 21), and neither bit is part of the entry contract: the
+/// kernel's own entry code enables supervisor protections before other kernel
+/// code. Earlier validation that rejected bit 12 therefore refused a valid
+/// handoff while claiming to check a different architectural feature.
+public func checkX64KernelEntryState<S: ByteSource>(
+  evidence: X64KernelEntryEvidence, loadedImageExtents: UnsafeBufferPointer<Range<UInt64>>,
+  physicalMemory memory: S
+) -> Result<Void, X64KernelEntryStateFailure> {
+  guard evidence.codeSegmentIs64Bit else { return .failure(.codeSegmentNot64Bit) }
+  guard evidence.cr0 & 1 != 0 else { return .failure(.protectedModeDisabled(cr0: evidence.cr0)) }
+  guard evidence.cr0 & (UInt64(1) << 31) != 0 else {
+    return .failure(.pagingDisabled(cr0: evidence.cr0))
+  }
+  guard evidence.efer & (UInt64(1) << 8) != 0 else {
+    return .failure(.longModeNotEnabled(efer: evidence.efer))
+  }
+  guard evidence.efer & (UInt64(1) << 10) != 0 else {
+    return .failure(.longModeNotActive(efer: evidence.efer))
+  }
+  guard evidence.rflags & (UInt64(1) << 9) == 0 else {
+    return .failure(.interruptsEnabled(rflags: evidence.rflags))
+  }
+  guard evidence.tbibPhysical & 4095 == 0 else {
+    return .failure(.misalignedBootInformationBlock(address: evidence.tbibPhysical))
+  }
+  guard evidence.tbibPhysical <= UInt64.max - 4096 else {
+    return .failure(.bootInformationExtentOverflow(address: evidence.tbibPhysical))
+  }
+  guard evidence.rdi == evidence.tbibPhysical else {
+    return .failure(
+      .handoffRegisterMismatch(rdi: evidence.rdi, tbibPhysical: evidence.tbibPhysical))
+  }
+  guard !loadedImageExtents.isEmpty else { return .failure(.noLoadedImageExtents) }
+  for index in loadedImageExtents.indices {
+    guard x64ExtentIdentityMapped(
+      memory, cr3: evidence.cr3, extent: loadedImageExtents[index])
+    else { return .failure(.loadedImageNotIdentityMapped(index: index)) }
+  }
+  guard x64ExtentIdentityMapped(
+    memory, cr3: evidence.cr3,
+    extent: evidence.tbibPhysical..<(evidence.tbibPhysical + 4096))
+  else { return .failure(.bootInformationNotIdentityMapped) }
+  return .success(())
+}
+
+/// Boolean compatibility form of `checkX64KernelEntryState` for callers
+/// already on the terminal bad-boot path. New boot composition uses the
+/// checked form so the exact architectural refusal remains public evidence.
 public func x64KernelEntryStateValid<S: ByteSource>(
   evidence: X64KernelEntryEvidence, loadedImageExtents: UnsafeBufferPointer<Range<UInt64>>,
   physicalMemory memory: S
 ) -> Bool {
-  guard evidence.codeSegmentIs64Bit,
-    evidence.cr0 & 1 != 0, evidence.cr0 & (UInt64(1) << 31) != 0,
-    evidence.efer & (UInt64(1) << 8) != 0, evidence.efer & (UInt64(1) << 10) != 0,
-    evidence.cr4 & (UInt64(1) << 12) == 0,
-    evidence.rflags & (UInt64(1) << 9) == 0,
-    evidence.tbibPhysical & 4095 == 0,
-    evidence.tbibPhysical <= UInt64.max - 4096,
-    evidence.rdi == evidence.tbibPhysical,
-    !loadedImageExtents.isEmpty
+  guard case .success = checkX64KernelEntryState(
+    evidence: evidence, loadedImageExtents: loadedImageExtents, physicalMemory: memory)
   else { return false }
-  for index in loadedImageExtents.indices {
-    guard x64ExtentIdentityMapped(
-      memory, cr3: evidence.cr3, extent: loadedImageExtents[index])
-    else { return false }
-  }
-  return x64ExtentIdentityMapped(
-    memory, cr3: evidence.cr3,
-    extent: evidence.tbibPhysical..<(evidence.tbibPhysical + 4096))
+  return true
 }

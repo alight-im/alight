@@ -93,7 +93,7 @@ final class InstallKernel {
   init(instances: Int = 8, loads: Int = 32) throws {
     world = try ImageMemoryWorld(
       storage: [], processes: 1, objectSlots: 4 * instances + 4 * loads,
-      frames: 4 * instances + 6 * loads)
+      frames: 4 * instances + 6 * loads, pagesPerObject: 8)
     guard
       let made = ImageInstanceCache(
         nodes: pins.buffer(instances, ImageSharingCacheNode()),
@@ -775,6 +775,283 @@ final class ProcessImageInstallTests: XCTestCase {
 
       process.images.unloadAll(installer: &process.installer)
       XCTAssertTrue(process.isEmpty)
+    }
+  }
+
+  func testStartupDoesNotInvokeInitializersBeforeTheInitialStackExists() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LibTessera", variant: 7, tls: true)
+    let executable = try kernel.executable(imports: [("LibTessera", "value")], initializers: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+      let firstImage = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: firstImage))
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let stack = pins.pointer(ProcessThreadStack())
+      let scratch = pins.bytes(32)
+      var invoked = 0
+      let prepared = process.installer.prepareInitialThread(
+        process: &process.images, executable: 1, imageScratch: evidence, base: 1 << 41,
+        area: area, requestedStackBytes: 0, defaultStackBytes: 65536,
+        stackBase: (1 << 42) + 1, stack: stack, scratch: scratch, bootstrapChannel: 0x51
+      ) { _ in
+        invoked += 1
+        return true
+      }
+      XCTAssertEqual(prepared, .stackNotMade(.layoutRefused))
+      XCTAssertEqual(invoked, 0)
+      XCTAssertFalse(stack.pointee.isMade)
+      let startupLog = ImageMachineLog(storage: [])
+      var machine = LoggedImageMachine(log: startupLog, objects: kernel.objects)
+      XCTAssertEqual(
+        process.installer.discardInitialThread(
+          process: &process.images, area: area, stack: stack, machine: &machine),
+        ProcessInitialThreadTeardown(stackDiscarded: true, areaDiscarded: true, imagesUnloaded: true))
+      XCTAssertTrue(process.isEmpty)
+    }
+  }
+
+  func testLoadingThreadStartReprovesTheExactInitialThreadHandoff() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LibTessera", variant: 7, tls: true)
+    try kernel.framework("LateAfterStart", variant: 8, tls: true)
+    let executable = try kernel.executable(imports: [("LibTessera", "value")], initializers: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+
+      let firstImage = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: firstImage))
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let stack = pins.pointer(ProcessThreadStack())
+      let prepared = process.installer.prepareInitialThread(
+        process: &process.images, executable: 1, imageScratch: evidence, base: 1 << 41,
+        area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: 1 << 42,
+        stack: stack, scratch: pins.bytes(32), bootstrapChannel: 0x91
+      ) { _ in true }
+      guard case .prepared(let initial) = prepared else {
+        return XCTFail("startup was not prepared: \(prepared)")
+      }
+      XCTAssertEqual(process.installer.context, .processMainThread)
+
+      // A handoff fact cannot be substituted after preparation. The exact
+      // transition is nevertheless safe to repeat for a thread-machine retry.
+      let wrongPointer = ProcessInitialThread(
+        threadPointer: initial.threadPointer + 8, stack: initial.stack,
+        guardRange: initial.guardRange, entry: initial.entry)
+      XCTAssertEqual(
+        process.installer.startLoadingThreadImages(
+          process: process.images, executable: 1, initial: wrongPointer,
+          area: UnsafePointer(area), stack: UnsafePointer(stack)),
+        .initialThreadFactsMismatch)
+      XCTAssertEqual(process.installer.context, .processMainThread)
+
+      // Entry facts are independently admitted again: even the bootstrap
+      // argument cannot be substituted after preparation.
+      let wrongEntry = ProcessInitialThread(
+        threadPointer: initial.threadPointer, stack: initial.stack,
+        guardRange: initial.guardRange,
+        entry: UserProcessEntry(
+          pc: initial.entry.pc, argument: initial.entry.argument + 1,
+          typeTag: initial.entry.typeTag, systemCallRange: initial.entry.systemCallRange))
+      XCTAssertEqual(
+        process.installer.startLoadingThreadImages(
+          process: process.images, executable: 1, initial: wrongEntry,
+          area: UnsafePointer(area), stack: UnsafePointer(stack)),
+        .initialThreadFactsMismatch)
+      XCTAssertEqual(process.installer.context, .processMainThread)
+
+      XCTAssertEqual(
+        process.installer.startLoadingThreadImages(
+          process: process.images, executable: 1, initial: initial,
+          area: UnsafePointer(area), stack: UnsafePointer(stack)),
+        .started)
+      XCTAssertEqual(process.installer.context, .loadingThread)
+      XCTAssertEqual(
+        process.installer.startLoadingThreadImages(
+          process: process.images, executable: 1, initial: initial,
+          area: UnsafePointer(area), stack: UnsafePointer(stack)),
+        .alreadyStarted)
+
+      // After the exact transition an image is genuinely late: its TLS
+      // template is initialized in a thread that exists before the load
+      // answer, rather than being retroactively added to startup.
+      _ = process.state.addThread()
+      let writes = process.state.lateTLSWrites.count
+      XCTAssertEqual(process.loadLater("LateAfterStart").load, .loaded(first: 2, count: 1))
+      XCTAssertGreaterThan(process.state.lateTLSWrites.count, writes)
+
+      let startupLog = ImageMachineLog(storage: [])
+      var machine = LoggedImageMachine(log: startupLog, objects: kernel.objects)
+      XCTAssertTrue(
+        process.installer.discardInitialThread(
+          process: &process.images, area: area, stack: stack, machine: &machine).isComplete)
+    }
+    XCTAssertTrue(kernel.cache.validate())
+  }
+
+  func testLoadingThreadStartRefusesWhileInitializersAreIncomplete() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LibTessera", variant: 7)
+    let executable = try kernel.executable(imports: [("LibTessera", "value")], initializers: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+
+      let firstImage = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: firstImage))
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let stack = pins.pointer(ProcessThreadStack())
+      let prepared = process.installer.prepareInitialThread(
+        process: &process.images, executable: 1, imageScratch: evidence, base: 1 << 41,
+        area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: 1 << 42,
+        stack: stack, scratch: pins.bytes(32), bootstrapChannel: 0x92
+      ) { _ in false }
+      guard case .initializersNotRun = prepared else {
+        return XCTFail("initializer refusal did not stop preparation: \(prepared)")
+      }
+
+      // The area and stack are real committed memory, but entry admission is
+      // still closed because the first initializer was not invoked. Fabricated
+      // entry fields do not matter: admission refuses at the unfinished cursor.
+      let entry = UserProcessEntry(
+        pc: 0, argument: 0, typeTag: TarwinProcessEntry.typeTag, systemCallRange: 0..<1)
+      let initial = ProcessInitialThread(
+        threadPointer: area.pointee.threadPointer, stack: stack.pointee.range,
+        guardRange: stack.pointee.guardRange, entry: entry)
+      XCTAssertEqual(
+        process.installer.startLoadingThreadImages(
+          process: process.images, executable: 1, initial: initial,
+          area: UnsafePointer(area), stack: UnsafePointer(stack)),
+        .entryRefused(.initializersIncomplete))
+      XCTAssertEqual(process.installer.context, .processMainThread)
+
+      let startupLog = ImageMachineLog(storage: [])
+      var machine = LoggedImageMachine(log: startupLog, objects: kernel.objects)
+      XCTAssertTrue(
+        process.installer.discardInitialThread(
+          process: &process.images, area: area, stack: stack, machine: &machine).isComplete)
+    }
+    XCTAssertTrue(kernel.cache.validate())
+  }
+
+  func testInitialThreadTeardownWithdrawsStartupMemoryAndEveryImage() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LibTessera", variant: 7, tls: true)
+    let executable = try kernel.executable(imports: [("LibTessera", "value")], initializers: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+
+      let firstImage = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: firstImage))
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let stack = pins.pointer(ProcessThreadStack())
+      let scratch = pins.bytes(32)
+      let prepared = process.installer.prepareInitialThread(
+        process: &process.images, executable: 1, imageScratch: evidence, base: 1 << 41,
+        area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: 1 << 42,
+        stack: stack, scratch: scratch, bootstrapChannel: 0x51
+      ) { _ in true }
+      guard case .prepared(let initial) = prepared else {
+        return XCTFail("startup was not prepared: \(prepared)")
+      }
+      let areaRange = area.pointee.range
+      XCTAssertNotNil(process.state.space.pointee.lookup(initial.threadPointer, write: true, execute: false))
+      XCTAssertNotNil(process.state.space.pointee.lookup(initial.stack.lowerBound, write: true, execute: false))
+      XCTAssertEqual(protected.liveProcessCount, 1)
+      XCTAssertGreaterThan(kernel.cache.holds, 0)
+
+      let startupLog = ImageMachineLog(storage: [])
+      var machine = LoggedImageMachine(log: startupLog, objects: kernel.objects)
+      let outcome = process.installer.discardInitialThread(
+        process: &process.images, area: area, stack: stack, machine: &machine)
+
+      XCTAssertEqual(
+        outcome,
+        ProcessInitialThreadTeardown(stackDiscarded: true, areaDiscarded: true, imagesUnloaded: true))
+      XCTAssertTrue(outcome.isComplete)
+      XCTAssertFalse(stack.pointee.isMade)
+      XCTAssertFalse(area.pointee.isMade)
+      XCTAssertNil(process.state.space.pointee.queryMapping(initial.stack.lowerBound))
+      XCTAssertNil(process.state.space.pointee.queryMapping(initial.guardRange.lowerBound))
+      XCTAssertNil(process.state.space.pointee.queryMapping(areaRange.lowerBound))
+      XCTAssertEqual(startupLog.dataDestroyed, 2)
+      XCTAssertEqual(startupLog.revoked.count, 2)
+      XCTAssertEqual(startupLog.revoked.map { $0.base }, [initial.stack.lowerBound, areaRange.lowerBound])
+      XCTAssertEqual(
+        startupLog.revoked.map { $0.size }, [UInt64(initial.stack.count), UInt64(areaRange.count)])
+
+      // Image memory is withdrawn after the two initial-thread objects. The
+      // process holds neither module resources nor an executable entitlement.
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+      XCTAssertEqual(kernel.cache.holds, 0)
+    }
+    XCTAssertTrue(kernel.cache.validate())
+  }
+
+  func testInitialThreadTeardownReportsAPartialDiscardAndStillUnloadsImages() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LibTessera", variant: 7, tls: true)
+    let executable = try kernel.executable(imports: [("LibTessera", "value")], tls: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+
+      let firstImage = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: firstImage))
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let stack = pins.pointer(ProcessThreadStack())
+      let scratch = pins.bytes(32)
+      let areaResult = process.installer.makeMainThreadArea(
+        process: process.images, imageScratch: evidence, space: process.state.space,
+        base: 1 << 41, objects: kernel.objects, area: area, scratch: scratch)
+      guard case .made = areaResult else { return XCTFail("no thread area: \(areaResult)") }
+      XCTAssertEqual(
+        ProcessMainThreadStack.make(
+          requestedBytes: 0, defaultBytes: 65536, space: process.state.space,
+          base: 1 << 42, objects: kernel.objects, stack: stack),
+        .made)
+
+      // Conflicting ownership already removed the area mapping. Discard must
+      // report that exact partial state rather than pretend the object is
+      // gone; the independent stack and process images are still withdrawn.
+      let partialArea = area.pointee.range
+      XCTAssertTrue(
+        process.state.space.pointee.unmapRange(
+          base: partialArea.lowerBound, size: UInt64(partialArea.count)))
+      let startupLog = ImageMachineLog(storage: [])
+      var machine = LoggedImageMachine(log: startupLog, objects: kernel.objects)
+      let outcome = process.installer.discardInitialThread(
+        process: &process.images, area: area, stack: stack, machine: &machine)
+
+      XCTAssertEqual(
+        outcome,
+        ProcessInitialThreadTeardown(stackDiscarded: true, areaDiscarded: false, imagesUnloaded: true))
+      XCTAssertFalse(outcome.isComplete)
+      XCTAssertFalse(stack.pointee.isMade)
+      XCTAssertTrue(area.pointee.isMade)
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+      XCTAssertEqual(kernel.cache.holds, 0)
+      XCTAssertEqual(startupLog.dataDestroyed, 1)
     }
   }
 

@@ -96,8 +96,11 @@ extension ProcessImageMemoryInstaller {
   /// The returned value does not create the thread, place registers or enter
   /// user mode. It proves that those machine steps are now acting on exact
   /// TLS, stack, initializer and entry facts rather than reconstructing them
-  /// independently. Preparation performs no allocation; its cost is the
-  /// one-time TLS template copy plus one constant-time step per initializer.
+  /// independently. Once the thread machine has accepted those facts,
+  /// `startLoadingThreadImages` reproves the same handoff before later images
+  /// use loading-thread TLS and initializer semantics. Preparation performs
+  /// no allocation; its cost is the one-time TLS template copy plus one
+  /// constant-time step per initializer.
   public func prepareInitialThread(
     process: inout ProcessImageSet<Self>,
     executable index: Int,

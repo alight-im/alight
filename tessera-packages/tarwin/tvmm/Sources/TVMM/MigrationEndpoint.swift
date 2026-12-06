@@ -72,10 +72,17 @@ public struct MigrationSourceEndpoint: Sendable {
     session: MigrationSourceSession, key: MigrationAuthenticationKey,
     storagePlan: MigrationStoragePlan
   ) {
-    guard let storage = MigrationStorageSource(epoch: session.control.epoch, plan: storagePlan)
-    else { return nil }
-    self.init(session: session, key: key)
-    self.storage = storage
+    var storageSource: MigrationStorageSource?
+    if !storagePlan.objects.isEmpty {
+      guard let created = MigrationStorageSource(epoch: session.control.epoch, plan: storagePlan)
+      else { return nil }
+      storageSource = created
+    }
+    self.session = session
+    self.key = key
+    storage = storageSource
+    controlInput = MigrationAuthenticatedEnvelopeAssembler(
+      stream: .control, direction: .destinationToSource)
   }
 
   /// Bytes of an incomplete control envelope held for the current incoming
@@ -144,11 +151,18 @@ public struct MigrationSourceEndpoint: Sendable {
       var clearStorage = false
       if record.kind == .positions {
         if let current = storage {
-          guard let position = record.storagePosition,
-            let resumed = MigrationStorageSource(
-              epoch: current.epoch, plan: current.plan, resumingAt: position)
-          else { return .failure(.control(.phaseRejects)) }
-          resumedStorage = resumed
+          if current.cancelled {
+            // Cancellation is terminal for emission. Positions may still be
+            // accepted as control-plane evidence while abort is resolved, but
+            // reconstruction must not silently revive the data stream.
+            resumedStorage = current
+          } else {
+            guard let position = record.storagePosition,
+              let resumed = MigrationStorageSource(
+                epoch: current.epoch, plan: current.plan, resumingAt: position)
+            else { return .failure(.control(.phaseRejects)) }
+            resumedStorage = resumed
+          }
         } else if record.storagePosition != nil || record.storageFlags != 0 {
           return .failure(.control(.phaseRejects))
         } else {

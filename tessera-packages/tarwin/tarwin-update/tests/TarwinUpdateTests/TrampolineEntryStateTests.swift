@@ -97,7 +97,7 @@ import Testing
     #expect(
       SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: architecturalCR0, cr4: architecturalCR4, efer: 0xd00, rflags: flags))
-    for bit in [7, 11, 13, 14, 17, 20, 21, 22, 23, 24, 27] {
+    for bit in [7, 11, 13, 14, 17, 20, 21, 22, 23, 24, 27, 32] {
       #expect(
         !SoftRebootTrampolineEntryControl.x64Neutral(
           cr0: architecturalCR0, cr4: architecturalCR4 | (UInt64(1) << bit), efer: 0xd00,
@@ -137,6 +137,38 @@ import Testing
     #expect(
       !SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: configuration, sstatus: status | (1 << 18)))
+  }
+
+  /// rv64 has no VMXON-like hypervisor enable because the H extension is the
+  /// supervisor profile itself. The neutral handoff is therefore exact:
+  /// hstatus carries only the 64-bit virtual-supervisor baseline while guest
+  /// translation and every delegation, interrupt, counter, environment,
+  /// time and trap-vector control is zero.
+  @Test func rv64HypervisorControlNeutralStateIsExact() {
+    func neutral(
+      hstatus: UInt64 = 2 << 32, hgatp: UInt64 = 0, hedeleg: UInt64 = 0,
+      hideleg: UInt64 = 0, hvip: UInt64 = 0, hie: UInt64 = 0, hcounteren: UInt64 = 0,
+      henvcfg: UInt64 = 0, hgeie: UInt64 = 0, htimedelta: UInt64 = 0, htvec: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
+        hstatus: hstatus, hgatp: hgatp, hedeleg: hedeleg, hideleg: hideleg, hvip: hvip,
+        hie: hie, hcounteren: hcounteren, henvcfg: henvcfg, hgeie: hgeie,
+        htimedelta: htimedelta, htvec: htvec)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(hstatus: 0)
+    exact = exact && !neutral(hstatus: (2 << 32) | (1 << 21))
+    exact = exact && !neutral(hgatp: 1)
+    exact = exact && !neutral(hedeleg: 1)
+    exact = exact && !neutral(hideleg: 4)
+    exact = exact && !neutral(hvip: 4)
+    exact = exact && !neutral(hie: 4)
+    exact = exact && !neutral(hcounteren: 1)
+    exact = exact && !neutral(henvcfg: 1)
+    exact = exact && !neutral(hgeie: 2)
+    exact = exact && !neutral(htimedelta: 1)
+    exact = exact && !neutral(htvec: 0x8000_0000)
+    #expect(exact)
   }
 
   /// Every sampled non-argument integer register is independently

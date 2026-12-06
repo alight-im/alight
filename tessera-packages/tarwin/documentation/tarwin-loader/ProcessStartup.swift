@@ -67,10 +67,34 @@ enum TarwinProcessStartupGuide {
         A thread machine owns only the machine-specific act of entering user mode and making checked indirect calls. It does not re-sort initializers, infer the entry address, or treat missing TLS as a runtime-library problem. The loader's composition edge hands it exact ordering and admission evidence; the machine consumes that evidence once.
         """#)
 
+        DocText("The loading-thread transition is reproved").docHeading(1).tocID("loading-thread-transition")
+
+        DocText(#"""
+        Process creation does not end merely because startup preparation returned facts. The thread machine must accept those facts and the loader must complete the transition before the first return to user mode; only then may any subsequent framework use late-load semantics. `startLoadingThreadImages` is the loader-memory transition edge for that handoff. It independently admits the same `_tarwin_process_start` entry again from installer-owned file, protection and binder evidence, compares the exact bootstrap argument and system-call range, and requires the pinned area and stack records to be the memory named by the handoff. Only then does the installer's initializer context become `.loadingThread`.
+        """#)
+
+        DocText(#"""
+        This transition protects two distinct invariants. First, a late image's static TLS block must be initialized in threads that already exist; treating it as an initial image would silently omit that copy. Second, a late image's initializers belong to the calling thread, so moving the context before process-main-thread initializers are complete would invert the initializer contract. Repeating the same exact handoff is safe and answers `.alreadyStarted`; substituted memory or unfinished initializers change nothing.
+        """#)
+
+        DocText("Teardown is the reverse publication edge").docHeading(1).tocID("teardown")
+
+        DocText(#"""
+        Loader memory published for startup has the opposite lifetime order from construction. Once the thread machine owns terminal evidence, with the initial thread unable to run again and no other thread able to execute through the process, `discardInitialThread` first unmaps the initial stack, then the main-thread control-block/TLS area, and only then unloads the process's images newest first. The order matters because startup memory is the memory a first user frame names directly; image instances and cache holds are shared loader state beneath it.
+        """#)
+
+        DocText(#"""
+        Teardown is explicitly partial when ownership conflicts remain. If an address-space unmap refuses, the pinned record is left intact and the result says exactly which publication remains; the independent publications are still withdrawn rather than being kept as collateral damage. A complete result means no initial-stack object, no main-thread area object, no process image entry, no executable entitlement record and no image-instance hold remains. Retrying a partial teardown acts on the same pinned record rather than inventing a second stack or area.
+        """#)
+
+        DocText(#"""
+        Neither discard enters user mode nor infers thread termination. Stopping the thread and proving no user frame can remain alive are process/thread-machine facts. Treating memory teardown as thread termination would reverse the ownership edge and could let a still-running thread observe its stack or image bytes disappearing.
+        """#)
+
         DocText("Scale and failure shape").docHeading(1).tocID("scale")
 
         DocText(#"""
-        Initializer driving performs one constant-time record decode per initializer and advances each image cursor once. It never rescans a consumed record or scans another process. TLS template copying is bounded by template bytes and uses caller-pinned scratch in bounded chunks. Startup-entry validation decodes a fixed number of ELF words and uses the executable segment's existing program-header hint when available.
+        Initializer driving performs one constant-time record decode per initializer and advances each image cursor once. It never rescans a consumed record or scans another process. TLS template copying is bounded by template bytes and uses caller-pinned scratch in bounded chunks. Startup-entry validation decodes a fixed number of ELF words and uses the executable segment's existing program-header hint when available. Loading-thread transition reproof performs that bounded entry validation plus one cursor inspection for each image of the same process; it has no pairwise image interaction and no cost in other processes.
         """#)
 
         DocText(#"""

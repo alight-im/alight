@@ -94,6 +94,68 @@ private func checkedMADTFailure(
   #expect(ids(madt(x2APICRecords(4097)), .x64, capacity: 4097) == nil)
 }
 
+@Test func maximumScaleInventoryPreservesFirmwareOrderAndFindsDistantDuplicates() {
+  let reversed = (0..<4096).reversed().map { x2APIC(UInt32($0)) }.flatMap { $0 }
+  #expect(ids(madt(reversed), .x64, capacity: 4096) == (0..<4096).reversed().map(UInt64.init))
+
+  let distantDuplicate = x2APICRecords(4095) + x2APIC(0)
+  #expect(
+    checkedMADTFailure(madt(distantDuplicate), .x64, capacity: 4096)
+      == .duplicateProcessorHardwareID(hardwareID: 0))
+}
+
+@Test func collidingDuplicateIndexHashesStillRequireExactIdentityEvidence() {
+  // With capacity four the boot-only index has sixteen slots. Find real
+  // x2APIC identities that collide in it; acceptance of the distinct pair
+  // and refusal of the repeated one prove that the hash only chooses the
+  // probe chain while equality remains the firmware identity itself.
+  var first: UInt32?
+  var second: UInt32?
+  for candidate in 0..<UInt32(4096) {
+    let bucket = kernelMix64(UInt64(candidate)) & 15
+    if candidate == 0 { continue }
+    if kernelMix64(0) & 15 == bucket {
+      first = 0
+      second = candidate
+      break
+    }
+  }
+  guard let first, let second else {
+    Issue.record("no x2APIC hash collision found in the bounded test space")
+    return
+  }
+  let distinct = x2APIC(first) + x2APIC(second)
+  #expect(ids(madt(distinct), .x64, capacity: 4) == [UInt64(first), UInt64(second)])
+  let repeated = x2APIC(first) + x2APIC(second) + x2APIC(first)
+  #expect(
+    checkedMADTFailure(madt(repeated), .x64, capacity: 4)
+      == .duplicateProcessorHardwareID(hardwareID: UInt64(first)))
+}
+
+@Test func maximumScaleMADTInventoryBenchmark() {
+  // Re-parse the largest inventory Tarwin admits. The behavioural assertion
+  // is exact ordered output; the printed measurement is the boot-scale
+  // benchmark for the indexed duplicate proof rather than a wall-clock gate.
+  let table = madt(x2APICRecords(4096))
+  let source = HostBytes(table)
+  var output = Array(repeating: FirmwareProcessor.empty, count: 4096)
+  let clock = ContinuousClock()
+  var accepted = 0
+  let elapsed = clock.measure {
+    for _ in 0..<8 {
+      output.withUnsafeMutableBufferPointer { storage in
+        if case .success(let count) = admitMADTProcessors(source, family: .x64, into: storage),
+          count == 4096, storage[0].hardwareID == 0, storage[4095].hardwareID == 4095
+        {
+          accepted += 1
+        }
+      }
+    }
+  }
+  #expect(accepted == 8)
+  print("maximum-scale MADT inventory validation, 8 passes: \(elapsed)")
+}
+
 @Test func processorScratchExtentAndAlignment() {
   let valid = HostBytes(madt([0, 8, 7, 11, 1, 0, 0, 0]))
   let wrapping = UnsafeMutableBufferPointer(

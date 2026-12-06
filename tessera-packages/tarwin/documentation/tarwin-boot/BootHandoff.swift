@@ -47,6 +47,20 @@ enum BootHandoffDocumentation {
     believing any byte of the record.
     """#)
 
+    DocText("Immutable-map substitution refusal").docHeading(1).tocID("map-substitution")
+    DocText(#"""
+    Handoff admission validates the memory-map descriptor stream once, but
+    that stream remains caller-pinned while later phases use it to bind boot
+    artifacts. Structural revalidation alone would accept a well-formed
+    substituted map as a second opinion about the machine. The composition
+    therefore records a SHA-256 fingerprint of exactly the admitted descriptor
+    bytes and refuses a later ownership walk when the pinned bytes no longer
+    match, even if their replacement remains structurally valid. Spare pinning
+    capacity after the final descriptor is not boot evidence. The digest costs
+    one linear pass over bytes already being validated, allocates nothing and
+    never copies or takes ownership of the variable-sized map.
+    """#)
+
     DocText("Composition boundary").docHeading(1).tocID("composition")
     DocText(#"""
     `EarlyBootComposition` is the kernel's one machine-reaching early-boot

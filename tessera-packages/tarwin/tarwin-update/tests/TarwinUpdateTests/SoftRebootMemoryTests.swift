@@ -214,6 +214,38 @@ struct SoftRebootMemoryTests {
       SoftRebootJump(isa: .rv64, layout: plain, kernel: kernel, entryOffset: 0, processor: 3))
     #expect(rv.third == 3)
   }
+
+  /// x64's reverse LA57 transition is made in compatibility mode, whose far
+  /// pointers and CR3 write carry 32 bits. The trampoline page and the first
+  /// (root) translation page are therefore a low-memory placement contract:
+  /// exactly below 4 GiB is admitted, while either half above the boundary
+  /// refuses the jump before anything is stopped.
+  @Test func x64JumpKeepsTheTrampolineAndRootBelowTheCompatibilityBoundary() throws {
+    func lowLayout(base: UInt64) throws -> SoftRebootLayout {
+      try #require(
+        SoftRebootLayout(
+          reserved: PhysicalExtent(base: base, length: 0x1_0000), bootSetSize: 4096,
+          mapEntries: 1, pageSize: 4096, translationPages: 2))
+    }
+    func jump(in layout: SoftRebootLayout) -> SoftRebootJump? {
+      guard let kernel = layout.placingKernel(size: 4096, alignment: 4096, slide: 0) else { return nil }
+      return SoftRebootJump(isa: .x64, layout: layout, kernel: kernel, entryOffset: 0, processor: 0)
+    }
+
+    // With one-entry map padding of 8192 bytes, this base puts the root page
+    // exactly at the last page below 4 GiB. One page later the trampoline
+    // remains below the boundary but the root does not; with the reserved
+    // range itself at the boundary both low-half constraints fail.
+    let edge = try lowLayout(base: 0xffff_c000)
+    let admitted = jump(in: edge)
+    let highRoot = try lowLayout(base: 0xffff_e000)
+    let highTrampoline = try lowLayout(base: 0x1_0000_0000)
+    #expect(
+      edge.translation.base == 0xffff_f000 && admitted?.third == 0xffff_f000
+        && highRoot.trampoline.end <= UInt64(1) << 32
+        && highRoot.translation.base > 0xffff_f000 && jump(in: highRoot) == nil
+        && jump(in: highTrampoline) == nil)
+  }
 }
 
 /// Physical memory starting at address zero, as the x64 entry validator reads it.
@@ -240,6 +272,21 @@ struct SparsePhysicalBytes: ByteSource {
 }
 
 struct X64IdentityRootTests {
+  /// The reverse LA57 transition writes CR3 in compatibility mode, so only a
+  /// root page wholly below 4 GiB can be installed. Exactly the last low
+  /// page is valid; the first page above the boundary is refused rather
+  /// than truncated by the 32-bit write.
+  @Test func identityRootPlacementStopsAtTheCompatibilityBoundary() throws {
+    let pages = try #require(x64IdentityRootPages(limit: 0x1_0000_0000, gigabytePages: true))
+    var memory = [UInt8](repeating: 0, count: Int(pages) * 4096)
+    func write(at physical: UInt64) -> UInt64? {
+      memory.withUnsafeMutableBytes {
+        writeX64IdentityRoot(tables: $0, physical: physical, limit: 0x1_0000_0000, gigabytePages: true)
+      }
+    }
+    #expect(write(at: 0xffff_f000) == 0xffff_f000 && write(at: 0x1_0000_0000) == nil)
+  }
+
   @Test func theTablesSatisfyTheBootPackagesEntryValidator() throws {
     for gigabytePages in [false, true] {
       var memory = [UInt8](repeating: 0, count: 0x20_0000)

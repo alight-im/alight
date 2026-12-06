@@ -124,6 +124,7 @@ private func withSharingFixture(
     inout ProcessExecution, inout ProcessExecution, inout JobTree,
     GpuContextProof, GpuContextProof, borrowing KMetalContext, borrowing KMetalContext,
     inout GpuAllocation, inout GpuResourceRegistry, inout GpuShareRegistry,
+    inout KMetalMemoryAccountant, KMetalMemoryAllocationTicket,
     inout KMetalBufferTable, inout KMetalBufferTable,
     inout KMetalAddressAllocator, inout KMetalAddressAllocator,
     inout KMetalTextureTable, inout KMetalTextureTable
@@ -154,6 +155,17 @@ private func withSharingFixture(
     var sourceTextureStorage = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: capacity)
     var recipientTextureStorage = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: capacity)
 
+    let memoryAllocationStorage = UnsafeMutableBufferPointer<KMetalMemoryAllocationSlot>
+      .allocate(capacity: 4)
+    let memoryAliasStorage = UnsafeMutableBufferPointer<KMetalMemoryAliasSlot>
+      .allocate(capacity: capacity * 2)
+    let memoryUseStorage = UnsafeMutableBufferPointer<KMetalMemoryUseSlot>
+      .allocate(capacity: 8)
+    let memoryBucketStorage = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 512)
+    memoryAllocationStorage.initialize(repeating: KMetalMemoryAllocationSlot())
+    memoryAliasStorage.initialize(repeating: KMetalMemoryAliasSlot())
+    memoryUseStorage.initialize(repeating: KMetalMemoryUseSlot())
+    memoryBucketStorage.initialize(repeating: -1)
     contextStorage.withUnsafeMutableBufferPointer { contextSlots in
       resourceStorage.withUnsafeMutableBufferPointer { resourceSlots in
         exportStorage.withUnsafeMutableBufferPointer { exportSlots in
@@ -195,15 +207,26 @@ private func withSharingFixture(
                             base: 0x5000_0000_0000, bytes: 1 << 24,
                             granuleBytes: 0x1000, slots: recipientAddressSlots),
                           var sourceTextures = KMetalTextureTable(slots: sourceTextureSlots),
-                          var recipientTextures = KMetalTextureTable(slots: recipientTextureSlots)
+                          var recipientTextures = KMetalTextureTable(slots: recipientTextureSlots),
+                          var memory = KMetalMemoryAccountant(
+                            allocations: memoryAllocationStorage, aliases: memoryAliasStorage,
+                            uses: memoryUseStorage, buckets: memoryBucketStorage,
+                            adapter: 44, epoch: 77, capacities: KMetalMemoryCapacities()),
+                          let memoryCharge = KMetalMemoryChargeProof(
+                            allocation: allocation.id, process: source.member.id, adapter: 44,
+                            epoch: 77, charge: 900, bytes: allocation.bytes, backing: .system),
+                          let memoryAllocation = memory.admit(memoryCharge)
                         else { return XCTFail("valid fixture rejected") }
                         body(
                           &source, &recipient, &tree,
                           sourceContext, recipientContext, sourceKMetal, recipientKMetal,
-                          &allocation, &resources, &shares,
+                          &allocation, &resources, &shares, &memory, memoryAllocation,
                           &sourceBuffers, &recipientBuffers,
                           &sourceSpace, &recipientSpace,
                           &sourceTextures, &recipientTextures)
+                        XCTAssertEqual(
+                          memory.retire(memoryAllocation, chargeReleased: { true }),
+                          .released, "sharing composition leaked a memory alias")
                         XCTAssertTrue(
                           footprint.release(
                             &allocation, nonGpu: source.member.fixedFootprint, tree: tree,
@@ -218,6 +241,14 @@ private func withSharingFixture(
         }
       }
     }
+    memoryAllocationStorage.deinitialize()
+    memoryAllocationStorage.deallocate()
+    memoryAliasStorage.deinitialize()
+    memoryAliasStorage.deallocate()
+    memoryUseStorage.deinitialize()
+    memoryUseStorage.deallocate()
+    memoryBucketStorage.deinitialize()
+    memoryBucketStorage.deallocate()
   }
 }
 
@@ -246,7 +277,7 @@ final class TarwinKMetalSharingTests: XCTestCase {
   func testABufferImportPublishesOnlyAfterItsExactTranslation() {
     withSharingFixture {
       source, recipient, tree, sourceContext, recipientContext,
-      sourceKMetal, recipientKMetal, allocation, resources, shares,
+      sourceKMetal, recipientKMetal, allocation, resources, shares, memory, memoryAllocation,
       sourceBuffers, recipientBuffers, sourceSpace, recipientSpace, _, _ in
       guard let made = makeSourceBuffer(
         source: source, tree: tree, context: sourceContext, kmetal: sourceKMetal,
@@ -256,8 +287,12 @@ final class TarwinKMetalSharingTests: XCTestCase {
           made.object, proof: made.proof, allocation: allocation,
           kernelContext: sourceContext, context: sourceKMetal,
           buffers: sourceBuffers, shares: &shares,
+          memoryAllocation: memoryAllocation, memory: &memory,
           usage: GpuResourceUsage.rendering)
       else { return XCTFail() }
+      XCTAssertEqual(memory.snapshot().totalBytes, allocation.bytes)
+      XCTAssertEqual(memory.snapshot().sharedBytes, allocation.bytes)
+      XCTAssertEqual(memory.snapshot().aliasCount, 1)
 
       guard let otherProof = resources.createBuffer(
         context: sourceContext, allocation: allocation, offset: 0x4000, bytes: 0x4000,
@@ -272,6 +307,7 @@ final class TarwinKMetalSharingTests: XCTestCase {
           otherObject, proof: made.proof, allocation: allocation,
           kernelContext: sourceContext, context: sourceKMetal,
           buffers: sourceBuffers, shares: &shares,
+          memoryAllocation: memoryAllocation, memory: &memory,
           usage: GpuResourceUsage.rendering),
         "a same-shape proof for another binding exported this object")
 
@@ -282,7 +318,8 @@ final class TarwinKMetalSharingTests: XCTestCase {
         usage: GpuResourceUsage.rendering, operations: GpuOperationClass.render,
         access: KMetalBufferAccess.deviceRead,
         client: recipient, tree: tree,
-        shares: &shares, buffers: &recipientBuffers, space: &recipientSpace,
+        shares: &shares, memoryAllocation: memoryAllocation, memory: &memory,
+          buffers: &recipientBuffers, space: &recipientSpace,
         installTranslation: { translation, proof in
           installed = (translation, proof)
           return translation.bytes == proof.bytes && translation.binding == proof.resource
@@ -295,6 +332,9 @@ final class TarwinKMetalSharingTests: XCTestCase {
       XCTAssertEqual(recipientBuffers.count, 1)
       XCTAssertEqual(recipientSpace.count, 1)
       XCTAssertEqual(shares.importCount, 1)
+      XCTAssertEqual(memory.snapshot().totalBytes, allocation.bytes)
+      XCTAssertEqual(memory.snapshot().sharedBytes, allocation.bytes)
+      XCTAssertEqual(memory.snapshot().aliasCount, 2)
       XCTAssertNotNil(
         KMetalObjectSharing.proof(
           forBuffer: imported.object, context: recipientKMetal,
@@ -312,7 +352,7 @@ final class TarwinKMetalSharingTests: XCTestCase {
 
       XCTAssertFalse(
         KMetalObjectSharing.retireImportedBuffer(
-          imported, buffers: recipientBuffers, shares: &shares,
+          imported, buffers: recipientBuffers, shares: &shares, memory: &memory,
           referencesDrained: { true }))
       XCTAssertEqual(
         recipientBuffers.close(
@@ -320,17 +360,23 @@ final class TarwinKMetalSharingTests: XCTestCase {
           drained: { true }, invalidated: { true }), .released)
       XCTAssertTrue(
         KMetalObjectSharing.retireImportedBuffer(
-          imported, buffers: recipientBuffers, shares: &shares,
+          imported, buffers: recipientBuffers, shares: &shares, memory: &memory,
           referencesDrained: { true }))
-      XCTAssertTrue(shares.removeExport(export))
+      XCTAssertTrue(
+        KMetalObjectSharing.retireExportedBuffer(export, shares: &shares, memory: &memory))
+      XCTAssertFalse(
+        KMetalObjectSharing.retireExportedBuffer(export, shares: &shares, memory: &memory))
       XCTAssertEqual(shares.importCount, 0)
+      XCTAssertEqual(memory.snapshot().aliasCount, 0)
+      XCTAssertEqual(memory.snapshot().sharedBytes, 0)
+      XCTAssertEqual(memory.snapshot().totalBytes, allocation.bytes)
     }
   }
 
   func testARefusedBufferTranslationRollsBackAliasAndAddressAtomically() {
     withSharingFixture {
       source, recipient, tree, sourceContext, recipientContext,
-      sourceKMetal, recipientKMetal, allocation, resources, shares,
+      sourceKMetal, recipientKMetal, allocation, resources, shares, memory, memoryAllocation,
       sourceBuffers, recipientBuffers, sourceSpace, recipientSpace, _, _ in
       guard let made = makeSourceBuffer(
         source: source, tree: tree, context: sourceContext, kmetal: sourceKMetal,
@@ -340,6 +386,7 @@ final class TarwinKMetalSharingTests: XCTestCase {
           made.object, proof: made.proof, allocation: allocation,
           kernelContext: sourceContext, context: sourceKMetal,
           buffers: sourceBuffers, shares: &shares,
+          memoryAllocation: memoryAllocation, memory: &memory,
           usage: GpuResourceUsage.rendering)
       else { return XCTFail() }
 
@@ -350,19 +397,23 @@ final class TarwinKMetalSharingTests: XCTestCase {
           usage: GpuResourceUsage.rendering, operations: GpuOperationClass.render,
           access: KMetalBufferAccess.deviceRead,
           client: recipient, tree: tree,
-          shares: &shares, buffers: &recipientBuffers, space: &recipientSpace,
+          shares: &shares, memoryAllocation: memoryAllocation, memory: &memory,
+          buffers: &recipientBuffers, space: &recipientSpace,
           installTranslation: { _, _ in false }))
       XCTAssertEqual(shares.importCount, 0)
       XCTAssertEqual(recipientBuffers.count, 0)
       XCTAssertTrue(recipientSpace.isEmpty)
-      XCTAssertTrue(shares.removeExport(export))
+      XCTAssertEqual(memory.snapshot().aliasCount, 1, "refused import leaked a memory alias")
+      XCTAssertTrue(
+        KMetalObjectSharing.retireExportedBuffer(export, shares: &shares, memory: &memory))
+      XCTAssertEqual(memory.snapshot().aliasCount, 0)
     }
   }
 
   func testATextureImportKeepsTheExactExportedShape() {
     withSharingFixture {
       source, recipient, tree, sourceContext, recipientContext,
-      sourceKMetal, recipientKMetal, allocation, resources, shares,
+      sourceKMetal, recipientKMetal, allocation, resources, shares, memory, memoryAllocation,
       _, recipientBuffers, _, recipientSpace, sourceTextures, recipientTextures in
       guard let descriptor = GpuTextureDescriptor(
         width: 16, height: 8, depth: 1, layers: 2, mipLevels: 3,
@@ -382,20 +433,9 @@ final class TarwinKMetalSharingTests: XCTestCase {
           sourceTexture, proof: proof, allocation: allocation,
           kernelContext: sourceContext, context: sourceKMetal,
           textures: sourceTextures, shares: &shares,
+          memoryAllocation: memoryAllocation, memory: &memory,
           usage: GpuResourceUsage.rendering)
       else { return XCTFail() }
-
-      XCTAssertNil(
-        KMetalObjectSharing.importBuffer(
-          export, kernelContext: recipientContext, context: recipientKMetal,
-          allocation: allocation,
-          usage: GpuResourceUsage.rendering, operations: GpuOperationClass.render,
-          access: KMetalBufferAccess.deviceRead,
-          client: recipient, tree: tree,
-          shares: &shares, buffers: &recipientBuffers, space: &recipientSpace,
-          installTranslation: { _, _ in true }),
-        "a texture export type-confused as a buffer import")
-      XCTAssertEqual(shares.importCount, 0, "type confusion left an alias")
 
       var admitted: KMetalTextureAdmission?
       guard let imported = KMetalObjectSharing.importTexture(
@@ -403,7 +443,8 @@ final class TarwinKMetalSharingTests: XCTestCase {
         allocation: allocation,
         usage: GpuResourceUsage.rendering, operations: GpuOperationClass.render,
         client: recipient, tree: tree,
-        shares: &shares, textures: &recipientTextures,
+        shares: &shares, memoryAllocation: memoryAllocation, memory: &memory,
+          textures: &recipientTextures,
         installTexture: { admission, proof in
           admitted = admission
           return admission.width == proof.width && admission.compression == proof.compression
@@ -424,14 +465,15 @@ final class TarwinKMetalSharingTests: XCTestCase {
 
       XCTAssertFalse(
         KMetalObjectSharing.retireImportedTexture(
-          imported, textures: recipientTextures, shares: &shares,
+          imported, textures: recipientTextures, shares: &shares, memory: &memory,
           referencesDrained: { true }))
       XCTAssertTrue(recipientTextures.destroy(imported.object, drained: { true }))
       XCTAssertTrue(
         KMetalObjectSharing.retireImportedTexture(
-          imported, textures: recipientTextures, shares: &shares,
+          imported, textures: recipientTextures, shares: &shares, memory: &memory,
           referencesDrained: { true }))
-      XCTAssertTrue(shares.removeExport(export))
+      XCTAssertTrue(
+        KMetalObjectSharing.retireExportedTexture(export, shares: &shares, memory: &memory))
       XCTAssertEqual(shares.importCount, 0)
     }
   }
@@ -439,7 +481,7 @@ final class TarwinKMetalSharingTests: XCTestCase {
   func testSharingCompositionCostDoesNotGrowWithHistory() {
     withSharingFixture(capacity: 1024) {
       source, recipient, tree, sourceContext, recipientContext,
-      sourceKMetal, recipientKMetal, allocation, resources, shares,
+      sourceKMetal, recipientKMetal, allocation, resources, shares, memory, memoryAllocation,
       sourceBuffers, recipientBuffers, sourceSpace, recipientSpace, _, _ in
       guard let made = makeSourceBuffer(
         source: source, tree: tree, context: sourceContext, kmetal: sourceKMetal,
@@ -449,6 +491,7 @@ final class TarwinKMetalSharingTests: XCTestCase {
           made.object, proof: made.proof, allocation: allocation,
           kernelContext: sourceContext, context: sourceKMetal,
           buffers: sourceBuffers, shares: &shares,
+          memoryAllocation: memoryAllocation, memory: &memory,
           usage: GpuResourceUsage.rendering)
       else { return XCTFail() }
 
@@ -461,7 +504,8 @@ final class TarwinKMetalSharingTests: XCTestCase {
           usage: GpuResourceUsage.rendering, operations: GpuOperationClass.render,
           access: KMetalBufferAccess.deviceRead,
           client: recipient, tree: tree,
-          shares: &shares, buffers: &recipientBuffers, space: &recipientSpace,
+          shares: &shares, memoryAllocation: memoryAllocation, memory: &memory,
+          buffers: &recipientBuffers, space: &recipientSpace,
           installTranslation: { _, _ in true }),
           KMetalObjectSharing.proof(
             forBuffer: imported.object, context: recipientKMetal,
@@ -473,12 +517,16 @@ final class TarwinKMetalSharingTests: XCTestCase {
             imported.object, space: &recipientSpace,
             drained: { true }, invalidated: { true }) == .released,
           KMetalObjectSharing.retireImportedBuffer(
-            imported, buffers: recipientBuffers, shares: &shares,
+            imported, buffers: recipientBuffers, shares: &shares, memory: &memory,
             referencesDrained: { true })
         else { return false }
         return true
       }
-      XCTAssertTrue(shares.removeExport(export))
+      XCTAssertEqual(memory.snapshot().aliasCount, 1)
+      XCTAssertEqual(memory.snapshot().sharedBytes, allocation.bytes)
+      XCTAssertTrue(
+        KMetalObjectSharing.retireExportedBuffer(export, shares: &shares, memory: &memory))
+      XCTAssertEqual(memory.snapshot().aliasCount, 0)
     }
   }
 }

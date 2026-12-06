@@ -374,6 +374,8 @@ private func storageTestPlan() throws -> (
       shape: shape, target: machine.snapshotTarget, storagePlan: plan))
   #expect(source.makeStorageTransfer(epoch: 43) != nil)
   #expect(target.makeStorageReceiver(epoch: 43) != nil)
+  #expect(target.makeTransfer(epoch: 43)?.storage != nil)
+  #expect(target.makeTransfer(epoch: 43)?.storagePosition != nil)
 
   let missingDisk = try #require(MigrationStoragePlan(objects: [disk0, pmem]))
   #expect(

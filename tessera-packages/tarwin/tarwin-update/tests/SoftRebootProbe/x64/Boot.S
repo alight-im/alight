@@ -2,7 +2,9 @@
  * Soft-reboot probe, x64: entry and machine primitives of the old and the
  * new kernel.  The old kernel (PROBE_OLD) is entered by QEMU through PVH in
  * 32-bit protected mode and establishes long mode with an identity map of
- * the low 4 GiB; the new kernel is entered by the reserved trampoline in
+ * the low 4 GiB, entering five-level paging where the machine implements
+ * LA57 so the trampoline's reverse mode transition is exercised; the new
+ * kernel is entered by the reserved trampoline in
  * long mode and records the state it was entered in before it changes
  * anything.  COM1 and the debug-exit device are the harness's reporting
  * path.
@@ -43,6 +45,24 @@ long_entry:
     movw %ax, %ss
     movw %ax, %fs
     movw %ax, %gs
+    /* Where the machine implements LA57, run the old kernel in five-level
+     * paging.  The trampoline being probed owes the next kernel tarboot's
+     * four-level entry contract even from that state, so the probe must not
+     * exercise only the already-four-level path.  The mode transition itself
+     * is the architectural inverse: compatibility mode, paging off, LA57 on,
+     * a five-level root, paging on and a far return to 64-bit code. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb probe_machine_ready
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x10000, %ecx           /* CPUID.7.0:ECX bit 16: LA57 */
+    jz probe_machine_ready
+    ljmp *probe_far32(%rip)
+
+probe_machine_ready:
     /* Where the processor implements each supervisor control this low-half
      * probe can arm, make it the old kernel's inherited security state so the
      * probe proves the trampoline cleared it rather than merely finding a
@@ -77,12 +97,63 @@ long_entry:
     jz 7f
     or $0x1000000, %rax           /* PKS */
 7:  mov %rax, %cr4
+    /* FRED is in leaf 7 subleaf 1 rather than the control leaf above. Where
+     * implemented, arm the old kernel's event-delivery mode as positive
+     * residue; the copied trampoline must return the entered kernel to the
+     * architectural choice of its own FRED or IDT machinery. */
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test %eax, %eax               /* subleaf 1 exists only when the count is nonzero */
+    jz 1f
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x20000, %eax           /* CPUID.7.1:EAX bit 17: FRED */
+    jz 1f
+    mov %cr4, %rax
+    bts $32, %rax                 /* FRED */
+    mov %rax, %cr4
 1:  mov %rsi, probe_evidence_words(%rip)
     lea probe_stack_top(%rip), %rsp
     xor %ebp, %ebp
     call probe_main
 0:  hlt
     jmp 0b
+
+/* Enter five-level paging from the probe's initial four-level long mode.
+ * The whole kernel is below 4 GiB, so the memory far pointers used by both
+ * halves are 32-bit architectural values.  The five-level root reuses the
+ * existing level-four table as its first child; translation therefore does
+ * not change while the mode does. */
+.code32
+probe_la57_compatibility:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr0, %eax
+    andl $0x7fffffff, %eax        /* paging off */
+    movl %eax, %cr0
+    movl %cr4, %eax
+    orl $0x1000, %eax             /* LA57 */
+    movl %eax, %cr4
+    movl $probe_l5, %eax
+    movl %eax, %cr3
+    movl %cr0, %eax
+    orl $0x80000000, %eax         /* paging on */
+    movl %eax, %cr0
+    ljmp *probe_far64
+
+.code64
+probe_la57_64:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    jmp probe_machine_ready
 #else
 .section .text.boot,"ax",@progbits
 .code64
@@ -346,10 +417,28 @@ probe_gdt:
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */
     .quad 0x00cf93000000ffff      /* 0x10: flat data */
 #ifdef PROBE_OLD
+    .quad 0x00cf9b000000ffff      /* 0x18: flat 32-bit compatibility code */
 probe_gdtr:
-    .word 23
+    .word 31
     .quad probe_gdt
-/* The boot identity map: the low 4 GiB with 2 MiB pages. */
+/* The memory far pointers of the LA57 mode transition. Their offsets are
+ * 32-bit because compatibility mode cannot consume more; every target is in
+ * the probe's low fixed image. */
+.balign 8
+probe_far32:
+    .long probe_la57_compatibility
+    .word 0x18
+    .word 0
+probe_far64:
+    .long probe_la57_64
+    .word 0x08
+    .word 0
+/* The boot identity map: the low 4 GiB with 2 MiB pages. probe_l5 reuses
+ * probe_l4 as its first child when the old kernel enters five-level mode. */
+.balign 4096
+probe_l5:
+    .quad probe_l4 + 3
+    .zero 4096 - 8
 .balign 4096
 probe_l4:
     .quad probe_l3 + 3

@@ -46,6 +46,7 @@ public enum HandleNamespaceRandomness {
     storage: UnsafeMutableBufferPointer<HandleCell>, entropy: inout Source
   ) -> HandleTable? {
     guard storage.count > 0, storage.count <= Int(HandleLayout.maximumSlots),
+      storage.baseAddress != nil,
       let salt = drawSalt(from: &entropy)
     else { return nil }
     return unsafe HandleTable(storage: storage, salt: salt)
