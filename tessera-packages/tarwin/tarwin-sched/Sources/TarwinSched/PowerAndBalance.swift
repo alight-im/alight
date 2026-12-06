@@ -419,10 +419,11 @@ public func idleWakeLatencyTolerance<Machine: SchedulerMachine & ~Copyable>(
   return sawUnknownClass ? 0 : tolerance
 }
 
-/// Compose section 12.7.2: prediction from the next programmed wake, tightest
-/// QoS latency tolerance from the resident mix, and platform-state selection.
-/// The caller holds the CPU queue lock and applies the plan to the transition
-/// that may enter idle.
+/// Compose section 12.7.2: prediction from this CPU's completed idle
+/// residencies capped by the next programmed wake, tightest QoS latency
+/// tolerance from the resident mix, and platform-state selection. The caller
+/// holds the CPU queue lock and applies the plan to the transition that may
+/// enter idle.
 // Invariant: Passes the caller's `states` buffer on unchanged;
 // `selectIdleState` reads it only through its own indices.
 @_semantics("tarwin.context.any")
@@ -430,7 +431,7 @@ public func idleGovernorPlan<Machine: SchedulerMachine & ~Copyable>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
   states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
 ) -> IdleGovernorPlan {
-  let prediction = predictedIdleDuration(now: now, nextWakeAt: nextWakeAt)
+  let prediction = heart.predictedIdleDuration(now: now, nextWakeAt: nextWakeAt)
   let tolerance = idleWakeLatencyTolerance(heart: &heart, policy: latencyPolicy)
   return unsafe IdleGovernorPlan(
     state: selectIdleState(

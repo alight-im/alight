@@ -44,7 +44,10 @@ import PackageDescription
 // - `TarwinArchHostedMM`: the hosted translation cache as tarwin-mm's
 //   `TranslationInvalidator`, with exact ranges widened only as far as the
 //   address-space identifier and broadcastless units completed through the
-//   machine's remote-call interrupt (sections 13.1 and 18.3).
+//   machine's remote-call interrupt (sections 13.1 and 18.3), plus the
+//   host-page-profile `TranslationFormat` and direct-map table memory that
+//   make production `UserPageTable` edits publish, protect, split and remove
+//   translations in that same cache.
 let package = Package(
   name: "TarwinArchHostedKernelPorts",
   platforms: [.macOS(.v26)],
@@ -155,6 +158,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "KCore", package: "kcore"),
       ]),
     .testTarget(
       name: "TarwinArchHostedMMTests",

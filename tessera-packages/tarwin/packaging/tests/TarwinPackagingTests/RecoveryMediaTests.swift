@@ -154,11 +154,14 @@ private struct RecoveryPackageFixture {
   var wholeImageBytes: UInt64
 }
 
-private func preparePackage(imageSectors: UInt64 = 2) throws -> RecoveryPackageFixture {
+private func preparePackage(
+  imageSectors: UInt64 = 2, trainWeek: UInt8 = 1
+) throws -> RecoveryPackageFixture {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-  let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+  let train = try XCTUnwrap(
+    TarwinTrainVersion(year: 26, month: 11, week: trainWeek))
   let wholeDelta = try makeWholeImage(sectorCount: imageSectors)
   let bootA = try makeBootSet(slot: "A", targetRoot: wholeDelta.root)
   let bootB = try makeBootSet(slot: "B", targetRoot: wholeDelta.root)
@@ -286,7 +289,9 @@ final class RecoveryMediaTests: XCTestCase {
     let kernel = sha256([2])
     let publication = TrainPublicationReport(
       train: train, systemRoot: root, securityVersion: 7, kernelDigest: kernel,
-      wholeImageBytes: 1, deltaBases: [], kernelArchitecture: .aarch64)
+      wholeImageBytes: 1, kernelChanged: true, firmwareChanged: false,
+      tarbootChanged: false, trainWindow: TrainWindow(first: train), deltaBases: [],
+      kernelArchitecture: .aarch64)
     let matching = RecoveryBootSetReport(
       securityVersion: 7, systemRoot: root, kernelDigest: kernel,
       kernelOptions: 0, debugImage: false, kernelArchitecture: .aarch64)
@@ -1874,7 +1879,7 @@ final class RecoveryMediaTests: XCTestCase {
   func testReleaseBundleValidationRejectsAMixedTransportFamily() throws {
     let firstFixture = try preparePackage(imageSectors: 2)
     defer { remove(firstFixture) }
-    let secondFixture = try preparePackage(imageSectors: 3)
+    let secondFixture = try preparePackage(trainWeek: 2)
     defer { remove(secondFixture) }
     let firstInput = try writeRecoveryInputs(targetRoot: firstFixture.targetRoot)
     defer { try? FileManager.default.removeItem(at: firstInput.directory) }

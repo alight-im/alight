@@ -1,7 +1,7 @@
 # ACPI thermal zones and fans
 
 The drivers of the thermal objects ACPI firmware describes (DeviceKit.md
-6.4 and 14.2, ACPI 6.4 section 11): thermal zones and fans (`PNP0C0B`),
+6.4 and 14.2, ACPI 6.5 section 11): thermal zones and fans (`PNP0C0B`),
 and the active cooling between them.
 
 The kernel reads the same zones for its own policy, which gives up
@@ -18,23 +18,35 @@ and fan speeds.
   - `ACPIThermalZoneDriver` offers a zone under the `Thermal` family
     (`ThermalZoneEndpoint`). It reads the trip points (`_CRT`, `_HOT`,
     `_PSV`, `_AC0` to `_AC9`), the devices of each active trip point
-    (`_ALx`) and the polling period (`_TZP`) when it starts, when firmware
-    says they changed (`Notify` 0x81, 0x82) and on resume; it reads the
-    temperature (`_TMP`) on `Notify` 0x80, on each poll and when a client
-    asks. Temperatures are millidegrees Celsius, converted as the kernel
-    converts them.
+    (`_ALx`), passive-cooling evidence (`_PSL`, `_TC1`, `_TC2`, `_TFP`,
+    `_TSP`, `_MTL`), zone association evidence (`_TZD`, `_TSN`), the zone's
+    name (`_STR`), thermal relationships (`_ART`, `_TRT`) and the polling
+    period (`_TZP`) when it starts, when firmware says they changed
+    (`Notify` 0x81, 0x82, 0x83) and on resume; it reads the temperature
+    (`_TMP`) on `Notify` 0x80, on each poll and when a client asks. `_SCP`
+    is exposed as an explicit cooling-policy operation and causes the same
+    full re-read. Temperatures are millidegrees Celsius, converted as the
+    kernel converts them. `_RTV` is honoured before any of them is read:
+    a relative zone's critical trip point is the absolute zero reference
+    and every other temperature is its signed offset below that reference.
   - `ThermalTrips.cooling(at:)` is what a temperature asks of each cooling
     device the zone names (`CoolingRequest`): nothing below the coolest
     trip point that lists the device, the hottest one reached otherwise,
-    and everything when the temperature is not known.
+    and everything when the temperature is not known. When `_ART` exists it
+    is authoritative in place of `_ALx`; requests carry its exact maximum
+    fan percentage for the reached trip point.
   - `ACPIFanDriver` offers a fan under the `Thermal` family
     (`CoolingDeviceEndpoint`): what it is (`_FIF`), its curve (`_FPS`),
     what it is doing (`_FST`), and `setCooling`, which is `_FSL` with the
     state firmware names for the trip point reached, or a proportional
-    place on the curve or share of full speed where it names none. A fan
-    with no `_FSL` is switched by its node's power state. The fan keeps to
-    its request across sleep and is left at full speed when its driver
-    stops.
+    place on the curve or share of full speed where it names none. The
+    revision-zero shapes are exact: duplicate or reserved `_FPS` trip
+    points, out-of-range fine-control percentages and malformed `_FST`
+    answers are refused. Advanced control exists only when all four
+    advanced methods exist; a partial interface is ACPI 1.0 power control.
+    Level zero turns any `_FSL` fan off whether or not its curve carries
+    an explicit zero state. The fan keeps to its request across sleep and
+    is left at full speed when its driver stops.
 - `ACPIThermalFirmware` joins them to `drivers/platform`.
   - `ACPIPlatform.thermalZones` finds the zones in the namespace and gives
     each the node description the platform process publishes it with;
@@ -48,10 +60,11 @@ A zone firmware fails to answer for has no temperature, never its last
 one, and keeps the cooling devices it was known to have so that they are
 asked for everything.
 
-Not here: passive cooling (`_PSL`, `_TC1`, `_TC2`, `_TSP`), which is the
-kernel's performance policy; the cooling policy method (`_SCP`); thermal
-relationship tables (`_ART`, `_TRT`); and acting on `_HOT` and `_CRT`,
-which the kernel does from its own reading.
+Not here: throttling processors from passive-cooling evidence, which is the
+kernel's performance policy; choosing a cooling policy, which belongs to
+the power service; interpreting `_TRT` reserved fields or inferring skin
+temperature; and acting on `_HOT` and `_CRT`, which the kernel does from
+its own reading.
 
 ## Evidence
 
@@ -64,6 +77,7 @@ answers are written out by hand. `ScaleTests` measures a temperature
 notification and a fan set through firmware (and counts the method
 evaluations of each), a zone's change among 10 and among 10,000 zones
 (only the zone's own fans are set), what a zone with ten trip points
-asks, and a notification finding its zone among a thousand routes.
+asks, active-relationship cooling over a 256-entry table, and a
+notification finding its zone among a thousand routes.
 
     nice -n 10 swift test -j 2 --filter ACPIThermalDevicesTests

@@ -77,7 +77,8 @@ public struct VerifiedProbeMachine<
     switch unsafe verifier.pointee.verify(image: image, signature: signature) {
     case .authentic: return .authentic
     case .busy: return .busy
-    case .malformedInput, .foreignDevice, .signerRevoked, .imageRevoked, .signatureInvalid:
+    case .malformedInput, .foreignDevice, .signerRevoked, .imageRevoked, .signatureInvalid,
+      .trainUnavailable, .trainMismatch:
       return .refused
     }
   }

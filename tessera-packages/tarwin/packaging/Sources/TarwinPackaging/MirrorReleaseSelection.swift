@@ -6,9 +6,9 @@ import TarwinUpdate
 // Catalog-driven mirror release selection. TRC1 exists so a client can choose
 // a train before downloading any image object: the catalog entry names the
 // kernel architecture, train, security state and package identity first, and
-// binds the small TRM1 document that carries the edition inventory. The
-// mirror staging and validation operations produce and check those documents,
-// but producing them is only half of discovery. This file implements the
+// binds the small TRM1 document that carries the edition inventory and signed
+// update-path evidence. Mirror staging and validation produce and check those
+// documents, but producing them is only half of discovery. This file implements the
 // consuming half with the same fail-closed rules: the served catalog must be
 // canonical, selection is exact for one kernel architecture and security
 // floor, and the selected metadata document is accepted only when its size,

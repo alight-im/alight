@@ -70,10 +70,13 @@ struct HostedTagRegion {
 final class HostedTagState: @unchecked Sendable {
   let monitor = HostMonitor()
   var regions: [HostedTagRegion] = []
-  /// Bumped whenever a region leaves, so a CPU's cached region is dropped.
+  /// Bumped whenever the region set changes, so a CPU's cached region is
+  /// dropped rather than being trusted across a replacement.
   let generation = KernelAtomicUInt64(1)
 
-  func insert(_ region: HostedTagRegion) {
+  /// Inserts a region unless it overlaps one already present. Contiguous
+  /// regions are distinct memory and may touch.
+  func insert(_ region: HostedTagRegion) -> Bool {
     monitor.lock()
     defer { monitor.unlock() }
     var low = 0
@@ -82,7 +85,11 @@ final class HostedTagState: @unchecked Sendable {
       let middle = (low + high) / 2
       if regions[middle].base < region.base { low = middle + 1 } else { high = middle }
     }
+    if low > 0, regions[low - 1].end > region.base { return false }
+    if low < regions.count, regions[low].base < region.end { return false }
     regions.insert(region, at: low)
+    _ = generation.wrappingAddAcquire(1)
+    return true
   }
 
   func remove(base: UInt) {
@@ -137,6 +144,28 @@ public final class HostedTaggedMemory: @unchecked Sendable {
   public let byteCount: Int
   public let pageBytes: Int
   private let tags: UnsafeMutablePointer<UInt8>
+  private let ownsMemory: Bool
+
+  private static func register(
+    machine: HostedMachine, memory: UnsafeMutableRawPointer, byteCount: Int
+  ) -> UnsafeMutablePointer<UInt8>? {
+    let granule = HostedMemoryTag.granuleBytes
+    guard byteCount > 0, byteCount % granule == 0,
+      UInt(bitPattern: memory) & UInt(granule - 1) == 0
+    else { return nil }
+    let granules = byteCount / granule
+    let tags = UnsafeMutablePointer<UInt8>.allocate(capacity: granules)
+    tags.initialize(repeating: 0, count: granules)
+    let start = UInt(bitPattern: memory)
+    guard UInt(byteCount) <= UInt.max - start,
+      machine.tagging.insert(
+        HostedTagRegion(base: start, end: start + UInt(byteCount), tags: tags))
+    else {
+      tags.deallocate()
+      return nil
+    }
+    return tags
+  }
 
   /// `pageCount` zeroed pages. Nil when the host cannot provide them.
   public init?(machine: HostedMachine, pageCount: Int) {
@@ -144,15 +173,36 @@ public final class HostedTaggedMemory: @unchecked Sendable {
     guard pageCount > 0, pageCount <= Int.max / page,
       let memory = hostAllocatePages(bytes: pageCount * page)
     else { return nil }
+    let bytes = pageCount * page
+    guard let registered = Self.register(machine: machine, memory: memory, byteCount: bytes) else {
+      hostReleasePages(memory, bytes: bytes)
+      return nil
+    }
     self.machine = machine
     base = memory
-    byteCount = pageCount * page
+    byteCount = bytes
     pageBytes = page
-    let granules = byteCount / HostedMemoryTag.granuleBytes
-    tags = .allocate(capacity: granules)
-    tags.initialize(repeating: 0, count: granules)
-    let start = UInt(bitPattern: memory)
-    machine.tagging.insert(HostedTagRegion(base: start, end: start + UInt(byteCount), tags: tags))
+    tags = registered
+    ownsMemory = true
+  }
+
+  /// Allocation tags over caller-owned memory, for memory already used as
+  /// a validation direct map. The memory must be granule-aligned, cover
+  /// whole granules and not overlap another tagged region. The caller keeps
+  /// it alive and unmaps every tagged translation naming it before this
+  /// value is released. Nil when the geometry is bad or the range overlaps
+  /// a region the machine already knows.
+  public init?(
+    machine: HostedMachine, memory: UnsafeMutableRawPointer, byteCount bytes: Int
+  ) {
+    guard let registered = Self.register(machine: machine, memory: memory, byteCount: bytes)
+    else { return nil }
+    self.machine = machine
+    base = memory
+    byteCount = bytes
+    pageBytes = hostPageBytes()
+    tags = registered
+    ownsMemory = false
   }
 
   deinit {
@@ -161,7 +211,7 @@ public final class HostedTaggedMemory: @unchecked Sendable {
     // releases the memory the mapping names.
     machine.tagging.remove(base: UInt(bitPattern: base))
     tags.deallocate()
-    hostReleasePages(base, bytes: byteCount)
+    if ownsMemory { hostReleasePages(base, bytes: byteCount) }
   }
 
   private func granules(_ offset: Int, _ count: Int) -> Range<Int>? {

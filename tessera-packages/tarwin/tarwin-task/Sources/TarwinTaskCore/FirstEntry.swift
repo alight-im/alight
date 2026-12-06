@@ -33,12 +33,17 @@ public enum FirstEntryValidation: Equatable, Sendable {
 public struct AArch64FirstEntryFrame: Equatable, Sendable {
   public let entry, channel, stack, tcb: UInt64
   public let userShadowStack: UserShadowStackProof
+  /// Whether the first user return enters with GCS active. False is meaningful
+  /// only when process launch admission proved that FEAT_GCS is absent; the
+  /// launch validator binds this value to that immutable process configuration.
+  public let guardedControlStack: Bool
   public let generalRegisters: InlineArray<31, UInt64>
   public let zeroedFloatingPointAndVectorState = true
 
   public static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.entry == rhs.entry, lhs.channel == rhs.channel, lhs.stack == rhs.stack,
-      lhs.tcb == rhs.tcb, lhs.userShadowStack == rhs.userShadowStack
+      lhs.tcb == rhs.tcb, lhs.userShadowStack == rhs.userShadowStack,
+      lhs.guardedControlStack == rhs.guardedControlStack
     else { return false }
     for i in 0..<31 where lhs.generalRegisters[i] != rhs.generalRegisters[i] { return false }
     return true
@@ -50,13 +55,14 @@ public struct AArch64FirstEntryFrame: Equatable, Sendable {
     userShadowStack: UserShadowStackProof
   ) {
     guard entry % 16 == 0, channel != 0, stack % 16 == 0, tcb % 64 == 0,
-      processKeysInstalled, guardedControlStack
+      processKeysInstalled
     else { return nil }
     self.entry = entry
     self.channel = channel
     self.stack = stack
     self.tcb = tcb
     self.userShadowStack = userShadowStack
+    self.guardedControlStack = guardedControlStack
     var registers = InlineArray<31, UInt64>(repeating: 0)
     registers[0] = channel
     generalRegisters = registers

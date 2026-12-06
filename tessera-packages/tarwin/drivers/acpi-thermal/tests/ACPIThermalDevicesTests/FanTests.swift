@@ -79,6 +79,11 @@ final class FanTests: XCTestCase {
     machine[.fan0Speed] = 300
     XCTAssertEqual(try machine.raise(.fanSpeedChanged), [])
     XCTAssertEqual(try fan.reading().get().reading.revolutionsPerMinute, 300)
+
+    // A notification ACPI does not define for a fan evaluates nothing.
+    let beforeUnknown = machine.evaluations(Desktop.fan0)
+    fan.notified(0x81)
+    XCTAssertEqual(machine.evaluations(Desktop.fan0), beforeUnknown)
   }
 
   func testAFanSetInPercentMovesInItsSteps() async throws {
@@ -98,6 +103,11 @@ final class FanTests: XCTestCase {
     XCTAssertEqual(try fan.reading().get().reading.running, false)
     try fan.setCooling(.maximum).get()
     XCTAssertEqual(machine[.fan1Level], 100)
+    // A relationship-table maximum is never crossed by rounding up.
+    try fan.setCooling(.activeLimited(tripPoint: 0, percentLimit: 55)).get()
+    XCTAssertEqual(machine[.fan1Level], 50)
+    try fan.setCooling(.activeLimited(tripPoint: 0, percentLimit: 5)).get()
+    XCTAssertEqual(machine[.fan1Level], 0)
   }
 
   func testAFanWithNoMethodsIsSetByItsPower() async throws {
@@ -215,6 +225,29 @@ final class FanTests: XCTestCase {
     }
     let set: Result<ACPIObject, DriverError> = .success(.none)
     let state: ACPIObject = .package([1, 2, 3, 4, 5].map { .integer($0) })
+    let information: Result<ACPIObject, DriverError> = .success(
+      .package([.integer(0), .integer(0), .integer(0), .integer(0)]))
+    let curve: Result<ACPIObject, DriverError> = .success(.package([.integer(0), state]))
+    let status: Result<ACPIObject, DriverError> = .success(
+      .package([.integer(0), .integer(0), .integer(0)]))
+    func advanced(
+      fif: Result<ACPIObject, DriverError> = information,
+      fps: Result<ACPIObject, DriverError> = curve
+    ) -> [String: Result<ACPIObject, DriverError>] {
+      ["_FIF": fif, "_FPS": fps, "_FSL": set, "_FST": status]
+    }
+    let duplicateTrip: ACPIObject = .package([.integer(0), state, state])
+    let reservedTrip: ACPIObject = .package([
+      .integer(0),
+      .package([.integer(1), .integer(10), .integer(3), .integer(4), .integer(5)]),
+    ])
+    let badFineStep: ACPIObject = .package([.integer(0), .integer(1), .integer(10), .integer(0)])
+    let badFineControl: ACPIObject = .package([
+      .integer(0),
+      .package([.integer(101), .integer(0xffffffff), .integer(3), .integer(4), .integer(5)]),
+    ])
+    let fineInformation: Result<ACPIObject, DriverError> = .success(
+      .package([.integer(0), .integer(1), .integer(1), .integer(0)]))
     let malformed: [[String: Result<ACPIObject, DriverError>]] = [
       ["_FIF": .success(.integer(1)), "_FSL": set],
       ["_FIF": .success(.package([.integer(0), .integer(1)])), "_FSL": set],
@@ -227,6 +260,12 @@ final class FanTests: XCTestCase {
         "_FSL": set,
       ],
       ["_FIF": .failure(.deviceNotResponding)],
+      advanced(fif: .success(.package([.integer(1), .integer(0), .integer(0), .integer(0)]))),
+      advanced(fps: .success(.package([.integer(1), state]))),
+      advanced(fps: .success(duplicateTrip)),
+      advanced(fps: .success(reservedTrip)),
+      advanced(fif: .success(badFineStep), fps: .success(.package([.integer(0)]))),
+      advanced(fif: fineInformation, fps: .success(badFineControl)),
     ]
     for objects in malformed { refused(await start(objects).1) }
 
@@ -238,6 +277,17 @@ final class FanTests: XCTestCase {
     XCTAssertEqual(try driver.information().get().states.count, 1)
     try driver.setCooling(.maximum).get()
     XCTAssertNil(methods.last("_FSL"))
+
+    // ACPI permits advanced control only when all four advanced methods
+    // exist. A partial one is ACPI 1.0 power control even when `_FSL` is
+    // present.
+    var partial = advanced()
+    partial.removeValue(forKey: "_FST")
+    let (partialDriver, partialStarted, partialMethods) = await start(partial)
+    try partialStarted.get()
+    XCTAssertEqual(try partialDriver.information().get().control, .power)
+    try partialDriver.setCooling(.maximum).get()
+    XCTAssertNil(partialMethods.last("_FSL"))
   }
 
   func testAFanWithNoStateForATripPointClimbsItsCurveInEqualParts() async throws {
@@ -245,7 +295,9 @@ final class FanTests: XCTestCase {
       let environment = Environment()
       let manager = Manager(id: 7, properties: ["acpi.hid": .string("PNP0C0B")])
       environment.methods[manager.handle] = Scripted([
+        "_FIF": .success(.package([.integer(0), .integer(0), .integer(0), .integer(0)])),
         "_FSL": .success(.none),
+        "_FST": .success(.package([.integer(0), .integer(0), .integer(0)])),
         "_FPS": .success(
           .package(
             [.integer(0)]
@@ -271,11 +323,16 @@ final class FanTests: XCTestCase {
     // Firmware lists the fastest first here: the curve is by speed.
     let fan = try curve([9, 7, 5, 3, 1])
     XCTAssertEqual(fan.states.map(\.control), [1, 3, 5, 7, 9])
-    XCTAssertEqual(fan.level(for: .off), 1)
+    XCTAssertEqual(fan.level(for: .off), 0)
     XCTAssertEqual(fan.level(for: .maximum), 9)
     XCTAssertEqual(fan.level(for: .active(tripPoint: 1, step: 1, of: 2)), 5)
     XCTAssertEqual(fan.level(for: .active(tripPoint: 0, step: 2, of: 2)), 9)
     XCTAssertEqual(fan.level(for: .active(tripPoint: 3, step: 1, of: 4)), 3)
+    // Opaque control values are scaled along firmware's ordered curve.
+    XCTAssertEqual(fan.level(for: .activeLimited(tripPoint: 0, percentLimit: 0)), 0)
+    XCTAssertEqual(fan.level(for: .activeLimited(tripPoint: 0, percentLimit: 49)), 3)
+    XCTAssertEqual(fan.level(for: .activeLimited(tripPoint: 0, percentLimit: 50)), 5)
+    XCTAssertEqual(fan.level(for: .activeLimited(tripPoint: 0, percentLimit: 100)), 9)
     // More trip points than states: one reached never leaves the fan off,
     // and more reached never slow it down.
     var last: UInt32 = 0

@@ -22,6 +22,11 @@ public protocol ProbeVerificationTrust {
   func probeDeviceKeyIsLocal() -> Bool
   func probeDeviceKeyRevoked() -> Bool
   func probeImageRevoked(_ identifier: ProbeBuildIdentifier) -> Bool
+  /// The exact running train a probe manifest must carry. Train-backed
+  /// implementations derive this from the currently validated revocation
+  /// member, never from bytes inside the probe. Nil is absence of train
+  /// evidence and therefore fail-closed rather than admission of every train.
+  func probeAdmissionTrain() -> ProbeTrainVersion?
 }
 
 /// A trust source over memory pinned by the caller, useful for hosted
@@ -33,6 +38,7 @@ public protocol ProbeVerificationTrust {
   public let mldsa65Key: UnsafeRawBufferPointer
   public let thisDevice: Bool
   public let keyRevoked: Bool
+  public let admissionTrain: ProbeTrainVersion?
   public let imageRevoked: (ProbeBuildIdentifier) -> Bool
 
   public init(
@@ -40,12 +46,14 @@ public protocol ProbeVerificationTrust {
     mldsa65Key: UnsafeRawBufferPointer,
     thisDevice: Bool,
     keyRevoked: Bool,
+    admissionTrain: ProbeTrainVersion?,
     imageRevoked: @escaping (ProbeBuildIdentifier) -> Bool
   ) {
     unsafe self.ed25519Key = ed25519Key
     unsafe self.mldsa65Key = mldsa65Key
     self.thisDevice = thisDevice
     self.keyRevoked = keyRevoked
+    self.admissionTrain = admissionTrain
     self.imageRevoked = imageRevoked
   }
 
@@ -53,6 +61,7 @@ public protocol ProbeVerificationTrust {
   public func probeMLDSA65PublicKey() -> UnsafeRawBufferPointer { unsafe mldsa65Key }
   public func probeDeviceKeyIsLocal() -> Bool { thisDevice }
   public func probeDeviceKeyRevoked() -> Bool { keyRevoked }
+  public func probeAdmissionTrain() -> ProbeTrainVersion? { admissionTrain }
   public func probeImageRevoked(_ identifier: ProbeBuildIdentifier) -> Bool {
     imageRevoked(identifier)
   }
@@ -110,6 +119,12 @@ public enum ProbeImageVerification: Equatable, Sendable {
   /// Either half of the hybrid detached signature does not verify over the
   /// canonical domain-separated input.
   case signatureInvalid
+  /// The trust source has no current authenticated train fact, so exact
+  /// train equality cannot be proved.
+  case trainUnavailable
+  /// The authenticated image does not carry the trust source's exact current
+  /// train, including when its canonical train fact cannot be validated.
+  case trainMismatch
 
   public var authentic: Bool {
     if case .authentic = self { return true }
@@ -134,6 +149,11 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
   let work: UnsafeMutableBufferPointer<Int32>
   let state = Atomic<UInt64>(0)
 
+  /// The fixed number of `Int32` lanes consumed by the ML-DSA-65 half of one
+  /// probe verification. It is exposed as composition evidence so boot memory
+  /// does not duplicate this private algorithm constant by hand.
+  public static var workElementCount: Int { 2048 }
+
   /// Bytes of scratch needed for images up to `imageBytes`, the exact
   /// canonical domain/length/image signing input.
   public static func scratchBytes(imageBytes: UInt64) -> UInt64? {
@@ -153,7 +173,7 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
       let scratchBytes = Self.scratchBytes(imageBytes: maximumImageBytes),
       scratchBytes <= UInt64(Int.max),
       UInt64(scratch.count) >= scratchBytes,
-      work.count >= 2048,
+      work.count >= Self.workElementCount,
       unsafe trust.probeEd25519PublicKey().count == 32,
       unsafe trust.probeMLDSA65PublicKey().count == 1952
     else { return nil }
@@ -223,7 +243,14 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
       scratch: scratch,
       work: work)
     switch result {
-    case .valid: return .authentic(identifier)
+    case .valid:
+      guard let signed = probeSignedImageTrain(
+        length: UInt64(imageCount), read: { unsafe image[Int($0)] })
+      else { return .trainMismatch }
+      guard let admissionTrain = trust.probeAdmissionTrain()
+      else { return .trainUnavailable }
+      guard signed.train == admissionTrain else { return .trainMismatch }
+      return .authentic(identifier)
     case .invalid: return .malformedInput
     case .policyRejected: return .foreignDevice
     case .signatureInvalid: return .signatureInvalid

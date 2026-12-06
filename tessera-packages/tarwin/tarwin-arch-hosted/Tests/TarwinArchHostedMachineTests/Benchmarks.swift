@@ -2470,18 +2470,23 @@ final class HostedMachineBenchmarks: XCTestCase {
         }
         XCTAssertTrue(machine.installIdleStates(states, cpus: cluster * 4..<cluster * 4 + 4))
       }
-      XCTAssertTrue(
-        machine.installClusters(
-          try (0..<clusters).map { cluster in
-            HostedClusterDescription(
-              cpus: cluster * 4..<cluster * 4 + 4,
-              points: try (1...16).map { step in
-                try XCTUnwrap(
-                  HostedOperatingPoint(
-                    hz: UInt64(step) * 200_000_000, capacity: UInt32(step * 64),
-                    powerMicrowatts: UInt32(step * step * 10_000)))
-              }, transitionLatency: 50_000)
-          }))
+      var descriptions: [HostedClusterDescription] = []
+      descriptions.reserveCapacity(clusters)
+      for cluster in 0..<clusters {
+        var points: [HostedOperatingPoint] = []
+        points.reserveCapacity(16)
+        for step in 1...16 {
+          points.append(
+            try XCTUnwrap(
+              HostedOperatingPoint(
+                hz: UInt64(step) * 200_000_000, capacity: UInt32(step * 64),
+                powerMicrowatts: UInt32(step * step * 10_000))))
+        }
+        descriptions.append(
+          HostedClusterDescription(
+            cpus: cluster * 4..<cluster * 4 + 4, points: points, transitionLatency: 50_000))
+      }
+      XCTAssertTrue(machine.installClusters(descriptions))
       let memory = try XCTUnwrap(HostedFirmwareRange(base: 0x1_0000_0000, byteCount: 1 << 32))
       func board(_ count: Int) throws -> HostedFirmwareDescription {
         HostedFirmwareDescription(

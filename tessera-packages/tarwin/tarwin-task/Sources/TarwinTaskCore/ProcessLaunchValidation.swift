@@ -59,6 +59,7 @@ public enum ProcessLaunchValidation {
     guardedControlStack: Bool
   ) -> AArch64FirstEntryFrame? {
     guard contract.isa == .aarch64,
+      guardedControlStack == contract.shadowStackConfiguration.userShadowStackActive,
       validateMainThread(
         contract: contract, executableRX: executableRX, executableBase: executableBase,
         entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
@@ -87,6 +88,7 @@ public enum ProcessLaunchValidation {
     shadowStackActive: Bool
   ) -> X64FirstEntryFrame? {
     guard contract.isa == .x64,
+      shadowStackActive == contract.shadowStackConfiguration.userShadowStackActive,
       validateMainThread(
         contract: contract, executableRX: executableRX, executableBase: executableBase,
         entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,
@@ -114,6 +116,7 @@ public enum ProcessLaunchValidation {
     zicfissActive: Bool
   ) -> Rv64FirstEntryFrame? {
     guard contract.isa == .rv64,
+      zicfissActive == contract.shadowStackConfiguration.userShadowStackActive,
       validateMainThread(
         contract: contract, executableRX: executableRX, executableBase: executableBase,
         entryOffset: entryOffset, entryAddress: entryAddress, mainThread: mainThread,

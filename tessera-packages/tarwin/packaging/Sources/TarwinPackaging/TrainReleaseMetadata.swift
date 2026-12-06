@@ -10,13 +10,17 @@ import TarwinUpdateAuthority
 // security version, the target system root, the kernel architecture, the
 // kernel and system call table digests, the package's own digest and size,
 // and the inventory of image editions with each edition's base root, size
-// and digest - without downloading the archive. The same archive always
-// produces the same metadata bytes on every host and every run.
+// and digest - without downloading the archive. It also carries the signed
+// train's update-path facts: whether the train records a kernel/system-call
+// table, firmware or tarboot change, and the 52-train window section 33.4
+// uses to decide whether a soft reboot can accept the handoff. The same
+// archive always produces the same metadata bytes on every host and every
+// run.
 //
 // | Offset | Field |
 // | --- | --- |
-// | 0 | magic `54 52 4D 31` ("TRM1"), `u32` format version 2 |
-// | 8 | `u8` year, month, week of the train; kernel architecture + 1; 4 zero bytes |
+// | 0 | magic `54 52 4D 31` ("TRM1"), `u32` format version 3 |
+// | 8 | `u8` year, month, week of the train; kernel architecture + 1; update flags; `u8` window count; 2 zero bytes |
 // | 16 | `u64` security version |
 // | 24 | `u64` package bytes |
 // | 32 | package digest (the archive's own trailer digest) |
@@ -24,11 +28,16 @@ import TarwinUpdateAuthority
 // | 96 | kernel digest of the train |
 // | 128 | system call table digest of the train |
 // | 160 | `u64` edition count (1...53) |
-// | 168 | edition records, sorted by base root bytes ascending |
+// | 168 | 52 × (`u8` year, month, week): the signed trains ending at this one, zero filled |
+// | 324 | edition records, sorted by base root bytes ascending |
 //
-// The architecture byte is 1 for aarch64, 2 for x64 and 3 for rv64. Zero is
+// All multi-byte integer fields are little-endian. The architecture byte is
+// 1 for aarch64, 2 for x64 and 3 for rv64. Zero is
 // never valid, so a record cannot silently omit the architecture an update
-// decision needs.
+// decision needs. Update flags use the train manifest's bits: bit 0 is a
+// kernel or system-call-table change, bit 1 a firmware change and bit 2 a
+// tarboot change; every other bit is reserved. The window count is 1...52
+// and its last entry is the train itself.
 //
 // Each edition record is 72 bytes: base root (zero for the whole-image
 // edition), `u64` image size, image SHA-256. The first record is always the
@@ -48,11 +57,17 @@ import TarwinUpdateAuthority
 // authenticates the signatures against enrolled roots, which metadata does
 // not see.
 
-public let trainReleaseMetadataFormatVersion: UInt64 = 2
-public let trainReleaseMetadataHeaderBytes = 168
+public let trainReleaseMetadataFormatVersion: UInt64 = 3
+public let trainReleaseMetadataHeaderBytes = 324
 public let trainReleaseMetadataRecordBytes = 72
 public let trainReleaseMetadataTrailerBytes = 32
 public let trainReleaseMetadataMaximumEditions = 1 + trainPublicationMaximumDeltaEditions
+/// The most bytes a canonical TRM1 document can occupy. Readers use this
+/// fixed bound before allocating input storage: suffix garbage or a hostile
+/// oversized file is malformed metadata, never a memory-sized input.
+public let trainReleaseMetadataMaximumBytes = trainReleaseMetadataHeaderBytes
+  + trainReleaseMetadataMaximumEditions * trainReleaseMetadataRecordBytes
+  + trainReleaseMetadataTrailerBytes
 
 /// The first way emitting or reading train release metadata fails its
 /// contract.
@@ -103,6 +118,16 @@ public struct TrainReleaseMetadata: Equatable {
   public var systemCallTable: Digest256
   public var packageDigest: Digest256
   public var packageBytes: UInt64
+  /// Whether the signed train records a kernel or system-call-table change
+  /// from its previous train (section 29.2).
+  public var kernelChanged: Bool
+  /// Whether the signed train updates platform firmware (section 29.3).
+  public var firmwareChanged: Bool
+  /// Whether the signed train updates tarboot (section 29.3).
+  public var tarbootChanged: Bool
+  /// The signed trains whose boot-information blocks this train accepts
+  /// (section 33.4), ending at this train.
+  public var trainWindow: TrainWindow
   /// Editions in canonical order, base root bytes ascending; the whole-image
   /// edition's zero base sorts first.
   public var editions: [TrainReleaseEdition]
@@ -111,7 +136,8 @@ public struct TrainReleaseMetadata: Equatable {
     train: TarwinTrainVersion, securityVersion: UInt64,
     kernelArchitecture: KernelImageArchitecture, systemRoot: Digest256,
     kernelDigest: Digest256, systemCallTable: Digest256, packageDigest: Digest256,
-    packageBytes: UInt64, editions: [TrainReleaseEdition]
+    packageBytes: UInt64, kernelChanged: Bool, firmwareChanged: Bool,
+    tarbootChanged: Bool, trainWindow: TrainWindow, editions: [TrainReleaseEdition]
   ) {
     self.train = train
     self.securityVersion = securityVersion
@@ -121,6 +147,10 @@ public struct TrainReleaseMetadata: Equatable {
     self.systemCallTable = systemCallTable
     self.packageDigest = packageDigest
     self.packageBytes = packageBytes
+    self.kernelChanged = kernelChanged
+    self.firmwareChanged = firmwareChanged
+    self.tarbootChanged = tarbootChanged
+    self.trainWindow = trainWindow
     self.editions = editions
   }
 }
@@ -159,6 +189,10 @@ public func encodeTrainReleaseMetadata(_ metadata: TrainReleaseMetadata) -> [UIn
   case .x64: bytes[11] = 2
   case .rv64: bytes[11] = 3
   }
+  bytes[12] = (metadata.kernelChanged ? 1 : 0)
+    | (metadata.firmwareChanged ? 2 : 0)
+    | (metadata.tarbootChanged ? 4 : 0)
+  bytes[13] = UInt8(metadata.trainWindow.count)
   writeMetadataWord(&bytes, at: 16, value: metadata.securityVersion, count: 8)
   writeMetadataWord(&bytes, at: 24, value: metadata.packageBytes, count: 8)
   copyDigest(metadata.packageDigest, into: &bytes, at: 32)
@@ -166,6 +200,13 @@ public func encodeTrainReleaseMetadata(_ metadata: TrainReleaseMetadata) -> [UIn
   copyDigest(metadata.kernelDigest, into: &bytes, at: 96)
   copyDigest(metadata.systemCallTable, into: &bytes, at: 128)
   writeMetadataWord(&bytes, at: 160, value: UInt64(metadata.editions.count), count: 8)
+  for index in 0..<metadata.trainWindow.count {
+    let train = metadata.trainWindow[index]
+    let offset = 168 + index * 3
+    bytes[offset] = train.year
+    bytes[offset + 1] = train.month
+    bytes[offset + 2] = train.week
+  }
   for (editionIndex, edition) in metadata.editions.enumerated() {
     let base = trainReleaseMetadataHeaderBytes + editionIndex * trainReleaseMetadataRecordBytes
     copyDigest(edition.baseRoot, into: &bytes, at: base)
@@ -185,19 +226,29 @@ public func encodeTrainReleaseMetadata(_ metadata: TrainReleaseMetadata) -> [UIn
 public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseMetadata {
   guard bytes.count >= trainReleaseMetadataHeaderBytes + trainReleaseMetadataTrailerBytes
   else { throw TrainReleaseMetadataError.malformedMetadata("short record") }
-  let parsed = bytes.withUnsafeBytes { raw -> (UInt64, UInt8, UInt8, UInt8, UInt64, UInt8) in
+  let parsed = bytes.withUnsafeBytes { raw -> (
+    UInt64, UInt8, UInt8, UInt8, UInt64, UInt8, UInt8, UInt8
+  ) in
     guard raw[0] == 0x54, raw[1] == 0x52, raw[2] == 0x4D, raw[3] == 0x31,
       readMetadataWord(raw, at: 4, count: 4) == trainReleaseMetadataFormatVersion
-    else { return (0, 0, 0, 0, 0, 0) }
+    else { return (0, 0, 0, 0, 0, 0, 0, 0) }
     return (
       readMetadataWord(raw, at: 160, count: 8), raw[8], raw[9], raw[10],
-      readMetadataWord(raw, at: 16, count: 8), raw[11])
+      readMetadataWord(raw, at: 16, count: 8), raw[11], raw[12], raw[13])
   }
   guard parsed.0 >= 1, parsed.0 <= UInt64(trainReleaseMetadataMaximumEditions) else {
     throw TrainReleaseMetadataError.malformedMetadata("header")
   }
-  for index in 12..<16 where bytes[index] != 0 {
+  for index in 14..<16 where bytes[index] != 0 {
     throw TrainReleaseMetadataError.malformedMetadata("non-canonical header padding")
+  }
+  let updateFlags = parsed.6
+  guard updateFlags & 0xf8 == 0 else {
+    throw TrainReleaseMetadataError.malformedMetadata("reserved update flags")
+  }
+  let windowCount = Int(parsed.7)
+  guard windowCount >= 1, windowCount <= TrainWindow.capacity else {
+    throw TrainReleaseMetadataError.malformedMetadata("train window count")
   }
   let count = Int(parsed.0)
   let expected = trainReleaseMetadataHeaderBytes + count * trainReleaseMetadataRecordBytes
@@ -212,6 +263,30 @@ public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseM
   guard trailer == stored else { throw TrainReleaseMetadataError.metadataDigestMismatch }
   guard let train = TarwinTrainVersion(year: parsed.1, month: parsed.2, week: parsed.3) else {
     throw TrainReleaseMetadataError.malformedMetadata("train version")
+  }
+  var history: [TarwinTrainVersion] = []
+  history.reserveCapacity(windowCount)
+  for index in 0..<TrainWindow.capacity {
+    let offset = 168 + index * 3
+    let year = bytes[offset]
+    let month = bytes[offset + 1]
+    let week = bytes[offset + 2]
+    if index < windowCount {
+      guard let windowTrain = TarwinTrainVersion(year: year, month: month, week: week) else {
+        throw TrainReleaseMetadataError.malformedMetadata("train window version")
+      }
+      history.append(windowTrain)
+    } else if year != 0 || month != 0 || week != 0 {
+      throw TrainReleaseMetadataError.malformedMetadata("non-canonical train window padding")
+    }
+  }
+  let trainWindow = history.withUnsafeBufferPointer { TrainWindow(history: $0) }
+  guard let trainWindow, trainWindow.current == train else {
+    throw TrainReleaseMetadataError.malformedMetadata("train window")
+  }
+  let kernelChanged = updateFlags & 1 != 0
+  guard trainWindow.count != 1 || kernelChanged else {
+    throw TrainReleaseMetadataError.malformedMetadata("first train cannot be kernel unchanged")
   }
   let kernelArchitecture: KernelImageArchitecture
   switch parsed.5 {
@@ -250,16 +325,31 @@ public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseM
     systemCallTable: bytes.withUnsafeBytes { Digest256($0, at: 128) },
     packageDigest: bytes.withUnsafeBytes { Digest256($0, at: 32) },
     packageBytes: bytes.withUnsafeBytes { readMetadataWord($0, at: 24, count: 8) },
+    kernelChanged: kernelChanged, firmwareChanged: updateFlags & 2 != 0,
+    tarbootChanged: updateFlags & 4 != 0, trainWindow: trainWindow,
     editions: editions)
+}
+
+/// Read one metadata object only after proving it is inside the format's
+/// fixed size bound. TRM1 is a small discovery document; its byte count must
+/// never decide how much memory validation allocates.
+private func readBoundedTrainReleaseMetadata(path: String) throws -> [UInt8] {
+  guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+    let size = (attributes[.size] as? NSNumber)?.uint64Value
+  else { throw TrainReleaseMetadataError.malformedMetadata("unreadable: \(path)") }
+  guard size <= UInt64(trainReleaseMetadataMaximumBytes) else {
+    throw TrainReleaseMetadataError.malformedMetadata("size")
+  }
+  guard let data = FileManager.default.contents(atPath: path) else {
+    throw TrainReleaseMetadataError.malformedMetadata("unreadable: \(path)")
+  }
+  return [UInt8](data)
 }
 
 /// Verify a train release metadata object is well formed and authentic to
 /// its own bytes, returning what it establishes.
 public func verifyTrainReleaseMetadata(path: String) throws -> TrainReleaseMetadata {
-  guard let data = FileManager.default.contents(atPath: path) else {
-    throw TrainReleaseMetadataError.malformedMetadata("unreadable: \(path)")
-  }
-  return try decodeTrainReleaseMetadata([UInt8](data))
+  try decodeTrainReleaseMetadata(readBoundedTrainReleaseMetadata(path: path))
 }
 
 private func readArchiveObject(
@@ -364,10 +454,18 @@ private func findEditions(
     guard let base = digestFromHex(String(name.dropFirst(5))) else {
       throw TrainReleaseMetadataError.manifestInconsistent(name + " does not name a base root")
     }
+    guard !base.isZero else {
+      throw TrainReleaseMetadataError.manifestInconsistent(
+        name + " names the whole-image base as a delta edition")
+    }
     let editionObjects = try objects(prefix: name + "/")
     editions.append(
       ArchiveEdition(
         prefix: name + "/", baseRoot: base, a: editionObjects.0, b: editionObjects.1))
+  }
+  guard editions.count <= trainReleaseMetadataMaximumEditions else {
+    throw TrainReleaseMetadataError.manifestInconsistent(
+      "archive carries \(editions.count - 1) delta editions, more than the signed train window's 52")
   }
   return editions
 }
@@ -479,9 +577,14 @@ public func deriveTrainReleaseMetadata(
     }
     if let established = header {
       guard manifestA.kernelDigest == established.kernelDigest,
-        manifestA.systemCallTable == established.systemCallTable
+        manifestA.systemCallTable == established.systemCallTable,
+        manifestA.window == established.window,
+        manifestA.kernelChanged == established.kernelChanged,
+        manifestA.firmwareChanged == established.firmwareChanged,
+        manifestA.tarbootChanged == established.tarbootChanged
       else {
-        throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "kernel or calls differ")
+        throw TrainReleaseMetadataError.manifestInconsistent(
+          edition.prefix + "kernel, calls or update facts differ")
       }
     } else {
       header = manifestA
@@ -503,7 +606,9 @@ public func deriveTrainReleaseMetadata(
     kernelArchitecture: architectureA,
     systemRoot: contents.systemRoot, kernelDigest: root.kernelDigest,
     systemCallTable: root.systemCallTable, packageDigest: contents.packageDigest,
-    packageBytes: contents.packageBytes, editions: releaseEditions)
+    packageBytes: contents.packageBytes, kernelChanged: root.kernelChanged,
+    firmwareChanged: root.firmwareChanged, tarbootChanged: root.tarbootChanged,
+    trainWindow: root.window, editions: releaseEditions)
 }
 
 /// Verify a train package archive end to end, derive its release metadata
@@ -553,9 +658,7 @@ public func checkTrainReleaseMetadata(metadata metadataPath: String, package: St
     .appendingPathComponent(UUID().uuidString).path
   defer { try? FileManager.default.removeItem(atPath: reproduced) }
   let derived = try emitTrainReleaseMetadata(package: package, output: reproduced)
-  guard let expected = FileManager.default.contents(atPath: metadataPath) else {
-    throw TrainReleaseMetadataError.malformedMetadata("unreadable: \(metadataPath)")
-  }
+  let expected = Data(try readBoundedTrainReleaseMetadata(path: metadataPath))
   guard let actual = FileManager.default.contents(atPath: reproduced), expected == actual
   else { throw TrainReleaseMetadataError.metadataDigestMismatch }
   return derived

@@ -32,6 +32,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           booted job tree or production service manager exercised the projection. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the changes of 15756 and 15780, EX-203, EX-206,
@@ -56,6 +57,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           teardown outside interrupt and call paths. Host tests only; no linked
           kernel routes these providers. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15616; read, not run), §11.4. The
@@ -68,6 +70,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           end the route. Host tests only; the exact-dispatch composition gap of
           round 106 stands. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15409 and 15427; read, not run),
@@ -81,6 +84,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           15427 records the machine's composition in `decisions.md`. Host tests
           only; no linked-kernel caller. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15400; read, not run), §11.2, §11.5
@@ -95,6 +99,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           package was found, so footprint ceilings are mechanism rather than live
           kernel behavior. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15311; read, not run), §11.2 and
@@ -108,6 +113,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           to `:61`, `:116` to `:191`). Composition gap: these edges still have
           no production caller outside the package and decisions. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15260, TL-002; read, not run), §11.1.
@@ -118,6 +124,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           This corrects the first increment's attribution; the creation/termination
           edge belongs to 15311 above. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15126, TL-001, plus the compile
@@ -137,6 +144,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           sequence, and no linked kernel wires task-space kicks to it. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the change of 13628, LT-058; read, not run), §11.2 and
@@ -151,6 +159,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           surface, but no linked kernel composition runs a Launcher. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13410; read, not run):
@@ -161,6 +170,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           process creation; it is not evidence of a linked kernel job tree. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Correction at 2430 to the first pass: `tarwin-task` is not kernel code.
@@ -173,6 +183,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           `ThreadSpawnLayout.swift` and `JobFreeze.swift` for §11.1 to §11.3 are
           withdrawn; the kernel-side sources are below.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.1: the kernel's job tree is
@@ -197,6 +208,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           and `JobTreeTests.testAProcessStandingFollowsEveryAncestor`. The linked
           kernel has no `CallMachine` conformer, so nothing queues that work yet.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.1, policy table read row by row at 2532 (which kernel code reads each
@@ -227,6 +239,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           parent (`JobControlCalls.swift:33`, `:88`) and every job has the root
           job's values. See open question 10.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.2: the Launcher's operation is the private call `Process.create`
@@ -259,6 +272,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           No boot path binds a `ResourceDirectory` to the task space
           (`KernelTaskSpace.bind(resources:)`), and no Launcher service calls it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.3: guard of at least 64 KiB
@@ -285,12 +299,14 @@ enum SpecAudit11ProcessesJobsAndThreads {
           `tp`), and it is part of the saved frame
           (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/TrapFrame.swift:81`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.2 rule 3: five keys from the kernel generator, one bank per process
           (`ArmProcessKeys.swift:7`, `ProcessExecution.swift:458`,
           `issueArmKeys`); nothing but tests and the probe below constructs one.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`), the
@@ -321,6 +337,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           QEMU into the exit provider and acknowledges the exit on the scheduler
           stack.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Not cited before 2532: `tarboot/tests/VHEProbe` (aarch64, one CPU at EL2
@@ -335,6 +352,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           this audit: it needs `EMBEDDED_SWIFTC` and QEMU 11.1; the audit machine
           has QEMU 6.2.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
@@ -356,6 +374,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           `KernelExceptionSpace.bind`, so `Crash.setReporter` and the `Debug`
           resource do not yet fill a lane.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 3525 (the changes of 3033 and 3034; read, not run).
@@ -369,11 +388,13 @@ enum SpecAudit11ProcessesJobsAndThreads {
           for an audit pass and not for a call path (§11.3's controls walk the
           subtree through the child and member lists instead).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 4230 (sources only;
           no test was run). What changed since 2532 and what did not:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §11.1: unchanged. `JobLimits.cpuShare` still has no window;
@@ -386,6 +407,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             so "frozen processes … are first in line for memory reclamation"
             still holds in `tarwin-mm`'s tests only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.2: LibTessera now has the Launcher's two calls
@@ -405,12 +427,14 @@ enum SpecAudit11ProcessesJobsAndThreads {
             `Process` handle and a private channel to the parent") is the
             Launcher service's, which does not exist.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.3: unchanged. The shadow-stack sizes of rule 2 are still called
             by nothing outside the architecture packages, and
             `CallMachine.prepareThread` has no conformer in a kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4, rule 1 ("delivered as exception messages to the thread's
@@ -438,6 +462,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             kernel halts on a user fault (section 18.4, gap (a)), which no user
             thread can yet reach.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4, rule 2 ("and the code in the trap-site table for TIR
@@ -451,6 +476,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             (`ExceptionDelivery.swift:24`). The message's registers and
             backtrace are buffers its maker supplies (`:52`); see (b).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4, rule 3 ("When nothing handles an exception, the process
@@ -468,11 +494,13 @@ enum SpecAudit11ProcessesJobsAndThreads {
             and `CrashReporterContext` (`:47`) is conformed to by a test only.
             The report itself is section 28.4's entry.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4, rule 4 ("There are no signals"): nothing to find; no signal
             call number exists (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.5 ("or by jetsam"). Gap. `ExitReason.outOfMemory` is passed
@@ -489,6 +517,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             recorded above; "its memory released" is
             `CallMachine.terminated(process:)`, which no kernel implements.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §11.3, the fused `Thread.spawn` (LibTessera 7.3), after EX-167 and
@@ -504,6 +533,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           stack and control page) has a conformer only in that test host; no
           kernel composition routes `TarwinCall.threadSpawn`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Narrowed at 11853 (the change of 11804; read; host evidence in the
@@ -520,6 +550,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           EX-167/EX-168 in `tarwin-syscall/decisions.md` rather than the
           `docs/decisions.md` that §1.4 rule 1 names.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9247 (EX-169 and EX-170, the change of 9168; read), §11.4
@@ -539,6 +570,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           (`ExceptionRaise.swift:104`, `:109`); a channel that cannot take
           the report does not hold the crash back.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by EX-169 and EX-170: where the
@@ -553,6 +585,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             termination"). The choice agrees with both documents; the row's
             citation is the owner's to correct. No text was changed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `CrashReporterMachine`
@@ -565,12 +598,14 @@ enum SpecAudit11ProcessesJobsAndThreads {
             rule 1 names `docs/decisions.md`. Host evidence only
             (`CrashReporterTests.swift`, 8 tests). The status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Read at 9247: the entry above on the fused `Thread.spawn` (EX-167,
           EX-168; written by the change of 9074) was compared with its
           sources and stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9418 (EX-172 and EX-173, the change of 9346; read), §11.4
@@ -588,6 +623,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           (`deliver(_:toOwnLanesOnly:)`) and never records a crash or ends the
           process.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by EX-172 and EX-173: what "an
@@ -597,6 +633,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             stops after the process's lane. Tarwin.md does not name either
             call; both are LibTessera's. No text was changed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `DebugBreakMachine` (`withCallerState`) has no
@@ -607,6 +644,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             `docs/decisions.md`. Host evidence only (`DebugBreakTests`, run
             here with `SystemInfoTests`: 12 tests, passed).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 10962 (round 67;
@@ -618,6 +656,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
           passing). Line numbers are those of 10962. What changed since 4230
           and what did not:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Where the section is composed. The linked kernel
@@ -639,6 +678,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             clock), not a kernel composition: sections 10 and 34 hold what it
             proves. The status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.1, the tree and the table: unchanged in substance. `JobLimits`
@@ -651,6 +691,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             2532, at `attach` (`:638`), `resizeFootprint` (`:667`),
             `lastHandleClosed` (`:791`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.1, "Jetsam band", "CPU limit", "I/O ceiling". Gap,
@@ -671,6 +712,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             (`tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:88`
             to `:91`): open question 10 stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.1, "frozen processes use no CPU and are first in line for
@@ -683,6 +725,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             (`tarwin-mm/Sources/TarwinMM/MemoryObject.swift:3430`), still has
             no caller outside `tarwin-mm`'s tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.2 rule 1. Gap, narrowed in the loader. The loading part
@@ -707,12 +750,14 @@ enum SpecAudit11ProcessesJobsAndThreads {
             a process. `KernelTaskSpace.bind(resources:)` (`TaskSpace.swift:221`)
             is called by the guest only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.2 rule 2: unchanged; no Launcher service exists (the callers of
             the private bank are LibTessera's wrapper,
             `libtessera/Sources/LibTesseraNative/Launcher.swift`, and tests).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.2 rule 3: unchanged. `issueArmKeys`
@@ -720,6 +765,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             `tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:27`
             only, which no kernel composition calls.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.3 rules 1, 2 and 4: unchanged. `prepareThread`
@@ -733,6 +779,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             (`tarwin-task/Sources/TarwinTaskCore/ThreadCreateContract.swift:33`).
             Rule 3 is section 12.10's (round 66).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4 rule 1. Out of date in the entry of 4230, item (b), and
@@ -757,6 +804,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             machines (`Host.swift:664`,
             `libtessera/Tests/LibTesseraNativeTests/TaskServicesKernelTests.swift:213`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4 rule 2, "the code in the trap-site table for TIR traps".
@@ -767,6 +815,7 @@ enum SpecAudit11ProcessesJobsAndThreads {
             section 7 entry holds it. It is called by tests only, and
             `ExceptionCause.tirTrap(code:)` is still constructed by tests only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4 rule 3. Out of date in the entry of 4230 and corrected
@@ -776,10 +825,12 @@ enum SpecAudit11ProcessesJobsAndThreads {
             the reporter's report and `recordCrash`. The gap that stands is the
             one above: nothing calls `raise`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.4 rule 4: nothing to find, as before.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §11.5, "or by jetsam". Gap, unchanged. `ExitReason.outOfMemory`
@@ -797,11 +848,13 @@ enum SpecAudit11ProcessesJobsAndThreads {
             releases an address space. The other consequences are
             `KernelTaskSpace.settle` (`TaskSpace.swift:699`), as recorded.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ No text of the specification was changed; open questions 10 and 27
             stand.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 13134 (JT-004, the change of 13134; read, tests not run),
@@ -820,5 +873,6 @@ enum SpecAudit11ProcessesJobsAndThreads {
           than target-proven. JT-004 is a row of `tarwin-object/decisions.md`
           only at 13194 (section 38).
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

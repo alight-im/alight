@@ -155,6 +155,164 @@ private func allocateAtomicBitsetWords(
   #expect(exact)
 }
 
+@Test func atomicBitsetClaimsContiguousRunsAcrossWordBoundaries() {
+  let bitCount = 130
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic bitset storage was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+  guard let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount) else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+
+  let first = bits.claimFirstClearRun(length: 1)
+  let triple = bits.claimFirstClearRun(length: 3)
+  let crossing = bits.claimFirstClearRun(length: 64)
+  let impossible = bits.claimFirstClearRun(length: 64)
+  var exact = first == 0 && triple == 1 && crossing == 4 && impossible == nil
+  for bit in 0..<bitCount {
+    let expected = bit == 0 || (bit >= 1 && bit < 4) || (bit >= 4 && bit < 68)
+    exact = exact && bits.containsAcquire(bit) == expected
+  }
+
+  exact = exact && bits.clearRunRelease(start: 10, length: 10)
+  exact = exact && bits.claimFirstClearRun(length: 10) == 10
+  exact = exact && bits.claimFirstClearRun(length: 0) == nil
+  exact = exact && bits.claimFirstClearRun(length: bitCount + 1) == nil
+  exact = exact && !bits.clearRunRelease(start: bitCount - 2, length: 3)
+  exact = exact && bits.clearRunRelease(start: 0, length: 68)
+  exact = exact && bits.claimFirstClearRun(length: 64) == 0
+  #expect(exact)
+}
+
+@Test func atomicBitsetRunChurnMatchesAReferenceBitmap() {
+  let bitCount = 311
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic bitset storage was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+  guard let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount) else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+
+  var model = [Bool](repeating: false, count: bitCount)
+  var owned: [(start: Int, length: Int)] = []
+  var exact = true
+  for step in 0..<1_200 {
+    if step % 3 == 2, !owned.isEmpty {
+      let run = owned.removeFirst()
+      exact = exact && bits.clearRunRelease(start: run.start, length: run.length)
+      for bit in run.start..<(run.start + run.length) { model[bit] = false }
+    } else {
+      let length = step % 17 + 1
+      var candidate: Int?
+      var consecutive = 0
+      var start = 0
+      for bit in 0..<bitCount {
+        if !model[bit] {
+          if consecutive == 0 { start = bit }
+          consecutive += 1
+          if consecutive == length { candidate = start; break }
+        } else {
+          consecutive = 0
+        }
+      }
+      let claimed = bits.claimFirstClearRun(length: length)
+      exact = exact && claimed == candidate
+      if let claimed {
+        for bit in claimed..<(claimed + length) { model[bit] = true }
+        owned.append((claimed, length))
+      }
+    }
+    if step % 97 == 0 {
+      let sample = (step * 41 + 3) % bitCount
+      exact = exact && bits.containsAcquire(sample) == model[sample]
+    }
+  }
+  for bit in 0..<bitCount { exact = exact && bits.containsAcquire(bit) == model[bit] }
+  #expect(exact)
+}
+
+@Test func atomicBitsetContiguousRunClaimsNeverOverlapAcrossProcessors() {
+  let bitCount = 1024
+  let length = 3
+  let threadCount = 4
+  let perThreadCapacity = bitCount / length + 1
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic bitset storage was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+
+  let results = UnsafeMutablePointer<Int>.allocate(capacity: threadCount * perThreadCapacity)
+  let counts = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  results.initialize(repeating: -1, count: threadCount * perThreadCapacity)
+  counts.initialize(repeating: 0, count: threadCount)
+  defer {
+    results.deallocate()
+    counts.deallocate()
+  }
+  nonisolated(unsafe) let words = allocation.words
+  nonisolated(unsafe) let resultStorage = results
+  nonisolated(unsafe) let countStorage = counts
+  let group = DispatchGroup()
+
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      guard let bits = KernelAtomicBitset(words: words, bitCount: bitCount) else {
+        countStorage[thread] = -1
+        group.leave()
+        return
+      }
+      var count = 0
+      while let start = bits.claimFirstClearRun(length: length), count < perThreadCapacity {
+        resultStorage[thread * perThreadCapacity + count] = start
+        count += 1
+      }
+      countStorage[thread] = count
+      group.leave()
+    }
+  }
+  group.wait()
+
+  guard let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount) else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+  var claims = [Int](repeating: 0, count: bitCount)
+  var valid = true
+  for thread in 0..<threadCount {
+    valid = valid && counts[thread] >= 0
+    for index in 0..<max(0, counts[thread]) {
+      let start = results[thread * perThreadCapacity + index]
+      valid = valid && start >= 0 && start + length <= bitCount
+      if start >= 0 && start + length <= bitCount {
+        for bit in start..<(start + length) { claims[bit] += 1 }
+      }
+    }
+  }
+  var exact = valid
+  for bit in 0..<bitCount {
+    exact = exact && claims[bit] <= 1
+    exact = exact && bits.containsAcquire(bit) == (claims[bit] == 1)
+  }
+  #expect(exact)
+}
+
 @Test func atomicBitsetClaimsAreUniqueAcrossContendingProcessors() {
   let bitCount = 257
   let threadCount = 4

@@ -983,10 +983,28 @@ public struct JobTable: ~Copyable {
     return true
   }
 
-  public mutating func closeHandle(to job: UInt64) -> JobCloseResult? {
+  /// Close one job handle. When this is the last handle of a kill-on-close
+  /// job, terminal standing is installed in the same serialized mutation rather
+  /// than left as a separate advisory step: no admission, user return or handle
+  /// operation can observe the job as merely closed but not yet condemned. The
+  /// process-owner callback receives each newly condemned job exactly as it
+  /// does for an explicit `Job.kill`, because this table deliberately does not
+  /// own process object identities.
+  public mutating func closeHandle(
+    to job: UInt64, condemnProcessesInJob: (UInt64) -> Void
+  ) -> JobCloseResult? {
     guard let i = index(of: job), live(i), slots[i].handles != 0 else { return nil }
     slots[i].handles -= 1
     if slots[i].handles != 0 { return .open }
-    return slots[i].policy?.killOnClose == true ? .killProcesses : .closedWithoutKill
+    guard slots[i].policy?.killOnClose == true else { return .closedWithoutKill }
+    _ = kill(job, condemnProcessesInJob: condemnProcessesInJob)
+    return .killProcesses
+  }
+
+  /// Close one job handle when the composing process owner tracks membership
+  /// globally rather than needing the tree's per-job condemnation callback.
+  /// Kill-on-close terminal standing is still installed in this same edge.
+  public mutating func closeHandle(to job: UInt64) -> JobCloseResult? {
+    closeHandle(to: job, condemnProcessesInJob: { _ in })
   }
 }

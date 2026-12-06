@@ -30,7 +30,36 @@ public struct ThermalZoneReading: Equatable, Sendable {
   /// none is known to be reached.
   public var critical: Bool { reached(trips.critical) }
   public var hot: Bool { reached(trips.hot) }
+  /// `_CR3`: the temperature is at or above firmware's warm threshold.
+  public var warm: Bool { reached(trips.warm) }
   public var passive: Bool { reached(trips.passive) }
+}
+
+/// The cooling mode `_SCP` conveys to platform firmware.
+public enum ThermalCoolingMode: UInt64, Equatable, Sendable {
+  /// Prefer active cooling where either policy is possible.
+  case active = 0
+  /// Prefer passive cooling where either policy is possible.
+  case passive = 1
+}
+
+/// A complete ACPI 6.x cooling-policy statement. Acoustic and power limits
+/// use ACPI's one-through-five scale; invalid values are unrepresentable,
+/// so a bad policy is refused before firmware is invoked.
+public struct ThermalCoolingPolicy: Equatable, Sendable {
+  /// The mode argument of `_SCP`.
+  public let mode: ThermalCoolingMode
+  /// ACPI acoustic tolerance, one through five.
+  public let acousticLimit: UInt64
+  /// ACPI active-cooling power tolerance, one through five.
+  public let powerLimit: UInt64
+
+  public init?(mode: ThermalCoolingMode, acousticLimit: UInt64, powerLimit: UInt64) {
+    guard (1...5).contains(acousticLimit), (1...5).contains(powerLimit) else { return nil }
+    self.mode = mode
+    self.acousticLimit = acousticLimit
+    self.powerLimit = powerLimit
+  }
 }
 
 public protocol ThermalZoneEndpoint: Sendable {
@@ -38,6 +67,9 @@ public protocol ThermalZoneEndpoint: Sendable {
   func reading() -> Result<Sampled<ThermalZoneReading>, DriverError>
   /// Asks firmware for the temperature now.
   func refresh() -> Result<Sampled<ThermalZoneReading>, DriverError>
+  /// Tells firmware the system's cooling policy through `_SCP`, then
+  /// re-reads the trip points and relationship tables as ACPI requires.
+  func setCoolingPolicy(_ policy: ThermalCoolingPolicy) -> Result<Void, DriverError>
 }
 
 /// One point of a fan's curve (`_FPS`).

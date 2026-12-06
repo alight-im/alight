@@ -32,6 +32,7 @@ enum SpecAudit06Boot {
           composition evidence, not physical SBI firmware or complete CPU bring-up
           acceptance. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 17235 (the change of 17226; read, not run), §6.5 with §29
@@ -48,6 +49,7 @@ enum SpecAudit06Boot {
           and does not close the missing physical boot acceptance. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the changes of 16201 and 16204; read, not run), §6.3 and
@@ -63,6 +65,7 @@ enum SpecAudit06Boot {
           certified physical boot or complete CPU bring-up acceptance is claimed. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15922, 15929, 15974, 16002, 16125, 16134,
@@ -81,6 +84,7 @@ enum SpecAudit06Boot {
           composition; no certified physical boot or accepted train chain is claimed.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15760, AR-076; read, not run),
@@ -93,6 +97,7 @@ enum SpecAudit06Boot {
           this is admission evidence only, not a positive run on CFI-capable
           hardware. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15615, 15617, 15646 and 15656; read,
@@ -109,6 +114,7 @@ enum SpecAudit06Boot {
           E2E-007). Script and host evidence; nothing was booted here. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15557 (the changes of 15543, 15553 and 15547; read, not
@@ -126,6 +132,7 @@ enum SpecAudit06Boot {
           Host-tested mechanism and script evidence; no chain was executed here.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the change of 15464; read, not run), the §6.4
@@ -139,6 +146,7 @@ enum SpecAudit06Boot {
           composition evidence, host-tested; no firmware boot was run here. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the changes of 15333, 15345/15401 and 15374; read,
@@ -156,6 +164,7 @@ enum SpecAudit06Boot {
           `:446`). This is improved boot evidence in emulation/host scripts,
           not the full physical-fleet gate. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the changes of 15284, 15288 and 15301; read, not
@@ -173,6 +182,7 @@ enum SpecAudit06Boot {
           place (`tvmm/Sources/TVMM/EventLog.swift:1` to `:36`). No physical or
           QEMU end-to-end boot was run here. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the changes of 15160 and 15185; read, not run).
@@ -195,6 +205,7 @@ enum SpecAudit06Boot {
           kernel composition, but this round found no new end-to-end multiprocessor
           boot evidence and did not boot it here. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the changes of 14910 and 14922; read, not run): the
@@ -205,6 +216,7 @@ enum SpecAudit06Boot {
           harness hygiene for the boot-chain evidence — a stale artifact can no
           longer pass as a fresh boot — not new boot mechanism. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the changes of 14801 and 14822; read, not run): the
@@ -218,6 +230,7 @@ enum SpecAudit06Boot {
           security-bit and splash gaps of the section entry stand. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14593 (the change of 14535, AA-082; `swift test --filter
@@ -239,6 +252,7 @@ enum SpecAudit06Boot {
           probe call-site updates, not a compiling linked-kernel composition. No
           kernel image rebuild is claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the changes of 13764 and 13796; read, not run), §6.7
@@ -259,6 +273,7 @@ enum SpecAudit06Boot {
           the x64 harness compiles the same stand-in unmodified for host-processor
           chains (`run.sh:520` to `:525`). No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13716, E2E-005; read, not run): the
@@ -274,6 +289,7 @@ enum SpecAudit06Boot {
           remains open: no rv64 platform stand-in or UEFI recovery chain exists.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13693 (the change of 13665, BO-092; read, not run): tarboot's
@@ -290,6 +306,7 @@ enum SpecAudit06Boot {
           actual remaining boundary is the lack of an rv64 stand-in. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the changes of 13624 and 13634, E2E-004; read, not run):
@@ -302,6 +319,7 @@ enum SpecAudit06Boot {
           the negative evidence; it does not add a passing UEFI recovery boot. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13450, 13467, 13503, 13507 and 13567;
@@ -322,6 +340,7 @@ enum SpecAudit06Boot {
           has no x64 entry, and the soft-reboot probe is a probe composition rather
           than the production chain. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (BO-091, the change of 13014; read, not run), §6.6's
@@ -337,6 +356,7 @@ enum SpecAudit06Boot {
           proves the splash on a machine; the boot information contract itself is
           unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
@@ -415,12 +435,14 @@ enum SpecAudit06Boot {
           build QEMU ships binds QEMU's `ufs` device, and there is no reference
           device.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
           member inventory (`tessera.init`, `devicekit.manager`, system image root
           hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.4: PCR 8 and 9 `tarboot/Sources/Tarboot/ProtectedBootAdmission.swift:112`;
@@ -442,6 +464,7 @@ enum SpecAudit06Boot {
           "ok   the TPM's PCR 8 and PCR 9 hold what the event log replays to".
           Not run: the UEFI application on x64 and rv64.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.5: tries and success flag `tarwin-boot/Sources/TarwinBoot/Slots.swift:4`,
@@ -469,6 +492,7 @@ enum SpecAudit06Boot {
           29's entry of that date). Nothing runs it, and the first two stand
           as written here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.2 rule 3, read at 2453: recovery by key combination, failed-boot
@@ -481,10 +505,12 @@ enum SpecAudit06Boot {
           `tarboot/Sources/Tarboot/FirmwareExit.swift`. No shell exists in
           `tarboot`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.6: entropy fields `tarwin-boot/Sources/TarwinBoot/BootInfo.swift:16`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §6.7: PSCI `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCIStart.swift:24`;
@@ -493,16 +519,19 @@ enum SpecAudit06Boot {
           `tarwin-arch-x64/Sources/TarwinArchX64/CPUStart.swift:42`; rv64
           `tarwin-arch-rv64/Sources/TarwinArchRv64/SecondaryStart.swift:2`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Evidence on a target: one fixed, single-CPU Arm debug run entered the
           kernel at EL2 and extended PCR 10 (coverage.md). No signed `tessera.init`
           start on any architecture.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2645. What stands beside the entries above:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §6.1 ("boot-critical drivers, memory, scheduler", "starts the early
@@ -511,6 +540,7 @@ enum SpecAudit06Boot {
             linked kernel does none of the four (Overall 1); the chain ends at the
             kernel's established stage.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.2 rule 1 ("built for each architecture as a PE32+ UEFI application
@@ -522,6 +552,7 @@ enum SpecAudit06Boot {
             kernels are entered through `tarwin-image-stage`, not through
             `tarboot`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,
@@ -542,12 +573,14 @@ enum SpecAudit06Boot {
             through unchanged and overlays are authenticated and measured but
             not applied (BO-070).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.3 slot rule: `tarboot/Sources/Tarboot/BootConfiguration.swift:57`,
             `:59` (`slotMismatch`), charged to the slot by `chargeRefusedBootSet`
             at `UEFIKernelBoot.swift:310`, `:390` and `soc/aarch64/Main.swift:131`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.4 rule 1, DICE: `deriveDiceCompoundID` is called by
@@ -559,6 +592,7 @@ enum SpecAudit06Boot {
             the input in `tarboot/tests/SecureElement`. §6.5 rule 3 ("or the
             secure element"): `advanceConfirmedBootFloor(for:store:secureElement:)`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.4 rule 2 ("The kernel extends PCR 10 with each early process's
@@ -572,12 +606,14 @@ enum SpecAudit06Boot {
             (`measureSystemRoot`, the measure step of a live activation's mount);
             no boot path mounts a system image, so none measures one.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.4 rule 3: `measureSoftRebootBootSet` behind
             `tarwin-update/Sources/TarwinUpdate/Measurement.swift:58`
             (`extendPCR12`); see §29.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.5 rule 2 ("`tessera.init` sets the success flag once the system
@@ -587,12 +623,14 @@ enum SpecAudit06Boot {
             there is no `tessera.init`. On QEMU the confirmation in
             `tarboot/soc/qemu/slots.sh` is the test's own.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.5 rule 3: the floor is read and raised by
             `tarboot/Sources/Tarboot/FirmwareCounter.swift:26`, `:39` and
             `ProtectedBootAdmission.swift:279` (`advanceConfirmedBootFloor`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.6, the block's contents: every field the paragraph lists is in
@@ -604,6 +642,7 @@ enum SpecAudit06Boot {
             by `AArch64EntryState.swift`, `X64EntryState.swift` and
             `RV64EntryState.swift` of the same package.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.7 ("Each CPU enables its security features ... before it runs any
@@ -620,6 +659,7 @@ enum SpecAudit06Boot {
             "This composition starts none"), so these paths run only in the
             architecture packages' own QEMU probes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 3525 (QE-008 to QE-011, the change of 3100; BO-069, the
@@ -644,6 +684,7 @@ enum SpecAudit06Boot {
           supersedes Overall 1's "staged by `tarwin-image-stage`, not booted
           through `tarboot`" for aarch64. Gaps that stand:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The steps between admission and kernel entry are credited, not
@@ -660,6 +701,7 @@ enum SpecAudit06Boot {
             virtual bases. It is the same credit, not an observation of the
             steps.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The composed aarch64 kernel entered this way idles at `memory` and
@@ -670,6 +712,7 @@ enum SpecAudit06Boot {
             `DeviceMemory.swift`). A gap of the composition, not of what
             tarboot hands over (§6.4, decision BO-070).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ What stands in: the firmware's reported UEFI and ACPI versions (the
@@ -680,6 +723,7 @@ enum SpecAudit06Boot {
             member is a hash), and the signing identities. The kernel starts no
             process, so the boot ends where the directly staged one does.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The harness has not followed tarboot to the other architectures:
@@ -696,6 +740,7 @@ enum SpecAudit06Boot {
             payload has a runner of its own (`tarboot/soc`, `boot.sh`) that the
             harness does not call.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §6.6, §6.7 at 5274 (IM-026; read at 5284, nothing run). The composed
@@ -704,6 +749,7 @@ enum SpecAudit06Boot {
           where it published 4, and 6 in the preemption variant. Two observers
           of that word on main were not changed with it:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap (evidence): the end-to-end harness decodes stages 1 to 4 and
@@ -717,6 +763,7 @@ enum SpecAudit06Boot {
             aarch64 results recorded above for 3100 and 3525 ("to the same
             `memory` stage") describe kernels before 5274. Not run here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `tarboot/soc/qemu/tarwin.sh` passed only on `stage 3` until 5447 and
@@ -726,6 +773,7 @@ enum SpecAudit06Boot {
             boots through the raw payload, `stage 5` (`scheduled`) at two
             different virtual bases.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ rv64, §5.1 "Zicfiss and Zicfilp in supervisor mode": until 6113
@@ -772,12 +820,14 @@ enum SpecAudit06Boot {
             the transfer probe, since QEMU's EDK II is refused earlier, and no
             UEFI firmware here runs an application with landing pads enforced.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.7: no secondary processor is started
             (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
             gap above stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 5516 (last re-read at
@@ -786,6 +836,7 @@ enum SpecAudit06Boot {
           `boot-check.sh` needs 10.1). Nothing else was run. What changed and
           what was not recorded before:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §6.1 ("boot-critical drivers, memory, scheduler"): the linked
@@ -795,6 +846,7 @@ enum SpecAudit06Boot {
             nothing and has no `tessera.init`: the last three lines of the
             chain are run by nothing.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.1, the composed image on rv64: `build-kernel.sh rv64` with
@@ -814,6 +866,7 @@ enum SpecAudit06Boot {
             machine being shared); whether it passes its stack-depth check at
             5516 is not known here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.1, the harness against the tree: `conformance/e2e/run.sh:483`
@@ -825,6 +878,7 @@ enum SpecAudit06Boot {
             `no-kernel-entry-path`, read `kernel-composition-unbuildable` since
             4862 (section 34).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.2 rule 2 and §6.5 rule 1, wording (TW-046, corrected here): the
@@ -839,6 +893,7 @@ enum SpecAudit06Boot {
             (`tarwin-boot/Sources/TarwinBoot/ProtectedSlotSelection.swift:37`,
             BO-012).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.2 rule 2, the order ("reads the slot state, selects a slot,
@@ -852,6 +907,7 @@ enum SpecAudit06Boot {
             `reserveKernel` at a drawn position), `firmware.finish` (`:415`),
             `enterKernel` (`:446`). A set that is refused is not measured.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.2 rule 3 ("when a key combination, a failed-boot counter or a
@@ -867,6 +923,7 @@ enum SpecAudit06Boot {
             real device exists that reads its keys and makes the declaration;
             the QEMU harness makes it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.3 ("kernel options allowed by the image's signature"; Appendix
@@ -888,6 +945,7 @@ enum SpecAudit06Boot {
             authority still passes "no flags" (UP-029), so it refuses to
             install a debug set.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.3 ("canonical JSON"): closed, ordered and byte-exact (BO-010).
@@ -896,6 +954,7 @@ enum SpecAudit06Boot {
             parenthesis lists slot, flags and kernel options and not it. Not a
             contradiction: the parenthesis is not said to be complete.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.5 rule 1 ("in a protected firmware variable (or the SoC's
@@ -905,6 +964,7 @@ enum SpecAudit06Boot {
             BO-054), not a UEFI variable. BO-012 reads the clause as naming no
             encoding. See open question 34.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.5 rule 2 ("`tarboot` decrements the counter before booting an
@@ -920,6 +980,7 @@ enum SpecAudit06Boot {
             (`conformance/guest/Sources/GuestCases/BootAndUpdate.swift:114`,
             which confirms over a store of its own).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.5 rule 4: the entry above ("no image contains a program that
@@ -930,6 +991,7 @@ enum SpecAudit06Boot {
             `RecoveryProgram` (PN-053). What stands is section 30's gap: no
             recovery boot set is built that runs that program.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.6, the paragraph on the block (corrected here to agree with
@@ -940,21 +1002,25 @@ enum SpecAudit06Boot {
             192, 200 and 208. `tarboot` writes the system table's address
             (`UEFIKernelBoot.swift:274`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.6, who writes the security state (A.1 offset 176; BO-077):
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ bit 0 (Secure Boot): the UEFI composition sets it after its
               firmware admission (`UEFIKernelBoot.swift`); the raw payload
               from the chain's declaration (`tarboot/soc/Boot.swift`).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ bit 1 (debug image): the `debug` flag of the signed boot
               configuration (`bootInfoForMeasuredKernel`, `KernelPlacement.swift`).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ bit 2 (developer mode): byte 11 of the protected slot object,
@@ -967,6 +1033,7 @@ enum SpecAudit06Boot {
               program rebuilds an unreadable slot object with the mode off
               (`tarwin-panic/recovery`, `Slots.swift`).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ bit 3 (standard installation): the boot set verified under the
@@ -983,6 +1050,7 @@ enum SpecAudit06Boot {
             of the two `run.sh`: `tarwin,platform-root` from the chain, the
             platform root built into the application) and require state 9.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ bit 4 (soft reboot): `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:171`.
@@ -991,6 +1059,7 @@ enum SpecAudit06Boot {
             framebuffer, debug images only)") depend on bits 1 and 2; the attestation statement takes them
             as arguments (section 25) that nothing fills from the block.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ §6.6 ("the address of the previous kernel's panic record, if there
@@ -1025,6 +1094,7 @@ enum SpecAudit06Boot {
             record intact in the same pages. Gap: the firmware's
             persistent error store of §28.4 rule 2 is not `tarboot`'s to fill.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.6, who reads the block. The linked kernel reads the train, the
@@ -1039,6 +1109,7 @@ enum SpecAudit06Boot {
             mode or after a soft reboot, and the log it would extend (§6.4
             rule 2) is not opened.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.6 ("the framebuffer description (for the early console on debug
@@ -1069,6 +1140,7 @@ enum SpecAudit06Boot {
             is constructed only by `tessera/build/tarwin-stage0/Kernel/Entry.swift:71`,
             with `debugImage: true` written as a literal.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.6, entry state, aarch64 ("data and instruction caches clean to
@@ -1077,6 +1149,7 @@ enum SpecAudit06Boot {
             `ic ivau` before the transfer (`tarboot/soc/aarch64/Entry.S:186`,
             `:195`; `tarboot/uefi/aarch64/Entry.S:139`, `:148`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §6.7 ("PAN, BTI, PAC keys, CET, Zicfiss and Zicfilp, SMEP, SMAP,
@@ -1089,6 +1162,7 @@ enum SpecAudit06Boot {
             (`ArchAarch64.swift:351`; the x64 and rv64 compositions name no
             start call).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9032 (AH-065, the change of 8736; read), §6.6 (the entry state,
@@ -1110,12 +1184,14 @@ enum SpecAudit06Boot {
           (`setCPUStartFault`), and `enterKernel` refuses a soft reboot while
           a CPU is pending.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AH-065: no `CPU_OFF` (a CPU
             goes off by returning from its entry), and an entry must be an
             address the kernel declared. Neither contradicts §6.7.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands. No source outside `tarwin-arch-hosted` calls
@@ -1126,6 +1202,7 @@ enum SpecAudit06Boot {
             status. The change also restored the row AH-061, lost at 8015
             (section 38).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (AH-067, the change of 9058; read), §4.2 ("early
@@ -1146,6 +1223,7 @@ enum SpecAudit06Boot {
           and after a display driver takes the controller (`takeDisplay`,
           `:221`) no framebuffer is described.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AH-067: the stride counts
@@ -1162,6 +1240,7 @@ enum SpecAudit06Boot {
             unit and the format's values are part of the handoff between
             `tarboot` and the kernel, so they are open question 42.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands. No source outside `tarwin-arch-hosted` names
@@ -1172,6 +1251,7 @@ enum SpecAudit06Boot {
             Host evidence only (`FirmwareFramebufferTests.swift`, 10 tests).
             It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (PN-059, the change of 9244; read, not run), §6.5
@@ -1189,6 +1269,7 @@ enum SpecAudit06Boot {
           and the `recoverSlots` entry) for aarch64. The rest is section 30's
           entry of the same sequence.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gaps that stand (stated by `tarwin-panic/README.md:380` to
@@ -1198,6 +1279,7 @@ enum SpecAudit06Boot {
             only, and `run.sh:40` accepts no other architecture); `tarboot`
             hands over no panic record address on that path.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Read at 9418: the entry above on the panic record region and TBIB
@@ -1206,6 +1288,7 @@ enum SpecAudit06Boot {
           four host tests it names exist as cited) and stands. `soc/qemu/boot.sh`
           was not run here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11326 (BO-086, the change of 11298; read, the UEFI scripts
@@ -1223,6 +1306,7 @@ enum SpecAudit06Boot {
           the harness still requires the kernel's own stage word. No gap of §6
           is closed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12537 (QE-018 and QE-019, the changes of 12451 and 12500;
@@ -1238,6 +1322,7 @@ enum SpecAudit06Boot {
           machine has QEMU 6.2, so no boot was run here and every boot-chain gap
           stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12609 (the change of 12605; read, the scenario not run),
@@ -1256,6 +1341,7 @@ enum SpecAudit06Boot {
           has 6.2); it remains harness evidence for tarboot and the recovery
           chain, not proof that the linked kernel itself implements recovery.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13138 (the change of 13138; read, not run), evidence for the
@@ -1270,6 +1356,7 @@ enum SpecAudit06Boot {
           admission code did not change, the script was not run here, and no new
           target boot resulted. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (the change of 14656; read, the boot chain not run),
@@ -1290,5 +1377,6 @@ enum SpecAudit06Boot {
           boundary remains composition-unbuildable, and the boot-set/target gaps
           of section 6 stand.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

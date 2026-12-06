@@ -25,6 +25,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           paths. No object type, right, handle layout or lifecycle rule changed; the
           value is scale evidence infrastructure. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the change of 16115, RV-003; read, not run), §9.3 with
@@ -37,6 +38,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           object population. Host behavior and scale benchmarks only; no linked kernel
           object space composes the router. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15793, RV-001 and RV-002; read, not
@@ -54,6 +56,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           publication. Host tests and embedded-profile evidence only; no linked
           kernel call path uses the package. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13330, GP-073; the section 22 entry has the
@@ -67,6 +70,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           resource registry or entitlement-bearing process objects of §9.5. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (EX-191, the change of 12996; read, not run), §9.3
@@ -81,29 +85,35 @@ enum SpecAudit09ObjectsHandlesAndRights {
           rights lookup; wrong type still precedes missing rights. Host tests
           cover the matrix. No object-model status changes.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §9.2: kind codes `tarwin-object/Sources/TarwinObject/ObjectKind.swift:24`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §9.3: handle value layout `tarwin-object/Sources/TarwinObject/Handle.swift:36`,
           table limit `Handle.swift:2`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §9.4: `Resource.swift:4`. §9.5: `Entitlements.swift`,
           `tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §9.6: observers in arming order `SignalObservers.swift:77`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §31 row "Grants and presence": `ObjectHeader.swift:52` strips `Transfer`
           and `Duplicate` from `Presence`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2481 (files are in
@@ -156,6 +166,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           §9.6: `SignalObserverSet` (`SignalObservers.swift:85`), one-shot and
           repeating modes (`:4`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 3607, caller by caller (searches outside
@@ -168,6 +179,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           (`tessera/build/tarwin-kernel/Sources/TarwinKernel`) still names none
           of `ObjectHeader`, `HandleTable`, `KoidSource` or `ResourceDirectory`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §9.1. Headers are now also constructed by the kernel call context:
@@ -194,6 +206,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             kernel cancels network operations only
             (`tarwin-net/Sources/TarwinNet/NetWorker.swift:880`, `:986`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.2, since EX-156: `TarwinKind.stream` is now created and checked by
@@ -201,6 +214,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             `KernelStreamContext.hold`); the statement below stands for the
             other four types.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.2. Repeated per type: `TarwinKind.stream` (14), `.wakeLock`
@@ -219,6 +233,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             and a driver test tool (`drivers/virtio/Tools/BlockQTest`): those
             types are checked on handles, and nothing makes the object.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.3 rule 1. The expression is `Handle.swift:39` and
@@ -235,6 +250,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             `:482`; `Handle.swift:38`), which keeps "never reused" names at the
             cost of the slot.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.3 rule 2. In the kernel call context a handle is resolved by
@@ -244,6 +260,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             `ProcessCreation.swift:89` to `:93`). Not checked call by call
             here; section 10's entry lists the calls without a provider.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.3 rule 3. `JobPolicy.handlesPerProcess` and its default
@@ -252,10 +269,12 @@ enum SpecAudit09ObjectsHandlesAndRights {
             The table's storage comes with the prepared image
             (`ProcessStorage`), so its size is the machine's.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.3 rule 4. As recorded.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.4. Two more kinds are checked through `ResourceDirectory`:
@@ -281,6 +300,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             calls it outside tests, and no source consults both, so which of
             the two registries answers a check is not composed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.5. The entry above ("not called outside tests") is out of date.
@@ -305,6 +325,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             and which can only remove. See §25 for where the executable's set
             comes from.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.6. Two observer sets exist. The one this entry cited,
@@ -338,10 +359,12 @@ enum SpecAudit09ObjectsHandlesAndRights {
             asynchronous observers in arming order"), which nothing implements
             outside tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 4111 (IP-072, the change of 4047; read, tests not run),
@@ -364,6 +387,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           is closed, and timer objects; the second provider of call 80,
           `ObjectWaitAsyncCalls`, still has no conformer of its context.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5363 (IP-075, the change of 5319; read, tests not run),
@@ -391,6 +415,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           empty function (`conformance/guest/Sources/GuestCases/Syscalls.swift:242`);
           `TarwinIPCKernel` is not in the linked kernel's module list.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 10344, caller by caller, last re-read at
@@ -404,6 +429,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
           `Kernel…Space`: the kernel call context is composed by tests, by
           LibTessera's target probe and by the conformance guest only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §9.1. The header is as recorded (`ObjectHeader.swift:28` to `:39`),
@@ -442,6 +468,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             `:471`, `:474`), so on the three targets the guest's cases run
             both. No kernel does.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.2. Of the five types the entry of 3607 found named by nothing,
@@ -466,6 +493,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             and created by a context protocol (`createVirtualMachine`, `:36`)
             with no conformer outside tests; the third is §9.4's gap.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.3 rule 1. Unchanged: the expression `Handle.swift:39` and
@@ -481,6 +509,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             when the process is created") stands for every composition that
             runs.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.3 rules 2 to 4. As recorded: `pinWithinEpoch(name, kind:need:)`
@@ -491,6 +520,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             the default and the narrowing `JobTree.swift:79`; lookups in a
             read epoch.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.4. Eight of the ten kinds are now checked through
@@ -529,6 +559,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             it from being sent to an application, and no `tessera.init`
             exists to hold one.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.5. The intersection is `ProcessExecution.effectiveEntitlements`
@@ -554,6 +585,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             service's own function, not by a call that maps executable
             memory.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §9.6. Unchanged in kind. Observers are in a table keyed by the
@@ -571,6 +603,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             fixture: it is a provider nothing composes, beside the one in use
             (`WaitAsyncCalls`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Nothing in the section's text was found wrong or out of date; no
@@ -579,6 +612,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
             checks has package code with host tests, and no linked kernel
             runs any of it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Narrowed by EX-188 and EX-189: `workInterval` (30) now has a
@@ -599,5 +633,6 @@ enum SpecAudit09ObjectsHandlesAndRights {
             frequency hook is not yet driven from the space outside tests, so
             this is still Mechanism rather than a running kernel path.
         """#)
+            .docAttribute("audit-list-level", "1")
     }
 }

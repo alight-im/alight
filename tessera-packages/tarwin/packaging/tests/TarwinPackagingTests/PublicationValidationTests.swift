@@ -98,9 +98,10 @@ private func write(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
 private func makeManifest(
   train: TarwinTrainVersion, slot: BootSlot, bootSet: [UInt8], bootSignature: [UInt8],
   kernelDigest: Digest256, systemCallTable: Digest256, baseRoot: Digest256,
-  targetRoot: Digest256, deltaSize: UInt64, deltaDigest: Digest256
+  targetRoot: Digest256, deltaSize: UInt64, deltaDigest: Digest256,
+  window: TrainWindow? = nil
 ) throws -> [UInt8] {
-  let window = TrainWindow(first: train)
+  let window = window ?? TrainWindow(first: train)
   let manifest = TrainManifest(
     window: window, slot: slot, kernelChanged: true, firmwareChanged: false,
     tarbootChanged: false, securityVersion: 7, bootSetSize: UInt64(bootSet.count),
@@ -122,7 +123,8 @@ private struct PublicationFixture {
 }
 
 private func preparePublication(
-  includeDeltaEdition: Bool = true, slotBArchitecture: KernelImageArchitecture = .aarch64
+  includeDeltaEdition: Bool = true, slotBArchitecture: KernelImageArchitecture = .aarch64,
+  window: TrainWindow? = nil
 ) throws -> PublicationFixture {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -161,7 +163,8 @@ private func preparePublication(
     let manifest = try makeManifest(
       train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
       kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: .zero,
-      targetRoot: targetRoot, deltaSize: UInt64(wholeDelta.count), deltaDigest: sha256(wholeDelta))
+      targetRoot: targetRoot, deltaSize: UInt64(wholeDelta.count), deltaDigest: sha256(wholeDelta),
+      window: window)
     try write(root, "TRAIN-\(letter).MAN", manifest)
     try write(root, "TRAIN-\(letter).SIG", manifestSignature)
   }
@@ -176,7 +179,8 @@ private func preparePublication(
       let manifest = try makeManifest(
         train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
         kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: baseRoot,
-        targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: sha256(delta))
+        targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: sha256(delta),
+        window: window)
       try write(root, edition + "/TRAIN-\(letter).MAN", manifest)
       try write(root, edition + "/TRAIN-\(letter).SIG", manifestSignature)
     }
@@ -244,6 +248,10 @@ final class PublicationValidationTests: XCTestCase {
       + "\(report.deltaBases.count)"
     XCTAssertEqual(line, fixture.reportLine)
     XCTAssertEqual(report.kernelArchitecture, .aarch64)
+    XCTAssertTrue(report.kernelChanged)
+    XCTAssertFalse(report.firmwareChanged)
+    XCTAssertFalse(report.tarbootChanged)
+    XCTAssertEqual(report.trainWindow.current, report.train)
   }
 
   func testAAndBKernelArchitecturesMustMatch() throws {
@@ -390,7 +398,7 @@ final class PublicationValidationTests: XCTestCase {
     defer { remove(fixture.root) }
     let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
     let edition = try XCTUnwrap(entries.first { $0.hasPrefix("FROM-") })
-    let renamed = "FROM-" + String(repeating: "0", count: 64)
+    let renamed = "FROM-" + String(repeating: "1", count: 64)
     try FileManager.default.moveItem(
       at: fixture.root.appendingPathComponent(edition),
       to: fixture.root.appendingPathComponent(renamed))
@@ -401,6 +409,68 @@ final class PublicationValidationTests: XCTestCase {
         detail.hasSuffix("base root")
       else {
         return XCTFail("expected a base-root manifest mismatch, got \(error)")
+      }
+    }
+  }
+
+  func testTheWholeImageBaseIsNotADeltaEditionDirectory() throws {
+    let fixture = try preparePublication()
+    defer { remove(fixture.root) }
+    let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+    let edition = try XCTUnwrap(entries.first { $0.hasPrefix("FROM-") })
+    let renamed = "FROM-" + String(repeating: "0", count: 64)
+    try FileManager.default.moveItem(
+      at: fixture.root.appendingPathComponent(edition),
+      to: fixture.root.appendingPathComponent(renamed))
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      guard case .malformedEditionDirectory = error as? TrainPublicationValidationError else {
+        return XCTFail("expected malformed-edition refusal, got \(error)")
+      }
+    }
+  }
+
+  func testADeltaEditionsUpdateFactsMustBeTheRootTrains() throws {
+    let fixture = try preparePublication()
+    defer { remove(fixture.root) }
+    let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+    let edition = try XCTUnwrap(entries.first { $0.hasPrefix("FROM-") })
+    let manifestPath = fixture.root.appendingPathComponent(edition + "/TRAIN-A.MAN")
+    var manifest = try Data(contentsOf: manifestPath)
+    manifest[5] ^= 2
+    try manifest.write(to: manifestPath, options: .atomic)
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      guard case .manifestMismatch = error as? TrainPublicationValidationError else {
+        return XCTFail("expected train mismatch refusal, got \(error)")
+      }
+    }
+  }
+
+  func testADeltaEditionsSignedWindowMustBeTheRootTrains() throws {
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let previous = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 10, week: 4))
+    let earliest = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 10, week: 3))
+    let window = try XCTUnwrap(
+      [earliest, previous, train].withUnsafeBufferPointer { TrainWindow(history: $0) })
+    let fixture = try preparePublication(window: window)
+    defer { remove(fixture.root) }
+    let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+    let edition = try XCTUnwrap(entries.first { $0.hasPrefix("FROM-") })
+    let manifestPath = fixture.root.appendingPathComponent(edition + "/TRAIN-A.MAN")
+    var manifest = try Data(contentsOf: manifestPath)
+    // Byte 234 is the first window train's week in the signed manifest
+    // contract. This remains a valid strictly ascending window, just not the
+    // root train's.
+    manifest[234] = 2
+    try manifest.write(to: manifestPath, options: .atomic)
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      guard case .manifestMismatch = error as? TrainPublicationValidationError else {
+        return XCTFail("expected train mismatch refusal, got \(error)")
       }
     }
   }

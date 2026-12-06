@@ -274,6 +274,13 @@ final class ZoneTests: XCTestCase {
           .package(
             (0...ThermalLimits.devicesPerTripPoint).map { .reference("\\_SB_.F\($0)") })),
       ],
+      // Relative temperatures have no scale without the critical reference.
+      ["_TMP": .success(.integer(3000)), "_RTV": .success(.integer(1))],
+      // A zone name is exact UTF-8, never replacement text.
+      [
+        "_TMP": .success(.integer(3000)), "_CRT": .success(.integer(3732)),
+        "_RTV": .success(.integer(1)), "_STR": .success(.text([0xff])),
+      ],
     ]
     for objects in malformed {
       let (driver, started, _) = await start(objects)
@@ -290,6 +297,45 @@ final class ZoneTests: XCTestCase {
     let reading = try driver.reading().get().reading
     XCTAssertEqual(reading.trips.active.map(\.number), [3])
     XCTAssertTrue(reading.cooling.isEmpty)
+  }
+
+  func testRelativeTemperaturesAndTheZoneNameAreConvertedExactly() async throws {
+    let environment = Environment()
+    let manager = Manager(
+      id: 7, properties: [ThermalZoneNode.propertyKey: .string(ThermalZoneNode.propertyValue)])
+    let methods = Scripted([
+      // Critical is 100.05°C. Every other interface is tenths of a degree
+      // below it because `_RTV` is nonzero.
+      "_CRT": .success(.integer(3732)),
+      "_RTV": .success(.integer(1)),
+      "_TMP": .success(.integer(100)),
+      "_HOT": .success(.integer(50)),
+      "_PSV": .success(.integer(100)),
+      "_AC0": .success(.integer(150)),
+      "_AL0": .success(.package([.reference("\\_SB_.FAN0")])),
+      "_STR": .success(.text(Array("CPU zone".utf8) + [0, 0x41])),
+    ])
+    environment.methods[manager.handle] = methods
+    let driver = ACPIThermalZoneDriver(environment: environment)
+    try await driver.start(context: manager.context, restart: nil).get()
+    let first = try driver.reading().get().reading
+    XCTAssertTrue(first.trips.relativeTemperatures)
+    XCTAssertEqual(first.trips.name, "CPU zone")
+    XCTAssertEqual(first.trips.critical, 100_050)
+    XCTAssertEqual(first.millidegrees, 90_050)
+    XCTAssertEqual(first.trips.hot, 95_050)
+    XCTAssertEqual(first.trips.passive, 90_050)
+    XCTAssertEqual(first.trips.active.first?.millidegrees, 85_050)
+    XCTAssertEqual(first.cooling.map(\.device), ["\\_SB_.FAN0"])
+
+    // A negative offset is a temperature above critical: ten tenths here.
+    methods.objects["_TMP"] = .success(.integer(UInt64(bitPattern: Int64(-10))))
+    let hot = try driver.refresh().get().reading
+    XCTAssertEqual(hot.millidegrees, 101_050)
+    XCTAssertTrue(hot.critical)
+    XCTAssertEqual(
+      hot.cooling,
+      [CoolingAssignment(device: "\\_SB_.FAN0", request: .active(tripPoint: 0, step: 1, of: 1))])
   }
 
   func testRegistrationRefusedFailsTheStart() async throws {

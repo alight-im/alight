@@ -50,6 +50,14 @@ public struct ProbeRevocationVerificationTrust: ProbeVerificationTrust {
   public func probeMLDSA65PublicKey() -> UnsafeRawBufferPointer { unsafe mldsa65Key }
   public func probeDeviceKeyIsLocal() -> Bool { thisDevice }
 
+  /// The train carried by this validated revocation member. Probe hook
+  /// layouts and machine-code facts are train-private, so this immutable
+  /// trust state admits only manifests of exactly that train.
+  public func probeAdmissionTrain() -> ProbeTrainVersion? {
+    let train = revocationWire.train
+    return ProbeTrainVersion(year: train.year, month: train.month, week: train.week)
+  }
+
   /// Whether the device-key certificate serial is revoked in the current
   /// train. Revocation is permanent and train updates are monotone, so this
   /// answer cannot go back to false while a verifier built from this trust

@@ -24,6 +24,8 @@ private func catalogTestMetadata(
     systemCallTable: catalogTestHash([3, seed]),
     packageDigest: catalogTestHash([4, seed]),
     packageBytes: 1_000 + UInt64(seed),
+    kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
+    trainWindow: TrainWindow(first: train),
     editions: [
       TrainReleaseEdition(
         baseRoot: .zero,

@@ -30,6 +30,7 @@ enum SpecAudit07ImagesAndTheLoader {
           remains host package mechanism rather than a booted process loader. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the change of 16186; read, not run), §7.1 and §7.5.
@@ -41,6 +42,7 @@ enum SpecAudit07ImagesAndTheLoader {
           the linker. This closes a producer/consumer metadata mismatch; it is not
           booted-loader evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15932, 15934, 16146, 16157 and 16158; read,
@@ -54,6 +56,7 @@ enum SpecAudit07ImagesAndTheLoader {
           at the freestanding boundary. These are host and embedded-profile mechanisms;
           no booted production loader yet composes the whole chain. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15801; read, not run), §7.2 step 3.
@@ -69,6 +72,7 @@ enum SpecAudit07ImagesAndTheLoader {
           and tests only; no booted loader composition changed. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15718; read, not run), §7.2 step 3.
@@ -83,6 +87,7 @@ enum SpecAudit07ImagesAndTheLoader {
           `docs/decisions.md`, no `tarwin-loader` source — so it narrows the
           design but does not yet implement the step. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15699; read, not run), §7.2 step 3.
@@ -94,6 +99,7 @@ enum SpecAudit07ImagesAndTheLoader {
           Package mechanism with host tests; no process creation composes it.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the change of 15601; read, not run), §7.2 step 3.
@@ -110,6 +116,7 @@ enum SpecAudit07ImagesAndTheLoader {
           (`Tests/TarwinLoaderLinkingTests/LinkClosureResolutionTests.swift`);
           no process creation composes it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the changes of 15298 and 15300; read, not run),
@@ -125,6 +132,7 @@ enum SpecAudit07ImagesAndTheLoader {
           kernel boot evidence composes the validated-linkage wrapper yet. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15272; read, not run), §7.4 with
@@ -140,6 +148,7 @@ enum SpecAudit07ImagesAndTheLoader {
           sequence, so the memory manager still has no production frozen-object
           read callback or sealed-page-in composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15198, LD-156; read, not run), §7.2
@@ -154,6 +163,7 @@ enum SpecAudit07ImagesAndTheLoader {
           tests calls it (`grep` at this sequence), so no process creation or
           image-loading composition uses the order yet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14593 (the change of 14558, IM-053; the focused linker test
@@ -169,6 +179,7 @@ enum SpecAudit07ImagesAndTheLoader {
           kernel image here, and section 6 records an independent current type
           error in the aarch64 kernel composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13709, LD-149; read, not run), §7.2 step
@@ -184,6 +195,7 @@ enum SpecAudit07ImagesAndTheLoader {
           but still hosted/package evidence rather than a linked kernel with a
           thread registry and user-copy port. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13351; read, not run):
@@ -196,6 +208,7 @@ enum SpecAudit07ImagesAndTheLoader {
           This is host-package evidence only; no linked kernel performs image
           admission or process launch. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (the change of 13072; read, not run), the evidence side
@@ -210,6 +223,7 @@ enum SpecAudit07ImagesAndTheLoader {
           is stricter evidence accounting, not new loader machinery and not an
           observed target pass.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.1, read at 2456: the profile is checked when an image is inspected.
@@ -221,6 +235,7 @@ enum SpecAudit07ImagesAndTheLoader {
           note types are captured once each, a repeat being an error
           (`ELF64.swift:13`); sections `ELFSections.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.2 step 2: CPU features `TargetSupport.swift:114` (`TVISA-RT-0004`);
@@ -228,12 +243,14 @@ enum SpecAudit07ImagesAndTheLoader {
           and unwind tables are validated by `ImageExceptionTables.swift:525`;
           registration with a process is `ImageLoadRegistration.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.2 step 1: train, expiry and signature admission
           `tarwin-loader/Sources/TarwinLoader/TrainAdmission.swift:68`; revocation and
           the 182-day developer limit `RevocationAdmission.swift:35`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.2, §34.1 "Loader and code signing" on target:
@@ -250,17 +267,20 @@ enum SpecAudit07ImagesAndTheLoader {
           loader project, and the kernel paths that would call these entry points
           at process creation are not part of the probe.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
           `ImageInitializers.swift:3`; sharing `ImageSharingCache.swift:9`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.3: dispatch selection and GPU entries
           `PlainImageBindingInstallation.swift:199`, `:330`; system-call range
           `SystemCallRange.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift`
@@ -270,6 +290,7 @@ enum SpecAudit07ImagesAndTheLoader {
           relative relocations `tarboot/Sources/Tarboot/BootLoader/RelativeRelocations.swift:69`;
           independent region slides `tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1471`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §7.4: compile-service role and sealed Code objects
@@ -279,6 +300,7 @@ enum SpecAudit07ImagesAndTheLoader {
           object state, hosted tests; not yet called by the memory-object or process
           packages).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2765. §7.1 rule 1 ("Type `ET_DYN`, little-endian, machine
@@ -363,6 +385,7 @@ enum SpecAudit07ImagesAndTheLoader {
           sources naming `ImageInstanceMemory` were then that file and its test,
           and since LD-134 also `TarwinLoaderMemory`; tests not run.)
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
@@ -390,12 +413,14 @@ enum SpecAudit07ImagesAndTheLoader {
           and the image (`MemoryStage.swift:228`). Gap: the allocator range is
           still a reservation, since no kernel heap is started in it (§14).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 5653, clause by clause, caller by caller. A caller is a
           source outside `tarwin-loader/Sources/TarwinLoader` that is not a
           test, a fuzz target or a benchmark.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §7.1 rules 1 to 3 stand as cited above. Rule 2 ("`PT_GNU_RELRO`
@@ -411,6 +436,7 @@ enum SpecAudit07ImagesAndTheLoader {
             the other four are open question 35. The order §18.2 gives the
             sections is not checked by this function.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.1, the notes. Note 1 ("BLAKE3-256 of the image without its
@@ -424,6 +450,7 @@ enum SpecAudit07ImagesAndTheLoader {
             6: required when the caller says the image is finalized and refused
             otherwise (`ELF64.swift:170`). Note 7: two bytes, profile and kind.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.2 step 1. `nativeImageExecutionAdmission`
@@ -451,12 +478,14 @@ enum SpecAudit07ImagesAndTheLoader {
             train, so it reports neither `TIR-RT-0400` nor `TIR-RT-0402` and
             will refuse every image of a later train.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.2 step 2: mechanism as cited; callers are those of step 1. The
             hosted kernel compares the target note with the W0 baseline
             (`Admission.swift:70`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.2 step 3, clause by clause.
@@ -581,6 +610,7 @@ enum SpecAudit07ImagesAndTheLoader {
             (`ImageInstanceLoad.swift`, step 5 of its order), which stand as
             described above.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.2 step 4 ("Registers the image's trap-site table and unwind
@@ -613,6 +643,7 @@ enum SpecAudit07ImagesAndTheLoader {
             (`tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:15`), and
             no system-call entry reads `systemCallRange`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.2 step 5 ("Runs initializers in priority order on the process's
@@ -625,6 +656,7 @@ enum SpecAudit07ImagesAndTheLoader {
             initializers; the loader reads them from `.tirinit` (open question
             35).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.2, last paragraph ("the kernel caches verified,
@@ -648,6 +680,7 @@ enum SpecAudit07ImagesAndTheLoader {
             (LD-138), so a train's images are verified again once no process
             has them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.3: stands as cited. The system-call range cited there
@@ -655,6 +688,7 @@ enum SpecAudit07ImagesAndTheLoader {
             computed inside the installers and returned in the registration of
             step 4, so it has no reader either.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.4 ("Only the loader, the hypervisor ... and memory objects
@@ -667,6 +701,7 @@ enum SpecAudit07ImagesAndTheLoader {
             `tarwin-security/Sources/TarwinSecurity/CompileService.swift` and
             `SealedCodePaging.swift`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.5 ("with no relocations other than relative relocations applied
@@ -677,6 +712,7 @@ enum SpecAudit07ImagesAndTheLoader {
             produces none (IM-001). Present, and run at every boot of the
             composed kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.5 and §7.6, `tarboot`'s own copy. `tarboot` does not link
@@ -709,6 +745,7 @@ enum SpecAudit07ImagesAndTheLoader {
             checks from the copy fails those tests (tried for each). The copy
             remains a copy.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §7.6: stands as cited (`KernelPositions`,
@@ -716,6 +753,7 @@ enum SpecAudit07ImagesAndTheLoader {
             `physicalBase`, `:100`, uniform over every aligned start of
             ordinary RAM).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Status stays Mechanism: every rule has code and host tests, and the
@@ -723,6 +761,7 @@ enum SpecAudit07ImagesAndTheLoader {
             five steps of §7.2 run in a kernel only in the hosted one, with its
             own admission and its own loader.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Read at 9418: the entry above on `CatalogImageProvider` (LD-145;
@@ -732,6 +771,7 @@ enum SpecAudit07ImagesAndTheLoader {
           and conformed to only by `CatalogImageProviderTests` (searched the
           sources of `tessera-packages/tarwin` and `tessera/build`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (the change of 12041; read, tests not run), §7.6's
@@ -747,6 +787,7 @@ enum SpecAudit07ImagesAndTheLoader {
           production placement rule; tarboot's own sampler was already recorded
           above. No kernel image was rebuilt or booted here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13079 (FZ-038, the change of 13078; read, the target not run),
@@ -764,6 +805,7 @@ enum SpecAudit07ImagesAndTheLoader {
           in the kernel composition; the loader's target-execution evidence gaps
           stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13119 (the change of 13118; read, test not run), §7.2 steps 3
@@ -778,5 +820,6 @@ enum SpecAudit07ImagesAndTheLoader {
           not target execution evidence and not a proof of every binder or mapping
           failure path; §7's target loader gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

@@ -60,6 +60,10 @@ enum TarwinNetArchitectureGuide {
         `TcpConnection` is the keystone already converted: receive reassembly, output bytes, flights, reference holds, multipath mappings, subflow events and emission scratch all live in slabs fixed at creation. `ConnectionTable` places connection objects and those slabs in owner memory. `TcpListener` formats half-open and join-reset tables in owner memory and uses a composition factory for promotion. `TxBridge`, `RxDriver`, UDP and raw mailboxes, Ethernet links and the multipath data planes follow the same rule. The multipath pipe now has one owner-supplied layout (`MpPipeLayout`, NET-130): ordered output, send and receive rings, scheduler indexes, integrity/fact/pending tables, control queues and session records are slices of one memory image rather than independent hosted allocations. The remaining heavy objects are the pump and worker themselves; until they and the hosted adapters are retired or moved outside the kernel module, TarwinNet cannot enter the kernel image.
         """#)
 
+        DocText(#"""
+        The pipe's endpoint surface follows the same ownership rule even before the pipe object itself is fully converted. Kernel composition writes contiguous caller memory through `write(_: PacketBytes)`, receives or peeks ordered bytes directly into caller memory, and drains control evidence as fixed `MpControlEvent` values. Array-valued read, peek and control-drain conveniences are hosted renderings over those primitives. They are useful compatibility surfaces, but they are not additional protocol state and must not become the kernel composition's data path.
+        """#)
+
         DocText("Zero copy").docHeading(1).tocID("zero-copy")
 
         DocText(#"""

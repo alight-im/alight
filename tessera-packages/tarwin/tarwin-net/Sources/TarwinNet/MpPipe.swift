@@ -93,55 +93,6 @@ public struct MpPipe {
   /// in a fixed owner-memory FIFO. Publication removes an echo only after
   /// the subflow accepts it, so egress refusal is retry rather than loss.
   private var addressEchoes: MpAddressEchoQueue
-  /// Typed control events drained from subflows, in wire order.
-  public enum ControlEvent: Equatable {
-    /// Peer advertises an address with a validated HMAC, or echoes one
-    /// of our advertisements without a proof.
-    case addressAdded(id: UInt8, address: [UInt8], port: UInt16?, echo: Bool)
-    case addressRemoved(ids: [UInt8])
-    /// Peer re-marked the subflow backup/primary.
-    case priority(backup: Bool)
-    /// Peer closed the session fast; subflow resets remain service-owned.
-    case fastClose
-    /// Infinite-mapping fallback signal (RFC 8684 §3.7).
-    case fail
-    /// Peer reset one subflow at multipath level (RFC 8684 §3.6). The
-    /// pipe drops non-transient resets from scheduling immediately;
-    /// transient ones surface for composition policy.
-    case subflowReset(id: UInt64, transient: Bool, reason: UInt8)
-  }
-  /// Render one fixed-memory event in the hosted endpoint surface's array
-  /// form. The queue remains the ordering authority; rendering happens only
-  /// when composition drains it.
-  private func hostedControlEvent(_ event: MpControlEvent) -> ControlEvent {
-    switch event.kind {
-    case .addressAdded:
-      var address: [UInt8] = []
-      var index = 0
-      while index < event.address.count {
-        address.append(event.address[index])
-        index += 1
-      }
-      return .addressAdded(id: event.addressId, address: address, port: event.port, echo: event.echo)
-    case .addressRemoved:
-      var ids: [UInt8] = []
-      var index = 0
-      while index < event.removed.count {
-        ids.append(event.removed[index])
-        index += 1
-      }
-      return .addressRemoved(ids: ids)
-    case .priority:
-      return .priority(backup: event.backup)
-    case .fastClose:
-      return .fastClose
-    case .fail:
-      return .fail
-    case .subflowReset:
-      return .subflowReset(id: event.subflow, transient: event.transient, reason: event.reason)
-    }
-  }
-
   /// Surface one control fact after the input admission proof has reserved
   /// its slot. A refusal here is therefore owner-memory corruption, not a
   /// wire-pressure condition the pipe may silently drop.
@@ -463,11 +414,23 @@ public struct MpPipe {
     max(0, sendBufferLimit - scheduler.bufferedBytes)
   }
 
+  /// Append connection-level data already held contiguously by the caller.
+  /// This is the kernel composition's byte surface: the pipe copies once
+  /// into its fixed send ring and never allocates for the collection shape.
+  /// False after the fin or fast-close, and false when the endpoint
+  /// SendBuffer budget cannot own every byte.
+  @discardableResult
+  public mutating func write(_ data: PacketBytes) -> Bool {
+    guard !fastClosed, data.count <= sendBufferRemaining else { return false }
+    return scheduler.write(data)
+  }
+
   /// Append connection-level data. False after the fin or fast-close, and
   /// false when the endpoint SendBuffer budget cannot own every byte — the
   /// caller writes only a prefix it already sized through
   /// `sendBufferRemaining`, so accepting part of `data` here would hide the
-  /// exact backpressure boundary.
+  /// exact backpressure boundary. Noncontiguous collections are the hosted
+  /// adapter path; kernel composition uses the `PacketBytes` form.
   @discardableResult
   public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
     guard !fastClosed, data.count <= sendBufferRemaining else { return false }
@@ -543,26 +506,22 @@ public struct MpPipe {
     removeSubflow(id)
     return true
   }
-  /// Ordered connection-level bytes for the endpoint, first-copy-wins.
-  public mutating func read(upTo limit: Int) -> [UInt8] {
-    let n = min(limit, readable.count)
-    guard n > 0 else { return [] }
-    var out = [UInt8](repeating: 0, count: n)
-    // The ring copies exactly n bytes into n bytes of destination.
-    let copied = out.withUnsafeMutableBytes { readable.copyPrefix(upTo: n, into: $0) }
-    readable.consume(copied)
-    return out
+  /// Copy ordered connection-level bytes directly into caller-owned memory
+  /// and consume what was copied. This is the kernel composition's receive
+  /// surface: no temporary array exists, and a short destination consumes
+  /// only the bytes it took. Retransmitted or cross-subflow bytes have
+  /// already been reassembled once here.
+  @discardableResult
+  public mutating func read(upTo limit: Int, into dest: UnsafeMutableRawBufferPointer) -> Int {
+    readable.readPrefix(upTo: limit, into: dest)
   }
+
   /// The same ordered prefix without consuming it. Endpoint Peek must be
-  /// exact for multipath streams too: retransmitted or cross-subflow bytes
-  /// are already reassembled once here, so copying the prefix cannot affect
-  /// the data acknowledgment or a later ordinary read.
-  public func peek(upTo limit: Int) -> [UInt8] {
-    let n = min(limit, readable.count)
-    guard n > 0 else { return [] }
-    var out = [UInt8](repeating: 0, count: n)
-    _ = out.withUnsafeMutableBytes { readable.copyPrefix(upTo: n, into: $0) }
-    return out
+  /// exact for multipath streams too: copying the prefix cannot affect the
+  /// data acknowledgment or a later ordinary read.
+  @discardableResult
+  public func peek(upTo limit: Int, into dest: UnsafeMutableRawBufferPointer) -> Int {
+    readable.copyPrefix(upTo: limit, into: dest)
   }
   public var readableBytes: Int { readable.count }
   public var finished: Bool { finDelivered }
@@ -1070,12 +1029,13 @@ public struct MpPipe {
     connection.overrideDataAck(plane.dataAck)
   }
 
-  /// Drain typed control events. Composition decides policy — joining
-  /// new addresses, acting on fast-close — the pipe only surfaces truth.
-  public mutating func drainControl() -> [ControlEvent] {
-    var out: [ControlEvent] = []
-    while let event = controlEvents.take() { out.append(hostedControlEvent(event)) }
-    return out
+  /// Take the oldest typed control fact in fixed-memory form. This is the
+  /// kernel composition's control surface: order is the wire order the pipe
+  /// learned, and draining allocates nothing. Composition decides policy —
+  /// joining new addresses or acting on fast-close — while the pipe only
+  /// surfaces truth. The hosted array surface renders this same event.
+  public mutating func takeControl() -> MpControlEvent? {
+    controlEvents.take()
   }
 
   /// Acknowledgment progress reported by any subflow's inbound DSS.

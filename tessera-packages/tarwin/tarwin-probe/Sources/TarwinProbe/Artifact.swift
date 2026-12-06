@@ -154,18 +154,13 @@ public func encodeProbeManifest(
   return true
 }
 
-/// Parse and authenticate the structural facts the kernel compares at attach.
-/// The bytes must be the immutable `.tarwin.probe` section of the same pinned
-/// image whose hybrid device-key/probe-role signature the caller verifies.
-/// Architecture and train match exactly: kernel hook layouts and probe machine
-/// code are train-private. `requiredHardening` is also exact; it is the
-/// composition's complete kernel-probe code-model word, not a caller-chosen
-// subset.
-public func parseProbeManifest(
+/// Parse the complete canonical manifest carried by one target architecture,
+/// without yet comparing its train or hardening word with the running kernel.
+/// This is internal evidence extraction for authenticated bytes; attach uses
+/// the public comparison entry point below.
+func parseSignedProbeManifest(
   _ length: UInt64, _ read: (UInt64) -> UInt8,
-  architecture requiredArchitecture: ProbeArchitecture,
-  hardening requiredHardening: UInt64,
-  train requiredTrain: ProbeTrainVersion
+  architecture requiredArchitecture: ProbeArchitecture
 ) -> ProbeManifest? {
   if length < ProbeManifestLayout.headerBytes || length > ProbeManifestLayout.maxBytes {
     return nil
@@ -184,13 +179,13 @@ public func parseProbeManifest(
     return nil
   }
   let train = ProbeTrainVersion(year: read(8), month: read(9), week: read(10))
-  if !validManifestTrain(train) || train != requiredTrain || read(11) != 0 { return nil }
+  if !validManifestTrain(train) || read(11) != 0 { return nil }
   let hardening = probeLittleEndian(read, 12, 8)
   let cost = probeLittleEndian(read, 20, 8)
   let hookIdentifier = probeLittleEndian(read, 28, 8)
-  if hardening != requiredHardening || cost == 0 || cost > ProbeLimit.instructions
+  if cost == 0 || cost > ProbeLimit.instructions
     || hookIdentifier == 0 || !probeReservedZero(read, 36, 4)
-    || !ProbeHardeningPolicy.validWord(requiredHardening, architecture: requiredArchitecture)
+    || !ProbeHardeningPolicy.validWord(hardening, architecture: architecture)
   {
     return nil
   }
@@ -205,4 +200,24 @@ public func parseProbeManifest(
   return ProbeManifest(
     hook: hook, hookIdentifier: hookIdentifier, architecture: architecture, train: train,
     hardening: hardening, worstCaseCost: cost, mapCount: mapCount, byteCount: length)
+}
+
+/// Parse and authenticate the structural facts the kernel compares at attach.
+/// The bytes must be the immutable `.tarwin.probe` section of the same pinned
+/// image whose hybrid device-key/probe-role signature the caller verifies.
+/// Architecture and train match exactly: kernel hook layouts and probe machine
+/// code are train-private. `requiredHardening` is also exact; it is the
+/// composition's complete kernel-probe code-model word, not a caller-chosen
+// subset.
+public func parseProbeManifest(
+  _ length: UInt64, _ read: (UInt64) -> UInt8,
+  architecture requiredArchitecture: ProbeArchitecture,
+  hardening requiredHardening: UInt64,
+  train requiredTrain: ProbeTrainVersion
+) -> ProbeManifest? {
+  guard let manifest = parseSignedProbeManifest(
+    length, read, architecture: requiredArchitecture),
+    manifest.hardening == requiredHardening, manifest.train == requiredTrain
+  else { return nil }
+  return manifest
 }

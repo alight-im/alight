@@ -31,6 +31,10 @@ enum FoundationSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
+        Every bullet payload node also carries machine-readable `audit-list-level` metadata. The value is the zero-based markdown nesting depth: `0` for a top-level audit entry, `1` for a first-level nested row and `2` for a second-level nested row. The visible bullet glyph and indentation remain the full-fidelity payload; the attribute is redundant structural evidence so list nesting survives downstream extraction or rendering passes that normalise leading whitespace. Unbulleted informative bodies have no list-level attribute.
+        """#)
+
+        DocText(#"""
         Markdown strong-emphasis delimiters are removed. Plain single-asterisk emphasis is removed only when it is paired prose emphasis outside backtick code spans: a pair of asterisks wrapping prose letters, not adjacent to a word character or another asterisk. Asterisks inside backtick code spans and asterisks used in arithmetic, wildcard text or identifiers remain source text. Markdown links are flattened so the visible label is followed by its target in prose when the two differ: `[label](target)` becomes the label alone when label and target are identical, and otherwise becomes the label, one space and the target in parentheses, as in `decisions (decisions.md)`. No other citation, identifier, punctuation or line-break evidence is normalised; backtick code-span delimiters themselves are source text and are preserved.
         """#)
 
@@ -41,7 +45,7 @@ enum FoundationSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        The scan check then looks for conversion residue in the eighteen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, and the page title, leading status node and documentation comment carry the section title and status exactly. It also requires the shard index to name every section page exactly once with that same title, status and canonical path.
+        The scan check then looks for conversion residue in the eighteen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, and the page title, leading status node and documentation comment carry the section title and status exactly. It also requires the shard index to name every section page exactly once with that same title, status and canonical path. The metadata census requires exactly 460 `audit-list-level` attributes at level `0`, 391 at level `1` and 22 at level `2`, with no list-level attribute on either unbulleted informative body.
         """#)
 
         DocText(#"""
@@ -88,11 +92,11 @@ enum FoundationSpecAuditConversionVerification {
         DocText("Checkpoint result").docHeading(1).tocID("checkpoint-result")
 
         DocText(#"""
-        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status and shard-index scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 980 flat nodes with zero warnings or other diagnostics.
+        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, shard-index and list-level metadata scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 981 flat nodes with zero warnings or other diagnostics.
         """#)
 
         DocText(#"""
-        A later fold of the rolling audit invalidates this census when it changes the foundation ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and rerun the exact line comparison, residue, provenance and shard-index scans, parse gate, typecheck gate and strict structural extraction in the same request.
+        A later fold of the rolling audit invalidates this census when it changes the foundation ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and rerun the exact line comparison, residue, provenance, shard-index and list-level metadata scans, parse gate, typecheck gate and strict structural extraction in the same request.
         """#)
     }
 }

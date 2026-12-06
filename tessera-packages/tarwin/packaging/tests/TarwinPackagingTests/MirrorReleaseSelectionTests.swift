@@ -26,6 +26,8 @@ private func selectionMetadata(
     kernelArchitecture: architecture, systemRoot: mirrorSha256([seed, 1]),
     kernelDigest: mirrorSha256([seed, 2]), systemCallTable: mirrorSha256([seed, 3]),
     packageDigest: mirrorSha256([seed, 4]), packageBytes: 1_000_000 + UInt64(seed),
+    kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
+    trainWindow: TrainWindow(first: train),
     editions: [
       TrainReleaseEdition(
         baseRoot: .zero, imageSize: 4096, imageDigest: mirrorSha256([seed, 5])),

@@ -6,6 +6,7 @@ private func withVerificationTrust<R>(
   _ keys: VerifiedDeviceKeyFixture,
   thisDevice: Bool = true,
   keyRevoked: Bool = false,
+  admissionTrain: ProbeTrainVersion? = verifiedTestTrain,
   imageRevoked: @escaping (ProbeBuildIdentifier) -> Bool = { _ in false },
   maximumImageBytes: UInt64 = 8192,
   _ body: (ProbeMemoryVerificationTrust, UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<Int32>) -> R
@@ -14,7 +15,7 @@ private func withVerificationTrust<R>(
     keys.mlPublic.withUnsafeBytes { ml in
       let trust = ProbeMemoryVerificationTrust(
         ed25519Key: ed, mldsa65Key: ml, thisDevice: thisDevice,
-        keyRevoked: keyRevoked, imageRevoked: imageRevoked)
+        keyRevoked: keyRevoked, admissionTrain: admissionTrain, imageRevoked: imageRevoked)
       let scratchBytes = Int(ProbeSignatureVerifier<ProbeMemoryVerificationTrust>.scratchBytes(
         imageBytes: maximumImageBytes)!)
       let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: scratchBytes, alignment: 16)
@@ -99,6 +100,51 @@ private func withVerificationTrust<R>(
   #expect(admission(Array(goodWire.prefix(Int(ProbeDeviceSignatureLayout.bytes)))) == .malformedWire)
 }
 
+@Test func verificationRequiresExactCurrentTrainEvidence() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let image = try #require(canonicalProbeImage())
+  let wire = try #require(keys.signedWire(image: image))
+
+  func admission(train: ProbeTrainVersion?) -> ProbeWireAdmission {
+    withVerificationTrust(keys, admissionTrain: train) { trust, scratch, work in
+      guard let verifier = ProbeSignatureVerifier(
+        trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
+      else { return .malformedWire }
+      return wire.withUnsafeBytes {
+        admitVerifiedProbeAttachWire(
+          $0, verifier: verifier, architecture: .x64,
+          hardening: verifiedTestHardening, train: verifiedTestTrain)
+      }
+    }
+  }
+
+  guard case .admitted = admission(train: verifiedTestTrain) else {
+    Issue.record("the current-train probe was refused")
+    return
+  }
+  #expect(admission(train: nil) == .trainUnavailable)
+  #expect(
+    admission(train: ProbeTrainVersion(year: 26, month: 1, week: 2)) == .trainMismatch)
+
+  // Authentication happens before structural trust: the same bytes with a
+  // broken hybrid signature never reach train comparison at all.
+  var tampered = wire
+  tampered[image.count] ^= 1
+  let tamperedAdmission = withVerificationTrust(
+    keys, admissionTrain: ProbeTrainVersion(year: 26, month: 1, week: 2)
+  ) { trust, scratch, work in
+    guard let verifier = ProbeSignatureVerifier(
+      trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
+    else { return ProbeWireAdmission.malformedWire }
+    return tampered.withUnsafeBytes {
+      admitVerifiedProbeAttachWire(
+        $0, verifier: verifier, architecture: .x64,
+        hardening: verifiedTestHardening, train: verifiedTestTrain)
+    }
+  }
+  #expect(tamperedAdmission == .signatureInvalid)
+}
+
 @Test func verificationStorageOverlappingImageIsMalformedBeforeCryptography() throws {
   let keys = try #require(VerifiedDeviceKeyFixture())
   let image = try #require(canonicalProbeImage())
@@ -132,7 +178,7 @@ private func withVerificationTrust<R>(
     keys.mlPublic.withUnsafeBytes { ml in
       let trust = ProbeMemoryVerificationTrust(
         ed25519Key: ed, mldsa65Key: ml, thisDevice: true,
-        keyRevoked: false, imageRevoked: { _ in false })
+        keyRevoked: false, admissionTrain: verifiedTestTrain, imageRevoked: { _ in false })
       let scratch = UnsafeMutableRawBufferPointer(start: storage.baseAddress, count: scratchBytes)
       guard let verifier = ProbeSignatureVerifier(
         trust: trust, maximumImageBytes: maximumImageBytes,
@@ -189,5 +235,59 @@ private func withVerificationTrust<R>(
         cpus: 2, byteQuota: 1024,
         imageRead: { image[Int($0)] },
         attachmentMap: { _ in wrong }))
+  }
+}
+
+@Test func verificationStorageLayoutBoundsAlignsAndSeparatesBootMemory() throws {
+  typealias Layout = ProbeVerificationStorageLayout<ProbeMemoryVerificationTrust>
+  #expect(Layout(maximumImageBytes: 0) == nil)
+  #expect(Layout(maximumImageBytes: UInt64.max) == nil)
+  let layout = try #require(Layout(maximumImageBytes: 8192))
+  #expect(layout.scratchOffset == 0)
+  #expect(
+    layout.scratchBytes
+      == Int(ProbeSignatureVerifier<ProbeMemoryVerificationTrust>.scratchBytes(imageBytes: 8192)!))
+  #expect(layout.workCount == ProbeSignatureVerifier<ProbeMemoryVerificationTrust>.workElementCount)
+  #expect(layout.workOffset % MemoryLayout<Int32>.alignment == 0)
+  #expect(layout.workOffset >= layout.scratchBytes)
+  #expect(layout.totalBytes % 4096 == 0)
+
+  let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.totalBytes, alignment: 16)
+  defer { backing.deallocate() }
+  #expect(layout.valid(storage: backing))
+  let scratch = try #require(layout.scratch(in: backing))
+  let work = try #require(layout.work(in: backing))
+  #expect(scratch.count == layout.scratchBytes)
+  #expect(work.count == layout.workCount)
+  let scratchStart = UInt(bitPattern: scratch.baseAddress!)
+  let workStart = UInt(bitPattern: work.baseAddress!)
+  #expect(scratchStart + UInt(scratch.count) <= workStart)
+
+  let misaligned = UnsafeMutableRawBufferPointer(
+    start: backing.baseAddress!.advanced(by: 1), count: layout.totalBytes)
+  #expect(!layout.valid(storage: misaligned))
+  let short = UnsafeMutableRawBufferPointer(
+    start: backing.baseAddress, count: layout.totalBytes - 1)
+  #expect(!layout.valid(storage: short))
+
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  keys.edPublic.withUnsafeBytes { ed in
+    keys.mlPublic.withUnsafeBytes { ml in
+      let trust = ProbeMemoryVerificationTrust(
+        ed25519Key: ed, mldsa65Key: ml, thisDevice: true,
+        keyRevoked: false, admissionTrain: verifiedTestTrain, imageRevoked: { _ in false })
+      typealias Verifier = ProbeSignatureVerifier<ProbeMemoryVerificationTrust>
+
+      // An object inside its own backing memory is never initialized: it
+      // would make later exclusive scratch writes overwrite the verifier.
+      let inside = backing.baseAddress!.assumingMemoryBound(to: Verifier.self)
+      #expect(layout.install(storage: backing, verifierAt: inside, trust: trust) == nil)
+
+      let outside = UnsafeMutablePointer<Verifier>.allocate(capacity: 1)
+      defer { outside.deallocate() }
+      let verifier = layout.install(storage: backing, verifierAt: outside, trust: trust)
+      #expect(verifier == outside)
+      if verifier != nil { outside.deinitialize(count: 1) }
+    }
   }
 }

@@ -101,6 +101,24 @@ final class ScaleTests: XCTestCase {
     XCTAssertEqual(asked, 20_000 * 10)
   }
 
+  func testActiveRelationshipCoolingScalesWithItsTableEntries() {
+    let entries = (0..<256).map { fan in
+      ThermalActiveRelationship(
+        fan: "F\(fan)", target: "CPU", weightPercent: 50,
+        maximumLevels: [60, nil, nil, nil, nil, nil, nil, nil, nil, nil])!
+    }
+    let trips = ThermalTrips(
+      critical: nil, hot: nil, passive: nil,
+      active: [ThermalActiveTrip(number: 0, millidegrees: 50_000, devices: [])],
+      activeRelationships: ThermalActiveRelationshipTable(revision: 0, entries: entries))
+    var asked = 0
+    let rounds = 500
+    measure("relationship cooling over 256 entries", rounds) {
+      for _ in 0..<rounds { asked += trips.cooling(at: 60_000).count }
+    }
+    XCTAssertEqual(asked, rounds * entries.count)
+  }
+
   func testFindingTheZonesIsDoneOnceAndNotificationsAreRoutedByPath() async throws {
     let machine = try Machine()
     measure("finding the thermal zones", 2000) {

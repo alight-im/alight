@@ -812,6 +812,20 @@ kernel-profile compiled set, keeping its measurement and slicing contract
 allocation-free. The pipe value's array/Set control surface is still hosted,
 but no pipe wire state allocates behind the owner.
 
+The first hosted-control separation after NET-130 is now explicit endpoint
+surface rather than protocol state. Kernel composition can write contiguous
+caller memory through `write(_: PacketBytes)`, copy the ordered receive
+prefix straight into caller memory with `read(upTo:into:)` or
+`peek(upTo:into:)`, and drain control evidence as fixed `MpControlEvent`
+values with `takeControl()`. The array-valued control event enum, event
+renderer, `drainControl` and array read/peek conveniences moved to
+`MpPipeHosted.swift`; they consume those primitives rather than holding
+independent mechanism state. This does not make `MpPipe` itself kernel
+profile: subflow service still renders several wire/control byte arrays and
+uses array/Set-shaped session queries. Those service surfaces are the next
+pipe-local conversion before the pump owner graph can consume a pipe
+object without reaching hosted forms.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

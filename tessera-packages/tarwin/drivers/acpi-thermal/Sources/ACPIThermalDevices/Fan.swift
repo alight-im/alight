@@ -16,28 +16,48 @@ extension FanInformation {
     var step: UInt8 = 1
     var lowSpeed = false
     if let information {
-      // Revision, fine-grained control, step size, low speed notification.
-      guard information.count >= 4, case .integer(let grained) = information[1],
-        case .integer(let size) = information[2], case .integer(let notifies) = information[3]
+      // Revision zero, fine-grained control, step size, low speed
+      // notification. ACPI gives revision zero exactly four fields.
+      guard information.count == 4, case .integer(let revision) = information[0], revision == 0,
+        case .integer(let grained) = information[1], case .integer(let size) = information[2],
+        case .integer(let notifies) = information[3]
       else { throw ThermalRefusal.shape("_FIF") }
       fine = grained != 0
-      step = UInt8(min(max(size, 1), 100))
+      // The step-size bound applies when fine control is offered. Firmware
+      // that cannot state it cannot optimize fine-grained selection, so the
+      // evidence is refused rather than clamped into a different curve.
+      guard !fine || (1...9).contains(size) else { throw ThermalRefusal.shape("_FIF") }
+      step = UInt8(max(min(size, 100), 1))
       lowSpeed = notifies != 0
     }
     var curve: [FanState] = []
     if let states {
-      // A revision, then one package per state.
-      guard !states.isEmpty, states.count - 1 <= ThermalLimits.fanStates else {
-        throw ThermalRefusal.shape("_FPS")
-      }
+      // Revision zero, then one exactly-five-field package per state.
+      guard !states.isEmpty, states.count - 1 <= ThermalLimits.fanStates,
+        case .integer(let revision) = states[0], revision == 0
+      else { throw ThermalRefusal.shape("_FPS") }
+      var namedTripPoints: Set<UInt8> = []
       for entry in states.dropFirst() {
-        guard case .package(let fields) = entry, fields.count >= 5,
+        guard case .package(let fields) = entry, fields.count == 5,
           let control = try field(fields[0], "_FPS")
         else { throw ThermalRefusal.shape("_FPS") }
         let trip = try field(fields[1], "_FPS")
+        if let trip {
+          // ACPI permits 0 through 9 and all-ones for "no trip point";
+          // `field` has already turned all-ones into nil.
+          guard trip <= 9 else { throw ThermalRefusal.shape("_FPS") }
+          guard namedTripPoints.insert(UInt8(trip)).inserted else {
+            throw ThermalRefusal.shape("_FPS")
+          }
+        }
+        if fine {
+          // With fine control every Control field is a percentage of the
+          // fan's highest performance state, not an opaque opcode.
+          guard control <= 100 else { throw ThermalRefusal.shape("_FPS") }
+        }
         curve.append(
           FanState(
-            control: control, tripPoint: trip.flatMap { $0 <= 9 ? UInt8($0) : nil },
+            control: control, tripPoint: trip.map { UInt8($0) },
             revolutionsPerMinute: try field(fields[2], "_FPS"),
             noise: try field(fields[3], "_FPS"), milliwatts: try field(fields[4], "_FPS")))
       }
@@ -80,11 +100,18 @@ extension FanInformation {
         let share = (UInt32(reached) * 100 + UInt32(max(of, 1)) - 1) / UInt32(max(of, 1))
         let size = UInt32(step)
         return min((share + size - 1) / size * size, 100)
+      case .activeLimited(_, let percentLimit):
+        // The table states a maximum. Rounding up would cross it, so the
+        // representable level is the greatest step not above the limit.
+        let size = UInt32(step)
+        return min(percentLimit, 100) / size * size
       }
     case .states:
       guard let slowest = states.first, let fastest = states.last else { return nil }
       switch request {
-      case .off: return slowest.control
+      // Zero turns the fan off whether or not firmware included an
+      // explicit zero-control performance state (ACPI 6.5, `_FSL`).
+      case .off: return 0
       case .maximum: return fastest.control
       case .active(let tripPoint, let reached, let of):
         if let named = states.first(where: { $0.tripPoint == tripPoint }) { return named.control }
@@ -92,6 +119,13 @@ extension FanInformation {
         let parts = Int(max(of, 1))
         let index = min((Int(reached) * top + parts - 1) / parts, top)
         return states[max(index, min(1, top))].control
+      case .activeLimited(_, let percentLimit):
+        // Opaque control values have no percentage units. The curve order
+        // is the only calibrated scale firmware supplies, so the cap is
+        // applied as a position along that ordered performance range.
+        guard percentLimit > 0 else { return 0 }
+        let top = states.count - 1
+        return states[min(Int(min(percentLimit, 100)) * top / 100, top)].control
       }
     }
   }
@@ -148,7 +182,9 @@ public final class ACPIFanDriver: Driver, CoolingDeviceEndpoint {
       do throws(DriverError) {
         // Revision, control, speed.
         let status = try state.methods.package("_FST")
-        guard status.count >= 3 else { throw ThermalRefusal.shape("_FST") }
+        guard status.count == 3, case .integer(let revision) = status[0], revision == 0 else {
+          throw ThermalRefusal.shape("_FST")
+        }
         let level = try field(status[1], "_FST")
         let speed = try field(status[2], "_FST")
         let turning = speed.map { $0 > 0 } ?? level.map { $0 > 0 }
@@ -252,10 +288,16 @@ public final class ACPIFanDriver: Driver, CoolingDeviceEndpoint {
     }
     let information: FanInformation
     do throws(DriverError) {
+      // ACPI permits advanced control only when the whole advanced
+      // interface is present. A partial interface is ACPI 1.0 power control:
+      // the method subset that exists is still validated as evidence, but
+      // `_FSL` is not trusted as a control path on its own.
+      let advanced = methods.defines("_FIF") && methods.defines("_FPS")
+        && methods.defines("_FSL") && methods.defines("_FST")
       information = try FanInformation(
         information: methods.defines("_FIF") ? try methods.package("_FIF") : nil,
         states: methods.defines("_FPS") ? try methods.package("_FPS") : nil,
-        settable: methods.defines("_FSL"))
+        settable: advanced)
     } catch {
       return .failure(error)
     }
@@ -308,9 +350,13 @@ public final class ACPIFanDriver: Driver, CoolingDeviceEndpoint {
     }
   }
 
-  /// Firmware ran `Notify` on the fan: its speed is not what it was set to
-  /// (0x80, ACPI 6.4 section 11.2.3).
-  public func notified(_ value: UInt64) { _ = act(nil) }
+  /// Firmware ran `Notify` on the fan: 0x80 says its speed is not what it
+  /// was set to (ACPI 6.5 section 11.2.3). Other values have no ACPI
+  /// meaning for a fan and cost firmware nothing.
+  public func notified(_ value: UInt64) {
+    guard value == 0x80 else { return }
+    _ = act(nil)
+  }
 
   /// A fan whose driver goes away is left with nobody to speed it up, so
   /// it is left at all it has, unless the fan itself is gone.

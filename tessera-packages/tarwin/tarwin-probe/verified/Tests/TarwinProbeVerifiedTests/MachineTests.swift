@@ -112,25 +112,19 @@ private func withMachineVerifier<R>(
     keys.mlPublic.withUnsafeBytes { ml in
       let trust = ProbeMemoryVerificationTrust(
         ed25519Key: ed, mldsa65Key: ml, thisDevice: true,
-        keyRevoked: false, imageRevoked: { _ in false })
-      let scratchBytes = Int(ProbeSignatureVerifier<ProbeMemoryVerificationTrust>.scratchBytes(
-        imageBytes: 8192)!)
-      let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: scratchBytes, alignment: 16)
-      let work = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2048)
+        keyRevoked: false, admissionTrain: verifiedTestTrain, imageRevoked: { _ in false })
+      guard let layout = ProbeVerificationStorageLayout<ProbeMemoryVerificationTrust>(
+        maximumImageBytes: 8192)
+      else { preconditionFailure("verification layout must be representable") }
+      let backing = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: layout.totalBytes, alignment: 16)
       let storage = UnsafeMutablePointer<ProbeSignatureVerifier<ProbeMemoryVerificationTrust>>.allocate(
         capacity: 1)
-      var initialized = false
-      if let verifier = ProbeSignatureVerifier(
-        trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
-      {
-        storage.initialize(to: verifier)
-        initialized = true
-      }
+      let initialized = layout.install(storage: backing, verifierAt: storage, trust: trust) != nil
       defer {
         if initialized { storage.deinitialize(count: 1) }
         storage.deallocate()
-        scratch.deallocate()
-        work.deallocate()
+        backing.deallocate()
       }
       precondition(initialized)
       return body(storage)

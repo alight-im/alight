@@ -32,7 +32,7 @@ public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
   // initializer reads only its count and base address.
   @_semantics("tarwin.context.any")
   @unsafe public init?(words: UnsafeMutableBufferPointer<KernelAtomicUInt64>, bitCount: Int) {
-    guard bitCount > 0, bitCount <= words.count * 64 else { return nil }
+    guard bitCount > 0, Self.wordCount(forBitCount: bitCount) <= words.count else { return nil }
     unsafe self.words = words
     self.bitCount = bitCount
   }
@@ -284,6 +284,145 @@ public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
       if inverse != 0 { return wordIndex * 64 + inverse.trailingZeroBitCount }
     }
     return nil
+  }
+
+  /// Bits of `wordIndex` belonging to the half-open run starting at `start`
+  /// and lasting `length` bits. Bits beyond `bitCount` are never part of the
+  /// mask even when the final word has spare lanes.
+  // Invariant: All arithmetic is on indexes already bounded by `bitCount` at
+  // the public entry; the shift counts are reduced below 64 by construction
+  // before use.
+  @_semantics("tarwin.context.any")
+  private func runMask(wordIndex: Int, start: Int, length: Int) -> UInt64 {
+    let wordStart = wordIndex * 64
+    let wordEnd = wordStart + min(64, bitCount - wordStart)
+    let runEnd = start + length
+    let lower = max(start, wordStart)
+    let upper = min(runEnd, wordEnd)
+    guard lower < upper else { return 0 }
+    let width = upper - lower
+    let lowMask = width == 64 ? UInt64.max : (UInt64(1) << UInt64(width)) - 1
+    return lowMask << UInt64(lower - wordStart)
+  }
+
+  /// Locate a clear run in a per-word snapshot. The snapshot is not one
+  /// atomic multiword value; the claiming half of the operation validates
+  /// every word again with compare-exchange. This scan exists only to choose
+  /// the first candidate in index order.
+  // Invariant: Word indexes are formed below `wordCount`, which the backing
+  // initializer proved is inside `words`; every load is atomic.
+  @_semantics("tarwin.context.any")
+  private borrowing func firstClearRunCandidate(length: Int) -> Int? {
+    let count = Self.wordCount(forBitCount: bitCount)
+    guard let base = unsafe words.baseAddress else { return nil }
+    var consecutive = 0
+    var candidateStart = 0
+    for wordIndex in 0..<count {
+      let free = unsafe ~base.advanced(by: wordIndex).pointee.loadAcquire()
+        & validMask(wordIndex: wordIndex)
+      let bitsInWord = min(64, bitCount - wordIndex * 64)
+      for offset in 0..<bitsInWord {
+        if free & (UInt64(1) << UInt64(offset)) != 0 {
+          if consecutive == 0 { candidateStart = wordIndex * 64 + offset }
+          consecutive += 1
+          if consecutive == length { return candidateStart }
+        } else {
+          consecutive = 0
+        }
+      }
+    }
+    return nil
+  }
+
+  /// Clear exactly the run bits in successfully claimed words before
+  /// `failedWordIndex`. Because the claiming compare-exchanges proved those
+  /// bits clear before setting them, no competing claimant can own one of
+  /// them; clearing the same mask therefore rolls back only this claim's
+  /// transitions. Bits outside the mask may change concurrently and are not
+  /// touched.
+  // Invariant: Every index is derived from a run already bounded by
+  // `bitCount`; each rollback mutation is one atomic read-modify-write.
+  @_semantics("tarwin.context.any")
+  private borrowing func rollbackRun(start: Int, length: Int, before failedWordIndex: Int) {
+    guard let base = unsafe words.baseAddress else { return }
+    var wordIndex = start / 64
+    while wordIndex < failedWordIndex {
+      let mask = runMask(wordIndex: wordIndex, start: start, length: length)
+      if mask != 0 {
+        _ = unsafe base.advanced(by: wordIndex).pointee.bitwiseAndAcqRel(~mask)
+      }
+      wordIndex += 1
+    }
+  }
+
+  /// Claim the first contiguous run of `length` clear bits. A successful
+  /// claimant owns every bit of the returned run exactly once: no overlapping
+  /// claimant can win any of those bits because each word transition is
+  /// compare-exchanged from a value in which the whole word-local part of the
+  /// run is clear. Contention after some words have been claimed rolls those
+  /// words back before retrying, so failure and retry never leak ownership.
+  ///
+  /// The run is not one multiword atomic publication and other processors can
+  /// transiently observe a partially claimed or partially rolled-back run.
+  /// This is correct for allocation maps whose bits mean only “unavailable”;
+  /// do not use the bits as a multiword state publication. Selection scans
+  /// are linear in the bitmap width and contention retries are unbounded in
+  /// the usual compare-exchange sense. Use a partitioned or externally
+  /// serialized allocator when a bounded multiword transaction is required.
+  // Invariant: Word indexes are derived from a run first checked against
+  // `bitCount`; `runMask` removes spare final-word bits and every mutation is
+  // an atomic compare-exchange or rollback read-modify-write.
+  @_semantics("tarwin.context.any")
+  public borrowing func claimFirstClearRun(length: Int) -> Int? {
+    guard length > 0, length <= bitCount, let base = unsafe words.baseAddress else { return nil }
+    while true {
+      guard let start = firstClearRunCandidate(length: length) else { return nil }
+      let firstWord = start / 64
+      let lastWord = (start + length - 1) / 64
+      var wordIndex = firstWord
+      var failed = false
+      while wordIndex <= lastWord {
+        let mask = runMask(wordIndex: wordIndex, start: start, length: length)
+        let word = unsafe base.advanced(by: wordIndex)
+        while true {
+          let old = unsafe word.pointee.loadAcquire()
+          if old & mask != 0 {
+            failed = true
+            break
+          }
+          if unsafe word.pointee.compareExchangeAcqRel(expected: old, desired: old | mask).exchanged {
+            break
+          }
+        }
+        if failed { break }
+        wordIndex += 1
+      }
+      if !failed { return start }
+      rollbackRun(start: start, length: length, before: wordIndex)
+    }
+  }
+
+  /// Clear an owned contiguous run with release ordering on every affected
+  /// word and return whether the extent is inside the bitmap. The caller must
+  /// own the bits; the primitive deliberately has no owner table. Like the
+  /// claiming operation this is exact independence for every bit, not one
+  /// multiword atomic transition.
+  // Invariant: `start` and `length` are bounds-checked before use; every
+  // word-local mask is masked to valid bits and mutated atomically.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func clearRunRelease(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= bitCount - start,
+      let base = unsafe words.baseAddress
+    else { return false }
+    var wordIndex = start / 64
+    let lastWord = (start + length - 1) / 64
+    while wordIndex <= lastWord {
+      let mask = runMask(wordIndex: wordIndex, start: start, length: length)
+      _ = unsafe base.advanced(by: wordIndex).pointee.bitwiseAndRelease(~mask)
+      wordIndex += 1
+    }
+    return true
   }
 
   /// Claim the first clear bit with one compare-exchange per contention

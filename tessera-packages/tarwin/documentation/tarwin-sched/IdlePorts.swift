@@ -10,6 +10,10 @@ enum TarwinSchedulerIdlePorts {
         """#)
 
         DocText(#"""
+        Prediction is per-CPU evidence, not a global heuristic. Each `SchedulerHeart` records completed idle residencies as its dispatch transitions leave idle and keeps a fixed integer exponentially weighted estimate. The next programmed wake remains a hard upper bound: history may shorten a prediction because interrupts usually arrive earlier, but never lengthen it past a timer the kernel has already armed. Before the first completed residency the governor uses that programmed-wake horizon alone. The estimator is inside the heart so interrupt affinity, resident classes and timer ownership of one lane cannot contaminate another CPU's choice.
+        """#)
+
+        DocText(#"""
         Every architecture table has the same ownership rule. The scheduler rows are copied once into caller-pinned contiguous storage for `KernelSchedulerPlatform.idleStates(on:)`; the architecture rows remain pinned beside them. Duplicate architecture states, mismatched storage, overflowing latency arithmetic and, on x64, MONITOR/MWAIT hints contradicted by CPUID evidence are composition failures. They are not filtered into a plausible-looking table because a partial table would make energy and residency measurements describe a different machine than firmware enumerated.
         """#)
 
