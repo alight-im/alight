@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 328 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 333 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -501,11 +501,19 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Disposable QEMU signing fixture (`tarwin/validation/qemu-signing-fixture`) — `package-owned/SignFixtureValidation.swift`.
+        """#)
+
+        DocText(#"""
         Hosted Tarwin memory (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.
         """#)
 
         DocText(#"""
         Hosted network endpoints and filtering (H4) (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15 (`tarwin/validation/net-adversarial-audit`) — `package-owned/TarwinNetAuditValidation.swift`.
         """#)
 
         DocText(#"""
@@ -616,6 +624,10 @@ enum TarwinDocumentationIndex {
         LibTessera user trace rings (`tarwin/libtessera/trace-rings`) — `libtessera/TraceRings.swift`.
         """#)
 
+        DocText(#"""
+        LibTessera performance sessions (`tarwin/libtessera/performance-sessions`) — `libtessera/PerformanceSessions.swift`.
+        """#)
+
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
 
         DocText(#"""
@@ -676,6 +688,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         SPI and the PL022 controller (`tarwin/drivers/spi-pl022`) — `drivers/PL022SPI.swift`.
+        """#)
+
+        DocText(#"""
+        GPIO pin muxing (`tarwin/drivers/pin-control-gpio`) — `drivers/PinControlGPIO.swift`.
         """#)
 
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
@@ -1246,6 +1262,10 @@ enum TarwinDocumentationIndex {
         TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.
         """#)
 
+        DocText(#"""
+        TVMM live migration (`tarwin/tvmm/live-migration`) — `tvmm/TVMMLiveMigration.swift`.
+        """#)
+
         DocText("Package-owned operator contracts").docHeading(2).tocID("catalogue-package-owned-operator-contracts")
 
         DocText(#"""
@@ -1483,7 +1503,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all ninety-seven pairs in that map satisfy it.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all ninety-nine pairs in that map satisfy it.
         """#)
 
         DocText(#"""
@@ -1545,8 +1565,10 @@ enum TarwinDocumentationIndex {
         `tarwin-hv/tests/VMXMachine/README.md` — converted to `package-owned/VMXMachineValidation.swift` as page `tarwin/validation/vmx-machine-monitor`.
         `tarwin-loader/hosted/README.md` — converted to `package-owned/HostedImageLoadingValidation.swift` as page `tarwin/validation/hosted-image-loading`.
         `tarwin-loader/tests/LoaderExecutionProbe/README.md` — converted to `package-owned/LoaderExecutionProbeValidation.swift` as page `tarwin/validation/loader-execution-probe`.
+        `tarwin-loader/SIGN-FIXTURE.md` — converted to `package-owned/SignFixtureValidation.swift` as page `tarwin/validation/qemu-signing-fixture`.
         `tarwin-mm/hosted/README.md` — converted to `package-owned/HostedTarwinMemoryValidation.swift` as page `tarwin/validation/hosted-memory`.
         `tarwin-net/hosted/tarwin-net-hosted/README.md` — converted to `package-owned/HostedNetworkValidation.swift` as page `tarwin/validation/hosted-network-endpoints`.
+        `tarwin-net/AUDIT.md` — converted to `package-owned/TarwinNetAuditValidation.swift` as page `tarwin/validation/net-adversarial-audit`.
         `tarwin-probe/tests/NativeHitProbe/README.md` — converted to `package-owned/NativeHitProbeValidation.swift` as page `tarwin/validation/native-hit-probe`.
         `tarwin-security/tests/SecurityExecutionProbe/README.md` — converted to `package-owned/SecurityExecutionProbeValidation.swift` as page `tarwin/validation/security-execution-probe`.
         `tarwin-security/tests/SpeculationExecutionProbe/README.md` — converted to `package-owned/SpeculationExecutionProbeValidation.swift` as page `tarwin/validation/speculation-execution-probe`.
@@ -1679,8 +1701,6 @@ enum TarwinDocumentationIndex {
         - `tarwin-gpu/MosaicDisplay.md`
         - `tarwin-loader/IMAGE-WIRE.md`
         - `tarwin-loader/INTEGRITY.md`
-        - `tarwin-loader/SIGN-FIXTURE.md`
-        - `tarwin-net/AUDIT.md`
         - `tarwin-net/COMPOSITION.md`
         - `tarwin-net/WORKER.md`
         - `tarwin-object/decisions.md`

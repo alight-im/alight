@@ -258,7 +258,8 @@ public struct NestedVirtualizationEngine: Sendable {
     }
 
     let bus = NestedTranslatedMemoryBus(
-      mode: mode, memory: memory, stage2: stage2, privilege: control.privilege)
+      mode: mode, memory: memory, stage2: stage2, privilege: control.privilege,
+      protectionKey: UInt32(truncatingIfNeeded: control.x64ProtectionKey))
     var interpreter = TVISAInterpreter(
       hasPortIO: control.portIOEnabled,
       nestedVirtualizationEnabled: control.nestedExposed)

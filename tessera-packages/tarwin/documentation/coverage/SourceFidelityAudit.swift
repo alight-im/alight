@@ -320,7 +320,7 @@ enum CoverageSourceFidelityAudit {
         DocMarkdown("Evidence-class index audit").docHeading(1).tocID("evidence-class-index-audit")
 
         DocMarkdown(#"""
-        `tarwin/coverage/evidence-classes` is additive navigation, not another evidence ledger. At the audited snapshot it carries ninety-nine verbatim classification-sentence instances from the thirty-five sequence supplements. Each indexed sentence occurs verbatim in the supplement range named after it. Repeated boilerplate is counted once per supplement instance rather than deduplicated, because the count audits how many supplement bullets close with that classification.
+        `tarwin/coverage/evidence-classes` is additive navigation, not another evidence ledger. At the audited snapshot it carries ninety-nine verbatim classification-sentence instances from the thirty-five sequence supplements. Each indexed sentence occurs verbatim in the supplement range named after it, and its node carries `tarwin.coverage.evidence-sequence`, `tarwin.coverage.evidence-bullet` and `tarwin.coverage.evidence-bullet-lines` identifying the exact source bullet. Those provenance attributes are deliberately distinct from `tarwin.coverage.source-lines` because the quotation is the bullet's terminal sentence rather than the whole bullet. Repeated boilerplate is counted once per supplement instance rather than deduplicated, because the count audits how many supplement bullets close with that classification.
         """#)
 
         DocMarkdown(#"""
@@ -328,7 +328,7 @@ enum CoverageSourceFidelityAudit {
         """#)
 
         DocMarkdown(#"""
-        The audited replay dimension for that index is 211 supplement bullets examined and 99 indexed terminal-classification instances. Those 99 instances contain 90 distinct sentences; the repetitions are the intentional per-supplement instances of shared boilerplate. Each indexed quotation was compared byte for byte, after the same hard-wrap joining rule, with the terminal sentence of a bullet in the supplement range named after it, and no quotation appeared without that verbatim terminal occurrence. The other 112 supplement bullets have no index entry at this snapshot.
+        The audited replay dimension for that index is 211 supplement bullets examined and 99 indexed terminal-classification instances. Those 99 instances contain 90 distinct sentences; the repetitions are the intentional per-supplement instances of shared boilerplate. Each indexed quotation was compared byte for byte, after the same hard-wrap joining rule, with the terminal sentence of a bullet in the supplement range named after it, and no quotation appeared without that verbatim terminal occurrence. The provenance triple on each entry resolves to that same terminal occurrence, giving 99 distinct bullet positions. The other 112 supplement bullets have no index entry at this snapshot.
         """#)
 
         DocMarkdown("Open-gate preservation gate").docHeading(1).tocID("open-gate-preservation-gate")
@@ -339,6 +339,20 @@ enum CoverageSourceFidelityAudit {
 
         DocMarkdown(#"""
         Future maintenance must replay the full surface whenever `docs/coverage.md` or any converted coverage page changes: source digest, structural counts, exact text, source-line attributes, link-base attributes, relative-link inventory, evidence-class count and open-gate preservation. A correct new supplement may add evidence, but it may not silently retire an older caveat; only an explicit source-ledger correction may do that, and the conversion must carry the correction exactly.
+        """#)
+
+        DocMarkdown("DocKit pipeline replay gate").docHeading(1).tocID("dokit-pipeline-replay-gate")
+
+        DocMarkdown(#"""
+        The source-text audit above is necessary but not sufficient: the conversion is complete only when DocKit's own extractor sees the same ledger. At the audited snapshot, `dockit build --symbols <empty-symbol-input> --pages tessera-packages/tarwin/documentation/coverage --output <validation-output> --strict` completed with zero warnings. The extracted catalog contained forty pages and no empty page: the requirement ledger, the closing evidence page, the additive evidence-class index, the two conversion-audit pages and all thirty-five sequence-supplement pages.
+        """#)
+
+        DocMarkdown(#"""
+        Across those forty pages the pipeline extracts 754 nodes, including 93 headings with 93 explicit table-of-contents anchors. Exactly 357 nodes carry `tarwin.coverage.source-lines` and exactly 18 carry `tarwin.coverage.link-base`; both counts match the source replay dimensions rather than merely the input file count. Replaying every one of those 357 catalog nodes against the audited markdown snapshot through the documented table, paragraph and bullet transformations produces zero text mismatches and zero source-line-attribute mismatches.
+        """#)
+
+        DocMarkdown(#"""
+        This pipeline gate does not add implementation evidence and does not make the generated catalog canonical. It catches a different class of conversion failure from the source audit: a page can be textually plausible in Swift yet disappear from extraction, lose a list level or attribute, or fail strict link processing. Future coverage edits must rerun both the source replay and this strict extraction replay in the same request.
         """#)
 
         DocMarkdown("Canonical pages").docHeading(1).tocID("canonical-pages")

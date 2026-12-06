@@ -764,13 +764,20 @@ enum TarwinIpcOperatorContract {
         server changes every byte of the body and answers with 64, the client checks
         the answer; both are pinned to one CPU; a warm-up is not timed; the value is
         the timed span divided by the rounds, in microseconds to the picosecond,
-        rounded down. A trial with any failed round has no value.
+        rounded down. A trial with any failed round has no value. The raw capture
+        is the same tab-separated `tarwin-ipc-round-trip` version-1 log on both
+        systems, so a comparator difference cannot be hidden in evidence syntax.
 
         - Tarwin: `Sources/TarwinIPCRoundTrip/RoundTrip.swift`. `RoundTripServer.serve`
           and `RoundTripClient.run` are the two processes; `RoundTripKernel` is the
           three system calls and the clock, which the process running the workload
-          supplies from LibTessera. Tarwin's value is the same for the three budgets:
-          the `Channel.call` round trip of section 16.4 is its answer to all three.
+          supplies from LibTessera. `RoundTripCapture.write` serializes the trial's
+          canonical evidence into caller-supplied storage without allocation and
+          without a partial write: metadata tokens, the CPU, warm-up count, rounds,
+          interval and failure count are validated and sized before the first byte,
+          and the microsecond value is rendered exactly as the Linux comparator does.
+          Tarwin's value is the same for the three budgets: the `Channel.call` round
+          trip of section 16.4 is its answer to all three.
         - Linux: `linux/ping-pong.c`, run by `linux/run.sh <output directory>`, which
           writes `<output directory>/ipc.<workload>/linux-<trial>.log` for 10 trials
           of each workload (`TRIALS` changes the count; options after the directory

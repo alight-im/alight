@@ -55,6 +55,8 @@ enum SecurityArchitecture {
 
         DocText(#"""
         Generation checks remain architectural validation, not speculation mitigation. They prevent a stale reference from naming a later instance even when execution is correctly predicted. Masking is the transient-execution defense; generations, state transitions, canonical writers and write-nothing composition are the permanent security semantics.
+
+        Boot admission also preserves the continuing boundary contract rather than reducing section 25.8 to a one-time feature check. `MachineSpeculationPolicy` is the machine-wide union of dynamic obligations because threads and virtual CPUs may migrate: user-entry branch-history clearing and return-stack filling, cross-job predictor barriers, guest-entry and guest-exit buffer flushes, and core scheduling. Trap, scheduler and hypervisor ports do not reinterpret the table themselves. They ask for the operations of a `SpeculationControlTransfer`, perform the architecture-specific sequence and prove completion with `speculationTransferOperationsSatisfied`; a missing operation means the transfer is not admitted, while extra architecture-required operations are allowed. Sibling placement uses the same policy: idle is safe, and two runnable hardware threads may share a core only when they belong to one job on a machine whose table says siblings leak. Persistent controls such as enhanced branch isolation are boot admission evidence rather than transfer operations.
         """#)
     }
 }

@@ -578,6 +578,61 @@ final class NestedIntegrationTests: XCTestCase {
     XCTAssertTrue(dataLeaf & 1 << 6 == 0)
   }
 
+  func testX64ProtectionKeyRegisterReachesStageOneWriteFault() {
+    guard let machine = PhysicalMachine(),
+      let tables = buildOuterMachine(machine, format: .ept)
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    let ram = PhysicalMachine.ramPA
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    writeX64StageOneTables(
+      machine, leaves: [(va: 0x10_0000, ipa: 0x4000, writable: true),
+        (va: 0x20_0000, ipa: 0x7000, writable: true)])
+    machine.writeWord(ram + 0x7000, 0x1234)
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    let leafAddress = ram + 0xb000 + index(0x20_0000, 0) * 8
+    // Give the data leaf key one. PKRU bit three is that key's WD bit: reads
+    // remain permitted while every data write faults.
+    machine.writeWord(leafAddress, machine.readWord(leafAddress) | UInt64(1) << 59)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: 0x20_0000))
+    machine.writeInstruction(ram + 0x4010, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4020, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4030, .hypercall(3))
+    let description = NestedStageOneDescription.x64(
+      configuration: X64StageOneConfiguration(protectionKeys: true),
+      rootIntermediateAddress: 0x8000)
+    writeStageOneControl(
+      machine, architecture: .x64VMX,
+      interceptMask: UInt64(1) << NestedExitCause.memoryFault,
+      pc: 0x10_0000, description: description)
+    let page = ram + 0x1000
+    machine.writeWord(page + NestedRegisterLayout.x64ProtectionKey * 8, 1 << 3)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.memoryFault)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitAddress * 8), 0x20_0000)
+    XCTAssertEqual(
+      machine.readWord(page + NestedRegisterLayout.exitQualification * 8),
+      1 | (8 << 8) | (7 << 16) | (1 << 24) | (5 << 25))
+    XCTAssertEqual(machine.readWord(ram + 0x7000), 0x1234)
+    XCTAssertEqual(
+      machine.readWord(page + NestedRegisterLayout.x64ProtectionKey * 8), 1 << 3,
+      "PKRU survives the atomic inner-state writeback unchanged")
+    let dataLeaf = machine.readWord(leafAddress)
+    XCTAssertTrue(dataLeaf & 1 << 5 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 6 == 0)
+  }
+
   /// The rv64 stage-one table shape: root at IPA 0x8000, then one table per
   /// level beneath it. Pointers carry only the valid bit; leaves carry
   /// valid, read, write, execute and user.

@@ -59,7 +59,7 @@ enum TarwinLibtesseraOperatorContract {
         | `WorkIntervals.swift` | The five train-private work-interval calls (section 12.4): create, join, leave, begin and complete, by which the owner of a periodic production group tells the scheduler which threads work to one deadline |
         | `Random.swift` | `Random.fill` as `ThreadRandom.randomFill` (LT-060): per-thread generators with reseed on a generation change |
         | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
-        | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
+        | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place; and `PerformanceSampleRingReader`, the no-trap consuming end of a sampling session's canonical `TPSR` byte ring (OB-136) |
         | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
         | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, counting events it cannot record in the shared header's dropped count where the service reads it; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
         | `Diagnostics.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
@@ -124,6 +124,13 @@ enum TarwinLibtesseraOperatorContract {
         accepts the images a test signed. `PerformanceSample` is compared
         with the kernel's sample writer and parser, and `ProbeRingReader` with the
         kernel's ring map and its own consumer.
+        `PerformanceSampleRingTests` drains the trace package's kernel-side
+        performance-sample producer through `PerformanceSampleRingReader`: canonical
+        header and geometry parity, record-for-record parity with the kernel service
+        drain, tightly packed records across the circular boundary, exact validation
+        of damaged shared bytes, full-ring loss and recovery, backpressure that
+        retries identical evidence, a replacement owner resuming at the released tail,
+        and thousands of records over wrapped history at the largest capacity.
         `TraceRingTests` writes each trace operation through `ThreadTraceRing` and
         reads the record with the trace package's parser (`parseUserTraceRecord`),
         compares it byte for byte with its encoder, refuses the events its shape
@@ -454,8 +461,9 @@ enum TarwinLibtesseraOperatorContract {
         two slots and of thirty-two, the time service's three clock calls, a PowerInfo baseline publication, a performance session read and start, a
         sample record of 2 and of 256 addresses, a probe attachment with no maps
         and with 64, a probe ring record read from a ring of 64 slots and of
-        65,536, and a trace event of a disabled category and one written to a ring
-        of 64 slots and of 65,536).
+        65,536, a performance-sample ring record read from a byte ring of 4,096 and
+        of 65,536 bytes, and a trace event of a disabled category and one written
+        to a ring of 64 slots and of 65,536).
 
         Choices made where the specification is silent are LT-001 to LT-069 in
         `../docs/decisions.md`.

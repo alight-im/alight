@@ -21,7 +21,9 @@ public struct KernelSecurityBoot: ~Copyable {
   /// The boot-chain facts of the boot-information security byte, evidence
   /// for image trust, developer-mode rules and attestation installation mode.
   public let securityState: BootSecurityState
-  /// What the scheduler owes the admitted machine on every core.
+  /// The dynamic speculation obligations trap handling, scheduling,
+  /// virtualization and sibling placement owe the admitted machine on every
+  /// core.
   public let speculationPolicy: MachineSpeculationPolicy
   /// The machine's kernel key objects, constructed only after admission.
   public var keyring: KernelKeyring

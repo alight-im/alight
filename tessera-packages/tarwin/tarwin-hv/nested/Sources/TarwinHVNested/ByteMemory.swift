@@ -28,16 +28,21 @@ public struct NestedTranslatedMemoryBus<M: NestedPhysicalMemory & NestedByteMemo
   public let stage2: S
   public let pageBytes: UInt64
   public let privilege: NestedPrivilege
+  /// PKRU used by an x64 stage-one walk. It is ignored by every other
+  /// architecture and when the inner configuration does not expose CR4.PKE.
+  public let protectionKey: UInt32
 
   public init(
     mode: NestedTranslationMode, memory: M, stage2: S,
-    pageBytes: UInt64 = 4096, privilege: NestedPrivilege = .user
+    pageBytes: UInt64 = 4096, privilege: NestedPrivilege = .user,
+    protectionKey: UInt32 = 0
   ) {
     self.mode = mode
     self.memory = memory
     self.stage2 = stage2
     self.pageBytes = pageBytes
     self.privilege = privilege
+    self.protectionKey = protectionKey
   }
 
   private func fault(
@@ -79,7 +84,7 @@ public struct NestedTranslatedMemoryBus<M: NestedPhysicalMemory & NestedByteMemo
     case .stage1(let description):
       let result = description.translate(
         virtualAddress: address, operation: operation, privilege: privilege,
-        stage2: stage2, memory: memory)
+        stage2: stage2, memory: memory, protectionKey: protectionKey)
       switch result {
       case .fault(let fault): return .failure(fault)
       case .translated(let host, _, let permissions):

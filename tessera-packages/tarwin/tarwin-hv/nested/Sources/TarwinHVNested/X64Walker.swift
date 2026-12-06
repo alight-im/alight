@@ -5,12 +5,16 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
   public var writeProtect: Bool
   public var smep: Bool
   public var smap: Bool
+  /// CR4.PKE: user-page protection keys in leaf bits 62...59 are active
+  /// against data accesses. PKRU is runtime control state supplied to each
+  /// translation rather than part of this static paging configuration.
+  public var protectionKeys: Bool
   public var accessAndDirtyBits: Bool
 
   public init(
     levels: UInt8 = 4, physicalBits: UInt8 = 48, nxe: Bool = true,
     writeProtect: Bool = true, smep: Bool = false, smap: Bool = false,
-    accessAndDirtyBits: Bool = true
+    protectionKeys: Bool = false, accessAndDirtyBits: Bool = true
   ) {
     self.levels = levels
     self.physicalBits = physicalBits
@@ -18,6 +22,7 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
     self.writeProtect = writeProtect
     self.smep = smep
     self.smap = smap
+    self.protectionKeys = protectionKeys
     self.accessAndDirtyBits = accessAndDirtyBits
   }
 
@@ -28,7 +33,8 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
 
 /// A long-mode x64 stage-one walker. It supports four- and five-level paging,
 /// 4 KiB, 2 MiB and 1 GiB leaves, NX, SMEP/SMAP, CR0.WP and hardware A/D
-/// updates. When hardware updates are disabled, a valid permitted access
+/// updates, and user-page protection keys when CR4.PKE is exposed. When
+/// hardware updates are disabled, a valid permitted access
 /// instead reports access state until software marks every hierarchical
 /// accessed entry and, for a write, the leaf dirty entry. Accessed state is
 /// published for every entry used to reach a leaf, including when the leaf
@@ -50,6 +56,17 @@ public struct X64StageOneWalker: Sendable {
   private static let dirty: UInt64 = 1 << 6
   private static let pageSize: UInt64 = 1 << 7
   private static let noExecute: UInt64 = 1 << 63
+
+  /// PKRU pairs AD in bit 0 and WD in bit 1 of each two-bit key field.
+  /// Protection keys restrict data accesses to user pages; instruction
+  /// fetches and supervisor pages are outside the facility. The restriction
+  /// is a property of the page, not only of user-mode execution, so a
+  /// supervisor data access that SMAP permits is still subject to PKRU.
+  private static func protectionKeyRight(_ pkru: UInt32, key: UInt64, write: Bool) -> Bool {
+    guard key < 16, pkru != 0 else { return true }
+    let pair = pkru >> UInt32(key * 2)
+    return write ? pair & 3 == 0 : pair & 1 == 0
+  }
   private func canonical(_ va: UInt64) -> Bool {
     let used: UInt64 = configuration.levels == 4 ? 48 : 57
     let sign = (va >> (used - 1)) & 1
@@ -102,7 +119,8 @@ public struct X64StageOneWalker: Sendable {
     operation: NestedMemoryOperation,
     privilege: NestedPrivilege,
     stage2: S,
-    memory: M
+    memory: M,
+    protectionKey: UInt32 = 0
   ) -> NestedTranslation {
     guard configuration.valid else { return .fault(.unsupported) }
     guard nestedAligned(rootIntermediateAddress, to: 4096) else {
@@ -193,6 +211,13 @@ public struct X64StageOneWalker: Sendable {
     }
 
     let userPage = userPermitted
+    let leafProtectionKey = (entries[leafLevel] >> 59) & 15
+    let protectionKeyApplies = configuration.protectionKeys && userPage
+    if protectionKeyApplies, operation != .execute,
+      !Self.protectionKeyRight(protectionKey, key: leafProtectionKey, write: operation == .write)
+    {
+      return .fault(.stage1Permission(virtualAddress, operation))
+    }
     if privilege == .user {
       guard userPage else { return .fault(.stage1Permission(virtualAddress, operation)) }
     } else if userPage {
@@ -262,11 +287,15 @@ public struct X64StageOneWalker: Sendable {
       // write bit or every writable user/supervisor page.
       let dataAccessible = privilege == .user || !userPage || !configuration.smap
       if dataAccessible {
-        stage1.insert(.read)
+        let readKey = !protectionKeyApplies
+          || Self.protectionKeyRight(protectionKey, key: leafProtectionKey, write: false)
+        let writeKey = !protectionKeyApplies
+          || Self.protectionKeyRight(protectionKey, key: leafProtectionKey, write: true)
+        if readKey { stage1.insert(.read) }
         let writeAccessible = privilege == .user
           ? writePermitted
           : writePermitted || !configuration.writeProtect
-        if writeAccessible { stage1.insert(.write) }
+        if writeAccessible, writeKey { stage1.insert(.write) }
       }
       // SMEP is likewise a right-filter, not only a property of an execute
       // operation: a supervisor instruction fetch of a user page cannot use
