@@ -1,5 +1,6 @@
 import KCore
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinSchedKernel
 import TarwinTime
 import TarwinTimeDeep
@@ -134,6 +135,77 @@ public func checkDeepSchedulerSourceRegistration(
   _ lane: UnsafeMutablePointer<DeepTimerLane>, _ token: UInt64
 ) -> UInt64 {
   unsafe registerKernelSchedulerDeadlineSource(lane: &lane.pointee, token: token) != nil ? 1 : 0
+}
+
+// Instantiate the pinned energy-boot composition and every accessor a kernel
+// boot uses. All storage is caller supplied exactly as in the kernel; the
+// function is compiled, never run, so nil and zero are only a control-flow
+// witness for the embedded compiler.
+// Invariant: The caller passes buffers under `KernelEnergyBootComposition`'s
+// count and pinning contract; they are passed on unchanged.
+public func checkEnergyBootCompositionInstance(
+  _ machine: UnsafePointer<KernelSchedulerCPU>,
+  _ energy: UnsafePointer<EnergyPlacementCPU>,
+  _ states: UnsafePointer<CPUPerformanceState>, _ stateCount: Int,
+  _ domains: UnsafePointer<ClusterFrequencyDomain>, _ domainCount: Int,
+  _ points: UnsafePointer<FrequencyPoint>, _ pointCount: Int,
+  _ boost: FrequencyBoostPolicy,
+  _ output: UnsafeMutablePointer<KernelSchedulerCPU>,
+  _ keys: UnsafeMutablePointer<EnergyPlacementClassKey>,
+  _ classOf: UnsafeMutablePointer<UInt16>,
+  _ members: UnsafeMutablePointer<UInt16>,
+  _ offsets: UnsafeMutablePointer<UInt32>,
+  _ counts: UnsafeMutablePointer<UInt32>,
+  _ representatives: UnsafeMutablePointer<UInt16>, _ cpuCount: Int
+) -> UInt64 {
+  let machineBuffer = unsafe UnsafeBufferPointer(start: machine, count: cpuCount)
+  let energyBuffer = unsafe UnsafeBufferPointer(start: energy, count: cpuCount)
+  let stateBuffer = unsafe UnsafeBufferPointer(start: states, count: stateCount)
+  let domainBuffer = unsafe UnsafeBufferPointer(start: domains, count: domainCount)
+  let pointBuffer = unsafe UnsafeBufferPointer(start: points, count: pointCount)
+  let outputBuffer = unsafe UnsafeMutableBufferPointer(start: output, count: cpuCount)
+  let keyBuffer = unsafe UnsafeMutableBufferPointer(start: keys, count: cpuCount)
+  let classBuffer = unsafe UnsafeMutableBufferPointer(start: classOf, count: cpuCount)
+  let memberBuffer = unsafe UnsafeMutableBufferPointer(start: members, count: cpuCount)
+  let offsetBuffer = unsafe UnsafeMutableBufferPointer(start: offsets, count: cpuCount)
+  let countBuffer = unsafe UnsafeMutableBufferPointer(start: counts, count: cpuCount)
+  let representativeBuffer = unsafe UnsafeMutableBufferPointer(start: representatives, count: cpuCount)
+  guard let composition = unsafe KernelEnergyBootComposition(
+    machineCPUs: machineBuffer, energyCPUs: energyBuffer, states: stateBuffer,
+    domains: domainBuffer, points: pointBuffer, boost: boost,
+    schedulerCPUStorage: outputBuffer, classificationKeys: keyBuffer,
+    classOfCPU: classBuffer, members: memberBuffer, memberOffsets: offsetBuffer,
+    memberCounts: countBuffer, representativeOfClass: representativeBuffer)
+  else { return 0 }
+
+  var seen = UInt64(composition.placementClasses.cpuCount)
+  seen &+= UInt64(composition.placementClasses.classCount)
+  if let classID = composition.placementClasses.placementClass(ofCPU: 0) {
+    seen &+= UInt64(classID)
+    if let representative = composition.placementClasses.representative(ofClass: classID) {
+      seen &+= UInt64(representative)
+    }
+    if let slice = composition.placementClasses.members(ofClass: classID) {
+      seen &+= UInt64(unsafe slice.count)
+    }
+  }
+  if composition.placementClasses.matchesSchedulerCPUs(unsafe composition.schedulerCPUs) {
+    seen &+= 1
+  }
+  if let classified = composition.placementClasses.schedulerCPU(
+    unsafe machineBuffer[0], at: 0)
+  {
+    seen &+= UInt64(classified.energyPlacementClass)
+  }
+  if let domain = composition.tables.frequencyDomain(cluster: 0) {
+    seen &+= UInt64(unsafe domain.points.count)
+  }
+  if let evaluation = composition.tables.wakeEvaluation(
+    cpu: 0, demandPpb: 0, thermalCeilingHz: { _ in .max })
+  {
+    seen &+= UInt64(evaluation.machineCapacityPpb)
+  }
+  return seen
 }
 
 // Invariant: The caller passes memory, processor descriptions and a clock

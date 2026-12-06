@@ -21,6 +21,10 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
+        `KernelMcsSpinLock` is the fixed-node scalable form of the same short-section contract. It keeps FIFO order through one atomic tail exchange, but each waiter spins on its own padded execution-context node rather than on one global owner word. The explicit node slab is part of the allocation-free contract: a CPU, non-migrating thread context or represented interrupt level uses its own record, overlapping use is refused as misuse evidence, and serial-numbered tickets with atomic release authority prevent an old or copied release from opening a reused node. This form is for hot gates whose contention can scale across many CPUs; it remains a spinlock, with no sleeping, timeout or priority inheritance.
+        """#)
+
+        DocText(#"""
         `KernelMutex` is the sleeping mutual-exclusion primitive. It performs a bounded adaptive spin while owner evidence says spinning is useful, then either acquires or inserts an intrusive FIFO waiter. Waiter precedence forms a maximum-ordered inheritance view without disturbing FIFO ownership handoff. Every queued waiter whose precedence raises the current inheritance maximum publishes exact donation evidence for the current owner. Handoff transfers ownership inside the mutex gate before scheduler wake publication, so no later acquisition can overtake the transferred owner.
         """#)
 

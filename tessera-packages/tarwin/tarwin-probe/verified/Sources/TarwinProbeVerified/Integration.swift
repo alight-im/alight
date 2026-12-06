@@ -1,20 +1,26 @@
 import TarwinCallKernel
 import TarwinProbe
+import TarwinProbeEntries
 import TarwinProbeKernel
 import TarwinSyscall
 
-/// The reusable boot wiring between verified probe loading and the kernel's
-/// probe object/call integration. The value owns nothing: the probe space,
-/// verifier workspace and verified backing are all pinned boot storage. It
-/// exists so kernel composition does not hand-assemble the same adapter chain
-/// at several call sites or accidentally use a verifier whose maximum image
-/// cannot fit in the resident probe slots.
+/// The reusable boot wiring between verified probe loading, sandboxed native
+/// execution and the kernel's probe object/call integration. The value owns
+/// nothing: the probe space, verifier workspace, verified backing and
+/// execution dispatcher are all pinned boot storage. It exists so kernel
+/// composition does not hand-assemble the same adapter chain at several call
+/// sites, accidentally use a verifier whose maximum image cannot fit in the
+/// resident probe slots, or attach probes for CPUs on which the dispatcher
+/// has no execution slot.
 ///
 /// The initializer checks the cross-package storage contract that neither
 /// lower layer can express: `KernelProbeSpace` copies the image and detached
 /// signature into one fixed slot, while `ProbeSignatureVerifier` is built for
 /// a maximum image half alone. The slot must therefore hold the verifier's
-/// maximum image plus the canonical 3,373-byte detached signature.
+/// maximum image plus the canonical 3,373-byte detached signature. The pinned
+/// execution dispatcher must cover exactly the probe policy's CPU population, so
+/// instruction-meter evidence, hook execution and trap recovery describe the
+/// same processors.
 @safe
 public struct VerifiedProbeKernelIntegration<
   Trust: ProbeVerificationTrust,
@@ -30,6 +36,10 @@ public struct VerifiedProbeKernelIntegration<
   /// the backing owns executable-range and pin reservations for the kernel's
   /// lifetime.
   public let backing: UnsafePointer<Backing>
+  /// The pinned native execution dispatcher. It is referenced rather than copied
+  /// because its per-CPU helper-frame and running-image slots are the kernel's
+  /// single dispatcher state for the boot.
+  public let dispatcher: UnsafePointer<ProbeDispatcher>
 
   /// Whether a resident image slot can hold the largest image admitted by a
   /// verifier plus the detached hybrid signature appended on the attach wire.
@@ -44,21 +54,68 @@ public struct VerifiedProbeKernelIntegration<
 
   /// Construct the wiring only when the verifier's largest authenticated
   /// image, with its detached signature appended exactly as `Probe.attach`
-  /// copies it, fits every probe-space image slot. Mis-sized boot storage is a
-  /// composition error and must be detected before the first system call,
-  /// not reported later as an image-loading failure.
+  /// copies it, fits every probe-space image slot and the execution dispatcher
+  /// covers exactly the probe policy's CPUs. Mis-sized boot storage is a
+  /// composition error and must be detected before the first system call or
+  /// hook hit, not reported later as an image-loading or dispatcher failure.
   public init?(
     probes: UnsafePointer<KernelProbeSpace>,
     verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
-    backing: UnsafePointer<Backing>
+    backing: UnsafePointer<Backing>,
+    dispatcher: UnsafePointer<ProbeDispatcher>
   ) {
     let slotBytes = UInt64(unsafe probes.pointee.imageSlotBytes)
     let imageBytes = unsafe verifier.pointee.maximumImageBytes
-    guard Self.validImageCapacity(maximumImageBytes: imageBytes, imageSlotBytes: slotBytes)
+    guard Self.validImageCapacity(maximumImageBytes: imageBytes, imageSlotBytes: slotBytes),
+      unsafe dispatcher.pointee.cpus == probes.pointee.policy.cpus
     else { return nil }
     unsafe self.probes = probes
     unsafe self.verifier = verifier
     unsafe self.backing = backing
+    unsafe self.dispatcher = dispatcher
+  }
+
+  /// Enter a pinned loaded image through the integration's one execution
+  /// dispatcher. Hook publication remains owned by `ProbeHookPoint`; this method
+  /// is the composition's canonical image-entry edge so observers do not
+  /// construct or capture a second dispatcher.
+  @inlinable @inline(__always)
+  public func enter(
+    image: UInt64, cpu: UInt64, context: borrowing ProbeContext, packet: ProbePacket = .none
+  ) -> UInt64 {
+    unsafe dispatcher.pointee.enter(image: image, cpu: cpu, context: context, packet: packet)
+  }
+
+  /// Run one hook hit through the integration's execution dispatcher. The hook
+  /// point still enforces publication, drainage, the signed instruction bound
+  /// and verdict legality; the integration supplies the exact dispatcher whose
+  /// CPU population was validated at boot.
+  @inlinable @inline(__always)
+  public func hit(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meter: () -> UInt64,
+    packet: ProbePacket = .none,
+    redirectEndpointValid: (UInt64) -> Bool = { _ in false }
+  ) -> ProbeHitResult {
+    unsafe dispatcher.pointee.hit(
+      point: point, cpu: cpu, context: context, meter: meter, packet: packet,
+      redirectEndpointValid: redirectEndpointValid)
+  }
+
+  /// What the architecture port's `tarwin_probe_current_frame` must answer
+  /// for `cpu`. Production composition typically exposes this through one
+  /// small architecture-specific C-symbol thunk closing over the pinned
+  /// integration rather than reimplementing frame lookup.
+  @inlinable @inline(__always)
+  public func currentFrame(cpu: UInt64) -> UnsafeMutableRawPointer? {
+    unsafe dispatcher.pointee.currentFrame(cpu: cpu)
+  }
+
+  /// The architecture trap handler's probe recovery answer. Nil is not a
+  /// probe trap and must continue down the kernel's fatal-fault path; a value
+  /// is the exact resume PC and saved-state argument for the one failed hit.
+  public func trapResume(programCounter: UInt64, cpu: UInt64) -> ProbeTrapResume? {
+    unsafe dispatcher.pointee.trapResume(programCounter: programCounter, cpu: cpu)
   }
 
   /// Adapt `base` once into the complete machine consumed by `Probe.attach`.

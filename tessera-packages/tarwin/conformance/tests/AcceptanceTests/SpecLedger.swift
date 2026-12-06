@@ -9,7 +9,6 @@ private func normativeSpecification() throws -> String {
     .deletingLastPathComponent()  // tests
     .deletingLastPathComponent()  // conformance
     .deletingLastPathComponent()  // tarwin
-    .deletingLastPathComponent()  // tessera-packages
     .appendingPathComponent("tessera/roadmap/Tarwin.md")
   return try String(contentsOf: url, encoding: .utf8)
 }
@@ -450,6 +449,35 @@ private func performanceBaseline(_ requirement: String) -> String? {
   #expect(udp.baseline == "linux-io_uring" && udp.unit == "packets-per-second-per-core")
 }
 
+// The §21.6 line-rate row is an absolute network target rather than a
+// comparative §34.2 summary row. Anchor both sides of its method: the 100
+// GbE bit rate is the floor, and the experiment remains one TCP flow using
+// no more than the normative core allowance.
+@Test func oneFlowLineRateBudgetTracksTheNormativeSection216Target() throws {
+  let rows = try markdownTable("###", "21.6 Targets")
+  let target = try #require(
+    rows["TCP throughput, one flow, 100 GbE server"], Comment(rawValue: "missing one-flow row"))
+  #expect(target.contains("Line rate"))
+  let coreAllowance = try #require(
+    decimalScalar(in: target, pattern: #"≤ ([0-9]+) cores"#), Comment(rawValue: target))
+  let budget = try #require(
+    budgetDefinition(named: performanceOneFlowLineRateKey),
+    Comment(rawValue: performanceOneFlowLineRateKey))
+  #expect(budget.limit == Double(performance100GbELineRateBitsPerSecond))
+  #expect(!budget.lower && budget.baseline == "absolute" && budget.unit == "bits-per-second")
+  #expect(coreAllowance == Double(performanceOneFlowLineRateMaximumCores))
+  #expect(performanceStatistic(budget.name) == "one-flow-line-rate")
+
+  let evidence = performanceEvidenceRow(budget)
+  #expect(evidence.contains("network-flows-1"))
+  #expect(
+    evidence.contains(
+      "network-link-bits-per-second-" + String(performance100GbELineRateBitsPerSecond)))
+  #expect(
+    evidence.contains(
+      "maximum-measurement-cores-" + String(performanceOneFlowLineRateMaximumCores)))
+}
+
 // Appendix B grows as the specification is corrected. Every row of the log,
 // and nothing else, is a decision case: a decision added to the
 // specification without a case would never be asked of a train.
@@ -469,6 +497,47 @@ private func performanceBaseline(_ requirement: String) -> String? {
   #expect(Set(logged).count == logged.count)
   #expect(Set(logged) == Set(decisionCases))
   #expect(Set(decisionCases).count == decisionCases.count)
+}
+
+// §5.2's platform table is the reference-machine evidence contract. Keep the
+// controller's byte minima and entropy vocabulary anchored to the table so a
+// unit change or a new ISA entropy mechanism is reviewed here rather than
+// drifting inside one parser.
+@Test func platformCapabilityEvidenceTracksTheNormativeSection52Table() throws {
+  let rows = try markdownTable("###", "5.2 Platform")
+  #expect(Set(rows.keys) == [
+    "Firmware", "Tables", "IOMMU", "Root of trust", "Memory", "Storage", "Random",
+  ])
+
+  let memory = try #require(rows["Memory"], Comment(rawValue: "missing memory row"))
+  let memoryNumbers = decimalTokens(in: memory)
+  #expect(memory.contains("GiB"))
+  #expect(memoryNumbers == [
+    UInt64(platformPhoneOrTabletMemoryMinimumBytes / (1 << 30)),
+    UInt64(platformMemoryMinimumBytes / (1 << 30)),
+  ])
+
+  let storage = try #require(rows["Storage"], Comment(rawValue: "missing storage row"))
+  #expect(storage.contains("NVMe 1.4") && storage.contains("UFS 4.0"))
+  #expect(decimalTokens(in: storage).contains(platformStorageMinimumBytes / 1_000_000_000))
+
+  let random = try #require(rows["Random"], Comment(rawValue: "missing random row"))
+  for phrase in ["FEAT_RNG", "RDSEED", "Zkr", "TPM", "SoC TRNG"] {
+    #expect(random.contains(phrase), Comment(rawValue: phrase))
+  }
+  #expect(platformRandomSources(arch: "aarch64").contains("feat-rng"))
+  #expect(!platformRandomSources(arch: "aarch64").contains("rdseed"))
+  #expect(!platformRandomSources(arch: "aarch64").contains("zkr"))
+  #expect(platformRandomSources(arch: "x64").contains("rdseed"))
+  #expect(!platformRandomSources(arch: "x64").contains("feat-rng"))
+  #expect(!platformRandomSources(arch: "x64").contains("zkr"))
+  #expect(platformRandomSources(arch: "rv64").contains("zkr"))
+  #expect(!platformRandomSources(arch: "rv64").contains("feat-rng"))
+  #expect(!platformRandomSources(arch: "rv64").contains("rdseed"))
+  for arch in ["aarch64", "x64", "rv64"] {
+    #expect(platformRandomSources(arch: arch).contains("tpm"))
+    #expect(platformRandomSources(arch: arch).contains("soc-trng"))
+  }
 }
 
 // Physical acceptance must prove that the laboratory machine implements the

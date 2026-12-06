@@ -51,13 +51,31 @@ private func migrationEndpointSealControl(
 public struct MigrationSourceEndpoint: Sendable {
   public private(set) var session: MigrationSourceSession
   public let key: MigrationAuthenticationKey
+  /// The explicit non-RAM backing transfer, present exactly when this machine
+  /// shape includes local disks or persistent memory. Emission is gated on the
+  /// captured checkpoint because only then are those backing bytes immutable.
+  public private(set) var storage: MigrationStorageSource?
   private var controlInput: MigrationAuthenticatedEnvelopeAssembler
 
   public init(session: MigrationSourceSession, key: MigrationAuthenticationKey) {
     self.session = session
     self.key = key
+    storage = nil
     controlInput = MigrationAuthenticatedEnvelopeAssembler(
       stream: .control, direction: .destinationToSource)
+  }
+
+  /// Construct an endpoint for a storage-bearing machine. The plan must be
+  /// the exact plan admitted with the machine shape; this constructor binds
+  /// only its epoch, because shape equality is machine-admission evidence.
+  public init?(
+    session: MigrationSourceSession, key: MigrationAuthenticationKey,
+    storagePlan: MigrationStoragePlan
+  ) {
+    guard let storage = MigrationStorageSource(epoch: session.control.epoch, plan: storagePlan)
+    else { return nil }
+    self.init(session: session, key: key)
+    self.storage = storage
   }
 
   /// Bytes of an incomplete control envelope held for the current incoming
@@ -118,9 +136,31 @@ public struct MigrationSourceEndpoint: Sendable {
     {
     case .failure(let error): return .failure(.controlAuthentication(error))
     case .success(let record):
+      // Positions are the authority for storage retransmission as well as
+      // control retransmission. Validate and stage the storage resume before
+      // control acceptance, then install it only when the record itself is
+      // accepted; a rejected control record must move no migration position.
+      var resumedStorage: MigrationStorageSource?
+      var clearStorage = false
+      if record.kind == .positions {
+        if let current = storage {
+          guard let position = record.storagePosition,
+            let resumed = MigrationStorageSource(
+              epoch: current.epoch, plan: current.plan, resumingAt: position)
+          else { return .failure(.control(.phaseRejects)) }
+          resumedStorage = resumed
+        } else if record.storagePosition != nil || record.storageFlags != 0 {
+          return .failure(.control(.phaseRejects))
+        } else {
+          clearStorage = true
+        }
+      }
       switch session.acceptControl(record) {
       case .failure(let error): return .failure(.control(error))
-      case .success: return .success(())
+      case .success:
+        if let resumedStorage { storage = resumedStorage }
+        else if clearStorage { storage = nil }
+        return .success(())
       }
     }
   }
@@ -200,6 +240,31 @@ public struct MigrationSourceEndpoint: Sendable {
         else { return false }
         return emitState(frame, envelope)
       })
+  }
+
+  /// Emit the explicit storage stream after the checkpoint captured the
+  /// stopped machine. Storage bytes are immutable from that point onward.
+  /// Every frame is sealed as one TVMA storage envelope before the caller's
+  /// transport acceptance is consulted; false transport acceptance remains
+  /// definite pre-effect backpressure and leaves the storage frontier exact.
+  public mutating func emitStorage(
+    extents: (MigrationStorageObject) -> [MigrationStorageExtent]?,
+    read: (MigrationStorageObject, UInt64, Int) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
+    emit: (MigrationStorageFrame, [UInt8]) -> Bool
+  ) -> Bool {
+    guard var storage, session.transfer.checkpoint.phase == .captured
+    else { return false }
+    let key = self.key
+    let completed = storage.emit(
+      extents: extents, read: read, cancellation: cancellation
+    ) { frame, _ in
+      guard let envelope = sealAuthenticatedMigrationStorageFrame(key: key, frame: frame)
+      else { return false }
+      return emit(frame, envelope)
+    }
+    self.storage = storage
+    return completed
   }
 
   /// Commit ownership and return the authenticated commit envelope, or do
@@ -283,7 +348,9 @@ public struct MigrationDestinationEndpoint: Sendable {
   public mutating func acceptSourceBytes(
     _ chunk: [UInt8],
     write: (UInt64, [UInt8]) -> Bool,
-    apply: (MigrationStateFrameContent) -> Bool
+    apply: (MigrationStateFrameContent) -> Bool,
+    writeStorage: (MigrationStorageObject, UInt64, [UInt8]) -> Bool = { _, _, _ in false },
+    zeroStorage: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
   ) -> Result<Int, MigrationEndpointError> {
     let envelopes: [MigrationAuthenticatedFramedEnvelope]
     switch sourceInput.append(chunk) {
@@ -293,7 +360,10 @@ public struct MigrationDestinationEndpoint: Sendable {
 
     var accepted = 0
     for envelope in envelopes {
-      switch acceptAuthenticatedSourceEnvelope(envelope, write: write, apply: apply) {
+      switch acceptAuthenticatedSourceEnvelope(
+        envelope, write: write, apply: apply,
+        writeStorage: writeStorage, zeroStorage: zeroStorage)
+      {
       case .failure(let error): return .failure(error)
       case .success: accepted += 1
       }
@@ -304,7 +374,9 @@ public struct MigrationDestinationEndpoint: Sendable {
   private mutating func acceptAuthenticatedSourceEnvelope(
     _ envelope: MigrationAuthenticatedFramedEnvelope,
     write: (UInt64, [UInt8]) -> Bool,
-    apply: (MigrationStateFrameContent) -> Bool
+    apply: (MigrationStateFrameContent) -> Bool,
+    writeStorage: (MigrationStorageObject, UInt64, [UInt8]) -> Bool,
+    zeroStorage: (MigrationStorageObject, UInt64, UInt64) -> Bool
   ) -> Result<Void, MigrationEndpointError> {
     switch envelope.stream {
     case .memory:
@@ -314,6 +386,14 @@ public struct MigrationDestinationEndpoint: Sendable {
       }
     case .stoppedState:
       switch session.acceptStateEnvelope(key: key, bytes: envelope.bytes, apply: apply) {
+      case .failure(let error): return .failure(.dataTransport(error))
+      case .success: return .success(())
+      }
+    case .storage:
+      switch session.acceptStorageEnvelope(
+        key: key, bytes: envelope.bytes,
+        write: writeStorage, zero: zeroStorage)
+      {
       case .failure(let error): return .failure(.dataTransport(error))
       case .success: return .success(())
       }
@@ -340,14 +420,18 @@ public struct MigrationDestinationEndpoint: Sendable {
   public mutating func acceptSourceEnvelope(
     _ bytes: [UInt8],
     write: (UInt64, [UInt8]) -> Bool,
-    apply: (MigrationStateFrameContent) -> Bool
+    apply: (MigrationStateFrameContent) -> Bool,
+    writeStorage: (MigrationStorageObject, UInt64, [UInt8]) -> Bool = { _, _, _ in false },
+    zeroStorage: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
   ) -> Result<Void, MigrationEndpointError> {
     switch frameExactMigrationEnvelope(
       bytes, direction: .sourceToDestination, expectedStream: nil)
     {
     case .failure(let error): return .failure(.framing(error))
     case .success(let envelope):
-      return acceptAuthenticatedSourceEnvelope(envelope, write: write, apply: apply)
+      return acceptAuthenticatedSourceEnvelope(
+        envelope, write: write, apply: apply,
+        writeStorage: writeStorage, zeroStorage: zeroStorage)
     }
   }
 

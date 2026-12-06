@@ -86,11 +86,12 @@ final class NetPort: QueueTestRAM, NetHost {
 }
 
 func netProfile(
-  pairs: Int = 1, checksum: Bool = true, tso4: Bool = true, tso6: Bool = true
+  pairs: Int = 1, checksum: Bool = true, tso4: Bool = true, tso6: Bool = true,
+  rss: Bool = false
 ) -> VirtioNetProfile {
   VirtioNetProfile(
     mac: [2, 0, 0x54, 0x45, 0x53, 1], mtu: 1500, pairs: pairs, checksum: checksum,
-    tso4: tso4, tso6: tso6)
+    tso4: tso4, tso6: tso6, rss: rss)
 }
 
 private func writeNetBytes(_ host: NetPort, _ at: Int, _ bytes: [UInt8]) {

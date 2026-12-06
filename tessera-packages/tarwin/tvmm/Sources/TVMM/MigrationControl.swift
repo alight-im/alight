@@ -40,10 +40,15 @@ public enum MigrationControlRecordKind: UInt16, Sendable {
 /// endian bytes: magic `TVMC`, version 1, kind, epoch, exact control sequence
 /// and payload byte count, followed by the payload. The epoch and sequence
 /// duplicate the envelope's so a valid record cannot be transplanted into
-/// another authenticated position. The positions payload is four u64 words —
-/// the memory stream's next sequence, the state stream's next sequence, the
-/// accepted state-object count and this stream's own expected incoming
-/// sequence; every other kind carries no payload.
+/// another authenticated position. A storage-free positions payload is four
+/// u64 words — the memory stream's next sequence, the state stream's next
+/// sequence, the accepted state-object count and this stream's own expected
+/// incoming sequence. A storage-bearing migration extends the same record by
+/// four more u64 words: storage next sequence, object ordinal, object offset
+/// and flags. Flag bit zero is storage-present and bit one is stream-finished;
+/// the extension exists only in that storage-bearing spelling, so the
+/// storage-free positions record keeps its original canonical 32-byte payload.
+/// Every other kind carries no payload.
 public struct MigrationControlRecord: Equatable, Sendable {
   public let epoch: UInt64
   public let sequence: UInt64
@@ -52,11 +57,20 @@ public struct MigrationControlRecord: Equatable, Sendable {
   public let stateNextSequence: UInt64
   public let stateObjectCount: UInt64
   public let controlNextSequence: UInt64
+  public let storageNextSequence: UInt64
+  public let storageObjectOrdinal: UInt64
+  public let storageObjectOffset: UInt64
+  /// Storage-position flags: bit zero means the storage extension is present
+  /// and bit one means its stream finish has been accepted. No other bit is
+  /// defined in revision 1.
+  public let storageFlags: UInt64
 
   public init(
     epoch: UInt64, sequence: UInt64, kind: MigrationControlRecordKind,
     memoryNextSequence: UInt64 = 0, stateNextSequence: UInt64 = 0,
-    stateObjectCount: UInt64 = 0, controlNextSequence: UInt64 = 0
+    stateObjectCount: UInt64 = 0, controlNextSequence: UInt64 = 0,
+    storageNextSequence: UInt64 = 0, storageObjectOrdinal: UInt64 = 0,
+    storageObjectOffset: UInt64 = 0, storageFlags: UInt64 = 0
   ) {
     self.epoch = epoch
     self.sequence = sequence
@@ -65,6 +79,26 @@ public struct MigrationControlRecord: Equatable, Sendable {
     self.stateNextSequence = stateNextSequence
     self.stateObjectCount = stateObjectCount
     self.controlNextSequence = controlNextSequence
+    self.storageNextSequence = storageNextSequence
+    self.storageObjectOrdinal = storageObjectOrdinal
+    self.storageObjectOffset = storageObjectOffset
+    self.storageFlags = storageFlags
+  }
+
+  /// The storage frontier carried by a positions record, nil when this is the
+  /// storage-free spelling or when the ordinal cannot inhabit this host's
+  /// integer type. Validity against the actual plan remains the migration
+  /// storage layer's decision; this conversion only removes representation
+  /// ambiguity.
+  public var storagePosition: MigrationStoragePosition? {
+    guard storageFlags & 1 != 0, storageFlags & ~UInt64(3) == 0,
+      storageObjectOrdinal <= UInt64(Int.max)
+    else { return nil }
+    return MigrationStoragePosition(
+      sequence: storageNextSequence,
+      objectOrdinal: Int(storageObjectOrdinal),
+      objectOffset: storageObjectOffset,
+      streamFinished: storageFlags & 2 != 0)
   }
 
   /// The direction a kind travels. A record of the wrong direction for its
@@ -101,10 +135,13 @@ public enum MigrationControlError: Error, Equatable, Sendable {
 }
 
 public enum MigrationControlLimit {
-  /// The one payload shape of revision 1 is the positions record's 32 bytes;
-  /// bounding every payload there keeps cost independent of anything a peer
-  /// concatenates onto the stream.
-  public static let payloadBytes = 32
+  /// The largest positions payload is the storage-bearing 64-byte form. The
+  /// storage-free form remains 32 bytes; bounding every payload at the
+  /// largest canonical positions record keeps cost independent of anything a
+  /// peer concatenates onto the stream.
+  public static let payloadBytes = 64
+  public static let positionsPayloadBytes = 32
+  public static let storagePositionsPayloadBytes = 64
   public static let headerBytes = 28
 }
 
@@ -126,24 +163,48 @@ private func migrationControlWord(_ bytes: [UInt8], _ at: Int, _ width: Int) -> 
 /// no encoding rather than an ambiguous one.
 public func encodeMigrationControlRecord(_ record: MigrationControlRecord) -> [UInt8]? {
   let isPositions = record.kind == .positions
+  let carriesStorage = record.storageNextSequence != 0 || record.storageObjectOrdinal != 0
+    || record.storageObjectOffset != 0 || record.storageFlags != 0
   if !isPositions {
     guard record.memoryNextSequence == 0, record.stateNextSequence == 0,
-      record.stateObjectCount == 0, record.controlNextSequence == 0
+      record.stateObjectCount == 0, record.controlNextSequence == 0, !carriesStorage
     else { return nil }
   }
   guard record.sequence != .max else { return nil }
+  let storagePayload: Bool
+  if isPositions, carriesStorage {
+    // A storage extension is present only when its present bit is set, and
+    // revision 1 defines no other flag bits. The ordinal must be host
+    // representable because the receiver turns it into an exact plan index.
+    guard record.storageFlags & 1 != 0, record.storageFlags & ~UInt64(3) == 0,
+      record.storageObjectOrdinal <= UInt64(Int.max),
+      record.storageNextSequence != .max
+    else { return nil }
+    storagePayload = true
+  } else {
+    storagePayload = false
+  }
+  let payloadBytes = isPositions
+    ? (storagePayload ? MigrationControlLimit.storagePositionsPayloadBytes : MigrationControlLimit.positionsPayloadBytes)
+    : 0
 
   var bytes: [UInt8] = [0x54, 0x56, 0x4d, 0x43]  // "TVMC"
   migrationControlAppend(&bytes, 1, 2)
   migrationControlAppend(&bytes, UInt64(record.kind.rawValue), 2)
   migrationControlAppend(&bytes, record.epoch, 8)
   migrationControlAppend(&bytes, record.sequence, 8)
-  migrationControlAppend(&bytes, isPositions ? 32 : 0, 4)
+  migrationControlAppend(&bytes, UInt64(payloadBytes), 4)
   if isPositions {
     migrationControlAppend(&bytes, record.memoryNextSequence, 8)
     migrationControlAppend(&bytes, record.stateNextSequence, 8)
     migrationControlAppend(&bytes, record.stateObjectCount, 8)
     migrationControlAppend(&bytes, record.controlNextSequence, 8)
+    if storagePayload {
+      migrationControlAppend(&bytes, record.storageNextSequence, 8)
+      migrationControlAppend(&bytes, record.storageObjectOrdinal, 8)
+      migrationControlAppend(&bytes, record.storageObjectOffset, 8)
+      migrationControlAppend(&bytes, record.storageFlags, 8)
+    }
   }
   return bytes
 }
@@ -167,19 +228,35 @@ public func decodeMigrationControlRecord(
   guard sequence != .max, payloadLength <= UInt64(MigrationControlLimit.payloadBytes)
   else { return .failure(.malformed) }
   if kind == .positions {
-    guard payloadLength == 32 else { return .failure(.malformed) }
+    guard payloadLength == UInt64(MigrationControlLimit.positionsPayloadBytes)
+      || payloadLength == UInt64(MigrationControlLimit.storagePositionsPayloadBytes)
+    else { return .failure(.malformed) }
   } else {
     guard payloadLength == 0 else { return .failure(.malformed) }
   }
   guard UInt64(bytes.count - MigrationControlLimit.headerBytes) >= payloadLength
   else { return .failure(.truncated) }
   let at = MigrationControlLimit.headerBytes
+  let positions = kind == .positions
+  let extendedStorage = positions && payloadLength == UInt64(MigrationControlLimit.storagePositionsPayloadBytes)
+  let storageFlags = extendedStorage ? migrationControlWord(bytes, at + 56, 8) : 0
+  if extendedStorage {
+    // The longer spelling is canonical only when it is really storage
+    // evidence. Otherwise the same frontier already has the original shorter
+    // spelling and accepting both would make positions ambiguous.
+    guard storageFlags & 1 != 0, storageFlags & ~UInt64(3) == 0
+    else { return .failure(.malformed) }
+  }
   let record = MigrationControlRecord(
     epoch: epoch, sequence: sequence, kind: kind,
-    memoryNextSequence: kind == .positions ? migrationControlWord(bytes, at, 8) : 0,
-    stateNextSequence: kind == .positions ? migrationControlWord(bytes, at + 8, 8) : 0,
-    stateObjectCount: kind == .positions ? migrationControlWord(bytes, at + 16, 8) : 0,
-    controlNextSequence: kind == .positions ? migrationControlWord(bytes, at + 24, 8) : 0)
+    memoryNextSequence: positions ? migrationControlWord(bytes, at, 8) : 0,
+    stateNextSequence: positions ? migrationControlWord(bytes, at + 8, 8) : 0,
+    stateObjectCount: positions ? migrationControlWord(bytes, at + 16, 8) : 0,
+    controlNextSequence: positions ? migrationControlWord(bytes, at + 24, 8) : 0,
+    storageNextSequence: extendedStorage ? migrationControlWord(bytes, at + 32, 8) : 0,
+    storageObjectOrdinal: extendedStorage ? migrationControlWord(bytes, at + 40, 8) : 0,
+    storageObjectOffset: extendedStorage ? migrationControlWord(bytes, at + 48, 8) : 0,
+    storageFlags: storageFlags)
   return .success((record, at + Int(payloadLength)))
 }
 
@@ -380,13 +457,28 @@ public struct MigrationDestinationControl: Sendable {
   /// `controlNextSequence` is this peer's own exact expectation, so the
   /// source re-emits an uncertain commit at precisely the right sequence.
   public mutating func makePositions(
-    memoryNextSequence: UInt64, stateNextSequence: UInt64, stateObjectCount: UInt64
+    memoryNextSequence: UInt64, stateNextSequence: UInt64, stateObjectCount: UInt64,
+    storagePosition: MigrationStoragePosition? = nil
   ) -> MigrationControlRecord? {
     guard phase != .abandoned else { return nil }
-    let record = MigrationControlRecord(
-      epoch: epoch, sequence: outgoingSequence, kind: .positions,
-      memoryNextSequence: memoryNextSequence, stateNextSequence: stateNextSequence,
-      stateObjectCount: stateObjectCount, controlNextSequence: expectedIncomingSequence)
+    let record: MigrationControlRecord
+    if let storagePosition {
+      guard storagePosition.sequence != .max, storagePosition.objectOrdinal >= 0
+      else { return nil }
+      record = MigrationControlRecord(
+        epoch: epoch, sequence: outgoingSequence, kind: .positions,
+        memoryNextSequence: memoryNextSequence, stateNextSequence: stateNextSequence,
+        stateObjectCount: stateObjectCount, controlNextSequence: expectedIncomingSequence,
+        storageNextSequence: storagePosition.sequence,
+        storageObjectOrdinal: UInt64(storagePosition.objectOrdinal),
+        storageObjectOffset: storagePosition.objectOffset,
+        storageFlags: storagePosition.streamFinished ? 3 : 1)
+    } else {
+      record = MigrationControlRecord(
+        epoch: epoch, sequence: outgoingSequence, kind: .positions,
+        memoryNextSequence: memoryNextSequence, stateNextSequence: stateNextSequence,
+        stateObjectCount: stateObjectCount, controlNextSequence: expectedIncomingSequence)
+    }
     outgoingSequence += 1
     return record
   }

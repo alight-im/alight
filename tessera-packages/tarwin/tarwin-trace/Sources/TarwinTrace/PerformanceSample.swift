@@ -220,11 +220,29 @@ public func writePerformanceSample(
   return output
 }
 
+/// The exact target membership relation of Tarwin's performance scopes.
+/// `interruptedThread` and `interruptedProcess` are the scheduler's facts for
+/// the context the PMU interrupted: a thread session samples only that one
+/// thread, a process session samples any thread of that one process, and a
+/// system session is machine-wide. Zero kernel-thread process facts cannot
+/// accidentally match a process session because process targets are nonzero
+/// object identifiers.
+public func performanceCounterTargetInScope(
+  _ scope: CounterScope, _ target: UInt64,
+  interruptedThread: UInt64, interruptedProcess: UInt64
+) -> Bool {
+  switch scope {
+  case .thread: return target == interruptedThread
+  case .process: return target == interruptedProcess
+  case .system: return true
+  }
+}
+
 /// Serialize a sample only through an active PerformanceSession. `targetInScope`
-/// is the composition's exact membership relation: equality for a thread
-/// session, process membership for a process session, and the machine-wide
-/// predicate for a system session. No frame or shadow iterator runs when the
-/// session owner, active PMU state or target membership check fails, so an
+/// is the composition's exact membership relation, normally
+/// `performanceCounterTargetInScope` applied to the scheduler's interrupted
+/// thread/process facts. No frame or shadow iterator runs when the session
+/// owner, active PMU state or target membership check fails, so an
 /// unauthorized request cannot even observe timing side effects of sampling.
 public func writePerformanceSessionSample(
   _ session: borrowing PerformanceSession, caller: UInt64,

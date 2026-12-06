@@ -140,6 +140,25 @@ private func score(
     } else {
       report(roleKey, .missing)
     }
+    if ["desktop", "laptop", "development-board", "server", "phone", "tablet", "console", "other"]
+      .contains(role)
+    {
+      if let platform = platformCapabilityEvidence(root: root, ref: ref, collection: id),
+        platform.memorySufficient(role: role)
+      {
+        report("reference platform memory for role: " + ref.serial, .passed)
+      } else {
+        // validReferenceEvidence has already established that the artifact is
+        // present and exact; reaching this branch means its own byte count is
+        // below §5.2 for the independently observed machine role.
+        report("reference platform memory for role: " + ref.serial, .missed)
+      }
+    } else {
+      // Without a valid form-factor capture the role-dependent floor is
+      // unknown, not failed. The missing role gate above already carries that
+      // availability failure; do not invent a hardware contradiction.
+      report("reference platform memory for role: " + ref.serial, .missing)
+    }
     for b in budgets(ref.battery) { report(b.name, budgetVerdict(root, ref, b, collection: id)) }
   }
   if physical {

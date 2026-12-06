@@ -265,6 +265,10 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   let text = requiredDefinitions(ref, run: UUID())
   #expect(text.contains("reference-isa\tx64\tx64.v3\treference-isa-features\tv2\tlogical-cpus-required\n"))
   #expect(text.contains("reference-isa-cpus\tlogical-cpus\tdecimal-positive\tmaximum\t4096\n"))
+  #expect(text.contains("reference-platform-format\ttarwin-platform-capabilities\tv1\tcollection-arch-serial-bound\tcanonical-row-order\t"))
+  #expect(text.contains("reference-platform-requirement\tfirmware\tuefi-2.9-secure-boot-acpi-6.4|soc-verified-boot-devicetree-0.4\n"))
+  #expect(text.contains("reference-platform-requirement\tmachine\t"))
+  #expect(text.contains("reference-platform-requirement\tentropy\tisa-bound-direct-source-or-platform-device\n"))
   #expect(text.contains("reference-isa-backend\tvmx\n"))
   #expect(text.contains("reference-isa-feature\tposted-interrupts\tpresent\tall-cores\n"))
   #expect(!text.contains("reference-isa-feature\tavic\tpresent\tall-cores\n"))
@@ -304,4 +308,146 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   let artifact = root.appendingPathComponent("board/reference/workload-versions.tsv")
   try Data("substituted after sealing".utf8).write(to: artifact)
   #expect(!completedCollection(root.path, ref, id))
+}
+
+@Test func platformCapabilitiesRequireExactMandatoryMachineEvidence() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let artifact = root.appendingPathComponent("board/reference/platform-capabilities.tsv")
+  let exact = try String(contentsOf: artifact, encoding: .utf8)
+  let facts = try #require(platformCapabilityEvidence(exact, ref: ref, collection: collection))
+  #expect(facts.firmwareKind == "uefi")
+  #expect(facts.tableKind == "acpi")
+  #expect(facts.memoryBytes == 16 * (1 << 30))
+  #expect(facts.storageBytes == 512_000_000_000)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  // Versions are semantic minima, not strings the adapter can weaken by one
+  // component while preserving a plausible row shape.
+  for (field, weak) in [
+    ("firmware-version\t2.9", "firmware-version\t2.8"),
+    ("table-version\t6.4", "table-version\t6.3"),
+    ("storage-version\t1.4", "storage-version\t1.3"),
+  ] {
+    let mutated = exact.replacingOccurrences(of: field, with: weak)
+    #expect(platformCapabilityEvidence(mutated, ref: ref, collection: collection) == nil)
+  }
+
+  // The firmware/table pairings are conditional requirements: neither an
+  // ACPI platform without UEFI nor a devicetree platform without verified
+  // SoC boot can be reshaped into compliant evidence by changing one row.
+  let acpiWithoutUEFI = exact.replacingOccurrences(
+    of: "firmware-kind\tuefi", with: "firmware-kind\tsoc-verified-boot")
+  #expect(platformCapabilityEvidence(acpiWithoutUEFI, ref: ref, collection: collection) == nil)
+  let partialIOMMU = exact.replacingOccurrences(
+    of: "iommu-coverage\tall-dma-capable", with: "iommu-coverage\tmost-devices")
+  #expect(platformCapabilityEvidence(partialIOMMU, ref: ref, collection: collection) == nil)
+
+  // The rows are canonical evidence, not an unordered property bag: a pure
+  // permutation is a malformed artifact so two laboratories cannot produce
+  // different representations of identical facts.
+  let permuted = exact.replacingOccurrences(
+    of: "firmware-kind\tuefi\nfirmware-version\t2.9",
+    with: "firmware-version\t2.9\nfirmware-kind\tuefi")
+  #expect(platformCapabilityEvidence(permuted, ref: ref, collection: collection) == nil)
+
+  try exact.replacingOccurrences(of: "random-source\tfeat-rng\n", with: "").write(
+    to: artifact, atomically: true, encoding: .utf8)
+  #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+  try exact.write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+}
+
+@Test func platformMemoryEvidenceEnforcesTheMachineRoleMinimum() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let exact = try String(
+    contentsOf: root.appendingPathComponent("board/reference/platform-capabilities.tsv"),
+    encoding: .utf8)
+  let eightGiB = exact.replacingOccurrences(
+    of: "memory-bytes\t17179869184", with: "memory-bytes\t8589934592")
+  let phoneFacts = try #require(platformCapabilityEvidence(eightGiB, ref: ref, collection: collection))
+  #expect(phoneFacts.memorySufficient(role: "phone"))
+  #expect(phoneFacts.memorySufficient(role: "tablet"))
+  #expect(!phoneFacts.memorySufficient(role: "laptop"))
+  #expect(!phoneFacts.memorySufficient(role: "server"))
+
+  let belowPhoneMinimum = exact.replacingOccurrences(
+    of: "memory-bytes\t17179869184", with: "memory-bytes\t8589934591")
+  #expect(platformCapabilityEvidence(belowPhoneMinimum, ref: ref, collection: collection) == nil)
+
+  // The architectural physical-memory ceiling is a hard upper bound even for
+  // a laboratory's claim: one byte beyond it is not a Tarwin machine.
+  let beyondArchitecturalMemory = exact.replacingOccurrences(
+    of: "memory-bytes\t17179869184", with: "memory-bytes\t4503599627370497")
+  #expect(
+    platformCapabilityEvidence(beyondArchitecturalMemory, ref: ref, collection: collection) == nil)
+}
+
+@Test func approvedInventoryArtifactIsTheExactCollectionManifest() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let artifact = root.appendingPathComponent("board/reference/approved-inventory.tsv")
+  let manifest = try Data(contentsOf: root.appendingPathComponent("collection.tsv"))
+  let archivedInventory = try Data(contentsOf: artifact)
+  #expect(archivedInventory == manifest)
+  #expect(validApprovedInventoryArtifact(root: root.path, ref: ref))
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  // A subset, an unsorted equivalent or even one whitespace mutation is a
+  // different approved machine population and must not survive validation.
+  try Data((String(decoding: manifest, as: UTF8.self) + " ").utf8).write(to: artifact)
+  #expect(!validApprovedInventoryArtifact(root: root.path, ref: ref))
+  #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+  try manifest.write(to: artifact)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+}
+
+@Test func platformEvidenceKeepsArchitectureSpecificInterfacesOnTheirISA() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let exact = try String(
+    contentsOf: root.appendingPathComponent("board/reference/platform-capabilities.tsv"),
+    encoding: .utf8)
+  #expect(platformCapabilityEvidence(exact, ref: ref, collection: collection) != nil)
+
+  // An IOMMU row is not a generic badge. SMMUv3 is the Arm machine interface,
+  // VT-d/AMD-Vi are x64 interfaces and the RISC-V IOMMU belongs to rv64.
+  let x64Ref = try #require(reference("physical\tx64\tboard\tt\tl\tno\tno\tno\tvmx"))
+  #expect(platformCapabilityEvidence(exact, ref: x64Ref, collection: collection) == nil)
+  let intel = exact.replacingOccurrences(of: "iommu-kind\tsmmuv3", with: "iommu-kind\tintel-vtd-scalable")
+  #expect(platformCapabilityEvidence(intel, ref: ref, collection: collection) == nil)
+  let intelX64WrongEntropy = intel.replacingOccurrences(of: "arch\taarch64", with: "arch\tx64")
+  #expect(platformCapabilityEvidence(intelX64WrongEntropy, ref: x64Ref, collection: collection) == nil)
+  let intelX64 = intelX64WrongEntropy.replacingOccurrences(
+    of: "random-source\tfeat-rng", with: "random-source\trdseed")
+  #expect(platformCapabilityEvidence(intelX64, ref: x64Ref, collection: collection) != nil)
+
+  // Direct entropy instructions are ISA evidence exactly like the IOMMU
+  // interface. TPM and SoC TRNG remain valid platform devices on every ISA,
+  // but FEAT_RNG, RDSEED and Zkr cannot move across architectures.
+  #expect(platformRandomSources(arch: "aarch64") == ["feat-rng", "tpm", "soc-trng"])
+  #expect(platformRandomSources(arch: "x64") == ["rdseed", "tpm", "soc-trng"])
+  #expect(platformRandomSources(arch: "rv64") == ["zkr", "tpm", "soc-trng"])
+  let impossibleArmEntropy = exact.replacingOccurrences(
+    of: "random-source\tfeat-rng", with: "random-source\trdseed")
+  #expect(platformCapabilityEvidence(impossibleArmEntropy, ref: ref, collection: collection) == nil)
+  let platformEntropy = exact.replacingOccurrences(
+    of: "random-source\tfeat-rng", with: "random-source\ttpm")
+  #expect(platformCapabilityEvidence(platformEntropy, ref: ref, collection: collection) != nil)
+
+  // The alternate compliant firmware/table and storage branches remain exact
+  // rather than becoming free-form prose.
+  var soc = exact.replacingOccurrences(of: "firmware-kind\tuefi", with: "firmware-kind\tsoc-verified-boot")
+  soc = soc.replacingOccurrences(of: "firmware-version\t2.9", with: "firmware-version\t-")
+  soc = soc.replacingOccurrences(of: "firmware-verification\tsecure-boot", with: "firmware-verification\tverified-boot")
+  soc = soc.replacingOccurrences(of: "table-kind\tacpi", with: "table-kind\tdevicetree")
+  soc = soc.replacingOccurrences(of: "table-version\t6.4", with: "table-version\t0.4")
+  #expect(platformCapabilityEvidence(soc, ref: ref, collection: collection) != nil)
+
+  var ufs = exact.replacingOccurrences(of: "storage-kind\tnvme", with: "storage-kind\tufs")
+  ufs = ufs.replacingOccurrences(of: "storage-version\t1.4", with: "storage-version\t4.0")
+  #expect(platformCapabilityEvidence(ufs, ref: ref, collection: collection) != nil)
+  let mixedGeneration = ufs.replacingOccurrences(of: "storage-version\t4.0", with: "storage-version\t3.1")
+  #expect(platformCapabilityEvidence(mixedGeneration, ref: ref, collection: collection) == nil)
 }

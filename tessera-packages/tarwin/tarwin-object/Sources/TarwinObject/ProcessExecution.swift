@@ -198,6 +198,62 @@ public struct ProcessExecution: ~Copyable {
   // cleanup can never issue a second release even if job accounting later
   // refuses and is retried.
   private var cleanupMemoryCommitted = false
+  /// Nonmutating backing validation shared by the entropy-taking production
+  /// edge and the explicit-salt low-level initializer. Running it before the
+  /// entropy draw keeps malformed backing from consuming randomness for a
+  /// process that can never exist; successful creation still performs the
+  /// ordinary total validation in the designated initializer.
+  // Invariant: `slots` and `cells` are only read here. The caller's backing
+  // storage is already stable by the construction contract of the type.
+  @_semantics("tarwin.context.any")
+  private static func backingShapeValid(
+    initialMap: UInt64?, job: JobKey, tree: borrowing JobTree,
+    slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>
+  ) -> Bool {
+    guard initialMap != 0, !slots.isEmpty, slots.count <= Int(Int32.max),
+      let policy = tree.policy(job), cells.count > 0,
+      cells.count <= Int(policy.handlesPerProcess),
+      cells.count <= Int(HandleLayout.maximumSlots)
+    else { return false }
+    for i in slots.indices where slots[i].thread != nil { return false }
+    return true
+  }
+
+  /// Construct the process with its handle-table salt drawn from the
+  /// composition's cryptographic entropy source. This is the production
+  /// process-creation edge of Tarwin §9.3 rule 1: passing a process counter or
+  /// another predictable byte as `salt` bypasses the required namespace
+  /// randomization, so new compositions use this entropy-taking form. Malformed
+  /// process backing consumes no entropy; unavailable entropy fails the whole
+  /// creation closed before a process or handle table exists rather than
+  /// substituting predictable namespace bits.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic. The caller's promise, taken once (see the type's comment): the
+  // storage is pinned, reached only through this value and stays alive for as
+  // long as it exists.
+  @_semantics("tarwin.context.any")
+  public init?<Source: HandleSaltEntropySource>(
+    header: UnsafePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree,
+    slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
+    entropy: inout Source, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
+  ) {
+    guard Self.backingShapeValid(
+      initialMap: initialMap, job: job, tree: tree, slots: slots, cells: cells),
+      let salt = HandleNamespaceRandomness.drawSalt(from: &entropy)
+    else { return nil }
+    unsafe self.init(
+      header: header, job: job, tree: tree, slots: slots, cells: cells,
+      salt: salt, initialMap: initialMap, executableEntitlements: executableEntitlements)
+  }
+
+  /// Low-level construction with an externally selected salt. This form is
+  /// retained for deterministic object-layer tests and bring-up harnesses that
+  /// must reproduce exact handle values; production process creation uses the
+  /// entropy-taking initializer above. Callers must never pass a counter,
+  /// process identifier or another predictable byte here as a substitute for
+  /// Tarwin §9.3's random process namespace.
   // Invariant: Every object header this function is handed or holds is pinned
   // by its caller (a counted reference, the table's writer lock or the read
   // epoch), so it is alive while read here, and all of its mutable state is
@@ -210,12 +266,10 @@ public struct ProcessExecution: ~Copyable {
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
     salt: UInt8, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
   ) {
-    guard initialMap != 0, !slots.isEmpty, slots.count <= Int(Int32.max),
-      let policy = tree.policy(job), cells.count > 0,
-      cells.count <= Int(policy.handlesPerProcess)
+    guard Self.backingShapeValid(
+      initialMap: initialMap, job: job, tree: tree, slots: slots, cells: cells)
     else { return nil }
     let slots = unsafe PinnedSlab(slots)
-    for i in slots.indices where slots[i].thread != nil { return nil }
     // Every failure edge runs before attachment: a rollback detach after
     // attach could be the final population decrement of a job an ancestor
     // kill condemned while the table was being built, and an observerless

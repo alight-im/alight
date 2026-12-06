@@ -88,13 +88,14 @@ import Testing
     "spec2017.rate", "spec2017.speed", "swiftpm.tarwin-corpus", "guest.kernel-build.rate",
     "power.idle", "power.video",
     "ipc.service-call-64b-us", "device.interrupt-wake-us", "net.loopback-tcp-rr-us",
-    "net.udp-small-packet-per-core", "boot.soft-reboot-services-us",
+    "net.tcp-one-flow-100gbe-line-rate", "net.udp-small-packet-per-core",
+    "boot.soft-reboot-services-us",
     "interactive.wake-p99-us", "deadline.release-p999-us",
     "switch.same-process-us", "switch.cross-process-us",
     "hv.mmio-us", "hv.hypercall-us", "hv.cpu-bound", "probe.trivial-ns",
   ])
-  #expect(budgets(true).count == 40)
-  #expect(budgets(false).count == 38)
+  #expect(budgets(true).count == 41)
+  #expect(budgets(false).count == 39)
   let rows = Dictionary(uniqueKeysWithValues: budgets(true).map { ($0.name, $0) })
   func require(
     _ key: String, baseline: String, limit: Double, lower: Bool, unit: String
@@ -135,6 +136,7 @@ import Testing
   #expect(require("ipc.service-call-64b-us", baseline: "absolute", limit: 0.6, lower: true, unit: "microseconds"))
   #expect(require("device.interrupt-wake-us", baseline: "absolute", limit: 5, lower: true, unit: "microseconds"))
   #expect(require("net.loopback-tcp-rr-us", baseline: "absolute", limit: 8, lower: true, unit: "microseconds"))
+  #expect(require("net.tcp-one-flow-100gbe-line-rate", baseline: "absolute", limit: 100_000_000_000, lower: false, unit: "bits-per-second"))
   #expect(require("net.udp-small-packet-per-core", baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "packets-per-second-per-core"))
   #expect(require("boot.soft-reboot-services-us", baseline: "absolute", limit: 3_000_000, lower: true, unit: "microseconds"))
   #expect(require("interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true, unit: "microseconds"))
@@ -172,7 +174,7 @@ import Testing
   let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tyes\tno\tno\tvmx"))
   let id = UUID()
   let text = requiredDefinitions(ref, run: id)
-  #expect(text.hasPrefix("tarwin-conformance-definitions\tv6\t26.11.1\t" + id.uuidString + "\n"))
+  #expect(text.hasPrefix("tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString + "\n"))
   for decision in decisionCases { #expect(text.contains("case\t" + decision + "\n")) }
   #expect(text.contains("limit\tlimits.vcpus\tmaximum\t512\t-\tvirtual-cpus-per-machine\n"))
   #expect(text.contains("budget\tfault.anon\tlinux\t1.05\tlower-is-better\tmicroseconds\t10\n"))

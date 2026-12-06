@@ -5,8 +5,8 @@
 // the retransmission frontier a reconnected source resumes from. It does not
 // authenticate frames or hold the host-to-host channel; the transport owns
 // both. Cross-stream arrival order is not a correctness relation (VM-076),
-// so memory and stopped-state frames are accepted independently and only
-// completion of both streams makes the machine prepared.
+// so memory, stopped-state and explicitly planned storage frames are accepted
+// independently and only completion of every stream makes the machine prepared.
 
 /// The destination-side ownership phase of one live migration. `receiving`
 /// covers every partial state; `prepared` means both streams finished and
@@ -27,6 +27,10 @@ public struct MigrationDestinationTransfer: Sendable {
 
   public private(set) var memory: MigrationMemoryReceiver
   public private(set) var state: MigrationStateReceiver
+  /// The explicit non-RAM backing receiver, nil only for a machine shape with
+  /// no local disks or persistent memory to transfer. When present, machine
+  /// preparation is impossible before this stream's finish record.
+  public private(set) var storage: MigrationStorageReceiver?
   public private(set) var phase: MigrationDestinationPhase = .receiving
 
   /// The machine shape is fixed once, here, and both receivers are bound to
@@ -37,13 +41,19 @@ public struct MigrationDestinationTransfer: Sendable {
     memoryBytes: UInt64,
     pageShift: UInt8,
     cpuCount: Int,
-    requiredDevices: UInt64
+    requiredDevices: UInt64,
+    storagePlan: MigrationStoragePlan? = nil
   ) {
     guard let memory = MigrationMemoryReceiver(
       epoch: epoch, memoryBytes: memoryBytes, pageShift: pageShift),
       let state = MigrationStateReceiver(
         epoch: epoch, cpuCount: cpuCount, requiredDevices: requiredDevices)
     else { return nil }
+    var storage: MigrationStorageReceiver?
+    if let storagePlan {
+      storage = MigrationStorageReceiver(epoch: epoch, plan: storagePlan)
+      guard storage != nil else { return nil }
+    }
     self.epoch = epoch
     self.memoryBytes = memoryBytes
     self.pageShift = pageShift
@@ -51,6 +61,7 @@ public struct MigrationDestinationTransfer: Sendable {
     self.requiredDevices = requiredDevices
     self.memory = memory
     self.state = state
+    self.storage = storage
   }
 
   /// The memory-stream retransmission position: the sequence a resumed
@@ -60,9 +71,13 @@ public struct MigrationDestinationTransfer: Sendable {
   /// `emitMigrationStateFramesResuming` after a reconnect.
   public var stateObjectCount: Int { state.acceptedObjectCount }
   public var stateNextSequence: UInt64 { state.nextSequence }
+  /// The storage stream's exact frontier when this machine carries non-RAM
+  /// backing objects. It is the small reconnection evidence from which the
+  /// source resumes object and byte position without scanning transfer history.
+  public var storagePosition: MigrationStoragePosition? { storage?.position }
 
   private mutating func advance() {
-    if phase == .receiving, memory.finished, state.finished {
+    if phase == .receiving, memory.finished, state.finished, storage?.finished ?? true {
       phase = .prepared
     }
   }
@@ -92,6 +107,26 @@ public struct MigrationDestinationTransfer: Sendable {
   ) -> Bool {
     guard phase == .receiving else { return false }
     guard state.accept(frame, apply: apply) else { return false }
+    advance()
+    return true
+  }
+
+  /// Accept one canonical storage frame. The backing writer and zero-cover
+  /// closure own placement in the destination object; either false answer is
+  /// definite non-acceptance, so the receiver frontier remains the exact frame
+  /// a reconnected source must emit again. Storage frames are refused outside
+  /// the receiving phase even when their bytes are otherwise canonical.
+  public mutating func acceptStorageFrame(
+    _ frame: MigrationStorageFrame,
+    write: (MigrationStorageObject, UInt64, [UInt8]) -> Bool,
+    zero: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
+  ) -> Bool {
+    guard phase == .receiving, var receiver = storage else { return false }
+    guard receiver.accept(frame, write: write, zero: zero) else {
+      storage = receiver
+      return false
+    }
+    storage = receiver
     advance()
     return true
   }
@@ -132,6 +167,29 @@ public struct MigrationDestinationTransfer: Sendable {
         return .failure(.receiverRejected)
       }
       return .success(decoded.consumed)
+    }
+  }
+
+  /// Accept one authenticated storage envelope. TVMA authentication and the
+  /// canonical storage-frame parse complete before either the ownership phase
+  /// or backing writer is consulted; unauthenticated bytes never become disk
+  /// or persistent-memory contents.
+  public mutating func acceptStorageEnvelope(
+    key: MigrationAuthenticationKey,
+    bytes: [UInt8],
+    write: (MigrationStorageObject, UInt64, [UInt8]) -> Bool,
+    zero: (MigrationStorageObject, UInt64, UInt64) -> Bool = { _, _, _ in true }
+  ) -> Result<Int, MigrationAuthenticatedTransportError> {
+    switch openExactAuthenticatedMigrationStorageFrame(key: key, bytes: bytes) {
+    case .failure(let error):
+      return .failure(.envelope(error))
+    case .success(let frame):
+      guard acceptStorageFrame(frame, write: write, zero: zero) else {
+        return .failure(.receiverRejected)
+      }
+      // The exact envelope is one frame, so consumed input is the envelope's
+      // whole byte count rather than the inner frame's shorter payload size.
+      return .success(bytes.count)
     }
   }
 

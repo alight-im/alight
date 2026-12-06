@@ -154,6 +154,34 @@ public struct HandleReadView {
     guard unsafe header.pointee.retainIfLive() else { return .invalidHandle }
     return unsafe .found(ObjectGrant(header: header, rights: rights, countsHandle: false))
   }
+
+  /// Copy the exact `Handle.info` metadata of one live publication without
+  /// taking an object reference. Handle inspection is not an operation on the
+  /// object and requires no rights: it describes the local capability itself.
+  /// The same publication-before/after discipline as `pinWithinEpoch` makes
+  /// the copied object address, kind, rights and koid one consistent cell
+  /// snapshot. Retired object storage must remain mapped until this read epoch
+  /// drains, but because the result is copied data it remains valid after it.
+  // Invariant: A cell's object address was stored by `publish` from a header
+  // the grant kept alive, and the writer lock or the read epoch keeps that
+  // header mapped while the cell names it. The header's kind and koid are
+  // immutable for its lifetime, so copying them here never dereferences
+  // type-specific or recycled state.
+  @_semantics("tarwin.context.any")
+  public func infoWithinEpoch(_ name: UInt64) -> HandleInfoLookup {
+    let i = Int(handleIndex(name))
+    guard name != 0, i < cells.count else { return .invalidHandle }
+    guard cells[i].published.load(ordering: .sequentiallyConsistent) == name else {
+      return .invalidHandle
+    }
+    let rights = cells[i].rights.load(ordering: .sequentiallyConsistent)
+    guard let raw = unsafe cells[i].object.load(ordering: .sequentiallyConsistent),
+      cells[i].published.load(ordering: .sequentiallyConsistent) == name
+    else { return .invalidHandle }
+    let header = unsafe raw.assumingMemoryBound(to: ObjectHeader.self)
+    return unsafe .found(ObjectHandleInfo(
+      kind: header.pointee.kind, rights: rights, objectID: header.pointee.koid))
+  }
 }
 
 public enum HandleMutation {

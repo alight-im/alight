@@ -17,7 +17,7 @@ enum HandlesAndRights {
         DocText("Handle value layout").docHeading(1).tocID("layout")
 
         DocText(#"""
-        The handle value packs a table slot index with a generation and a per-process salt. The salt is chosen randomly when the process is created so that handle values are not predictable across processes; the generation makes a closed name stale forever, because a slot reused by a later installation carries a different generation and the old value fails lookup exactly. An entry whose generation space is exhausted is retired and never named again rather than allowing a name to repeat: the specification's never-reused rule is kept at the cost of the slot. Zero is never a valid handle.
+        The handle value packs a table slot index with a generation and a per-process salt. The salt is chosen randomly when the process is created so that handle values are not predictable across processes. Process creation draws one fresh word from the composition's cryptographic entropy source and encodes only its low eight bits; if that randomness is unavailable creation fails closed rather than substituting a counter, clock, process identifier or other predictable bits. Malformed backing is validated before the draw, so entropy is spent only on a process that can exist. The generation makes a closed name stale forever, because a slot reused by a later installation carries a different generation and the old value fails lookup exactly. An entry whose generation space is exhausted is retired and never named again rather than allowing a name to repeat: the specification's never-reused rule is kept at the cost of the slot. Zero is never a valid handle.
         """#)
 
         DocText("The handle table").docHeading(1).tocID("table")
@@ -28,6 +28,12 @@ enum HandlesAndRights {
 
         DocText(#"""
         Nothing in the table scales with unrelated population. Installation, lookup, close and derivation are exact slot operations or bounded index probes; there is no scan of other processes, other objects or unused capacity in any hot path. Free slots are intrusive chains inside the fixed storage, so the table never allocates.
+        """#)
+
+        DocText("Handle inspection").docHeading(1).tocID("handle-info")
+
+        DocText(#"""
+        Handle.info is inspection of the local capability, not an operation on the object and not authority over it. The read-epoch table edge copies the live cell's object kind, rights and object identifier as one consistent publication snapshot and deliberately does not pin the object or require any right on the handle. Its wire form is exactly the 32-byte LibTessera record: type and reserved zero in the first word, rights in the second, object identifier in the third and zero in the fourth. Short user storage receives no partial publication, and a stale generation or foreign salt is simply invalid even when its slot has since been reused.
         """#)
 
         DocText("Rights").docHeading(1).tocID("rights")

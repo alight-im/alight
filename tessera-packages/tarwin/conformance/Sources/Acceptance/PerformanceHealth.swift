@@ -12,6 +12,17 @@ import Foundation
 /// method requirement rather than a per-row health bit.
 struct PerformanceHealth: Equatable {
   let machineProcessors: UInt64
+  /// Logical processors the measurement itself consumed or normalized across.
+  /// This is deliberately separate from the machine's whole population: the
+  /// 100 GbE one-flow target has a four-core measurement budget even when the
+  /// server under test is wider.
+  let measurementCores: UInt64
+  /// TCP flow population for the one-flow line-rate measurement; nil for
+  /// budgets whose method does not bind a network flow count.
+  let networkFlows: UInt64?
+  /// Ethernet link rate in bits per second for the line-rate measurement;
+  /// nil outside that network target.
+  let networkLinkBitsPerSecond: UInt64?
   let workload: String
   let workloadVersion: String
   let configuration: String
@@ -30,7 +41,14 @@ struct PerformanceHealth: Equatable {
     let compilerPairConsistent = (compiler == "-") == (compilerOptions == "-")
     let compilerBound = compiler != "-" && compilerOptions != "-"
     let requiredWorkload = performanceRequiredWorkload(key)
+    let lineRate = key == performanceOneFlowLineRateKey
+    let networkValid =
+      lineRate
+      ? measurementCores <= performanceOneFlowLineRateMaximumCores && networkFlows == 1
+        && networkLinkBitsPerSecond == performance100GbELineRateBitsPerSecond
+      : networkFlows == nil && networkLinkBitsPerSecond == nil
     return machineProcessors >= 1 && machineProcessors <= referenceMaximumLogicalCPUs
+      && measurementCores >= 1 && measurementCores <= machineProcessors && networkValid
       && samples >= performanceMinimumSamples(key) && independent && isolated && rawComplete
       && statistic == performanceStatistic(key) && compilerPairConsistent
       && (!performanceCompilerBound(key) || compilerBound)
@@ -45,9 +63,19 @@ func performanceStatistic(_ key: String) -> String {
   switch key {
   case "interactive.wake-p99-us": return "p99-under-load"
   case "deadline.release-p999-us": return "p999-under-load"
+  case "switch.same-process-us", "switch.cross-process-us": return "measurement-under-load"
+  case performanceOneFlowLineRateKey: return "one-flow-line-rate"
   default: return "measurement"
   }
 }
+
+/// The §21.6 one-flow line-rate target is an absolute network measurement,
+/// not one of the comparative §34.2 summary rows. Naming the key and Ethernet
+/// rate once keeps the budget, definitions, parser and spec ledger tied to
+/// the same machine-readable contract.
+let performanceOneFlowLineRateKey = "net.tcp-one-flow-100gbe-line-rate"
+let performance100GbELineRateBitsPerSecond: UInt64 = 100_000_000_000
+let performanceOneFlowLineRateMaximumCores: UInt64 = 4
 
 /// The least sample population from which the statistic of one trial can be
 /// what it claims to be. A 99th percentile cannot be measured from fewer
@@ -84,14 +112,30 @@ func performanceCompilerBound(_ key: String) -> Bool {
     || key == "swiftpm.tarwin-corpus" || key == "guest.kernel-build.rate"
 }
 
+/// Seals the exact v4 method vocabulary a laboratory adapter must emit for
+/// one budget. The row is part of the immutable definitions artifact: generic
+/// rows bind machine width, measurement width and the exact positional-decimal
+/// geometric-mean scoring rule, while the one-flow network target additionally
+/// binds its flow population, link rate and four-core
+/// measurement ceiling so a faster aggregate experiment cannot masquerade as
+/// the §21.6 single-flow target.
 func performanceEvidenceRow(_ budget: Budget) -> String {
-  [
-    "performance-evidence", budget.name, "tarwin-performance-health", "v3",
-    "unique-execution-required", "machine-processors-cross-bound", performanceStatistic(budget.name),
+  var fields = [
+    "performance-evidence", budget.name, "tarwin-performance-health", "v4",
+    "unique-execution-required", "machine-processors-cross-bound", "measurement-cores-required",
+    "measurement-cores-consistent", "positive-positional-decimal",
+    "geometric-mean-exact-tenth-power", performanceStatistic(budget.name),
     performanceCompilerBound(budget.name) ? "compiler-bound" : "compiler-not-bound",
     performanceRequiredWorkload(budget.name) ?? "adapter-selected-workload",
     "minimum-samples-" + String(performanceMinimumSamples(budget.name)),
-  ].joined(separator: "\t")
+  ]
+  if budget.name == performanceOneFlowLineRateKey {
+    fields += [
+      "network-flows-1", "network-link-bits-per-second-100000000000",
+      "maximum-measurement-cores-" + String(performanceOneFlowLineRateMaximumCores),
+    ]
+  }
+  return fields.joined(separator: "\t")
 }
 
 private func performanceDecimal(_ text: String) -> UInt64? {
@@ -134,10 +178,16 @@ func performanceHealth(
     let text = String(data: data.prefix(end.upperBound), encoding: .utf8)
   else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
-  guard lines.next() == "tarwin-performance-health\tv3\t26.11.1" else { return nil }
+  guard lines.next() == "tarwin-performance-health\tv4\t26.11.1" else { return nil }
 
-  let names = [
-    "collection", "key", "arch", "serial", "machine-processors", "system", "build", "trial",
+  var names = [
+    "collection", "key", "arch", "serial", "machine-processors", "measurement-cores",
+  ]
+  if key == performanceOneFlowLineRateKey {
+    names += ["network-flows", "network-link-bits-per-second"]
+  }
+  names += [
+    "system", "build", "trial",
     "execution", "workload", "workload-version", "configuration", "compiler", "compiler-options",
     "statistic", "unit", "samples", "independent", "interference", "raw-evidence",
   ]
@@ -157,12 +207,14 @@ func performanceHealth(
   }
   guard terminated, position == names.count else { return nil }
 
+  let lineRate = key == performanceOneFlowLineRateKey
   guard Set(singles.keys) == Set(names),
     singles["collection"] == collection.uuidString,
     singles["key"] == key,
     singles["arch"] == ref.arch,
     singles["serial"] == ref.serial,
     let machineProcessors = singles["machine-processors"].flatMap(performanceDecimal),
+    let measurementCores = singles["measurement-cores"].flatMap(performanceDecimal),
     singles["system"] == system,
     singles["build"] == evidenceBuild(ref, system: system),
     singles["trial"].flatMap(performanceDecimal) == UInt64(trial),
@@ -174,7 +226,8 @@ func performanceHealth(
     let compilerOptions = singles["compiler-options"],
     compilerOptions == "-" || lowerHexDigest(compilerOptions),
     let statistic = singles["statistic"],
-    ["measurement", "p99-under-load", "p999-under-load"].contains(statistic),
+    ["measurement", "p99-under-load", "p999-under-load", "measurement-under-load",
+     "one-flow-line-rate"].contains(statistic),
     singles["unit"] == unit,
     let samples = singles["samples"].flatMap(performanceDecimal),
     let independentText = singles["independent"], independentText == "yes" || independentText == "no",
@@ -182,8 +235,27 @@ func performanceHealth(
     let raw = singles["raw-evidence"], raw == "complete" || raw == "incomplete"
   else { return nil }
 
+  // Network topology fields exist only in the line-rate capture's sealed
+  // vocabulary. Keeping them optional in the parsed representation makes it
+  // impossible for another budget to smuggle in a flow-count or link-speed
+  // claim, while making their absence in the one budget that needs them
+  // malformed rather than a zero-valued measurement.
+  let networkFlows: UInt64?
+  let networkLinkBitsPerSecond: UInt64?
+  if lineRate {
+    guard let flows = singles["network-flows"].flatMap(performanceDecimal),
+      let link = singles["network-link-bits-per-second"].flatMap(performanceDecimal)
+    else { return nil }
+    networkFlows = flows
+    networkLinkBitsPerSecond = link
+  } else {
+    networkFlows = nil
+    networkLinkBitsPerSecond = nil
+  }
+
   return PerformanceHealth(
-    machineProcessors: machineProcessors,
+    machineProcessors: machineProcessors, measurementCores: measurementCores,
+    networkFlows: networkFlows, networkLinkBitsPerSecond: networkLinkBitsPerSecond,
     workload: workload, workloadVersion: workloadVersion, configuration: configuration,
     compiler: compiler, compilerOptions: compilerOptions, statistic: statistic,
     execution: execution, samples: samples, independent: independentText == "yes",
@@ -192,13 +264,15 @@ func performanceHealth(
 }
 
 /// A budget comparison is meaningful only when every system and trial used
-/// the same workload identity, version, canonical configuration digest and
-/// compiler binding. The controller cannot know which compiler is correct,
-/// but it can reject a series whose operator changed those inputs mid-run.
+/// the same measurement width, workload identity, version, canonical
+/// configuration digest and compiler binding. The controller cannot know
+/// which width or compiler is correct for an adapter-selected method, but it
+/// can reject a series whose operator changed those inputs mid-run.
 func performanceSeriesConsistent(_ healths: [PerformanceHealth]) -> Bool {
   guard let first = healths.first else { return false }
   return healths.allSatisfy {
-    $0.workload == first.workload && $0.workloadVersion == first.workloadVersion
+    $0.measurementCores == first.measurementCores && $0.workload == first.workload
+      && $0.workloadVersion == first.workloadVersion
       && $0.configuration == first.configuration && $0.compiler == first.compiler
       && $0.compilerOptions == first.compilerOptions
   }

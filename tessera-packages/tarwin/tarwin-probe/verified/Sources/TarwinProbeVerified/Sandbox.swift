@@ -105,12 +105,14 @@ public func installedProbeHelperVectorIsExact(
     entry: probeHelperEntryAddress)
 }
 
-/// The boot-time owner of native probe execution. Storage is fixed and
+/// A convenience wrapper around native probe execution. Storage is fixed and
 /// per-CPU; entering a hit takes no lock and its cost is independent of how
 /// many probes are attached. `ProbeDispatcher` supplies exact trap recovery
-/// and helper-frame nesting; the harness's purpose is to give compositions
-/// one typed object to place next to the probe space instead of recreating
-/// that wiring in every kernel.
+/// and helper-frame nesting. Verified kernel composition wires that
+/// dispatcher directly, because observation platforms expose
+/// `UnsafePointer<ProbeDispatcher>`; this harness remains useful to hosted
+/// tests and simple compositions that want one object forwarding the same
+/// entry, hit, frame and trap operations without reimplementing them.
 @safe
 public struct ProbeExecutionHarness: ~Copyable, @unchecked Sendable {
   public let dispatcher: ProbeDispatcher
@@ -147,11 +149,8 @@ public struct ProbeExecutionHarness: ~Copyable, @unchecked Sendable {
     packet: ProbePacket = .none,
     redirectEndpointValid: (UInt64) -> Bool = { _ in false }
   ) -> ProbeHitResult {
-    unsafe point.pointee.hit(
-      cpu: cpu, context: context, meter: meter,
-      enter: { image, lanes in
-        dispatcher.enter(image: image, cpu: cpu, context: lanes, packet: packet)
-      },
+    dispatcher.hit(
+      point: point, cpu: cpu, context: context, meter: meter, packet: packet,
       redirectEndpointValid: redirectEndpointValid)
   }
 

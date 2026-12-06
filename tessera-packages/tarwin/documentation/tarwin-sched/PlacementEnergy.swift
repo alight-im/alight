@@ -47,6 +47,10 @@ enum TarwinSchedulerPlacementEnergy {
         `KernelEnergyTables` is the boot composition boundary between these energy proofs and the scheduler kernel's static platform hooks. It validates the flattened placement-state and coordinated-frequency tables once, pins them without copying, then answers `frequencyDomain` by slicing exactly one cluster and `wakeEnergyEvaluation` by evaluating exactly one CPU under the platform's current thermal ceiling. `KernelEnergyAwareSchedulerPlatform` supplies those two kernel hook implementations from the same object; hardware frequency writes, work-interval demand and the dynamic ceiling remain explicit platform operations. A malformed table rejects boot composition whole rather than letting frequency control and wake placement consult different partial versions of the machine.
         """#)
 
+        DocText(#"""
+        Wake evaluation alone is not enough to make a representative truthful: the scheduler must also know which CPUs have equivalent evaluation inputs. `KernelEnergyPlacementClasses` is the allocation-free boot proof for that fact. It requires the kernel CPU description and energy placement description to agree in order and in static facts, compares normalized state-table content rather than flattened storage positions, and publishes nonzero class identifiers while preserving zero as the explicit unrefined composition. `KernelEnergyBootComposition` joins the two proofs, writing finished scheduler CPU descriptions only after both the evaluation tables and the classification validate. A contradictory machine, malformed state range or preassigned class rejects boot instead of silently letting one CPU's energy result stand for a non-equivalent sibling.
+        """#)
+
         DocText("Idle and thermal pressure").docHeading(1).tocID("idle-and-thermal-pressure")
 
         DocText(#"""

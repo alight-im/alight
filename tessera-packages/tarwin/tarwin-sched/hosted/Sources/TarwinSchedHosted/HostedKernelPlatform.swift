@@ -26,15 +26,6 @@ import TarwinTimeDeep
 /// power composer passes one value per state of each CPU, exactly as it does
 /// from firmware on hardware.
 public final class HostedKernelSchedulerTables: @unchecked Sendable {
-  private struct WakeClassKey: Equatable {
-    var features: UInt64
-    var capacity: UInt32
-    var energy: UInt32
-    var efficiency: Bool
-    var isolatedSiblings: Bool
-    var cluster: UInt32
-  }
-
   private struct CopiedTables {
     var frequency: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
     var idle: [UnsafeMutableBufferPointer<IdleState>] = []
@@ -123,6 +114,55 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       buffer.baseAddress!.advanced(by: index).initialize(to: values[index])
     }
     return buffer
+  }
+
+  /// Run the kernel's exact boot classifier over host material copied into
+  /// arrays, then copy the nonzero class identifiers out before that temporary
+  /// backing ends. The hosted adapter may allocate, but it deliberately uses
+  /// the same content-comparing proof a kernel boot uses rather than a second,
+  /// weaker host-only classification.
+  private static func exactEnergyPlacementClasses(
+    machineCPUs: [KernelSchedulerCPU], energyCPUs: [EnergyPlacementCPU],
+    states: UnsafeBufferPointer<CPUPerformanceState>
+  ) -> [UInt16]? {
+    var keys = [EnergyPlacementClassKey](
+      repeating: EnergyPlacementClassKey(
+        features: 0, capacity: 0, energy: 0, efficiency: false,
+        isolatedSiblings: false, cluster: 0, stateOffset: 0, stateCount: 0),
+      count: machineCPUs.count)
+    var classOf = [UInt16](repeating: 0, count: machineCPUs.count)
+    var members = [UInt16](repeating: 0, count: machineCPUs.count)
+    var offsets = [UInt32](repeating: 0, count: machineCPUs.count)
+    var counts = [UInt32](repeating: 0, count: machineCPUs.count)
+    var representatives = [UInt16](repeating: 0, count: machineCPUs.count)
+    var energy = energyCPUs
+
+    return machineCPUs.withUnsafeBufferPointer { machineBuffer in
+      energy.withUnsafeBufferPointer { energyBuffer in
+        keys.withUnsafeMutableBufferPointer { keyBuffer in
+          classOf.withUnsafeMutableBufferPointer { classOfBuffer in
+            members.withUnsafeMutableBufferPointer { memberBuffer in
+              offsets.withUnsafeMutableBufferPointer { offsetBuffer in
+                counts.withUnsafeMutableBufferPointer { countBuffer in
+                  representatives.withUnsafeMutableBufferPointer { representativeBuffer in
+                    guard let classes = unsafe KernelEnergyPlacementClasses(
+                      machineCPUs: machineBuffer, energyCPUs: energyBuffer,
+                      states: states, keys: keyBuffer,
+                      classOfCPU: classOfBuffer, members: memberBuffer,
+                      memberOffsets: offsetBuffer, memberCounts: countBuffer,
+                      representativeOfClass: representativeBuffer)
+                    else { return nil }
+                    return machineCPUs.indices.map { cpu in
+                      classes.placementClass(ofCPU: cpu) ?? 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   private static func copyTables(
@@ -280,37 +320,45 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     let count = capacityModels.count
     guard count != 0, count == staticEnergyModels.count, count == cpuClusters.count,
       count == cpuCores.count, count == cpuVulnerableToSiblingLeak.count,
-      features.count == count, efficiency.count == count
+      features.count == count, efficiency.count == count,
+      wakeCPUStorage.count == count
     else { return nil }
-    var cpus: [KernelSchedulerCPU] = []
-    cpus.reserveCapacity(count)
-    var wakeClasses: [WakeClassKey] = []
+
+    var unclassified: [KernelSchedulerCPU] = []
+    var classificationEnergy: [EnergyPlacementCPU] = []
+    unclassified.reserveCapacity(count)
+    classificationEnergy.reserveCapacity(count)
     for cpu in 0..<count {
-      // Hosted operating tables are cluster tables, so CPUs of one cluster
-      // have byte-identical normalized content. Keying the class by the
-      // cluster as well as every static placement fact is therefore exact;
-      // keeping identical content in different clusters separate is the
-      // required conservative split because their thermal ceilings differ.
-      let key = WakeClassKey(
-        features: features[cpu], capacity: capacityModels[cpu].capacityPpb,
-        energy: staticEnergyModels[cpu].energyMicrowattsPerReferenceCPU,
-        efficiency: efficiency[cpu], isolatedSiblings: cpuVulnerableToSiblingLeak[cpu],
-        cluster: cpuClusters[cpu])
-      var classIndex = wakeClasses.firstIndex(of: key)
-      if classIndex == nil {
-        wakeClasses.append(key)
-        classIndex = wakeClasses.count - 1
-      }
-      guard let index = classIndex, index < Int(UInt16.max) else { return nil }
-      cpus.append(KernelSchedulerCPU(
-        cluster: cpuClusters[cpu], features: features[cpu],
-        capacity: capacityModels[cpu].capacityPpb,
-        energy: staticEnergyModels[cpu].energyMicrowattsPerReferenceCPU,
-        efficiency: efficiency[cpu], core: cpuCores[cpu],
+      let capacity = capacityModels[cpu].capacityPpb
+      let energy = staticEnergyModels[cpu].energyMicrowattsPerReferenceCPU
+      unclassified.append(KernelSchedulerCPU(
+        cluster: cpuClusters[cpu], features: features[cpu], capacity: capacity,
+        energy: energy, efficiency: efficiency[cpu], core: cpuCores[cpu],
         vulnerableToSiblingLeak: cpuVulnerableToSiblingLeak[cpu],
-        energyPlacementClass: UInt16(index + 1)))
+        energyPlacementClass: 0))
+      let wakeCPU = wakeCPUStorage[cpu]
+      classificationEnergy.append(EnergyPlacementCPU(
+        offer: CpuOffer(
+          online: true, features: features[cpu], capacity: capacity,
+          energy: energy, load: 0, efficiency: efficiency[cpu], idle: true,
+          thermalHeadroom: true, runningSiblingJob: 0,
+          isolatedSiblings: cpuVulnerableToSiblingLeak[cpu]),
+        cluster: cpuClusters[cpu], states: wakeCPU.states,
+        thermalCeilingHz: .max))
     }
-    return cpus
+    guard let classes = Self.exactEnergyPlacementClasses(
+      machineCPUs: unclassified, energyCPUs: classificationEnergy,
+      states: UnsafeBufferPointer(wakeStateStorage))
+    else { return nil }
+
+    return unclassified.indices.map { cpu in
+      let base = unclassified[cpu]
+      return KernelSchedulerCPU(
+        cluster: base.cluster, features: base.features, capacity: base.capacity,
+        energy: base.energy, efficiency: base.efficiency, core: base.core,
+        vulnerableToSiblingLeak: base.vulnerableToSiblingLeak,
+        energyPlacementClass: classes[cpu])
+    }
   }
 }
 

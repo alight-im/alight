@@ -130,7 +130,8 @@ func evidence(_ root: String, _ ref: Reference, _ key: String, _ system: String,
 // Performance measurements carry a tenth field with the exact unit selected
 // by the controller's sealed definition. Without that binding the numeric
 // value is typeless: an adapter could report time-per-operation where the
-// budget requires operations-per-time and still produce a positive Double.
+// budget requires operations-per-time and still produce a positive decimal
+// measurement. Scoring parses that decimal exactly after this unit binding.
 func measurementEvidence(
   _ root: String, _ ref: Reference, _ key: String, _ system: String, _ trial: Int,
   unit: String
@@ -153,41 +154,6 @@ func measurementEvidence(
   guard fields.count == 10, fields.prefix(8).elementsEqual(binding), fields[9] == unit
   else { return nil }
   return fields[8]
-}
-
-func positive(_ text: String) -> Double? {
-  guard let n = Double(text), n > 0, n.isFinite else { return nil }
-  return n
-}
-
-func geometricMean(_ values: [Double]) -> Double? {
-  guard values.count == 10, values.allSatisfy({ $0 > 0 && $0.isFinite }) else { return nil }
-  if values.allSatisfy({ $0 == values[0] }) { return values[0] }
-
-  // Work in the values' binary exponent representation. Applying `exp` to a
-  // mean natural logarithm can overflow or underflow even though the mean of
-  // ten representable positive measurements is itself representable.
-  var exponentSum = 0
-  var significandLog2Sum = 0.0
-  for value in values {
-    exponentSum += value.exponent
-    significandLog2Sum += log2(value.significand)
-  }
-  var exponent = exponentSum / 10
-  var remainder = exponentSum % 10
-  if remainder < 0 {
-    // Swift integer division truncates toward zero. The exponent split must
-    // instead be a floor division so the fractional binary exponent stays in
-    // [0, 1) for both subnormal and large measurements.
-    exponent -= 1
-    remainder += 10
-  }
-  var fraction = Double(remainder) / 10 + significandLog2Sum / 10
-  if fraction >= 1 {
-    exponent += 1
-    fraction -= 1
-  }
-  return scalbn(exp2(fraction), exponent)
 }
 
 enum Verdict: String {
@@ -214,16 +180,16 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
   guard let method = methodFacts[budget.name],
     let machineProcessors = referenceLogicalCPUs(root: root, ref: ref, collection: collection)
   else { return .missing }
-  var values: [String: [Double]] = [:]
+  var values: [String: [ExactDecimalMeasurement]] = [:]
   var healths: [PerformanceHealth] = []
   var missing = false
   var methodFailed = false
   for system in systems {
-    var measurements: [Double] = []
+    var measurements: [ExactDecimalMeasurement] = []
     for trial in 1...10 {
       guard
         let text = measurementEvidence(root, ref, budget.name, system, trial, unit: budget.unit),
-        let value = positive(text),
+        let value = exactPositiveMeasurement(text),
         let health = performanceHealth(
           root: root, ref: ref, key: budget.name, system: system, trial: trial,
           unit: budget.unit, collection: collection)
@@ -243,18 +209,22 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
   guard !methodFailed, performanceSeriesConsistent(healths),
     performanceSeriesHasIndependentExecutions(healths)
   else { return .missed }
-  guard let measured = geometricMean(values["tarwin"] ?? []) else { return .missing }
-  var baseline = 1.0
+  guard let measured = values["tarwin"] else { return .missing }
+  var baseline = [ExactDecimalMeasurement](repeating: .one, count: 10)
   if budget.baseline == "best-fs" {
-    guard let ext = geometricMean(values["linux-ext4"] ?? []),
-      let btrfs = geometricMean(values["linux-btrfs"] ?? [])
+    guard let ext = values["linux-ext4"], let btrfs = values["linux-btrfs"],
+      let extProduct = exactMeasurementProduct(ext),
+      let btrfsProduct = exactMeasurementProduct(btrfs)
     else { return .missing }
-    baseline = max(ext, btrfs)
+    baseline =
+      ExactDecimalMeasurement.compare(extProduct, btrfsProduct) == .less ? btrfs : ext
   } else if budget.baseline != "absolute" {
-    guard let value = geometricMean(values[budget.baseline] ?? []) else { return .missing }
+    guard let value = values[budget.baseline] else { return .missing }
     baseline = value
   }
-  print("  geometric mean \(measured); baseline \(baseline)")
-  let threshold = baseline * budget.limit
-  return (budget.lower ? measured <= threshold : measured >= threshold) ? .passed : .missed
+  guard let comparison = exactPerformanceComparison(
+    measured: measured, baseline: baseline, budget: budget)
+  else { return .missing }
+  print("  exact geometric mean comparison: \(comparison)")
+  return (budget.lower ? comparison != .greater : comparison != .less) ? .passed : .missed
 }

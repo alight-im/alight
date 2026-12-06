@@ -105,6 +105,22 @@ final class SleepTimerTests: XCTestCase {
     XCTAssertEqual(owed.wake, .atBoot(now.boot))
   }
 
+  func testPrecomputedOwnerEvidenceFoldsLikeAQueue() throws {
+    let (_, _, now) = try clocks()
+    var owed = SystemSleepTimers()
+    owed.include(wakePlan: .atBoot(now.boot + 9 * second), admission: .admissible)
+    owed.include(wakePlan: .atBoot(now.boot + 4 * second), admission: .admissible)
+    XCTAssertEqual(owed.wake, .atBoot(now.boot + 4 * second))
+    XCTAssertEqual(owed.admission, .admissible)
+
+    owed.include(wakePlan: .none, admission: .refuseMonotonicWakeSource)
+    XCTAssertEqual(owed.admission, .refuseMonotonicWakeSource)
+    owed.include(wakePlan: .unavailable, admission: .admissible)
+    XCTAssertEqual(owed.wake, .unavailable)
+    owed.include(wakePlan: .atBoot(now.boot), admission: .admissible)
+    XCTAssertEqual(owed.wake, .unavailable)
+  }
+
   func testAnAlarmThatCannotBePlannedIsNotDropped() throws {
     let (clock, counter, now) = try clocks()
     // A UTC wake source with no UTC to read it on.

@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,329 ordered nonheading content lines, 119 first headings represented exactly as page titles and 347 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,375 ordered nonheading content lines, 119 first headings represented exactly as page titles and 347 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -47,7 +47,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("End-to-end render gate").docHeading(1).tocID("end-to-end-render-gate")
 
         DocText(#"""
-        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,511 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
+        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,512 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
         """#)
 
         DocText("Source-pair map").docHeading(1).tocID("source-pair-map")
@@ -93,7 +93,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — 942 carried lines, 24 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
+        `packaging/README.md` — 986 carried lines, 24 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
         """#)
 
         DocText(#"""
@@ -503,7 +503,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-syscall/decisions.md` — 112 carried lines, page `tarwin/syscall/package-decision-proposals`, `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
+        `tarwin-syscall/decisions.md` — 114 carried lines, page `tarwin/syscall/package-decision-proposals`, `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""

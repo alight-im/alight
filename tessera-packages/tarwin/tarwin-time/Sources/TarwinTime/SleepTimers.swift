@@ -33,14 +33,29 @@ public struct SystemSleepTimers: Equatable {
   @_semantics("tarwin.context.any")
   public init() {}
 
+  /// Evidence already coalesced by a per-CPU owner. This is the form deep
+  /// timer lanes and other fixed-capacity owners use when their individual
+  /// queues are intentionally private: the owner still supplies the exact
+  /// wake plan and admission verdict, while this object remains the single
+  /// place where independent sources are folded. `unavailable` wake evidence
+  /// dominates every concrete alarm through `TimerWakePlan.including`.
+  @_semantics("tarwin.context.any")
+  public mutating func include(
+    wakePlan: TimerWakePlan, admission sleepAdmission: TimerSleepAdmission
+  ) {
+    wake = wake.including(wakePlan)
+    if sleepAdmission != .admissible { admission = .refuseMonotonicWakeSource }
+  }
+
   /// A queue of kernel timers (thread sleeps, wait deadlines, alarms) on
   /// its own clock.
   @_semantics("tarwin.context.any")
   public mutating func include(
     _ queue: borrowing OneShotTimers, clock: SystemClocks, counter: UInt64
   ) {
-    wake = wake.including(queue.nextWake(clock: clock, counter: counter, preparingSleep: true))
-    if queue.systemSleepAdmission != .admissible { admission = .refuseMonotonicWakeSource }
+    include(
+      wakePlan: queue.nextWake(clock: clock, counter: counter, preparingSleep: true),
+      admission: queue.systemSleepAdmission)
   }
 
   /// A table of timer objects, which are on the Monotonic or the Boot

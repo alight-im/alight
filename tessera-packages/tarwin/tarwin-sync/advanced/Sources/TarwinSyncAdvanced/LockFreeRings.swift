@@ -183,6 +183,119 @@ public struct KernelMpmcCell: ~Copyable, Sendable {
   public init() {}
 }
 
+/// Bounded lock-free multi-producer/single-consumer word ring.
+///
+/// This is the fixed ring for interrupt publication, telemetry and machine
+/// evidence with many publication contexts draining to exactly one consumer.
+/// Producers use the same position-claim and cell-generation protocol as the
+/// multi-consumer ring. The consumer side needs no compare-exchange because
+/// the type contract makes it singular: it observes the next position, copies
+/// the occupied payload and releases that cell for a later generation before
+/// advancing its own position. Removing the consumer claim is the reason this
+/// primitive exists beside `KernelMpmcWordRing`; using it with two consumers
+/// is invalid use, not a relaxed ordering mode.
+///
+/// Capacity is the complete pinned cell count and must be a power of two.
+/// Publication is lock-free in the same sense as the general ring: contending
+/// producers can retry a position claim, while `.full` remains exact
+/// non-destructive capacity evidence. Consumption never scans and never waits
+/// inside the ring. `.empty` is exact at the consumption edge even when a
+/// producer has claimed but not yet published a later cell; that concurrent
+/// publication can linearize after the empty answer. Sleeping policy, thread
+/// fairness and cancellation remain compositions outside the data path.
+public struct KernelMpscWordRing: ~Copyable, Sendable {
+  private let producerPosition = Atomic<UInt64>(0)
+  private var producerPadding: (
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+  ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  // Atomic storage lets the noncopyable ring expose a nonmutating consumption
+  // operation. Only the singular consumer writes this word; producers never
+  // read it for admission. Cell sequences are the actual free/occupied
+  // synchronization protocol.
+  private let consumerPosition = Atomic<UInt64>(0)
+  private var consumerPadding: (
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+  ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  private let cells: AdvancedPinnedSlab<KernelMpmcCell>
+  private let mask: UInt64
+
+  // Invariant: The caller promises the cells are initialized, pinned and
+  // reached only through this value for as long as it exists.
+  @_semantics("tarwin.context.any")
+  public init?(cells: UnsafeMutableBufferPointer<KernelMpmcCell>) {
+    guard let cells = unsafe AdvancedPinnedSlab(cells),
+      Self.validCapacity(cells.count)
+    else { return nil }
+    for index in cells.indices {
+      cells[index].sequence.store(UInt64(index), ordering: .relaxed)
+      cells[index].value = 0
+    }
+    self.cells = cells
+    mask = UInt64(cells.count - 1)
+  }
+
+  @_semantics("tarwin.context.any")
+  private static func validCapacity(_ capacity: Int) -> Bool {
+    capacity > 1 && (capacity & (capacity - 1)) == 0
+  }
+
+  /// Attempt to publish one word. Any number of producers may call this
+  /// operation. `.full` means the cell for the observed producer position
+  /// still belonged to an older live generation; no payload or position was
+  /// mutated by that answer. `.enqueued` means this producer published its
+  /// exact cell generation before returning.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueue(_ value: UInt64) -> KernelRingEnqueue {
+    while true {
+      let position = producerPosition.load(ordering: .relaxed)
+      let index = Int(position & mask)
+      let sequence = cells[index].sequence.load(ordering: .acquiring)
+      let difference = Int64(bitPattern: sequence) &- Int64(bitPattern: position)
+      if difference == 0 {
+        if producerPosition.compareExchange(
+          expected: position, desired: position &+ 1, ordering: .relaxed
+        ).exchanged {
+          cells[index].value = value
+          cells[index].sequence.store(position &+ 1, ordering: .releasing)
+          return .enqueued
+        }
+      } else if difference < 0 {
+        return .full
+      }
+    }
+  }
+
+  /// Attempt to consume one word. The caller must be the ring's one consumer.
+  /// The position is not compare-exchanged: no other consumer can claim it.
+  /// The payload copy precedes the free-sequence publication, so a producer
+  /// cannot overwrite the generation being consumed.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeue() -> KernelRingDequeue {
+    let position = consumerPosition.load(ordering: .relaxed)
+    let index = Int(position & mask)
+    let sequence = cells[index].sequence.load(ordering: .acquiring)
+    guard sequence == position &+ 1 else { return .empty }
+    let value = cells[index].value
+    cells[index].sequence.store(
+      position &+ UInt64(cells.count), ordering: .releasing)
+    consumerPosition.store(position &+ 1, ordering: .relaxed)
+    return .value(value)
+  }
+
+  /// Independently loaded producer and consumer positions for diagnostics.
+  /// The producer position can advance before its payload is visible; only a
+  /// successful dequeue is consumption evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func positions() -> KernelRingPositions {
+    KernelRingPositions(
+      producer: producerPosition.load(ordering: .relaxed),
+      consumer: consumerPosition.load(ordering: .relaxed),
+      capacity: UInt64(cells.count))
+  }
+}
+
 /// Bounded lock-free multi-producer/multi-consumer word ring.
 ///
 /// This is the general fixed ring for concurrent kernel producers and

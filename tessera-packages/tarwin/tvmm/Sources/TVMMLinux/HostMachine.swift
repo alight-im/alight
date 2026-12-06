@@ -937,6 +937,10 @@ enum HostMachine {
             mac: network.mac, mtu: mtu, pairs: pairs, checksum: true,
             tso4: true, tso6: hostTso6, receiveChecksum: receivesOffloads,
             receiveTso4: receivesOffloads, receiveTso6: receivesOffloads, mergeable: true,
+            // Configurable RSS is device-local steering state: every host
+            // link can carry packets selected by it, so the reference machine
+            // offers it on both NAT and TAP attachments.
+            rss: true,
             // The TAP path segments ECN-marked large sends byte-exactly;
             // NAT cannot carry the IPv6 family or prove ECN propagation.
             hostEcn: hostTso6),

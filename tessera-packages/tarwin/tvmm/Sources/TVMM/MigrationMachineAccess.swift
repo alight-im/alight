@@ -2,10 +2,10 @@
 // the exact stopped-machine surface a host backend owns: page-granular RAM
 // access plus opaque stopped CPU and device records. These adapters use that
 // same surface for migration, so a machine composer does not grow a second,
-// slightly different stopped-state contract. They deliberately refuse shapes
-// whose non-RAM storage is outside the migration byte streams; silently
-// migrating only RAM while leaving a local disk or persistent-memory file
-// behind would produce a different machine, not live migration.
+// slightly different stopped-state contract. Storage-bearing shapes are
+// admitted only with an exact MigrationStoragePlan; silently migrating only
+// RAM while leaving a local disk or persistent-memory file behind would
+// produce a different machine, not live migration.
 
 /// Source-side access to one stopped or still-running machine through the
 /// same memory and stopped-state closures used for snapshots. During precopy
@@ -13,16 +13,21 @@
 /// guest to be stopped; CPU/device closures are invoked only after the
 /// caller's stop evidence has been supplied to `stopAndCapture`.
 ///
-/// Revision-one migration streams carry RAM and device control state only.
-/// This adapter therefore admits only a shape with no snapshot disks and no
-/// virtio-pmem device. Machines with local disks, snapshots that require
-/// disk contents, or persistent memory need an explicit shared-storage or
-/// storage-transfer composition before their migration may be constructed;
-/// that composition is outside this adapter rather than implicit data loss.
+/// Revision-one memory/state streams carry RAM and device control state. A
+/// shape with local disks or virtio-pmem is admitted only together with the
+/// exact storage-transfer plan for those objects. The plan is evidence, not a
+/// transfer by itself: the migration composition must run the storage stream
+/// to completion before machine preparation may mean ownership of the stopped
+/// machine. Storage sizes, backing provenance and shared/local placement are
+/// machine identity facts and are carried in the offer's opaque configuration.
 public struct MigrationSnapshotSourceAccess {
   public let shape: TvmmSnapshotShape
   public let source: TvmmSnapshotSource
+  public let storagePlan: MigrationStoragePlan
 
+  /// Storage-free access. This spelling intentionally remains fail-closed for
+  /// disks and persistent memory so an older composer cannot silently migrate
+  /// half a machine by omitting the storage argument.
   public init?(shape: TvmmSnapshotShape, source: TvmmSnapshotSource) {
     guard shape.pageShift == 12 || shape.pageShift == 14,
       shape.disks == 0,
@@ -30,6 +35,23 @@ public struct MigrationSnapshotSourceAccess {
     else { return nil }
     self.shape = shape
     self.source = source
+    storagePlan = .empty
+  }
+
+  /// Access for an explicitly storage-transferring machine. `storagePlan`
+  /// must account for exactly the disk mask and persistent-memory bit in
+  /// `shape`; partial object inventories are refused rather than transferred
+  /// as best effort.
+  public init?(
+    shape: TvmmSnapshotShape, source: TvmmSnapshotSource,
+    storagePlan plan: MigrationStoragePlan
+  ) {
+    guard shape.pageShift == 12 || shape.pageShift == 14,
+      plan.matches(shape)
+    else { return nil }
+    self.shape = shape
+    self.source = source
+    storagePlan = plan
   }
 
   /// Read exactly one guest page for a migration frame. The snapshot memory
@@ -69,6 +91,14 @@ public struct MigrationSnapshotSourceAccess {
       cpuCount: shape.cpuCount,
       requiredDevices: shape.requiredDevices)
   }
+
+  /// Construct the explicit source-side storage transfer for this machine.
+  /// The caller composes it with the same migration epoch and authenticated
+  /// storage stream; host backing closures remain outside this adapter because
+  /// snapshot access deliberately exposes object capture rather than file I/O.
+  public func makeStorageTransfer(epoch: UInt64) -> MigrationStorageSource? {
+    MigrationStorageSource(epoch: epoch, plan: storagePlan)
+  }
 }
 
 /// Destination-side installation access through the same operations a
@@ -80,6 +110,7 @@ public struct MigrationSnapshotSourceAccess {
 public struct MigrationSnapshotTargetAccess {
   public let shape: TvmmSnapshotShape
   public let target: TvmmSnapshotTarget
+  public let storagePlan: MigrationStoragePlan
 
   public init?(shape: TvmmSnapshotShape, target: TvmmSnapshotTarget) {
     guard shape.pageShift == 12 || shape.pageShift == 14,
@@ -88,6 +119,24 @@ public struct MigrationSnapshotTargetAccess {
     else { return nil }
     self.shape = shape
     self.target = target
+    storagePlan = .empty
+  }
+
+  /// Destination access for an explicitly storage-transferring machine. The
+  /// destination object files must exist at the exact byte counts in the plan
+  /// before stream installation; this adapter validates identity and shape,
+  /// while the backing writer supplied to MigrationStorageReceiver performs
+  /// atomic whole-frame writes.
+  public init?(
+    shape: TvmmSnapshotShape, target: TvmmSnapshotTarget,
+    storagePlan plan: MigrationStoragePlan
+  ) {
+    guard shape.pageShift == 12 || shape.pageShift == 14,
+      plan.matches(shape)
+    else { return nil }
+    self.shape = shape
+    self.target = target
+    storagePlan = plan
   }
 
   /// Write one complete contiguous memory run. Migration memory frames are
@@ -131,6 +180,13 @@ public struct MigrationSnapshotTargetAccess {
       cpuCount: shape.cpuCount,
       requiredDevices: shape.requiredDevices)
   }
+
+  /// Construct the exact storage receiver for this destination machine shape.
+  /// Machine preparation is incomplete while either this receiver or the
+  /// RAM/state transfer is unfinished.
+  public func makeStorageReceiver(epoch: UInt64) -> MigrationStorageReceiver? {
+    MigrationStorageReceiver(epoch: epoch, plan: storagePlan)
+  }
 }
 
 /// Validate that an admitted migration plan and the stopped-machine shape a
@@ -142,11 +198,15 @@ public struct MigrationSnapshotTargetAccess {
 /// a mismatched destination-created feature word is never compatible merely
 /// because the host could have offered more.
 public func migrationShapeMatchesPlan(
-  _ shape: TvmmSnapshotShape, plan: MigrationMachinePlan
+  _ shape: TvmmSnapshotShape, plan: MigrationMachinePlan,
+  storagePlan: MigrationStoragePlan? = nil
 ) -> Bool {
-  shape.memoryBytes == plan.memoryBytes && shape.pageShift == plan.pageShift
+  let base = shape.memoryBytes == plan.memoryBytes && shape.pageShift == plan.pageShift
     && shape.cpuCount == plan.presentCpus && shape.requiredDevices == plan.requiredDevices
-    && shape.cpuFeatures == plan.featureMask && shape.disks == 0
+    && shape.cpuFeatures == plan.featureMask
+  guard base else { return false }
+  if let storagePlan { return storagePlan.matches(shape) }
+  return shape.disks == 0
     && shape.requiredDevices & (UInt64(1) << UInt64(VirtioPmem.fixedPCISlot)) == 0
 }
 
@@ -157,9 +217,15 @@ public func migrationShapeMatchesPlan(
 public func migrationSnapshotSourceAccess(
   plan: MigrationMachinePlan,
   shape: TvmmSnapshotShape,
-  source: TvmmSnapshotSource
+  source: TvmmSnapshotSource,
+  storagePlan: MigrationStoragePlan? = nil
 ) -> MigrationSnapshotSourceAccess? {
-  guard migrationShapeMatchesPlan(shape, plan: plan) else { return nil }
+  guard migrationShapeMatchesPlan(shape, plan: plan, storagePlan: storagePlan)
+  else { return nil }
+  if let storagePlan {
+    return MigrationSnapshotSourceAccess(
+      shape: shape, source: source, storagePlan: storagePlan)
+  }
   return MigrationSnapshotSourceAccess(shape: shape, source: source)
 }
 
@@ -168,8 +234,14 @@ public func migrationSnapshotSourceAccess(
 public func migrationSnapshotTargetAccess(
   plan: MigrationMachinePlan,
   shape: TvmmSnapshotShape,
-  target: TvmmSnapshotTarget
+  target: TvmmSnapshotTarget,
+  storagePlan: MigrationStoragePlan? = nil
 ) -> MigrationSnapshotTargetAccess? {
-  guard migrationShapeMatchesPlan(shape, plan: plan) else { return nil }
+  guard migrationShapeMatchesPlan(shape, plan: plan, storagePlan: storagePlan)
+  else { return nil }
+  if let storagePlan {
+    return MigrationSnapshotTargetAccess(
+      shape: shape, target: target, storagePlan: storagePlan)
+  }
   return MigrationSnapshotTargetAccess(shape: shape, target: target)
 }

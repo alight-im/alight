@@ -111,6 +111,31 @@ final class LockOrderDebugTests: XCTestCase {
     body(lock)
   }
 
+  private func withClassedMcsLock(
+    _ lockClass: LockClass,
+    nodeCount: Int = 2,
+    _ body: (borrowing KernelMcsSpinLock) -> Void
+  ) {
+    let nodes = UnsafeMutableBufferPointer<KernelMcsNode>.allocate(capacity: nodeCount)
+    var initialized = 0
+    if let base = nodes.baseAddress {
+      for index in 0..<nodeCount {
+        base.advanced(by: index).initialize(to: KernelMcsNode())
+        initialized += 1
+      }
+    }
+    defer {
+      if let base = nodes.baseAddress {
+        for index in 0..<initialized { base.advanced(by: index).deinitialize(count: 1) }
+      }
+      nodes.deallocate()
+    }
+    guard let lock = KernelMcsSpinLock(nodes: nodes, class: lockClass) else {
+      return XCTFail("MCS lock setup")
+    }
+    body(lock)
+  }
+
   func testAClassedLockRecordsTheOrderItIsTakenIn() throws {
     try XCTSkipUnless(LockOrderDebug.compiled)
     let installed = Installed()
@@ -138,6 +163,52 @@ final class LockOrderDebugTests: XCTestCase {
     // So is taking a second lock of the class already held.
     XCTAssertEqual(LockOrderDebug.enter(21), .cycle(held: 21, acquiring: 21))
     inner.unlock()
+  }
+
+  /// The scalable queued spinlock participates in validation exactly like
+  /// the ticket spinlock: waiting-form acquisition is ordered before the
+  /// spin, release removes the class in the owning context, and nested order
+  /// is recorded once.
+  func testAClassedMcsLockRecordsTheOrderItIsTakenIn() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedMcsLock(LockClass(52)) { outer in
+      withClassedMcsLock(LockClass(53)) { inner in
+        guard case .acquired(let outerTicket) = outer.lock(node: 0) else {
+          return XCTFail("outer MCS acquisition failed")
+        }
+        guard case .acquired(let innerTicket) = inner.lock(node: 1) else {
+          return XCTFail("inner MCS acquisition failed")
+        }
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
+        XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 52, nested: 53))
+        XCTAssertEqual(inner.unlock(innerTicket), .released)
+        XCTAssertEqual(outer.unlock(outerTicket), .released)
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+      }
+    }
+  }
+
+  /// A successful MCS try acquisition is a held-class event rather than a
+  /// false waiting edge, matching the ticket spinlock's SY-024 behavior.
+  func testAClassedMcsTryLockIsHeldButNotOrdered() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedMcsLock(LockClass(54)) { outer in
+      withClassedMcsLock(LockClass(55)) { inner in
+        guard case .acquired(let outerTicket) = outer.lock(node: 0) else {
+          return XCTFail("outer MCS acquisition failed")
+        }
+        guard case .acquired(let innerTicket) = inner.tryLock(node: 1) else {
+          return XCTFail("inner MCS try acquisition failed")
+        }
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
+        XCTAssertFalse(installed.validator.pointee.hasEdge(outer: 54, nested: 55))
+        XCTAssertEqual(inner.unlock(innerTicket), .released)
+        XCTAssertEqual(outer.unlock(outerTicket), .released)
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+      }
+    }
   }
 
   /// A try-lock never waits, so succeeding out of order is no violation; what

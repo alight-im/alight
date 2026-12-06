@@ -14,13 +14,14 @@ let referenceEvidenceArtifacts: [(role: String, file: String)] = [
   ("measured-boot-log", "measured-boot.log"),
   ("board-configuration", "board-configuration.bin"),
   ("reference-isa-features", "reference-isa-features.tsv"),
+  ("platform-capabilities", "platform-capabilities.tsv"),
   ("workload-versions", "workload-versions.tsv"),
   ("workload-configuration", "workload-configuration.tsv"),
   ("compiler-options", "compiler-options.txt"),
 ]
 
 /// Maximum byte count of one bounded review artifact. The same value is
-/// sealed in v6 definitions so the laboratory adapter knows the archival
+/// sealed in v7 definitions so the laboratory adapter knows the archival
 /// contract before collection starts.
 let referenceEvidenceArtifactMaximumBytes = 64 * 1024 * 1024
 
@@ -278,7 +279,7 @@ func referenceArtifactExists(_ url: URL) -> Bool {
   regularUnlinkedFile(url, maximum: referenceEvidenceArtifactMaximumBytes)
 }
 
-private func referenceArtifactText(_ directory: URL, _ file: String) -> String? {
+func referenceArtifactText(_ directory: URL, _ file: String) -> String? {
   let url = directory.appendingPathComponent(file)
   guard regularUnlinkedFile(url, maximum: referenceEvidenceArtifactMaximumBytes),
     let text = try? String(contentsOf: url, encoding: .utf8)
@@ -434,4 +435,6 @@ func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> B
   else { return false }
   return validReferenceISAFeatureEvidence(isaText, ref: ref, collection: collection)
     && performanceMethodFacts(root: root, ref: ref, collection: collection) != nil
+    && platformCapabilityEvidence(root: root, ref: ref, collection: collection) != nil
+    && validApprovedInventoryArtifact(root: root, ref: ref)
 }

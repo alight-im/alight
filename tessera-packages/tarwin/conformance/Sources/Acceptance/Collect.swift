@@ -75,7 +75,7 @@ func samples(_ ref: Reference) -> [Sample] {
 // They are data input, not evidence: collection seals their exact bytes so a
 // definition cannot be weakened before, during or after the run.
 func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
-  var lines = ["tarwin-conformance-definitions\tv6\t26.11.1\t" + run.uuidString]
+  var lines = ["tarwin-conformance-definitions\tv7\t26.11.1\t" + run.uuidString]
   let keys = ref.target == .physical ? requiredCases(ref) + [roleKey] : requiredCases(ref)
   for key in keys { lines.append("case\t" + key) }
   let required = Set(keys)
@@ -232,6 +232,18 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
     }
     lines.append(
       [
+        "reference-platform-format", "tarwin-platform-capabilities", "v1",
+        "collection-arch-serial-bound", "canonical-row-order",
+        "firmware-kind,firmware-version,firmware-verification,table-kind,table-version,iommu-kind,iommu-coverage,root-of-trust,root-of-trust-counters,root-of-trust-sealed-storage,memory-bytes,storage-kind,storage-version,storage-bytes,random-source",
+      ].joined(separator: "\t"))
+    lines.append(
+      "reference-platform-requirement\tfirmware\tuefi-2.9-secure-boot-acpi-6.4|soc-verified-boot-devicetree-0.4")
+    lines.append(
+      "reference-platform-requirement\tmachine\tiommu-architecture-bound-all-dma-capable\troot-monotonic-sealed\tmemory-role-floor\tstorage-nvme-1.4-or-ufs-4.0-256gb\trandom-hardware-source")
+    lines.append(
+      "reference-platform-requirement\tentropy\tisa-bound-direct-source-or-platform-device")
+    lines.append(
+      [
         "performance-method-artifact", "workload-versions", "workload-versions.tsv",
         "tarwin-workload-versions", "v1", "collection-arch-serial-bound",
         "canonical-budget-population", "budget-key-workload-version",
@@ -258,7 +270,7 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
     for budget in budgets(ref.battery) {
       lines.append(
         [
-          "budget", budget.name, budget.baseline, String(budget.limit),
+          "budget", budget.name, budget.baseline, budget.limitText,
           budget.lower ? "lower-is-better" : "higher-is-better", budget.unit, "10",
         ].joined(separator: "\t"))
       lines.append(performanceEvidenceRow(budget))

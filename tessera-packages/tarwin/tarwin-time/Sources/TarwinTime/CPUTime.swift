@@ -31,7 +31,7 @@ public struct CPUTimeLane {
 /// subject and lane are public so fixed scheduler directories can resolve the
 /// matching caller-owned clocks, while `ProcessCPUTime.end` still validates
 /// the process, thread, lane and epoch before committing any time.
-public struct CPUTimeRun {
+public struct CPUTimeRun: Equatable, Sendable {
   public let process, thread, epoch: UInt64
   public let cpu: Int
 }

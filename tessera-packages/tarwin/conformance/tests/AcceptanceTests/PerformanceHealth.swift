@@ -156,7 +156,7 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 }
 
-@Test func performanceExecutionIdentityMustBePresentWellFormedAndV3() throws {
+@Test func performanceExecutionIdentityMustBePresentWellFormedAndV4() throws {
   let (root, ref, budget, collection) = try performanceFixture(key: "switch")
   defer { try? FileManager.default.removeItem(at: root) }
   try writeSeries(
@@ -175,7 +175,7 @@ private func writeSeries(
     .appendingPathComponent("tarwin-2.log")
   let text = try String(contentsOf: log, encoding: .utf8)
   try text.replacingOccurrences(
-    of: "tarwin-performance-health\tv3", with: "tarwin-performance-health\tv2"
+    of: "tarwin-performance-health\tv4", with: "tarwin-performance-health\tv3"
   ).write(to: log, atomically: true, encoding: .utf8)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
 
@@ -305,6 +305,99 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
 }
 
+@Test func performanceMeasurementCorePopulationIsBehavioralEvidence() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "switch")
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // Zero cores and a measurement wider than the machine are positive method
+  // contradictions, not missing archive structure.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection, measurementCores: 0)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection, measurementCores: 9)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // A width inside the machine is still a method failure when it changes
+  // beneath the comparison: one trial measured a different experiment from
+  // the other Tarwin and comparator rows even though every row is individually
+  // plausible.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection, measurementCores: 4)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // Removing the measurement-width row makes the v4 envelope malformed: the
+  // controller cannot know whether the measurement claims machine-wide,
+  // normalized-per-core or deliberately narrowed execution.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection)
+  let log = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
+    .appendingPathComponent("tarwin-2.log")
+  let exact = try String(contentsOf: log, encoding: .utf8)
+  try exact.replacingOccurrences(
+    of: "machine-processors\t8\nmeasurement-cores\t8\n",
+    with: "machine-processors\t8\n"
+  ).write(to: log, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+  try exact.write(to: log, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+}
+
+@Test func oneFlowLineRateEvidenceRequiresItsNetworkTopology() throws {
+  let (root, ref, budget, collection) = try performanceFixture(
+    key: performanceOneFlowLineRateKey)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let lineRateValue = Int(performance100GbELineRateBitsPerSecond)
+  try writeSeries(
+    root: root, ref: ref, budget: budget, collection: collection,
+    tarwin: lineRateValue, comparator: 0)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // A wider experiment is not the one-flow target even when its throughput
+  // number meets line rate. Restore the passing capture after every mutation
+  // so each failure below is attributable to exactly one method fact.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2,
+    value: lineRateValue, collection: collection, measurementCores: 5)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2,
+    value: lineRateValue, collection: collection)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2,
+    value: lineRateValue, collection: collection, networkFlows: 2)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2,
+    value: lineRateValue, collection: collection,
+    networkLinkBitsPerSecond: 10_000_000_000)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // A line-rate capture without the topology rows is malformed evidence
+  // rather than a failed measurement: it is outside the sealed v4 vocabulary.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2,
+    value: lineRateValue, collection: collection, networkFields: false)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2,
+    value: lineRateValue, collection: collection)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+}
+
 @Test func performanceScoringCoversTheCanonicalBudgetPopulationAtScale() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -315,16 +408,22 @@ private func writeSeries(
 
   // Exercise every budget, including battery rows, with a complete ten-trial
   // series for every required comparator. Equal comparative measurements pass
-  // every ratio gate; small absolute maxima correctly fail numerically rather
-  // than disappearing into missing evidence. The scale of the loop is the
-  // point: artifact parsing, health validation, series identity and geometric
-  // means all compose across the canonical population, not only one fixture.
+  // every ratio gate; absolute rows are evaluated in their own direction, so
+  // the very large one-flow network floor correctly fails at a small fixture
+  // value instead of being hidden by a special case. The scale of the loop is
+  // the point: artifact parsing, health validation, series identity and
+  // geometric means all compose across the canonical population.
   for budget in budgets(true) {
     try writeSeries(
       root: root, ref: ref, budget: budget, collection: collection,
       tarwin: 100, comparator: 100, samples: 1_000)
-    let expected: Verdict =
-      budget.baseline == "absolute" && budget.limit < 100 ? .missed : .passed
+    let expected: Verdict
+    if budget.baseline == "absolute" {
+      let passes = budget.lower ? 100 <= budget.limit : 100 >= budget.limit
+      expected = passes ? .passed : .missed
+    } else {
+      expected = .passed
+    }
     #expect(budgetVerdict(root.path, ref, budget, collection: collection) == expected)
   }
 }
@@ -334,9 +433,13 @@ private func writeSeries(
   let text = requiredDefinitions(ref, run: UUID())
   let rows = text.components(separatedBy: "\n").filter { $0.hasPrefix("performance-evidence\t") }
   #expect(rows.count == budgets(true).count)
-  #expect(rows.allSatisfy { $0.contains("tarwin-performance-health\tv3\t") })
+  #expect(rows.allSatisfy { $0.contains("tarwin-performance-health\tv4\t") })
   #expect(rows.allSatisfy { $0.contains("unique-execution-required") })
   #expect(rows.allSatisfy { $0.contains("machine-processors-cross-bound") })
+  #expect(rows.allSatisfy { $0.contains("measurement-cores-required") })
+  #expect(rows.allSatisfy { $0.contains("measurement-cores-consistent") })
+  #expect(rows.allSatisfy { $0.contains("positive-positional-decimal") })
+  #expect(rows.allSatisfy { $0.contains("geometric-mean-exact-tenth-power") })
   let interactive = try #require(rows.first { $0.contains("interactive.wake-p99-us") })
   #expect(interactive.contains("p99-under-load"))
   #expect(interactive.contains("minimum-samples-100"))
@@ -347,6 +450,20 @@ private func writeSeries(
   #expect(spec.contains("spec-cpu-2017"))
   let fio = try #require(rows.first { $0.contains("fio.read4k.q1") })
   #expect(fio.contains("\tfio\t"))
+  let lineRate = try #require(rows.first { $0.contains(performanceOneFlowLineRateKey) })
+  #expect(lineRate.contains("one-flow-line-rate"))
+  #expect(lineRate.contains("network-flows-1"))
+  #expect(lineRate.contains("network-link-bits-per-second-100000000000"))
+  #expect(lineRate.contains("maximum-measurement-cores-4"))
+
+  let budgetRows = text.components(separatedBy: "\n").filter { $0.hasPrefix("budget\t") }
+  let lineRateBudget = try #require(budgetRows.first { $0.contains(performanceOneFlowLineRateKey) })
+  #expect(lineRateBudget.contains("\t100000000000\t"))
+  #expect(!lineRateBudget.contains("e+"))
+  #expect(budgetRows.allSatisfy {
+    let fields = $0.components(separatedBy: "\t")
+    return fields.count == 7 && exactPositiveMeasurement(fields[3]) != nil
+  })
 
   let artifacts = text.components(separatedBy: "\n").filter {
     $0.hasPrefix("performance-method-artifact\t")

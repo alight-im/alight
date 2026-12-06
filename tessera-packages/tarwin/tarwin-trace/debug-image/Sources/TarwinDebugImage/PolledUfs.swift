@@ -24,18 +24,70 @@ public enum PolledUfsLayout {
   static let maxBlocks: UInt64 = 65_535
 }
 
+/// The points at which a controller-specific UFS link composition runs.
+///
+/// UFS itself standardizes link start-up and the UniPro power-mode change,
+/// while several controllers also need vendor register programming before
+/// either step. The debug image cannot know those registers generically, so
+/// the verified composition supplies them as one bounded callback. Within one
+/// reset generation the callback is invoked only in this order; a retried
+/// link start-up is a new reset generation and begins at
+/// `afterControllerReset` again because reset also discards vendor link
+/// state. The callback may perform bounded MMIO and stall work, never
+/// allocation, sleeping or storage I/O.
+public enum PolledUfsVendorLinkPhase: UInt32, Equatable, Sendable {
+  /// The controller has been reset and enabled, interrupts are off, and no
+  /// link start-up has been attempted for this reset generation.
+  case afterControllerReset = 1
+  /// Link start-up completed and a device is present, before any high-speed
+  /// attribute or power-mode work.
+  case afterLinkStartUp = 2
+  /// Both ends were found capable of a high-speed gear and the composition
+  /// allows one, before the standard lane, gear, termination and series
+  /// attributes are programmed.
+  case beforeHighSpeedConfiguration = 3
+  /// The power-mode change completed and the controller reports its requested
+  /// power mode, before the writer accepts the resulting gear.
+  case afterHighSpeedChange = 4
+}
+
+/// One controller-specific UFS link step. `context` is the pinned composition
+/// object the step was built for, `registers` the controller's MMIO base and
+/// `phase` the exact point being run. False fails the writer's device
+/// bring-up closed; there is no partial vendor setup fallback because the
+/// link state a failed proprietary sequence leaves behind is unknown.
+public typealias PolledUfsVendorLinkSetup =
+  (UnsafeMutableRawPointer?, UInt64, PolledUfsVendorLinkPhase) -> Bool
+
 /// The link the writer asks for after start-up.
-public struct PolledUfsLink: Sendable {
-  /// Highest high-speed gear to use; zero stays in the low-speed mode
-  /// link start-up leaves, for a controller whose high-speed mode needs
-  /// set-up the debug image does not have.
+///
+/// `vendorSetup` is optional composition evidence, not a driver policy knob:
+/// controllers that need proprietary link programming must supply every phase
+/// they implement through one function, while controllers that do not need it
+/// leave it nil and use the standard sequence unchanged. The context pointer
+/// is opaque to the writer and must remain pinned for the writer's life.
+public struct PolledUfsLink: @unchecked Sendable {
+  /// Highest high-speed gear to use; zero stays in the low-speed mode link
+  /// start-up leaves. A composition may choose zero for policy or for a
+  /// controller whose high-speed operation it cannot prove.
   public var maxGear: UInt32
   /// Rate series B (false: series A).
   public var seriesB: Bool
+  /// Opaque pinned context passed to `vendorSetup`.
+  public var vendorSetupContext: UnsafeMutableRawPointer?
+  /// Controller-specific bounded link programming, or nil for a controller
+  /// whose standard UniPro sequence is sufficient.
+  public var vendorSetup: PolledUfsVendorLinkSetup?
 
-  public init(maxGear: UInt32 = 3, seriesB: Bool = true) {
+  public init(
+    maxGear: UInt32 = 3, seriesB: Bool = true,
+    vendorSetupContext: UnsafeMutableRawPointer? = nil,
+    vendorSetup: PolledUfsVendorLinkSetup? = nil
+  ) {
     self.maxGear = maxGear
     self.seriesB = seriesB
+    self.vendorSetupContext = vendorSetupContext
+    self.vendorSetup = vendorSetup
   }
 }
 
@@ -204,8 +256,17 @@ public struct PolledUfs<Access: PolledDeviceAccess>: PolledBlockDevice, ~Copyabl
     return register(UfsRegister.linkArgument3)
   }
 
+  /// Run the controller-specific composition step at `phase`. No configured
+  /// step is the standard-controller case and therefore success; a configured
+  /// step must itself succeed before generic bring-up may continue.
+  func vendorSetup(_ phase: PolledUfsVendorLinkPhase) -> Bool {
+    guard let setup = link.vendorSetup else { return true }
+    return setup(link.vendorSetupContext, registers, phase)
+  }
+
   /// Reset the controller and start the link. False when the controller
-  /// does not come back or no device answers.
+  /// does not come back, its required vendor programming fails, or no device
+  /// answers.
   func resetAndStartLink() -> Bool {
     setRegister(UfsRegister.enable, 0)
     guard awaitRegister(UfsRegister.enable, 1, 0, microseconds: limits.resetMicroseconds) else {
@@ -216,9 +277,11 @@ public struct PolledUfs<Access: PolledDeviceAccess>: PolledBlockDevice, ~Copyabl
       return false
     }
     setRegister(UfsRegister.interruptEnable, 0)
+    guard vendorSetup(.afterControllerReset) else { return false }
     guard linkCommand(UfsLinkCommand.linkStartUp, 0) != nil else { return false }
     // HCS.DP: a device is attached.
-    return register(UfsRegister.status) & 1 != 0
+    guard register(UfsRegister.status) & 1 != 0 else { return false }
+    return vendorSetup(.afterLinkStartUp)
   }
 
   /// Raise the link to the highest high-speed gear both ends and the
@@ -233,6 +296,7 @@ public struct PolledUfs<Access: PolledDeviceAccess>: PolledBlockDevice, ~Copyabl
     else { return true }
     let wanted = min(min(local, peer), link.maxGear)
     if wanted == 0 || txLanes == 0 || rxLanes == 0 { return true }
+    guard vendorSetup(.beforeHighSpeedConfiguration) else { return false }
     guard linkCommand(UfsLinkCommand.set, UfsLinkAttribute.rxGear, wanted) != nil,
       linkCommand(UfsLinkCommand.set, UfsLinkAttribute.activeRxLanes, rxLanes) != nil,
       linkCommand(UfsLinkCommand.set, UfsLinkAttribute.rxTermination, 1) != nil,
@@ -251,6 +315,7 @@ public struct PolledUfs<Access: PolledDeviceAccess>: PolledBlockDevice, ~Copyabl
     setRegister(UfsRegister.interruptStatus, UfsInterrupt.powerMode)
     // HCS.UPMCRS: 1, the change this side asked for was made.
     guard (register(UfsRegister.status) >> 8) & 7 == 1 else { return false }
+    guard vendorSetup(.afterHighSpeedChange) else { return false }
     gear = wanted
     return true
   }

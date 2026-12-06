@@ -35,6 +35,25 @@ public struct ProbeSignedBuild: Sendable {
   public let entryOffset: UInt64
   public let worstCaseCost: UInt64
   public let stackBytes: UInt64
+
+  /// One complete compile-service result, whether freshly produced or
+  /// reconstructed for independent audit from the artifact, image and detached
+  /// signature bytes the service published. The initializer deliberately does
+  /// not validate the tuple: `verifyProbeSignedBuild` is the behavioral proof
+  /// that the evidence, executable container, convenience text and hybrid
+  /// signature describe one probe.
+  public init(
+    artifact: [UInt8], image: [UInt8], signature: [UInt8], text: [UInt8],
+    entryOffset: UInt64, worstCaseCost: UInt64, stackBytes: UInt64
+  ) {
+    self.artifact = artifact
+    self.image = image
+    self.signature = signature
+    self.text = text
+    self.entryOffset = entryOffset
+    self.worstCaseCost = worstCaseCost
+    self.stackBytes = stackBytes
+  }
 }
 
 public enum ProbeBuildFailure: Error {
@@ -307,4 +326,39 @@ public func buildAndSignProbe(
       return .failure(.signing(result))
     }
   }
+}
+
+/// Compile and sign one probe through arbitrary device-key custody, then
+/// authenticate the complete result before publication. This is the canonical
+/// adapter for secure-element, TPM, keyring or host-signing backends whose
+/// private operations are callable but whose key bytes never enter the
+/// compiler: the backend supplies the two operations and the corresponding
+/// public halves, while `verificationWork` is pinned ML-DSA scratch. A wrong
+/// key reference, malformed public half, short work area or signature that
+/// does not verify is `.signatureInvalid` or `.signing(.signingFailed)`; no
+/// partial artifact is a success.
+public func buildAndSignProbeWithPublicKeyVerification(
+  source: String, kit: String, architecture: ProbeArchitecture, hook: ProbeHook,
+  hookIdentifier: UInt64, maps: [ProbeMapShape] = [], train: ProbeTrainVersion,
+  hardening: UInt64,
+  ed25519Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
+  mldsa65Sign: (UnsafeRawBufferPointer) -> [UInt8]?,
+  ed25519PublicKey: UnsafeRawBufferPointer,
+  mldsa65PublicKey: UnsafeRawBufferPointer,
+  verificationWork: UnsafeMutableBufferPointer<Int32>,
+  swiftc: String? = nil
+) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
+  guard ed25519PublicKey.count == 32, mldsa65PublicKey.count == 1952,
+    verificationWork.count >= 2048
+  else { return .failure(.signing(.signingFailed)) }
+  let built = buildAndSignProbe(
+    source: source, kit: kit, architecture: architecture, hook: hook,
+    hookIdentifier: hookIdentifier, maps: maps, train: train, hardening: hardening,
+    ed25519Sign: ed25519Sign, mldsa65Sign: mldsa65Sign, swiftc: swiftc)
+  guard case .success(let signed) = built else { return built }
+  guard verifyProbeSignedBuild(
+    signed, ed25519PublicKey: ed25519PublicKey,
+    mldsa65PublicKey: mldsa65PublicKey, work: verificationWork)
+  else { return .failure(.signatureInvalid) }
+  return .success(signed)
 }

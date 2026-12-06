@@ -131,15 +131,23 @@ extension DeepCompareTimerHardware {
   private func deepArmVirtualDisable()
 
   /// The accessible virtual generic-timer comparator of an aarch64 CPU.
-  /// Use only where the platform has made the virtual counter/timer pair the
-  /// architectural clocksource; VHE host composition uses the physical
-  /// adapter above instead.
+  /// Construction requires the exact zero-offset proof for this CPU because
+  /// otherwise the virtual counter is a different clock from the physical
+  /// counter used to calibrate and synchronize the machine. VHE host
+  /// composition normally uses the physical adapter above; this adapter is
+  /// for platforms that deliberately select the virtual pair after proving
+  /// that it is the same clock.
   public struct DeepArmVirtualDeadlineHardware: DeepCompareTimerHardware {
+    /// Per-CPU register evidence on which use of the virtual counter rests.
+    public let counterProof: ArmVirtualCounterProof
+
     @_semantics("tarwin.context.any")
     public var compareRule: DeepArchitecturalCompareRule { .signedWraparound }
 
     @_semantics("tarwin.context.any")
-    public init() {}
+    public init(counterProof: ArmVirtualCounterProof) {
+      self.counterProof = counterProof
+    }
 
     @_semantics("tarwin.context.any")
     public mutating func readArchitecturalCounter() -> UInt64 { deepArmVirtualTicks() }

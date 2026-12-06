@@ -12,8 +12,10 @@ import TarwinSecurity
 /// reuses it for public scratch.
 ///
 /// The ML-DSA context is empty, matching kernel probe-signature verification.
-/// Before compilation the adapter copies the two public halves out of the
-/// keyring; after a canonical image and detached signature exist it verifies
+/// Before compilation the references must form one canonical
+/// `DeviceSigningKeyPair`; a wrong class or duplicate half never reaches the
+/// compiler. The adapter copies the two public halves out of the keyring;
+/// after a canonical image and detached signature exist it verifies
 /// both halves over a freshly reconstructed canonical signing input. A
 /// success therefore means the compile service has already checked the exact
 /// artifact it publishes, not merely that two keyring calls returned bytes.
@@ -28,45 +30,44 @@ public func buildAndSignProbeWithKeyring(
   random: UnsafeRawBufferPointer, work: UnsafeMutableBufferPointer<Int32>,
   swiftc: String? = nil
 ) -> Result<ProbeSignedBuild, ProbeBuildFailure> {
+  guard let pair = keyring.deviceSigningPair(
+    classical: classicalKey, postQuantum: postQuantumKey)
+  else { return .failure(.signing(.signingFailed)) }
   var edPublic = [UInt8](repeating: 0, count: 32)
   var mlPublic = [UInt8](repeating: 0, count: 1952)
   let publicKeysCopied = edPublic.withUnsafeMutableBytes { output in
-    keyring.copyPublicKey(of: classicalKey, into: output)
+    keyring.copyPublicKey(of: pair.classical, into: output)
   } && mlPublic.withUnsafeMutableBytes { output in
-    keyring.copyPostQuantumPublicKey(of: postQuantumKey, into: output, work: work)
+    keyring.copyPostQuantumPublicKey(of: pair.postQuantum, into: output, work: work)
   }
   guard publicKeysCopied else { return .failure(.signing(.signingFailed)) }
 
   let emptyContext = UnsafeRawBufferPointer(start: nil, count: 0)
-  let built = buildAndSignProbe(
-    source: source, kit: kit, architecture: architecture, hook: hook,
-    hookIdentifier: hookIdentifier, maps: maps, train: train, hardening: hardening,
-    ed25519Sign: { message in
-      var signature = [UInt8](
-        repeating: 0, count: Int(ProbeDeviceSignatureLayout.ed25519Bytes))
-      let written = signature.withUnsafeMutableBytes { output in
-        keyring.sign(message, with: classicalKey, into: output)
-      }
-      return written ? signature : nil
-    },
-    mldsa65Sign: { message in
-      var signature = [UInt8](
-        repeating: 0, count: Int(ProbeDeviceSignatureLayout.mldsa65Bytes))
-      let written = signature.withUnsafeMutableBytes { output in
-        keyring.signPostQuantum(
-          message, context: emptyContext, with: postQuantumKey, random: random,
-          into: output, work: work)
-      }
-      return written ? signature : nil
-    },
-    swiftc: swiftc)
-  guard case .success(let signed) = built else { return built }
-  let authentic = edPublic.withUnsafeBytes { edKey in
+  return edPublic.withUnsafeBytes { edKey in
     mlPublic.withUnsafeBytes { mlKey in
-      verifyProbeSignedBuild(
-        signed, ed25519PublicKey: edKey, mldsa65PublicKey: mlKey, work: work)
+      buildAndSignProbeWithPublicKeyVerification(
+        source: source, kit: kit, architecture: architecture, hook: hook,
+        hookIdentifier: hookIdentifier, maps: maps, train: train, hardening: hardening,
+        ed25519Sign: { message in
+          var signature = [UInt8](
+            repeating: 0, count: Int(ProbeDeviceSignatureLayout.ed25519Bytes))
+          let written = signature.withUnsafeMutableBytes { output in
+            keyring.sign(message, with: pair.classical, into: output)
+          }
+          return written ? signature : nil
+        },
+        mldsa65Sign: { message in
+          var signature = [UInt8](
+            repeating: 0, count: Int(ProbeDeviceSignatureLayout.mldsa65Bytes))
+          let written = signature.withUnsafeMutableBytes { output in
+            keyring.signPostQuantum(
+              message, context: emptyContext, with: pair.postQuantum, random: random,
+              into: output, work: work)
+          }
+          return written ? signature : nil
+        },
+        ed25519PublicKey: edKey, mldsa65PublicKey: mlKey,
+        verificationWork: work, swiftc: swiftc)
     }
   }
-  guard authentic else { return .failure(.signatureInvalid) }
-  return .success(signed)
 }
