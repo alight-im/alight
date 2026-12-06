@@ -143,7 +143,12 @@ final class Host {
   }
 
   func end(_ process: UnsafeMutablePointer<ProcessCallState>) {
-    tasks.pointee.terminate(process, cause: TaskExit(.killed, code: 0), machine: Machine(host: self))
+    // The composition shape a kernel uses: the machine the task space calls
+    // is the launch-aware termination adapter over the machine that serves
+    // the calls.
+    let machine = LaunchTerminationMachine(
+      base: Machine(host: self), space: UnsafePointer(space), tasks: tasks, launches: launches)
+    tasks.pointee.terminate(process, cause: TaskExit(.killed, code: 0), machine: machine)
   }
 
   func take() -> Completion? {
@@ -185,7 +190,7 @@ final class Host {
     func load() -> UInt64? { nil }
   }
 
-  struct Ports: IoPorts, ~Copyable {
+  struct Ports: IoPorts {
     let host: Host
     mutating func retainPort(_ koid: UInt64) -> Bool { koid == host.portHeader.pointee.koid }
     mutating func withLockedPort(_ koid: UInt64, _ visit: (inout CompletionPort) -> Void) {

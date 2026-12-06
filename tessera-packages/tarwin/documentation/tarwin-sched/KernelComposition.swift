@@ -33,6 +33,10 @@ enum TarwinSchedulerKernelComposition {
         Sleeping threads keep the deadline they were owed. When an interrupt fires late inside slack, section 12.11 latency is measured from the original owed instant rather than the later interrupt or dispatch point. Direct-operation deadlines are ended by the operation owner, because only that owner knows whether the wait completed, timed out, was cancelled or must be withdrawn.
         """#)
 
+        DocText(#"""
+        Idle entry has the same evidence discipline. Before migration pulling or the run-queue scan decides that a processor has no work, `prepareIdleWait(on:)` lets the platform take a bounded architecture-private wake observation. x64 MONITOR/MWAIT is the motivating case: its expected wake-word value is correct only if read before that decision. The hook is not a second scheduler scan, allocation point or blocking operation; deep idle still occurs only after the scheduler lock is released.
+        """#)
+
         DocText("WorkIntervals, donation and accounting").docHeading(1).tocID("workintervals-donation-accounting")
 
         DocText(#"""

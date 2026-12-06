@@ -147,6 +147,15 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func spinHint()
 
+  /// Prepare architecture-private idle wake evidence before the scheduler
+  /// decides whether this processor has work. This hook exists for mechanisms
+  /// such as x64 MONITOR/MWAIT whose expected wake-word value must be read
+  /// before the no-work decision, not after it. It is called under the
+  /// scheduler lock and must be a bounded machine-state observation, never a
+  /// scan or allocation. The default is no observation.
+  @_semantics("tarwin.context.any")
+  static func prepareIdleWait(on cpu: Int)
+
   /// Wait for an interrupt with interrupts masked; a pending interrupt ends
   /// the wait without being taken. This is the processor's shallowest idle
   /// state, the one a machine with no others has.
@@ -325,6 +334,9 @@ extension KernelSchedulerPlatform {
     IdleLatencyPolicy(
       background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0)
   }
+
+  @_semantics("tarwin.context.any")
+  public static func prepareIdleWait(on cpu: Int) {}
 
   @_semantics("tarwin.context.any")
   public static func waitForInterrupt(plan: IdleGovernorPlan) { waitForInterrupt() }

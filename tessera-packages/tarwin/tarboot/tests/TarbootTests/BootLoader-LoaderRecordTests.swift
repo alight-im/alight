@@ -190,6 +190,22 @@ final class BootLoaderLoaderRecordTests: XCTestCase {
         }
       }
     }
+    func installEvidence(virtualBase: UInt64, physicalBase: UInt64) throws
+      -> KernelImageInstallationRefusal?
+    {
+      try file.withUnsafeBytes { bytes in
+        let image = try XCTUnwrap(inspectLayout(
+          bytes, target: ElfMachine.x64, addressLimit: 0x10000,
+          finalized: false, requiresEntry: true, requiresLoaderRecords: true))
+        var refusal: KernelImageInstallationRefusal?
+        _ = memory.withUnsafeMutableBytes {
+          installKernelImageAdmission(
+            image, file: bytes, memory: $0, virtualBase: virtualBase, physicalBase: physicalBase,
+            refusal: &refusal)
+        }
+        return refusal
+      }
+    }
     XCTAssertEqual(try install(virtualBase: virtual, physicalBase: physical), physical + 2)
     var expected = [UInt8](repeating: 0, count: memory.count)
     expected[0..<4] = [1, 2, 3, 4]
@@ -199,23 +215,31 @@ final class BootLoaderLoaderRecordTests: XCTestCase {
     memory = [UInt8](repeating: 0xa5, count: memory.count)
     let before = memory
     XCTAssertNil(try install(virtualBase: virtual + 1, physicalBase: physical))
+    XCTAssertEqual(try installEvidence(virtualBase: virtual + 1, physicalBase: physical), .invalidKernelPlacement)
     XCTAssertNil(try install(virtualBase: 0x4000_0000, physicalBase: physical))
+    XCTAssertEqual(try installEvidence(virtualBase: 0x4000_0000, physicalBase: physical), .invalidKernelPlacement)
     XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical + 1))
+    XCTAssertEqual(try installEvidence(virtualBase: virtual, physicalBase: physical + 1), .invalidKernelPlacement)
     XCTAssertEqual(memory, before)
     file[profileOffset] = 0
     XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical))
+    XCTAssertEqual(
+      try installEvidence(virtualBase: virtual, physicalBase: physical),
+      .wrongKernelProfile(profile: 0, kind: 4))
     XCTAssertEqual(memory, before)
     file[profileOffset] = 3
     records.tables[3] = le(0x2008, 8) + le(1, 2)
     records.counts[3] = 1
     setRecords()
     XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical))
+    XCTAssertEqual(try installEvidence(virtualBase: virtual, physicalBase: physical), .malformedLoaderRecords)
     XCTAssertEqual(memory, before)
     records.tables[3] = []
     records.counts[3] = 0
     records.tables[6] = le(1, 4)
     setRecords()
     XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical))
+    XCTAssertEqual(try installEvidence(virtualBase: virtual, physicalBase: physical), .forbiddenLoaderRecords)
     XCTAssertEqual(memory, before)
   }
 

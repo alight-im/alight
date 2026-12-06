@@ -1,14 +1,6 @@
 import TarwinBoot
 import TarwinSecurity
 
-/// Overwrite secret bytes at this module's boundary. The call is never
-/// inlined, so the stores are not visible to dead-store elimination as writes
-/// to a dying local.
-@inline(never)
-private func eraseBridgeSecretBytes(_ bytes: UnsafeMutableRawBufferPointer) {
-  for index in 0..<bytes.count { bytes[index] = 0 }
-}
-
 // Secure-element custody of DICE attestation keys (Tarwin.md sections 6.4,
 // 25.6 and 25.7). Interface version 1 of the SoC secure element does not
 // expose an Ed25519 signing command. It does expose `deriveKey`, whose empty
@@ -35,7 +27,7 @@ public func installSecureElementDiceLayerKey<R: SecureElementRegisters>(
 ) -> UInt64? {
   var seed = InlineArray<32, UInt8>(repeating: 0)
   defer {
-    withUnsafeMutableBytes(of: &seed) { eraseBridgeSecretBytes($0) }
+    withUnsafeMutableBytes(of: &seed) { eraseSecureElementSecretBytes($0) }
   }
   guard secureElement.deriveKey(label: UnsafeRawBufferPointer(start: nil, count: 0), into: &seed)
   else { return nil }

@@ -363,6 +363,40 @@ extension KernelLaunchContext: ProcessLaunchContext {
 }
 
 extension KernelLaunchContext {
+  /// Cancel every unanswered launch whose parent object is `parent`, which
+  /// is terminating. Each request receives `Cancelled` when its completion
+  /// can still be delivered, its startup capabilities close as handles that
+  /// never reached a child, its pending-launch count is repaid and its
+  /// parent reference is released. Requests the Launcher has already taken
+  /// carry no startup capabilities, but their reservations and parent
+  /// references are settled the same way; a later `Launch.complete` for one
+  /// of them is `NotFound` because cancellation won the ownership race.
+  ///
+  /// The scan repeats because a record being delivered or answered is not
+  /// cancellation's to touch. Such a record is finished by the call that
+  /// owns it; every record cancellation can own is finished here before the
+  /// scan continues. The return is how many records this call itself
+  /// settled.
+  // Invariant: `cancelOne` makes this call the record's sole owner. A queued
+  // record still owns `count` grants, moved out and dropped exactly once; a
+  // taken record's grants already moved to the Launcher. `answer` consumes
+  // the reservation at most once and `finish` releases the parent reference
+  // exactly once.
+  public mutating func cancelLaunches(ofParent parent: UnsafePointer<ObjectHeader>) -> Int {
+    var settled = 0
+    while let cancelled = unsafe launches.pointee.cancelOne(parent: parent) {
+      let record = cancelled.record
+      if cancelled.queued {
+        let base = unsafe launches.pointee.base(record)
+        dropCells(base, unsafe launches.pointee.records[record].count)
+      }
+      _ = answer(record, error: 26)
+      finish(record)
+      settled += 1
+    }
+    return settled
+  }
+
   /// `Launch.next`: take the oldest waiting request. Its handles enter the
   /// caller's table and the request is written to `out`: 128 bytes (the id
   /// the answer names it by; the koids of the launching process and of its
@@ -489,7 +523,9 @@ extension KernelLaunchContext {
     }
     guard id != 0 else { return failure(.invalidArgument) }
 
-    for (name, kind) in [(process, TarwinKind.process), (channel, TarwinKind.channel)] as InlineArray<2, (UInt64, UInt32)> {
+    for index in 0..<2 {
+      let (name, kind) =
+        index == 0 ? (process, TarwinKind.process) : (channel, TarwinKind.channel)
       switch check(name, kind: kind, need: TarwinRights.transfer) {
       case nil: break
       case .wrongType: return failure(.wrongType)
@@ -569,7 +605,8 @@ extension KernelLaunchContext {
     if !delivered {
       // A cancelled launch names nothing in its caller's table.
       _ = unsafe parent.pointee.withLiveTable(space: space, machine: machine) { table, lifecycle in
-        for name in [installed.process, installed.channel] as InlineArray<2, UInt64> {
+        for index in 0..<2 {
+          let name = index == 0 ? installed.process : installed.channel
           let closed = unsafe table.closeDetailed(
             name, invalidate: { lifecycle.invalidate($0) },
             retire: { unsafe lifecycle.retire($0) })

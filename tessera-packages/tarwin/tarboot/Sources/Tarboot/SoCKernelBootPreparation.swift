@@ -109,20 +109,20 @@ public enum SoCKernelBootPreparation {
   case securityFloorAdvanceFailed
   /// An authenticated early image failed the section 6.3 native-code,
   /// target, profile, kind or entry-shape contract before measurement.
-  case nativeImageRefused(BootSetMemberRole)
+  case nativeImageRefused(BootSetNativeImageRefusal)
   case measurementFailed
   /// A device-tree overlay of the measured boot set could not be merged into
   /// the platform's tree (section 6.3). No image byte was written; the tree
   /// in `layout.deviceTree` may be partly changed and is not handed over.
   case deviceTreeOverlayRefused
-  case kernelGeometryRefused
+  case kernelGeometryRefused(MeasuredKernelGeometryRefusal)
   /// Entropy, suitable physical memory, or the platform's exact writable view
   /// of the selected physical extent was unavailable after measurement.
   case kernelPlacementUnavailable
   /// The kernel extent, memory map or complete TBIB could not be published
   /// before installation. No image byte was written.
   case handoffPreparationRefused
-  case kernelInstallationRefused
+  case kernelInstallationRefused(MeasuredKernelInstallationRefusal)
 }
 
 private func spanEnd(_ span: SoCMemorySpan) -> UInt64 {
@@ -418,11 +418,11 @@ private func validSoCBootLayout(
   case .slotMismatch: return .slotMismatch
   case .securityFloorUnavailable: return .securityFloorUnavailable
   case .securityFloorAdvanceFailed: return .securityFloorAdvanceFailed
-  case .nativeImageRefused(let role): return .nativeImageRefused(role)
+  case .nativeImageRefused(let refusal): return .nativeImageRefused(refusal)
   case .measurementFailed: return .measurementFailed
-  case .kernelGeometryRefused: return .kernelGeometryRefused
+  case .kernelGeometryRefused(let refusal): return .kernelGeometryRefused(refusal)
   case .kernelReservationUnavailable: return .kernelPlacementUnavailable
   case .handoffPreparationRefused: return .handoffPreparationRefused
-  case .kernelInstallationRefused: return .kernelInstallationRefused
+  case .kernelInstallationRefused(let refusal): return .kernelInstallationRefused(refusal)
   }
 }

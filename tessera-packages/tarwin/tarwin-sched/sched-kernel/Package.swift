@@ -30,7 +30,10 @@ let package = Package(
         .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
         .product(name: "KCore", package: "kcore"),
       ],
-      swiftSettings: [.strictMemorySafety(), .enableExperimentalFeature("RawLayout")]),
+      swiftSettings: [
+        .strictMemorySafety(), .enableExperimentalFeature("RawLayout"),
+        .enableExperimentalFeature("SuppressedAssociatedTypes"),
+      ]),
     .testTarget(
       name: "TarwinSchedKernelTests",
       dependencies: [

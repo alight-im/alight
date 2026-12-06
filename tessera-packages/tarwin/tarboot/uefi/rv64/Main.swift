@@ -287,7 +287,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   case .firmwareUnsupported:
     return refuseMachine(
       console, "firmware is below UEFI 2.9, ACPI 6.4 or Secure Boot is off")
-  case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused:
+  case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused(_):
     console.reason("the boot set was refused")
     return efiSecurityViolation
   default:

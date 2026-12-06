@@ -17,6 +17,8 @@ enum SecurityArchitecture {
 
         DocText(#"""
         Sealed storage uses the canonical `TSD1` envelope. Opening authenticates the full canonical shape and caller context before plaintext is released, and failure leaves no unauthenticated plaintext in the output. User enrollment uses the separate canonical `TUK1` record: password stretching derives a temporary wrapping key, the user key is generated inside the keyring and the temporary key is destroyed after the enrollment is written.
+
+        A SoC secure element can also hold keys in measurement-bound slots. Tarwin canonicalizes the slot policy as either the current measurement chain or the current chain followed by the distinct chain of an already measured soft-reboot boot set. Provisioning validates the slot, key class, XTS key shape, command geometry and input isolation before erasing the caller's provisioning copy. At boot the kernel unseals a slot exactly once: the answer must be precisely the key class's byte count, the slot is locked against a second extraction before keyring installation, pinned transfer scratch is erased on every path and the resulting reference becomes a `KernelKey` only after that hardware proof has completed. A policy mismatch, malformed answer, lock failure or full keyring installs nothing.
         """#)
 
         DocText("Attestation and measured boot").docHeading(1).tocID("attestation")

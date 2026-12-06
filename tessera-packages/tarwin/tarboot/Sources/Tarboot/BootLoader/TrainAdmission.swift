@@ -1,5 +1,5 @@
 /// A Tarwin train or TIR version (`YY.M.W`) in its native-image wire form.
-public struct LoaderTrainVersion: Equatable, Comparable {
+public struct LoaderTrainVersion: Equatable, Comparable, Sendable {
   public let year: UInt8
   public let month: UInt8
   public let week: UInt8
@@ -83,7 +83,7 @@ private func version(_ bytes: UnsafeRawBufferPointer, _ at: Int) -> LoaderTrainV
 /// runtime report identities `TIR-RT-0400` and `TIR-RT-0402`; malformed or
 /// internally nonconforming note evidence has no assigned runtime cause and is
 /// `invalid` rather than being misreported as a signature failure.
-public enum LoaderTrainAdmissionResult: Equatable {
+public enum LoaderTrainAdmissionResult: Equatable, Sendable {
   case admitted
   case invalid
   case deliveryUnitExpired

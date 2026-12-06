@@ -682,6 +682,32 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertFalse(timed.contains { $0.state == 1 })
   }
 
+  /// The x64 MONITOR/MWAIT contract needs wake evidence sampled before the
+  /// scheduler decides there is no work. The platform hook therefore runs in
+  /// every idle iteration before any governed wait it makes possible.
+  func testIdleWakeObservationPrecedesEveryGovernedWait() {
+    let world = HostWorld(cpus: 2)
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      _ = scheduler.sleep(until: scheduler.monotonic() + 5 * millisecond, tolerance: .strict)
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+
+    var prepared: [Int: Bool] = [:]
+    var sawWait = false
+    for event in world.idleEventOrder {
+      if event.prepared {
+        prepared[event.cpu] = true
+      } else {
+        sawWait = true
+        XCTAssertEqual(prepared[event.cpu], true)
+        prepared[event.cpu] = false
+      }
+    }
+    XCTAssertTrue(sawWait)
+  }
+
   /// Section 12.8: with every processor busy, threads waiting behind one
   /// processor's thread are moved to a processor with fewer, by the
   /// scheduler's own periodic pass.

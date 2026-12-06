@@ -127,8 +127,28 @@ struct NetReceiveFilter: Equatable {
   /// address of that kind is accepted, which errs toward delivery.
   var unicastOverflow = false
   var multicastOverflow = false
+  /// The VLAN identifiers the driver admitted while VLAN filtering is
+  /// negotiated. Empty admits no tagged frame, as virtio specifies.
+  var vlans: Set<UInt16> = []
 
   static let tableLimit = 256
+
+  /// The outer 802.1Q/802.1ad VLAN identifier of `frame`, nil for an
+  /// untagged frame. The twelve low TCI bits are the identifier; priority
+  /// and drop-eligibility bits are not part of the filter key.
+  static func vlanIdentifier(_ frame: [UInt8]) -> UInt16? {
+    guard frame.count >= 18 else { return nil }
+    let type = UInt16(frame[12]) << 8 | UInt16(frame[13])
+    guard type == 0x8100 || type == 0x88a8 else { return nil }
+    return (UInt16(frame[14]) << 8 | UInt16(frame[15])) & 0x0fff
+  }
+
+  /// Whether the VLAN table admits `frame`. Untagged frames are outside
+  /// the table; when filtering was not negotiated every tagged frame passes.
+  func vlanAccepts(_ frame: [UInt8], filtering: Bool) -> Bool {
+    guard filtering, let identifier = Self.vlanIdentifier(frame) else { return true }
+    return vlans.contains(identifier)
+  }
 
   static func key(_ bytes: ArraySlice<UInt8>) -> UInt64 {
     var value: UInt64 = 0
@@ -228,8 +248,10 @@ struct NetSteering {
 /// last sent on. Toward the guest (VM-057) a profile may leave the
 /// transport checksum to the guest, give TCP packets larger than a segment
 /// whole, preserve ECN marks exactly and spread a packet over several
-/// receive buffers. UDP fragmentation offload, RSS/hash reporting and VLAN
-/// filtering are outside tvmm's profile.
+/// receive buffers. The control queue also carries exact best-effort VLAN
+/// filtering and the post-migration gratuitous-packet announcement handshake.
+/// UDP fragmentation offload and RSS/hash reporting remain outside tvmm's
+/// profile.
 public struct VirtioNet {
   public let function: VirtioPCIFunction
   public let pairCount: Int
@@ -240,6 +262,8 @@ public struct VirtioNet {
 
   static let controlQueueFeature = 17
   static let receiveModeFeature = 18
+  static let vlanFeature = 19
+  static let guestAnnounceFeature = 21
   static let multiqueueFeature = 22
   static let stationAddressFeature = 23
   static let receiveChecksumFeature = 1
@@ -261,6 +285,7 @@ public struct VirtioNet {
     let backend = NetBackend(host, profile: profile)
     var features: UInt64 = (1 << 32) | (1 << 3) | (1 << 5) | (1 << 16)
     features |= 1 << Self.controlQueueFeature | 1 << Self.receiveModeFeature
+    features |= 1 << Self.vlanFeature | 1 << Self.guestAnnounceFeature
     features |= 1 << Self.stationAddressFeature
     if profile.checksum { features |= 1 << 0 }
     if profile.tso4 { features |= 1 << 11 }
@@ -291,6 +316,24 @@ public struct VirtioNet {
   /// Packets handed to the guest on each pair's receive queue since the
   /// device was made; a packet larger than a segment given whole is one.
   public var receivedFrames: [UInt64] { backend.delivered }
+
+  /// Whether the device configuration presently asks the guest to announce
+  /// itself on the network. This bit is exact machine state across snapshots.
+  public var guestAnnouncementPending: Bool { backend.announcePending }
+
+  /// Ask the guest to emit gratuitous network announcements, normally after
+  /// its link or host migration moved the machine. The request is committed
+  /// when this returns; the boolean is the configuration-change interrupt's
+  /// delivery result, not whether the status bit exists. False without the
+  /// negotiated feature or a ready transport, or when interrupt injection
+  /// failed after the bit was committed. Called on the machine lane.
+  @discardableResult public func requestGuestAnnouncement() -> Bool {
+    guard function.common.transport.ready(),
+      Self.feature(function.common.transport.accepted, Self.guestAnnounceFeature)
+    else { return false }
+    backend.announcePending = true
+    return function.configChanged()
+  }
 
   /// The link has a frame and had none: hand it, and what follows it, to
   /// the guest. Called on the serialized VM device loop.
@@ -544,6 +587,9 @@ private final class NetBackend: VirtioPCIBackend {
   var mac: [UInt8]
   var filter = NetReceiveFilter()
   var steering = NetSteering()
+  /// VIRTIO_NET_S_ANNOUNCE in the status byte: the device asks the guest
+  /// for gratuitous network announcements until the driver's control ACK.
+  var announcePending = false
   /// A frame taken from the link whose receive queue had no buffer for it
   /// yet. Frames behind it wait in the link, so order holds across queues
   /// and nothing is lost to a slow queue.
@@ -575,7 +621,7 @@ private final class NetBackend: VirtioPCIBackend {
   var configuration: [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 12)
     for index in 0..<6 { bytes[index] = mac[index] }
-    bytes[6] = profile.linkUp ? 1 : 0
+    bytes[6] = (profile.linkUp ? 1 : 0) | (announcePending ? 2 : 0)
     Self.put(&bytes, 8, UInt64(profile.pairs), 2)
     Self.put(&bytes, 10, profile.mtu, 2)
     return bytes
@@ -609,6 +655,7 @@ private final class NetBackend: VirtioPCIBackend {
     steering.clear()
     held = nil
     spill = []
+    announcePending = false
   }
 
   func reset() -> Bool {
@@ -629,7 +676,8 @@ private final class NetBackend: VirtioPCIBackend {
       !has(VirtioNet.receiveTso4Feature), !has(VirtioNet.receiveTso6Feature)
     { return false }
     if has(VirtioNet.hostEcnFeature), !has(11), !has(12) { return false }
-    if has(VirtioNet.receiveModeFeature) || has(VirtioNet.multiqueueFeature)
+    if has(VirtioNet.receiveModeFeature) || has(VirtioNet.vlanFeature)
+      || has(VirtioNet.guestAnnounceFeature) || has(VirtioNet.multiqueueFeature)
       || has(VirtioNet.stationAddressFeature)
     {
       guard has(VirtioNet.controlQueueFeature) else { return false }
@@ -708,6 +756,23 @@ private final class NetBackend: VirtioPCIBackend {
         return false
       }
       mac = data
+      return true
+    case (2, 0), (2, 1):
+      // VLAN_ADD/DEL carry exactly one little-endian twelve-bit VLAN id.
+      guard accepted(VirtioNet.vlanFeature), data.count == 2 else { return false }
+      let identifier = word(data, 0, 2)
+      guard identifier <= 0xfff else { return false }
+      if bytes[1] == 0 {
+        filter.vlans.insert(UInt16(identifier))
+      } else {
+        filter.vlans.remove(UInt16(identifier))
+      }
+      return true
+    case (3, 0):
+      // ANNOUNCE_ACK has no command-specific data; the acknowledgement
+      // clears the status bit before the control chain is marked used.
+      guard accepted(VirtioNet.guestAnnounceFeature), data.isEmpty else { return false }
+      announcePending = false
       return true
     case (4, 0):
       guard accepted(VirtioNet.multiqueueFeature), data.count == 2 else { return false }
@@ -812,9 +877,11 @@ private final class NetBackend: VirtioPCIBackend {
         } else {
           guard VirtioNet.deliverable(packet.frame, profile) else { continue }
         }
-        if accepted(VirtioNet.receiveModeFeature), !filter.accepts(packet.frame, station: mac) {
-          continue
-        }
+        if !filter.vlanAccepts(
+          packet.frame, filtering: accepted(VirtioNet.vlanFeature))
+          || (accepted(VirtioNet.receiveModeFeature)
+            && !filter.accepts(packet.frame, station: mac))
+        { continue }
         // What the link left to a guest that did not take it is done here.
         // TCP/IPv4 or TCP/IPv6 is whole only with that family's own offload;
         // ECN marks are whole only with the ECN bit, otherwise the marks are
@@ -996,6 +1063,9 @@ private final class NetBackend: VirtioPCIBackend {
       out.put(UInt64(table.count), 2)
       for address in table.sorted() { out.put(address, 6) }
     }
+    out.put(UInt64(filter.vlans.count), 2)
+    for identifier in filter.vlans.sorted() { out.put(UInt64(identifier), 2) }
+    out.put(announcePending)
     return out.bytes
   }
 
@@ -1026,11 +1096,22 @@ private final class NetBackend: VirtioPCIBackend {
       guard table.count == count else { return false }
       tables.append(table)
     }
+    let vlanCount = Int(input.take(2))
+    guard vlanCount <= 4096 else { return false }
+    var vlans: Set<UInt16> = []
+    for _ in 0..<vlanCount {
+      let identifier = input.take(2)
+      guard identifier <= 0xfff else { return false }
+      vlans.insert(UInt16(identifier))
+    }
+    guard vlans.count == vlanCount else { return false }
+    let pending = input.flag()
     guard input.finished, (1...profile.pairs).contains(pairs), station[0] & 1 == 0 else {
       return false
     }
     restored.unicast = tables[0]
     restored.multicast = tables[1]
+    restored.vlans = vlans
     // Which queues exist depends on what the driver negotiated.
     transportStateDidChange()
     guard pairs == 1 || accepted(VirtioNet.multiqueueFeature) else { return false }
@@ -1047,6 +1128,7 @@ private final class NetBackend: VirtioPCIBackend {
     activePairs = pairs
     mac = station
     filter = restored
+    announcePending = pending
     return setBusMaster(state.master)
   }
 }

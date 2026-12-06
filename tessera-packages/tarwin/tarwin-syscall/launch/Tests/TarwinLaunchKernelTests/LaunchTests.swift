@@ -333,6 +333,27 @@ final class LaunchTests: XCTestCase {
     XCTAssertTrue(world.host.destroyed.contains(child.koid))
   }
 
+  func testTerminatingParentCancelsQueuedAndTakenLaunchesExactlyOnce() {
+    let host = Host(records: 4, perProcess: 4)
+    var world = World(host)
+    let input = world.parent.object(TarwinKind.channel)
+    XCTAssertEqual(world.parent.launch(world.executable.name).code, 0)
+    XCTAssertEqual(
+      world.parent.launch(world.executable.name, entries: [(9, 0, input.name)]).code, 0)
+    let taken = world.launcher.next(world.resource).request!
+
+    world.host.end(world.parent.process)
+
+    // Termination won the taken request's ownership race: the Launcher can
+    // no longer answer it, and cancellation removed the queued one rather
+    // than delivering it later. The startup handle the queued record still
+    // held was closed exactly once, and the parent's launch quota was repaid.
+    XCTAssertEqual(world.launcher.complete(world.resource, taken.id, status: 90).code, 20)
+    XCTAssertNil(world.launcher.next(world.resource).request)
+    XCTAssertTrue(host.destroyed.contains(input.koid))
+    XCTAssertEqual(world.parent.process.pointee.pendingLaunches.load(ordering: .relaxed), 0)
+  }
+
   func testAParentWithNoRoomLearnsItAndTheHandlesAreDropped() {
     let host = Host()
     var parent = Caller(host, handles: 3, memory: 0)

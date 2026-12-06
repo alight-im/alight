@@ -135,10 +135,10 @@ func refusePreparation<S: ProtectedSlotStore>(
     rejectBootSet(console, "the boot set is signed for another slot", &store, selection)
   case .securityFloorUnavailable: halt(console, "the anti-rollback counter is unreadable")
   case .securityFloorAdvanceFailed: halt(console, "the anti-rollback counter did not advance")
-  case .nativeImageRefused:
+  case .nativeImageRefused(_):
     rejectBootSet(console, "a boot set image was refused", &store, selection)
   case .measurementFailed: halt(console, "measured boot failed")
-  case .kernelGeometryRefused:
+  case .kernelGeometryRefused(_):
     rejectBootSet(console, "the kernel image geometry was refused", &store, selection)
   case .kernelPlacementUnavailable: halt(console, "no memory for the kernel")
   case .deviceTreeOverlayRefused:

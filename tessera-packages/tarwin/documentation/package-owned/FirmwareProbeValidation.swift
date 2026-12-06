@@ -344,13 +344,8 @@ enum FirmwareProbeValidation {
         export TARBOOT_TEST_KERNEL_INTAKE=1 TARBOOT_ENTER_W1_INTAKE=1 TARBOOT_TEST_CPU=1 TARBOOT_TEST_FLOOR=1
         export TARBOOT_TEST_STAGE0_ARCHIVE=/path/to/TARWIN.TIR TARBOOT_W1_SIGNATURE=/path/to/TARWIN.SIG
         export TARBOOT_W1_INSTALL=/path/to/independent-public-installation
-        """#)
-
-        DocText("Set TARBOOT_W1_BOOT_SHA256 and TARBOOT_W1_SYSTEM_SHA256 to the trusted enrollment pins,").docHeading(1).tocID("set-tarboot-w1-boot-sha256-and-tarboot-w1-system-sha256-to-the-trusted-enrollment-pins")
-
-        DocText("not hashes learned from the archive or the ESP.").docHeading(1).tocID("not-hashes-learned-from-the-archive-or-the-esp")
-
-        DocMarkdown(#"""
+        # Set TARBOOT_W1_BOOT_SHA256 and TARBOOT_W1_SYSTEM_SHA256 to the trusted enrollment pins,
+        # not hashes learned from the archive or the ESP.
         export TARBOOT_TEST_W1_GATE_ONLY=1
         bash run.sh aarch64
         TARBOOT_TEST_W1_CHANGED_COPY=1 bash run.sh aarch64

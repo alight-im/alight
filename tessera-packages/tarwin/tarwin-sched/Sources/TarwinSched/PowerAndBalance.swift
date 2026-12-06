@@ -282,7 +282,7 @@ func thermalRuntimeLimit(windowNS: UInt64, capPpb: UInt32) -> UInt64? {
 /// A platform idle state. Power is model-relative, latency and residency are
 /// nanoseconds. The caller supplies the tightest wake latency tolerated by
 /// the currently runnable QoS mix.
-public struct IdleState: Sendable {
+public struct IdleState: Equatable, Sendable {
   public let power: UInt32
   public let entryLatency: UInt64
   public let exitLatency: UInt64

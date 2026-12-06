@@ -124,3 +124,98 @@ public func checkRv64KernelFloatingPointProductionInstance() -> UInt64 {
   return exercise(lane, validDepths: true)
 }
 #endif
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// Instantiate validated scheduler-to-PSCI table composition. This is
+/// compile evidence only; the buffers are composition inputs and the
+/// function is never linked or run.
+@_semantics("tarwin.context.any")
+@unsafe public func checkArmSchedulerIdleTableInstance(
+  entries: UnsafeBufferPointer<ArmSchedulerIdleState>,
+  output: UnsafeMutableBufferPointer<IdleState>
+) -> UInt64 {
+  guard let table = unsafe ArmSchedulerIdleTable(entries: entries, into: output) else { return 0 }
+  return UInt64(table.idleStates.count)
+}
+
+/// Instantiate the production aarch64 firmware-idle lane, including its WFI
+/// fallback paths and exact PSCI outcome mapping.
+@_semantics("tarwin.context.any")
+public func checkArmSchedulerIdleLaneInstance(
+  table: ArmSchedulerIdleTable, client: ArmPSCIClient, context: ArmSuspendContext,
+  plan: IdleGovernorPlan
+) -> UInt64 {
+  let lane = ArmSchedulerIdleLane(table: table, client: client, context: context)
+  switch lane.enter(plan: plan) {
+  case .architecturalWait: return 1
+  case .firmwareWoke: return 2
+  case .firmwareRefusedFallback: return 3
+  case .firmwareFailureFallback: return 4
+  case .malformedFallback: return 5
+  }
+}
+#endif
+
+#if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// Instantiate validated scheduler-to-x64 table composition, including the
+/// exact MONITOR/MWAIT CPUID admission rules.
+@_semantics("tarwin.context.any")
+@unsafe public func checkX64SchedulerIdleTableInstance(
+  entries: UnsafeBufferPointer<X64SchedulerIdleState>,
+  output: UnsafeMutableBufferPointer<IdleState>, capabilities: X64MonitorWaitCapabilities
+) -> UInt64 {
+  guard let table = unsafe X64SchedulerIdleTable(
+    entries: entries, into: output, capabilities: capabilities)
+  else { return 0 }
+  return UInt64(table.idleStates.count)
+}
+
+/// Instantiate the production x64 idle lane, including HLT fallback,
+/// MONITOR/MWAIT wake-word use, ACPI port entry and timer-retention refusal.
+@_semantics("tarwin.context.any")
+public func checkX64SchedulerIdleLaneInstance(
+  table: X64SchedulerIdleTable, capabilities: X64MonitorWaitCapabilities,
+  retention: X64IdleRetention, plan: IdleGovernorPlan
+) -> UInt64 {
+  let lane = unsafe X64SchedulerIdleLane(
+    table: table, capabilities: capabilities, retention: retention, wakeWord: nil)
+  lane.prepareWait()
+  switch lane.enter(plan: plan) {
+  case .haltWoke: return 1
+  case .monitorWoke: return 2
+  case .portWoke: return 3
+  case .monitorRefusedFallback: return 4
+  case .portRefusedFallback: return 5
+  case .timerUnsafeFallback: return 6
+  case .missingStateFallback: return 7
+  }
+}
+#endif
+
+#if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+/// Instantiate validated scheduler-to-SBI table composition.
+@_semantics("tarwin.context.any")
+@unsafe public func checkRvSchedulerIdleTableInstance(
+  entries: UnsafeBufferPointer<RvSchedulerIdleState>,
+  output: UnsafeMutableBufferPointer<IdleState>
+) -> UInt64 {
+  guard let table = unsafe RvSchedulerIdleTable(entries: entries, into: output) else { return 0 }
+  return UInt64(table.idleStates.count)
+}
+
+/// Instantiate the production rv64 firmware-idle lane, including its WFI
+/// fallback paths and exact hart-suspend outcome mapping.
+@_semantics("tarwin.context.any")
+public func checkRvSchedulerIdleLaneInstance(
+  table: RvSchedulerIdleTable, context: RvSuspendContext, plan: IdleGovernorPlan
+) -> UInt64 {
+  let lane = RvSchedulerIdleLane(table: table, context: context)
+  switch lane.enter(plan: plan) {
+  case .architecturalWait: return 1
+  case .firmwareWoke: return 2
+  case .firmwareRefusedFallback: return 3
+  case .firmwareFailureFallback: return 4
+  case .malformedFallback: return 5
+  }
+}
+#endif

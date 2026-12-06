@@ -533,6 +533,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Early debug console authority (`tarwin/boot/early-debug-console`) — `tarwin-boot/EarlyDebugConsole.swift`.
+        """#)
+
+        DocText(#"""
         End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.
         """#)
 
@@ -646,6 +650,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Hosted doorbell validation (`tarwin/arch-hosted/device-doorbells`) — `tarwin-arch-hosted/HostedDoorbellValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted firmware validation (`tarwin/arch-hosted/device-firmware`) — `tarwin-arch-hosted/HostedFirmwareValidation.swift`.
         """#)
 
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
@@ -816,6 +824,10 @@ enum TarwinDocumentationIndex {
         Tarwin sealed-code integrity (`tarwin/loader/sealed-code-integrity`) — `tarwin-loader/SealedCodeIntegrity.swift`.
         """#)
 
+        DocText(#"""
+        Tarwin process closure loading (`tarwin/loader/process-closure-loading`) — `tarwin-loader/ProcessClosureLoading.swift`.
+        """#)
+
         DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")
 
         DocText(#"""
@@ -838,6 +850,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin transport protocols (`tarwin/net/transport`) — `tarwin-net/TransportProtocols.swift`.
+        """#)
+
+        DocText(#"""
+        TCP Fast Open (`tarwin/net/tcp-fast-open`) — `tarwin-net/TcpFastOpen.swift`.
         """#)
 
         DocText("Objects, handles and rights").docHeading(2).tocID("catalogue-tarwin-object")

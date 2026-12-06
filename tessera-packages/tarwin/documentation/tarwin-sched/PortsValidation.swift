@@ -28,7 +28,7 @@ enum TarwinSchedulerPortsValidation {
         """#)
 
         DocText(#"""
-        The ports gate instantiates the kernel floating-point machine twice on each target: once over a fixed model bracket so every forwarded operation is specialized, and once over that target's production lane so the architecture conformance and adapter generic are compiled together. On rv64 this gate is also what prevents the port package from degenerating into an empty target: the rv64 architecture dependency, production lane conformance and adapter instantiation are all required before the target can compile.
+        The ports gate instantiates the kernel floating-point machine twice on each target: once over a fixed model bracket so every forwarded operation is specialized, and once over that target's production lane so the architecture conformance and adapter generic are compiled together. It also instantiates the scheduler idle table and production idle lane of the target: PSCI state resolution and WFI fallback on aarch64, SBI hart-suspend resolution and WFI fallback on rv64, and HLT, MONITOR/MWAIT, ACPI port and local-timer-retention fallback decisions on x64. On rv64 this gate is also what prevents the port package from degenerating into an empty target: the rv64 architecture dependency, production lane conformance and adapter instantiation are all required before the target can compile.
         """#)
 
         DocText("Behavioral evidence").docHeading(1).tocID("behavioral-evidence")

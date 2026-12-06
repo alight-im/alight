@@ -41,6 +41,7 @@ let package = Package(
         "TarwinSchedPorts",
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
         .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
       ],
       path: "tests/TarwinSchedPortsTests"),

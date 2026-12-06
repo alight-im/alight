@@ -56,6 +56,28 @@ public struct KernelKey: ~Copyable {
     }
   }
 
+  /// A boot-measurement-sealed key whose hardware unseal and transfer into
+  /// kernel custody have already succeeded.
+  ///
+  /// This is the object form produced by a root-of-trust adapter after it
+  /// has unsealed a hardware slot under exactly `bootMeasurements`, locked
+  /// the slot against a second extraction in this boot and installed the
+  /// bytes as keyring key `reference`. It is not a way to bypass unseal:
+  /// calling it without that completed hardware proof would make an
+  /// arbitrary reference appear measurement-bound. The measurement binding
+  /// remains recorded in the object so later attestation, retirement and
+  /// audit paths can distinguish it from an ordinary kernel-generated key.
+  public init?(
+    unsealedBootKey id: UInt64, reference: UInt64, sealedTo bootMeasurements: BootMeasurements
+  ) {
+    guard id != 0, reference != 0 else { return nil }
+    self.id = id
+    kind = .sealedBoot
+    state = .ready
+    self.bootMeasurements = bootMeasurements
+    self.reference = reference
+  }
+
   /// Unseal only against the complete measured-boot state, and only when the
   /// trusted TPM/DICE or secure-element backend proves the unseal operation
   /// for this object's opaque reference. Comparing measurements in portable
