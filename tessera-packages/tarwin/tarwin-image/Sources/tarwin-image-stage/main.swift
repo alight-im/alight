@@ -41,8 +41,10 @@ import TarwinImageStage
 // so no hole or unrelated memory is rounded into the map.
 //
 // --device-tree (aarch64, rv64) hands the kernel that flattened device tree
-// the way tarboot hands over the firmware's: copied into the staged image,
-// named by the block and listed in the memory map as reserved backing.
+// the way tarboot hands over the firmware's: canonicalized into overlay-capable
+// backing when a boot set is present, with every authenticated dtoverlays/
+// member merged in boot-set application order, named by the block and listed
+// in the memory map as reserved backing.
 // --firmware-table instead names an aligned machine-resident root outside the
 // flat image (the RSDP on x64); its structural prefix receives page-rounded
 // reserved backing carved out of usable memory. Without either form of
@@ -276,10 +278,12 @@ do {
 // archive-sized array.
 var bootSetExactBytes = page
 var verifiedBootSet: VerifiedStagedBootSet?
+var bootSetSource: ArchiveFileByteSource?
 if let path = options["boot-set"] {
   guard let source = ArchiveFileByteSource.open(path), source.byteCount() != 0 else {
     fail("cannot read \(path)")
   }
+  bootSetSource = source
   var authenticatedSigner: BootSignerClass?
   var nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput?
   if let signaturePath = options["signature"] {
@@ -397,6 +401,25 @@ if let path = options["device-tree"] {
   }
   deviceTree = [UInt8](contents.prefix(stated))
 }
+// A boot set's overlays are authenticated members of the measured archive,
+// not independent files. Once the archive has verified, merge exactly the
+// overlay extents that verification proved, in inventory application order,
+// through the same operation tarboot uses. The reserve backing keeps the
+// production fixed growth room; only the merged tree's exact byte count is
+// written as tree content.
+var deviceTreeBackingBytes = UInt64(deviceTree.count)
+if !deviceTree.isEmpty, let verifiedBootSet, let source = bootSetSource {
+  do {
+    let merged = try stageDeviceTreeWithBootSetOverlays(
+      baseTree: deviceTree, archive: source,
+      overlayExtents: verifiedBootSet.verification.deviceTreeOverlayExtents)
+    guard !source.failed else { fail("cannot read \(options["boot-set"]!) while merging device-tree overlays") }
+    deviceTree = merged.tree
+    deviceTreeBackingBytes = UInt64(merged.storageBytes)
+  } catch {
+    fail("the boot set's device-tree overlays cannot be staged: \(error)")
+  }
+}
 // A machine-resident root is ownership evidence the map must cover even
 // though its bytes are outside the flat image. x64 names its RSDP; the
 // device-tree architectures use the same option for a resident tree. When
@@ -412,11 +435,21 @@ if let text = options["firmware-table"] {
   else { fail("--firmware-table needs a valid aligned physical address") }
   externalFirmwareTable = root
 }
+// A resident device tree is outside this tool's writable memory image, so
+// overlays cannot be merged into it. Treat that combination as no producible
+// handoff rather than silently booting the unmerged tree a real boot chain
+// would refuse to publish. Copying staging with --device-tree remains the
+// overlay-capable form.
+if architecture != .x64, externalFirmwareTable != nil,
+  let verifiedBootSet, !verifiedBootSet.verification.deviceTreeOverlayExtents.isEmpty
+{
+  fail("boot-set device-tree overlays need --device-tree, not a resident --firmware-table")
+}
 let needsFirmwareStandin = deviceTree.isEmpty && externalFirmwareTable == nil
 guard
   let layout = StagedHandoffLayout(
     architecture: architecture, pageBytes: page, bootSetBytes: bootSetExactBytes,
-    eventLogBytes: bootEventLogBytes, deviceTreeBytes: UInt64(deviceTree.count),
+    eventLogBytes: bootEventLogBytes, deviceTreeBytes: deviceTreeBackingBytes,
     dedicatedFirmwareStandin: needsFirmwareStandin),
   load <= UInt64.max - layout.bytes
 else { fail("the staged handoff layout is not representable") }

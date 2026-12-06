@@ -122,6 +122,13 @@ public struct BootSetVerification: Equatable, Sendable {
   public var systemRootHash: [UInt8]
   public var driverCount: Int
   public var deviceTreeOverlayCount: Int
+  /// Authenticated device-tree overlay payload extents in the deterministic
+  /// application order section 6.3 gives the fixed `dtoverlays/` namespace
+  /// (bytewise archive-path order). The extents name bytes of the archive just
+  /// inventory- and digest-proved; they are not independent authority and are
+  /// present so boot-chain staging can apply exactly the members this proof
+  /// authenticated rather than scanning the archive a second time.
+  public var deviceTreeOverlayExtents: [Range<UInt64>]
   /// Independent image proofs in the consumer's deterministic order.
   public var kernel: ImageVerification
   public var initProcess: ImageVerification
@@ -370,6 +377,15 @@ public func verifyBootSetArtifact<S: ByteSource>(
   rootHash.reserveCapacity(32)
   for index in 0..<32 { rootHash.append(inventory.systemImageRootHash[index]) }
 
+  var overlayExtents: [Range<UInt64>] = []
+  overlayExtents.reserveCapacity(inventory.deviceTreeOverlayCount)
+  for index in 0..<inventory.deviceTreeOverlayCount {
+    guard let overlay = inventory.deviceTreeOverlay(index) else {
+      throw .inventory(.missing(.deviceTreeOverlay(index)))
+    }
+    overlayExtents.append(overlay.offset..<(overlay.offset + overlay.size))
+  }
+
   return BootSetVerification(
     archiveBytes: archive.byteCount(),
     archiveBLAKE3Digest: bootSetArchiveBLAKE3Digest(archive),
@@ -380,6 +396,7 @@ public func verifyBootSetArtifact<S: ByteSource>(
     systemRootHash: rootHash,
     driverCount: inventory.driverCount,
     deviceTreeOverlayCount: inventory.deviceTreeOverlayCount,
+    deviceTreeOverlayExtents: overlayExtents,
     kernel: kernelVerification,
     initProcess: initVerification,
     deviceKitManager: deviceKitVerification,

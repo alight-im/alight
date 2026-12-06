@@ -13,7 +13,7 @@ enum TarwinBlockArchitecture {
         DocText("Planes and ownership").docHeading(1).tocID("planes")
 
         DocText(#"""
-        `TarwinBlockWire` is the ABI surface. It defines operation kinds, quality-of-service classes, zone actions, status values, DMA vectors, requests, completions, strict registration records and strict health records. It performs fixed-size encoding and validation only; it does not know which driver, node or scheduler produced a record. A record kind outside the operation range is control evidence and must never be admitted to a data ring.
+        `TarwinBlockWire` is the ABI surface. It defines operation kinds, quality-of-service classes, zone actions, status values, DMA vectors, requests, completions, strict registration records and strict health records. Its control writer is deliberately transport evidence only: it can order registration before health, but it still does not know which driver, node or scheduler is authenticated to admit a record. A record kind outside the operation range is control evidence and must never be admitted to a data ring. `TarwinBlockDriver` is the separate driver-side data-ring surface: it depends on device ring mappings without making the ABI or kernel scheduler depend on driver-memory ownership.
         """#)
 
         DocText(#"""
@@ -60,6 +60,26 @@ enum TarwinBlockArchitecture {
         Data rings receive the same treatment in the kernel composition. `BlockKernelRingPair` binds one hardware queue number to the request and completion endpoints constructed from one ring mapping. Publication is a bounded pass that leaves unwritten work pending at capacity; completion consumption is a bounded pass that consumes hostile malformed or stale records exactly once without letting them mutate scheduler truth. `BlockKernelRingSet` is the fixed fanout over the pinned per-queue pairs: persistent round-robin lane cursors plus lane, per-lane-record and total-record budgets keep one full or payload-blocked hardware queue from starving the others without scanning scheduler history. Hardware-queue fanout therefore remains a property of the ring attachment rather than a convention repeated at every endpoint call. `BlockKernelPortDevice` closes the composition: it can exist only for a device already admitted by the control plane, derives scheduler geometry from that admission, submits only stamped QoS work and makes replacement or removal an ordered drain-and-epoch transition rather than a set of independently ordered calls.
         """#)
 
+        DocText(#"""
+        `BlockDriverRingPair` is the driver-owned counterpart of that kernel binding. It consumes one request endpoint and produces on the matching completion endpoint for one immutable queue and epoch. The media backend returns only status; the ring owner constructs completion identity from the validated request, so a driver cannot accidentally acknowledge the wrong scheduler slot. Once media work runs, exactly one completion exists: either it is on the wire immediately or the pair retains it privately and retries it before admitting more work. Malformed, stale or wrong-queue requests are consumed without fabricated replies because their identity is not trusted evidence. Service turns carry explicit request budgets, terminal endpoint faults latch, and the object stores no history beyond the single retained completion required for exactly-once completion.
+        """#)
+
+        DocText(#"""
+        `BlockDriverAsyncRingPair` is the asynchronous form of that binding for real storage hardware, whose media operations complete after the service turn that started them. Admission is a caller-pinned slot slab sized to the hardware queue depth: a valid request enters a free slot, the backend receives only the slot's small lane-local token, and hardware completion reports the token rather than a request identity it could invent or confuse. The slot carries the validated request's id, epoch and queue, so the pair constructs completion truth itself. Crucially, a slot stays occupied until its completion record has been transferred to the kernel ring — not merely until media finishes — so token reuse can never alias a live operation and completion-ring backpressure becomes ordinary admission backpressure instead of duplicate media work. Valid work the slots cannot hold stays unpublished in the request ring. Retained completions publish oldest completion first, an immediate backend refusal is terminal evidence that needs no later finish, and an unknown, duplicate or released token finish is refused as backend confusion evidence rather than scheduler truth.
+        """#)
+
+        DocText(#"""
+        `BlockDriverRingSet` is the fixed driver-side fanout over one pinned pair per hardware queue. Like the kernel ring set, it keeps only persistent round-robin lane cursors and gives every service turn explicit lane, per-lane-request and total-request budgets. A lane whose completion ring is full retains its one exactly-once reply without starving other lanes; malformed lane traffic is consumed once; terminal cursor corruption stops the turn with exact lane and ring-half evidence. Completion identity remains per lane and per driver epoch, so multi-queue service never becomes a shared bag in which media code can acknowledge the wrong scheduler slot. Retained-completion lane evidence is incremental rather than recomputed by scanning every attached queue, matching the same bounded-cost rule as record service.
+        """#)
+
+        DocText(#"""
+        `BlockDriverAsyncRingSet` carries that fanout discipline into asynchronous hardware while maintaining exact occupancy evidence. The registration constructor compares every caller-pinned lane slot slab with the registered hardware queue depth and refuses a mismatch: the control plane cannot advertise submission resources the data plane does not actually have, and the data plane cannot silently narrow the depth the scheduler relies on for admission. In-flight and retained-completion totals move only when a lane is visited or a hardware completion is accepted. They are recovery witnesses, not operation history scans.
+        """#)
+
+        DocText(#"""
+        `BlockDriverAsyncService` is the driver-side owner of replacement ordering. While serving, it passes bounded drains through to the current fanout. `beginDrain` forces request admission to zero even if caller code still supplies a request budget, while hardware tokens already accepted may still finish and their completions still publish opportunistically to the old rings. The drain completes when in-flight backend occupancy is exactly zero; retained completion evidence that never reached the old rings becomes stale at epoch exchange rather than blocking replacement, because the scheduler replays every operation not already completed. Requests never consumed from the old rings are likewise not driver loss, because the kernel scheduler still owns them as issued operations and replays them under the new epoch. Replacement is then admitted only when the fresh fanout advances exactly one epoch and preserves the registered hardware-queue geometry. This gives the driver half the same drain-before-exchange rule the kernel enforces on its side, without letting media code mutate a live endpoint attachment.
+        """#)
+
         DocText("Scheduling and quality of service").docHeading(1).tocID("scheduling")
 
         DocText(#"""
@@ -88,6 +108,10 @@ enum TarwinBlockArchitecture {
 
         DocText(#"""
         The hosted backend is a production implementation of the same wire and scheduler contracts against sparse host files. It supports flush, forced unit access, discard, write-zeroes, zoned media sidecars and crash-atomic write units through a write-ahead journal. Its DMA validation is deliberately conservative because host memory is not the final kernel DMA mechanism.
+        """#)
+
+        DocText(#"""
+        `HostedBlockRingService` binds that backend to the canonical driver ring pair rather than repeating ring ownership at every pump. The older endpoint-injected `HostedBlockService` remains useful where a test or custom composition deliberately owns endpoints itself, but new production wiring should prefer the bound service: endpoint roles, epoch/queue identity, malformed-record containment and completion retention are properties of the object rather than conventions the caller must recreate. The hosted driver still owns media geometry, vector-list snapshots, DMA validation and truthful status; the ring service never turns host-file success into unsupported hardware claims.
         """#)
 
         DocText(#"""

@@ -21,6 +21,10 @@ enum BootSetCompositionGuide {
         """#)
 
         DocText(#"""
+        Device-tree overlays are fixed boot-set members, not auxiliary platform configuration. Members under the `dtoverlays/` namespace are part of the canonical archive, counted by inventory, digest-proved after the drivers and ordered by canonical archive path. Verification publishes their exact authenticated extents in application order so a boot chain can merge precisely the bytes it proved instead of rescanning archive paths or treating unauthenticated files as overlay authority.
+        """#)
+
+        DocText(#"""
         Configuration coherence is part of the same boundary. Keeping the early console and verbose bootstrap detail are admissible only when the same signed configuration makes the image a debug image, because output options that expose kernel internals must not survive on a release boot. Composition uses the train's release-signer allowance for this unsigned archive; verification with a detached signature uses the enrolled signer class the proof returns, exactly as tarboot does.
         """#)
 

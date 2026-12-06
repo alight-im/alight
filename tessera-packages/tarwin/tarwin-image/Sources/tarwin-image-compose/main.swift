@@ -159,4 +159,9 @@ lines.append("flags=0x\(String(verification.flags, radix: 16))")
 lines.append("kernel-options=0x\(String(verification.kernelOptions, radix: 16))")
 lines.append("drivers=\(verification.driverCount)")
 lines.append("device-tree-overlays=\(verification.deviceTreeOverlayCount)")
+for (index, extent) in verification.deviceTreeOverlayExtents.enumerated() {
+  lines.append(
+    "device-tree-overlay.\(index)=0x\(String(extent.lowerBound, radix: 16))"
+      + ":0x\(String(extent.upperBound, radix: 16))")
+}
 FileHandle.standardOutput.write(Data((lines.joined(separator: "\n") + "\n").utf8))

@@ -150,6 +150,7 @@ func verificationBootSet(
   initProcess initOverride: [UInt8]? = nil,
   deviceKitManager deviceKitOverride: [UInt8]? = nil,
   libTessera libTesseraOverride: [UInt8]? = nil,
+  extraMembers: [BootSetMember] = [],
   signed: Bool = false
 ) throws -> (archive: [UInt8], kernel: [UInt8]) {
   func member(_ override: [UInt8]?, _ role: ImageRole) throws -> [UInt8] {
@@ -170,7 +171,7 @@ func verificationBootSet(
       BootSetMember(path: "LibTessera", bytes: libTesseraImage),
       BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
       BootSetMember(path: bootDriverPath, bytes: driverImage),
-    ], driverNames: [bootDriverPath])
+    ] + extraMembers, driverNames: [bootDriverPath])
   return (archive, kernel)
 }
 

@@ -5,13 +5,17 @@ import PackageDescription
 let hostDependencies: [Target.Dependency] = [
   "CHostBlockLinux",
   .product(name: "TarwinBlockWire", package: "tarwin-block"),
+  .product(name: "TarwinBlockDriver", package: "tarwin-block"),
   .product(name: "TarwinIPC", package: "tarwin-ipc"),
+  .product(name: "TarwinDevice", package: "tarwin-device"),
 ]
 let extraTargets: [Target] = [.target(name: "CHostBlockLinux")]
 #else
 let hostDependencies: [Target.Dependency] = [
   .product(name: "TarwinBlockWire", package: "tarwin-block"),
+  .product(name: "TarwinBlockDriver", package: "tarwin-block"),
   .product(name: "TarwinIPC", package: "tarwin-ipc"),
+  .product(name: "TarwinDevice", package: "tarwin-device"),
 ]
 let extraTargets: [Target] = []
 #endif
