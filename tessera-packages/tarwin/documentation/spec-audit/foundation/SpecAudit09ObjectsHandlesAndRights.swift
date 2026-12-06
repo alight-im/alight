@@ -15,6 +15,7 @@ enum SpecAudit09ObjectsHandlesAndRights {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "15423-15906")
+            .docAttribute("audit-source-sha256", "b73d39aa7b76939d28a99fa793dce28b74af131b0a73af0b4061d04a026c1f37")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

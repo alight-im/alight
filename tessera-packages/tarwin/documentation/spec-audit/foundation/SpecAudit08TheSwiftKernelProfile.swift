@@ -15,6 +15,7 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "14384-15421")
+            .docAttribute("audit-source-sha256", "84fc3bb623ae897b605baa6dde0ee02e4213ef900f1e6a1b14b8c98064bc37fd")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

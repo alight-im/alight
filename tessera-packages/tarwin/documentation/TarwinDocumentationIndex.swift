@@ -1747,6 +1747,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        The audit contract is executable through the Swift host tool in `validation/verification`. `verify-tarwin-documentation-index` rechecks every source/page event stream, the per-source and aggregate counts above, the completeness of this markdown inventory, the non-decision page catalogue and the additive decision-shard counts. A documentation lane that lands or renames a page without updating this catalogue, or that edits a markdown source without moving its conversion and counts in the same request, fails that audit rather than relying on later manual reconciliation.
+        """#)
+
+        DocText(#"""
         `docs/README.md` — converted into this index page, `tarwin`. Conversion note: the first heading is the page title, `Status discipline` is a typed DocKit heading, and every remaining nonblank source line is preserved contiguously and in order in DocKit markdown nodes, including the original markdown links and line wrapping. A separate conversion note after the complete source explains how the linked package-owned contracts are represented in this tree; no source statement is intentionally dropped.
         """#)
 

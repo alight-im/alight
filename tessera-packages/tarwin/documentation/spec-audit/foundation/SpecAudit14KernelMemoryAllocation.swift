@@ -15,6 +15,7 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "19131-19611")
+            .docAttribute("audit-source-sha256", "21347aa01cfd4aae29d42c1da8adfaa2de8f4096ea266c90cf23ec0f25302e64")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
