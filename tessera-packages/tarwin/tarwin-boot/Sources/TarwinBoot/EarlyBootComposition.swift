@@ -524,6 +524,22 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// requires. Ownership is bound even for valid negative evidence because
   /// deciding that no console exists is still a decision about the machine.
   case acpiSerialConsoleOwnership(ACPISerialConsoleOwnershipFailure)
+  /// Device-tree serial-console discovery was requested on a handoff whose
+  /// flattened-tree root is absent. An ACPI or board-specific boot must use
+  /// its own hardware evidence rather than manufacturing tree evidence.
+  case deviceTreeSerialConsoleAbsentInHandoff
+  /// The complete device-tree serial-console evidence answer already exists.
+  /// This includes positive register-window evidence and negative evidence
+  /// that the tree selects no usable 16550 console.
+  case deviceTreeSerialConsoleAlreadyAdmitted
+  /// The unchanged failure evidence of flattened-tree console path, 16550
+  /// binding and bus-translation validation.
+  case deviceTreeSerialConsoleDiscovery(DeviceTreeSerial16550DiscoveryFailure)
+  /// The complete tree or positive register window is not owned the way the
+  /// immutable handoff memory map requires. Ownership is bound even for valid
+  /// negative evidence because deciding that no console exists is still a
+  /// decision about the machine.
+  case deviceTreeSerialConsoleOwnership(DeviceTreeOwnershipFailure)
 }
 
 /// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
@@ -701,6 +717,15 @@ public struct EarlyBootComposition {
   /// publishes no usable evidence. The artifact carries no mapping or port
   /// authority and is independent of the debug-image console token.
   public private(set) var acpiSerialConsole: ACPISerial16550Console?
+  /// Whether device-tree serial-console hardware evidence has been admitted.
+  /// This evidence bit is separate from `deviceTreeSerialConsole` because a
+  /// valid tree can select no console, another UART interface or a disabled
+  /// device: those are negative machine answers, not absence of admission.
+  public private(set) var deviceTreeSerialConsoleEvidenceAdmitted = false
+  /// The admitted device-tree 16550 register-window evidence, or nil when
+  /// firmware publishes no usable evidence. The artifact carries no mapping
+  /// authority and is independent of the debug-image console token.
+  public private(set) var deviceTreeSerialConsole: DeviceTreeSerial16550Console?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The completion evidence of the composition's secondary-startup drive,
@@ -895,6 +920,58 @@ public struct EarlyBootComposition {
     }
     acpiSerialConsoleEvidenceAdmitted = true
     acpiSerialConsole = evidence.console
+    return .success(evidence.console)
+  }
+
+  /// Admit device-tree serial-console hardware evidence through the
+  /// immutable handoff flattened-tree root. `source` is stable caller-pinned
+  /// memory indexed by physical address and `map` must be the same pinned
+  /// memory-map byte extent handoff admission validated. Discovery consumes
+  /// the complete tree structure before interpreting `/chosen/stdout-path`,
+  /// resolves a direct path or `/aliases` reference in place, validates the
+  /// selected 16550 binding and translates its register window through exact
+  /// `ranges` evidence. The composition then binds the complete consumed tree
+  /// against immutable memory ownership and refuses a positive window that
+  /// overlaps allocator-owned memory before recording either answer.
+  ///
+  /// This hardware evidence is deliberately separate from
+  /// `admitUART16550Console`: the token carries the signed debug-image
+  /// authority, while this artifact carries firmware's selection of the
+  /// register window. Architecture composition needs both before it maps the
+  /// window. Discovery writes nothing, reaches no device and is independent
+  /// of the heap-ordering chain. A validation or ownership refusal consumes
+  /// nothing, so corrected pinned memory can still be presented; a successful
+  /// positive or negative answer is exact-once because mutable firmware
+  /// memory cannot replace it later.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitDeviceTreeSerial16550Console<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<DeviceTreeSerial16550Console?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.deviceTree != 0 else { return .failure(.deviceTreeSerialConsoleAbsentInHandoff) }
+    guard !deviceTreeSerialConsoleEvidenceAdmitted else {
+      return .failure(.deviceTreeSerialConsoleAlreadyAdmitted)
+    }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    let tree = WindowedSource(source: source, base: info.deviceTree)
+    let evidence: (console: DeviceTreeSerial16550Console?, treeBytes: UInt64)
+    switch TarwinBoot.locateDeviceTreeSerial16550Console(tree) {
+    case .failure(let failure): return .failure(.deviceTreeSerialConsoleDiscovery(failure))
+    case .success(let discovered): evidence = discovered
+    }
+    let window = evidence.console.map { (base: $0.baseAddress, bytes: $0.windowBytes) }
+    switch bindDeviceTreeOwnership(
+      base: info.deviceTree, bytes: evidence.treeBytes, map: map,
+      mapCount: info.mapCount, deviceMemoryWindow: window)
+    {
+    case .failure(let failure): return .failure(.deviceTreeSerialConsoleOwnership(failure))
+    case .success: break
+    }
+    deviceTreeSerialConsoleEvidenceAdmitted = true
+    deviceTreeSerialConsole = evidence.console
     return .success(evidence.console)
   }
 

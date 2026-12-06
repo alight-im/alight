@@ -43,7 +43,7 @@ enum HandlesAndRights {
         DocText("Enforcement boundary").docHeading(1).tocID("enforcement")
 
         DocText(#"""
-        Enforcement happens at resolution, once per operation admission: the pinned object and the rights it was admitted under travel with the operation, so the hot path never re-resolves the handle. Rights removed later affect future admissions and revoke exactly the operations whose admitted rights intersect the rights withdrawn; operations that do not intersect are undisturbed. This is what makes rights reduction a precise instrument rather than a wholesale cancellation of the object's work.
+        Enforcement happens at resolution, once per operation admission: the pinned object and the rights it was admitted under travel with the operation, so the hot path never re-resolves the handle. Rights removed later affect future admissions and revoke exactly the operations whose admitted rights intersect the rights withdrawn; operations that do not intersect are undisturbed. A blocked Object.wait is one of those operations, with an admission-time dependency on Wait rather than a scheduler-only sleep outside capability accounting. This is what makes rights reduction a precise instrument rather than a wholesale cancellation of the object's work.
         """#)
 
         DocText(#"""

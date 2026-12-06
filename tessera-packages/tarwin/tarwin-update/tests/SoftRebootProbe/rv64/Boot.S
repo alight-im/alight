@@ -50,8 +50,9 @@ _start:
     sd t1, 16(t0)
     csrr t1, sstatus
     sd t1, 24(t0)
-    /* The control-flow enables the entered kernel inherited; bits 3 (SSE)
-     * and 2 (LPE) must be clear after the reserved trampoline. */
+    /* The environment configuration the entered kernel inherited; bits
+     * 33...32 (PMM), 3 (SSE) and 2 (LPE) must be clear after the reserved
+     * trampoline, as must sstatus.SUM in the sample above. */
     csrr t1, senvcfg
     sd t1, 32(t0)
     csrw sie, zero
@@ -161,10 +162,17 @@ address_of probe_train, probe_train_table
 /* void probe_enter_trampoline(entry, block, hart, trampoline): enter the
  * copied trampoline with clearable register residue in place. a0 through a2
  * carry its inputs, a3 carries the nonzero copied entry address and every
- * other clearable register is poisoned. The wrapper
- * uses no memory and never returns, so poisoning sp cannot corrupt the
- * kernel that made the jump. */
+ * other clearable register is poisoned. The wrapper first opens supervisor
+ * user-memory access and requests the PMM mode that masks sixteen bits, so
+ * the entered kernel's clear evidence is positive where the WARL field is
+ * implemented rather than observation of reset state. It uses no memory and
+ * never returns, so poisoning sp cannot corrupt the kernel that made the
+ * jump. */
 function probe_enter_trampoline
+    li t1, 0x40000
+    csrs sstatus, t1                /* SUM */
+    li t1, 0x300000000
+    csrs senvcfg, t1                /* PMM = 11 where implemented */
     li t1, 0x5a5a
     mv ra, t1
     mv sp, t1

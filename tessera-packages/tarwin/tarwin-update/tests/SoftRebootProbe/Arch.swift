@@ -288,9 +288,11 @@ func busyWait(nanoseconds wait: UInt64) {
         privilege: .supervisor, satp: probe_evidence(2), sstatus: probe_evidence(3),
         a0: probe_evidence(0), a1: probe_evidence(1), bootHartID: state(.bootProcessor),
         tbibPhysical: block))
-      // senvcfg bits 3 (SSE) and 2 (LPE) are the shadow-stack and landing-
-      // pad enables the reserved trampoline must leave clear.
-      && SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: probe_evidence(4))
+      // senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE), together with
+      // sstatus.SUM, are the pointer-masking, control-flow and supervisor
+      // user-access state the reserved trampoline must leave clear.
+      && SoftRebootTrampolineEntryControl.rv64Neutral(
+        senvcfg: probe_evidence(4), sstatus: probe_evidence(3))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }

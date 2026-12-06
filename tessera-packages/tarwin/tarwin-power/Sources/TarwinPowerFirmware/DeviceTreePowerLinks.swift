@@ -2,20 +2,23 @@ import KCore
 import TarwinBoot
 
 // Devicetree clock and power-domain links (Tarwin §26.3's device power
-// dependency input). The flattened tree carries the facts as phandle-led,
+// dependency input). The flattened tree carries those facts as phandle-led,
 // variable-length specifier tuples; these readers validate the whole shape
 // and preserve the exact specifier bytes by offset rather than inventing a
-// fixed-width clock or domain numbering.
+// fixed-width clock or domain numbering. Regulator supplies share the output
+// vocabulary but are scanned in DeviceTreeRegulatorLinks.swift because their
+// facts live in one single-phandle property per supply.
 
-/// One provider node found while scanning clock or power-domain links.
+/// One provider node found while scanning clock, power-domain or regulator links.
 ///
 /// `nodeNameOffset` is the byte offset of the node name in the immutable
 /// flattened tree. It is unique even when two nodes have the same text and is
 /// therefore the decoder's opaque node identity. `handle` is the node's
 /// `phandle`, or zero when it has none; zero is never a valid reference.
 /// `specifierCells` is the provider's `#clock-cells` or `#power-domain-cells`
-/// value. Disabled providers are reported so duplicate-handle and exact
-/// firmware evidence remain visible, but references to them are malformed.
+/// value, and zero for a single-phandle regulator supply. Disabled providers
+/// are reported so duplicate-handle and exact firmware evidence remain
+/// visible, but references to them are malformed.
 public struct DeviceTreeFirmwareProvider: Equatable, Sendable {
   public let nodeNameOffset: UInt64
   public let nodeNameLength: UInt64
@@ -40,14 +43,16 @@ public struct DeviceTreeFirmwareProvider: Equatable, Sendable {
   }
 }
 
-/// One consumer reference to a clock or power-domain provider.
+/// One consumer reference to a clock, power-domain or regulator provider.
 ///
 /// The specifier is not copied: `specifierOffset` is the absolute offset of
 /// its first cell in the immutable tree and `specifierCells` is the provider's
 /// declared cell count. `referenceIndex` is the zero-based ordinal of this
-/// reference inside the consumer's `clocks` or `power-domains` property.
-/// `nameOffset` and `nameLength` are the corresponding entry of `clock-names`
-/// or `power-domain-names`, or zero when the consumer has no names property.
+/// reference inside the consumer's `clocks` or `power-domains` property, or
+/// the ordinal of a regulator supply property. `nameOffset` and `nameLength`
+/// are the corresponding entry of `clock-names` or `power-domain-names`, the
+/// supply prefix of a regulator property, or zero when the consumer has no
+/// names property.
 public struct DeviceTreeFirmwareReference: Equatable, Sendable {
   public let consumerNameOffset: UInt64
   public let consumerNameLength: UInt64
@@ -103,7 +108,7 @@ public struct DeviceTreeFirmwareLinkTables: Equatable, Sendable {
   }
 }
 
-/// Why clock or power-domain links could not be read from a devicetree.
+/// Why clock, power-domain or regulator links could not be read from a devicetree.
 public enum DeviceTreeFirmwareLinkFailure: UInt8, Equatable, Sendable, Error {
   /// The blob is not a well-formed flattened devicetree, or a relevant
   /// property occurs twice in one node.
@@ -113,7 +118,8 @@ public enum DeviceTreeFirmwareLinkFailure: UInt8, Equatable, Sendable, Error {
   case malformedProvider = 2
   /// A consumer reference property is truncated, empty, names an unknown,
   /// disabled or invalid provider, has the wrong length for that provider's
-  /// specifier, or its names list is malformed or the wrong length.
+  /// specifier or single-phandle supply form, or its names list or supply
+  /// position is malformed or duplicated.
   case malformedReference = 3
   /// The caller's provider, reference or node-depth storage is too small.
   case capacity = 4
@@ -144,7 +150,7 @@ public struct DeviceTreeFirmwareLinkScanFrame {
   public init() {}
 }
 
-private enum LinkScanFailure: Error {
+enum LinkScanFailure: Error {
   case malformedTree
   case malformedProvider
   case malformedReference
@@ -156,7 +162,7 @@ private struct LinkScanCounts {
   var references = 0
 }
 
-private func linkFailure(_ failure: LinkScanFailure) -> DeviceTreeFirmwareLinkFailure {
+func linkFailure(_ failure: LinkScanFailure) -> DeviceTreeFirmwareLinkFailure {
   switch failure {
   case .malformedTree: return .malformedTree
   case .malformedProvider: return .malformedProvider
@@ -288,7 +294,7 @@ private func scanLinkNodes<Tree: ByteSource>(
 
 /// Sort the initialized provider prefix by phandle without allocation.
 /// Providers with no phandle sort first; only nonzero handles are searched.
-private func sortLinkProviders(
+func sortLinkProviders(
   _ providers: UnsafeMutableBufferPointer<DeviceTreeFirmwareProvider>, count: Int
 ) {
   guard count > 1 else { return }
@@ -329,7 +335,7 @@ private func sortLinkProviders(
 
 /// The enabled provider with a nonzero phandle, using the sorted initialized
 /// prefix. `providers` is a slice of exactly the initialized providers.
-private func linkProvider(
+func linkProvider(
   _ handle: UInt32, providers: UnsafeBufferPointer<DeviceTreeFirmwareProvider>
 ) -> DeviceTreeFirmwareProvider? {
   var low = 0
@@ -578,7 +584,8 @@ public func deviceTreeClocks<Tree: ByteSource>(
 }
 
 /// The provider record for `handle` in the initialized, sorted provider
-/// prefix returned by `deviceTreePowerDomains` or `deviceTreeClocks`.
+/// prefix returned by `deviceTreePowerDomains`, `deviceTreeClocks` or
+/// `deviceTreeRegulators`.
 ///
 /// The lookup is binary and performs no scan of unused output capacity. Nil
 /// means the handle is zero, `.max` or not a provider in that prefix; it does
@@ -623,9 +630,10 @@ public struct DeviceTreeFirmwareLinkDependency: Equatable, Sendable {
 /// edges.
 ///
 /// `references` and `providers` must be the initialized prefixes produced by
-/// one successful call to `deviceTreePowerDomains` or `deviceTreeClocks` (or
-/// a consistent pair of such prefixes). `dependencies` must have room for
-/// every reference; the returned count is normally smaller because duplicate
+/// one successful call to `deviceTreePowerDomains`, `deviceTreeClocks` or
+/// `deviceTreeRegulators` (or a consistent pair of such prefixes).
+/// `dependencies` must have room for every reference; the returned count is
+/// normally smaller because duplicate
 /// consumer/provider pairs are compacted. The projection validates every
 /// reference before the first output write, heapsorts the caller-pinned edges
 /// without allocation and compacts exact duplicate pairs. Nil means storage

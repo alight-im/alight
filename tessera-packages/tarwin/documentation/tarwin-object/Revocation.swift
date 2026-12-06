@@ -57,6 +57,16 @@ enum Revocation {
         An Object.waitAsync observer is itself an operation in flight through the capability that armed it, for the whole time the observer remains armed. Userspace-admitted observers therefore carry the exact process and handle identity in the object-owned observer slot, and rights-aware admission reserves the same exact revocation route used by every other in-flight operation. Closing that capability drains those waits in arming order and hands their opaque completion destinations back to the cancellation path; a duplicate handle to the same object, the same numeric handle in another process and kernel-owned internal observers all remain live. Because every waitAsync admission requires Wait, replacement revocation cancels those waits exactly when the withdrawn rights intersect Wait and leaves them armed when they do not. The observer set uses fixed per-object handle buckets for that lookup, so exact cancellation does not scan unrelated objects or collapse all waits on one object into a shared fate. If a repeating wait already has one completion in flight, that queued completion remains the terminal-reporting owner and close must not synthesize a second terminal packet for the same operation.
         """#)
 
+        DocText("Synchronous waits").docHeading(1).tocID("sync-waits")
+
+        DocText(#"""
+        Object.wait is also an in-flight operation for the whole time its thread is blocked. It is not merely a scheduler sleep: admission depends on Wait authority through the exact handle, close of that handle must cancel it, replacement that withdraws Wait must cancel it, and object destruction must complete it in the same registration order as every other object operation. The revocation layer therefore records blocking waits directly in the object-owned operation registry rather than in a second object population. A nonzero wait mask marks the record as a synchronous wait; zero is not a legal wait mask and remains the exact not-a-wait marker. Timeout and thread interruption are ordinary bounded-wait endings rather than capability cancellation, but they still retire the operation ticket and route exactly once.
+        """#)
+
+        DocText(#"""
+        Signal publication has one deterministic ordering edge: the object signal word is updated, satisfied synchronous waiters complete in operation registration order with the exact satisfying signal intersection copied into terminal evidence, and only then asynchronous observers are delivered in arming order. Because the blocking wait lives in the same operation registry, close, replacement, destruction and exact route accounting need no parallel cancellation convention; an intrusive synchronous-wait chain keeps signal publication bounded to that subpopulation rather than ordinary unrelated operations. An already satisfied wait completes at admission and occupies neither an operation slot nor a route; there is no representable instant in which close can cancel a wait that userspace has already completed.
+        """#)
+
         DocText("Wait route lifetime").docHeading(2).tocID("wait-route-lifetime")
 
         DocText(#"""

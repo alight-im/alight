@@ -96,7 +96,7 @@ enum FoundationSpecAuditConversionVerification {
         DocText("Checkpoint result").docHeading(1).tocID("checkpoint-result")
 
         DocText(#"""
-        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, shard-index and list-level metadata scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 981 flat nodes with zero warnings or other diagnostics. All eighteen section catalogue links on the shard index resolve to their section pages.
+        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, shard-index and list-level metadata scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 982 flat nodes with zero warnings or other diagnostics. All eighteen section catalogue links on the shard index resolve to their section pages.
         """#)
 
         DocText(#"""

@@ -32,6 +32,10 @@ enum EnergyClocksGuide {
         Consumer clock and power-domain references are validated firmware links, not guessed device dependencies. `deviceTreeClocks` and `deviceTreePowerDomains` resolve every phandle against the provider's `#clock-cells` or `#power-domain-cells` width, preserve the exact specifier cells in the immutable tree and keep the consumer's own clock or domain names as positions rather than copied strings. `deviceTreeFirmwareLinkDependencies` then collapses repeated references to unique consumer-to-provider ordering facts. DeviceKit still owns the final mapping from a firmware node to a registry device; the decoder neither invents that mapping nor treats a shared clock index as a second dependency.
         """#)
 
+        DocText(#"""
+        Regulator supplies use a different devicetree shape and are decoded differently. Every `<supply>-supply` property of an enabled consumer is one single-phandle link; the prefix is the exact supply position, not a semantic request the kernel may reinterpret. `deviceTreeRegulators` accepts a target as regulator evidence even when the rail node has no optional regulator properties, because simple fixed rails can be identified by being referenced, while unrelated phandle nodes stay outside the regulator namespace. A regulator's own `vin-supply` is part of the same graph, so dependency projection orders a rail behind the rail feeding it as well as a device behind its supply.
+        """#)
+
         DocText("Firmware interfaces").docHeading(1).tocID("firmware")
 
         DocText(#"""

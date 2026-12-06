@@ -55,6 +55,19 @@ rule 1: compiled with strict memory safety.
   the shared memory of that driver instance is no longer interpretable. The
   set copies no endpoint, stores no operation history and never scans the
   scheduler slab.
+- `BlockKernelPortDevice` is the production data-plane composition above
+  that fanout. It can be constructed only from a live authenticated control
+  registration, builds its `PortBlockQueue` from exactly that registration
+  rather than transcribed geometry, submits client work only through
+  `BlockQosSubmission.stamped`, and keeps terminal release separate from
+  completion acceptance. Driver replacement is one ordered operation:
+  control-plane admission of a different instance with the unchanged shape,
+  validation of fresh position-bound replacement rings, publication stop,
+  exact old-backend drain evidence, epoch recovery and only then exchange of
+  the ring attachment. Removal uses the same drain-first rule, proves the
+  control entry still carries this attachment's unchanged shape — the serving
+  driver may already be the admitted replacement — and erases the control
+  identity only after the scheduler has made its live work terminal.
 - `BlockKernelPortSpace` is the object-space boundary. `KernelPortSpace`
   satisfies it with the production lookups: open-port resolution under the
   port lock, retained-port revisits running the completion queue beneath
@@ -104,7 +117,21 @@ per-lane bound stops a busy lane from taking a whole multi-queue turn, an
 unresolved payload on one lane still lets the other publish, completion
 fanout consumes hostile wrong-operation evidence without retiring it before
 the exact record, and a pair bound to the wrong hardware position cannot
-construct the attachment. `ControlRingTests` composes the authenticated
+construct the attachment. `PortDeviceTests` composes the production device
+attachment with authenticated control state, two real ring pairs, QoS
+stamping and the port-backed scheduler: construction before registration is
+impossible, a ceiling-capped client request reaches the registered lane with
+its enforced class, recovery is refused before replacement control admission
+and on failed drain evidence, successful recovery replays the same stamped
+operation byte-exactly under the new epoch on fresh rings with payload
+resolution re-entered, stale-epoch completion evidence is consumed without
+retiring work, terminal release returns the one port credit, removal erases
+control identity only after drain-backed terminal transition, a control entry
+after replacement control admission still removes the old data plane, a
+re-registered shape is not stolen by the stale attachment, and recovery at a
+full control directory and pending slab still replays every live operation
+exactly once across both hardware lanes.
+`ControlRingTests` composes the authenticated
 control binding with real ring memory and the fixed control directory:
 registration then health is admitted in order through the bound consumer,
 a one-record budget preserves the second record for the next turn, polling
