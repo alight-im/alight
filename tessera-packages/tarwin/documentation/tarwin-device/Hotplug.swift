@@ -1,0 +1,69 @@
+import DocKit
+
+/// Conceptual guide to PCI Express hot-plug and machine inventory
+/// reconciliation: slot events, resource assignment, registry publication,
+/// removal commitment and addition discovery as one ordering problem.
+@DocPage(title: "Device hot-plug reconciliation", path: "tarwin/device/hotplug")
+enum TarwinDeviceHotplugGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Hot-plug is not complete when a pin changes state or a driver process is restarted. It is a serialized machine transition: hardware events are noticed, new requesters are fenced, resources are assigned, a complete inventory is reconciled, old generations are torn down, removal is committed in DeviceKit supervision and only then are additions matched and probed. Skipping any ordering edge can expose two machine generations at once.
+        """#)
+
+        DocText("Slot control").docHeading(1).tocID("slot-control")
+
+        DocText(#"""
+        `PciHotPlugSlot` is the register-level controller for one PCI Express hot-plug slot. It acknowledges latched slot-status events, applies power and indicator policy, waits for link and configuration readiness without sleeping, reports arrival only after function zero answers, implements the attention-button abort interval, supports software eject and reports surprise removal before writing further slot state.
+        """#)
+
+        DocText(#"""
+        The controller is deliberately polled by the port owner through interrupt and timer service. It neither allocates nor takes a lock. Command completion, link training, settle time and retry time are explicit machine states, so a stalled command or link is visible rather than hidden behind an asynchronous callback.
+        """#)
+
+        DocText("Resource assignment").docHeading(1).tocID("resource-assignment")
+
+        DocText(#"""
+        A card inserted after firmware boot normally has no BAR addresses. `assignHotPluggedBars` uses the bus numbers and memory windows firmware reserved below the hot-plug port, disables decode and bus mastering in every discovered function, sizes memory BARs and assigns whole-granule apertures. Prefetchable and non-prefetchable windows are distinct, 32-bit BARs remain below 4 GiB, and no two apertures share a memory-management granule.
+        """#)
+
+        DocText(#"""
+        Hot-plugged bridge hierarchies are numbered depth first inside firmware's reserved bus range. Child bridge windows are recursively sized from the exact demand below them and written back with megabyte granularity. Unplaceable BARs and unconfigurable bridges are exact evidence; the rest of the hierarchy is served rather than the whole card being rejected by one unrelated failure.
+        """#)
+
+        DocText("Kernel reconciliation").docHeading(1).tocID("kernel-reconciliation")
+
+        DocText(#"""
+        Arrival and removal both require a complete machine inventory. `HardwareRegistry.stage` compares the snapshot with the committed machine, expands changed groups and descendants, orders removals leaf first and additions parent first, and freezes slot admission while a transaction is staged. `commit` retires affected groups through the same idempotent teardown sequence used by restart.
+        """#)
+
+        DocText(#"""
+        The kernel-side publication boundary is `KernelDeviceSpace.publishHotplug`. It freezes admission before enumeration, accepts only a complete caller-pinned `DeviceHotplugInventory`, stages it centrally and runs restart-aware commit. This is the point at which removal stops being a slot observation and becomes registry, lease, DMA and data-path truth.
+        """#)
+
+        DocText("DeviceKit batch closure").docHeading(1).tocID("devicekit-batch")
+
+        DocText(#"""
+        DeviceKit removal is asynchronous because prepare and stop are driver calls. `DeviceKitHardwareRemovalCoordinator` commits every scripted node before the first call, keeps independent subtrees concurrent and each subtree serialized, and retires nodes exactly once at the batch-wide barrier. A crash or hang during removal does not consume restart budget or launch a replacement for hardware that is leaving.
+        """#)
+
+        DocText(#"""
+        `DeviceKitHotplugReconciliation` closes the whole batch. Registry publication is inert until the removal barrier; when the barrier completes, supervision retirement precedes mirror application, stable-identity policy is installed before first match, and parent-first probe actions are emitted only after that. Malformed policy fails closed before addition mutation, while already removed hardware still leaves the registry because removal has priority.
+        """#)
+
+        DocText("Partial failure").docHeading(1).tocID("partial-failure")
+
+        DocText(#"""
+        Partial completion is explicit. An uncertain hardware teardown keeps the registry transaction pending. A partial registry mirror application names committed and uncommitted rows rather than pretending either total success or total failure. A retry continues the same transaction suffix after capacity or inventory evidence is repaired. Late transport answers are stale by token and generation.
+        """#)
+
+        DocText(#"""
+        Coalescing is allowed only where identity cannot be lost. Repeated hardware notifications freeze admission again and can supersede an unfinished enumeration, but the complete snapshot reconciled afterwards must represent the machine as it is then. Removal evidence must remain stronger than addition enthusiasm: no addition may be probed before the removal barrier that protects its generation.
+        """#)
+
+        DocText("Evidence boundaries").docHeading(1).tocID("evidence-boundaries")
+
+        DocText(#"""
+        The QEMU hot-plug guest exercises slot control, BAR assignment, registry reconciliation, SMMU teardown, block-request completion and reinsertion over a real booted kernel image on the model machine. Hosted machine tests exercise the register state machine in a different evidence class. Neither is physical hot-plug acceptance, and neither covers ACPI SHPC, Thunderbolt or every firmware latch/interlock variant.
+        """#)
+    }
+}

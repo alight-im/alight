@@ -81,19 +81,28 @@ public struct ParavirtualHypervisor: Equatable, Sendable {
   public let stealTime: Bool
   public let kick: Bool
   public let yield: Bool
+  /// x64: the KVM-compatible host says its clocksource will not change under
+  /// the guest. Together with the record's stable-counter flag this is the
+  /// evidence required before one clock sample can be used machine-wide;
+  /// absence keeps use per-vCPU rather than manufacturing stability. The
+  /// other architectures reserve it because their architectural counter is
+  /// already the clock contract.
+  public let stableClock: Bool
   /// x64: the base of the KVM-compatible feature block that was accepted, or
   /// zero when no such block exists. The other architectures reserve it.
   public let featureBase: UInt32
 
   @_semantics("tarwin.context.any")
   public init(
-    tarwin: Bool, clock: Bool, stealTime: Bool, kick: Bool, yield: Bool, featureBase: UInt32
+    tarwin: Bool, clock: Bool, stealTime: Bool, kick: Bool, yield: Bool,
+    stableClock: Bool = false, featureBase: UInt32
   ) {
     self.tarwin = tarwin
     self.clock = clock
     self.stealTime = stealTime
     self.kick = kick
     self.yield = yield
+    self.stableClock = stableClock
     self.featureBase = featureBase
   }
 
@@ -130,6 +139,7 @@ public struct ParavirtualHypervisor: Equatable, Sendable {
       stealTime: features & ParavirtualGuestABI.x64StealTimeFeature != 0,
       kick: features & ParavirtualGuestABI.x64KickFeature != 0,
       yield: features & ParavirtualGuestABI.x64YieldFeature != 0,
+      stableClock: features & ParavirtualGuestABI.x64StableClockFeature != 0,
       featureBase: featureBase)
   }
 
@@ -163,7 +173,7 @@ public struct ParavirtualHypervisor: Equatable, Sendable {
     // neither even when it implements PV_TIME.
     return ParavirtualHypervisor(
       tarwin: tarwin, clock: true, stealTime: stealTime, kick: tarwin, yield: tarwin,
-      featureBase: 0)
+      stableClock: false, featureBase: 0)
   }
 
   /// rv64 feature detection under a hypervisor. Being in VS-mode is already
@@ -175,6 +185,6 @@ public struct ParavirtualHypervisor: Equatable, Sendable {
     let tarwin = probe(ParavirtualGuestABI.sbiTarwin)
     return ParavirtualHypervisor(
       tarwin: tarwin, clock: true, stealTime: probe(ParavirtualGuestABI.sbiStealTime),
-      kick: tarwin, yield: tarwin, featureBase: 0)
+      kick: tarwin, yield: tarwin, stableClock: false, featureBase: 0)
   }
 }

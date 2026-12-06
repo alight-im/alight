@@ -123,6 +123,24 @@ private func validMirrorRequestTarget(_ path: String) -> Bool {
   return !path.isEmpty
 }
 
+/// Parse one HTTP content-length field value. The wire form is decimal
+/// digits only; signs and embedded whitespace are not alternate spellings a
+/// validator may accept because another reader of the same response need
+/// not accept them.
+private func mirrorDocumentContentLength(_ value: String) -> Int? {
+  guard !value.isEmpty else { return nil }
+  var length = 0
+  for byte in value.utf8 {
+    guard byte >= 0x30, byte <= 0x39 else { return nil }
+    let digit = Int(byte - 0x30)
+    let (timesTen, multiplyOverflow) = length.multipliedReportingOverflow(by: 10)
+    let (sum, addOverflow) = timesTen.addingReportingOverflow(digit)
+    guard !multiplyOverflow, !addOverflow else { return nil }
+    length = sum
+  }
+  return length
+}
+
 /// One incremental parse of the bytes a mirror answered with. The document
 /// is `complete` as soon as its framing is satisfied - a mirror that keeps
 /// the connection open for reuse must not stall the fetch past the end of
@@ -178,7 +196,12 @@ private func mirrorDocumentParse(
       throw TrainMirrorDiscoveryError.documentCoded(path)
     }
     if name == "content-length" {
-      guard let length = Int(value), length >= 0 else {
+      // A second length makes the body boundary ambiguous even when the two
+      // values agree: intermediaries are not required to collapse or even
+      // interpret duplicate length fields in the same order as this reader.
+      // Discovery validation is exact, so the only admissible framing is one
+      // length field (or connection close when none exists).
+      guard contentLength == nil, let length = mirrorDocumentContentLength(value) else {
         throw TrainMirrorDiscoveryError.documentFraming(path)
       }
       contentLength = length

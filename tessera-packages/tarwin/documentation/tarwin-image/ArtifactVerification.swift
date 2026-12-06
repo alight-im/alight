@@ -1,0 +1,73 @@
+import DocKit
+
+/// Conceptual guide to the `tarwin-image` verification pipeline, including
+/// independent signed-image inspection, boot-set verification and staged
+/// emulator handoff evidence.
+@DocPage(title: "Tarwin artifact verification pipeline", path: "tarwin/image/verification")
+enum ArtifactVerificationGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        The verification pipeline is arranged so a release system can ask independent questions of an artifact instead of believing the tool that happened to produce it. Linking proves conversion and layout. Signing proves only that exact artifact bytes and evidence were bound together at signing time. Composition proves archive membership and boot-set configuration shape. Boot signing binds the archive digest into a TSG1 envelope. Verification inspects the finished artifact with independent roots, revocations, trusted time and policy. Staging then produces an emulator handoff and proves the exact bytes it emitted are admissible boot evidence.
+        """#)
+
+        DocText("Link boundary").docHeading(1).tocID("link-boundary")
+
+        DocText(#"""
+        `tarwin-image-link` starts with an explicitly static ELF64 input. It rewrites a protected layout, consumes dynamic relocations, derives native loader records, canonicalizes section and note metadata and produces a deterministic image plus a manifest. A successful link is not authentication. It is producer evidence that no foreign dynamic loader contract, malformed memory geometry or unsigned metadata ambiguity survived conversion.
+        """#)
+
+        DocText(#"""
+        The same inspection powers validation. `inspectImageArtifact` on an unsigned image consumes the full ELF, notes, relocation, loader-record and role structure. On a signed image it first isolates the signature envelope, verifies the Ed25519 and ML-DSA-65 proofs against the leaf keys of the carried chain, then inspects the immutable bytes those proofs cover. There is no mode in which byte-level structure is skipped because a signature exists.
+        """#)
+
+        DocText("Authentication boundary").docHeading(1).tocID("authentication-boundary")
+
+        DocText(#"""
+        Self-contained signature proof and installation authentication are separate facts. An artifact can carry a mathematically valid chain and still be unusable because no enrolled root issued it, a certificate in the chain is revoked, the trusted time is outside certificate validity, the signer class cannot occupy the target boot-set slot or train and CPU evidence does not admit the artifact. `verifyImageArtifact` composes these checks only when the caller supplies independent evidence.
+        """#)
+
+        DocText(#"""
+        For a kernel image this includes the native kernel-image authentication contract: exact loaded-extent census, certificate-chain and signature validation, build identity, image role, train and TIR version facts, target and scalable-vector constraints. Non-kernel members use the native non-kernel authentication contract appropriate to their role. Verification does not flatten these into a generic “signed file” result because boot evidence is role-specific.
+        """#)
+
+        DocText("Boot-set verification").docHeading(1).tocID("boot-set-verification")
+
+        DocText(#"""
+        A boot set is a TIRA archive whose fixed members and policy drivers are named by an authenticated inventory and a canonical TSSC configuration. `verifyBootSetArtifact` authenticates the inventory and configuration before member validation, proves canonical image equivalence where the composition format requires it, checks debug-option coherence and then verifies every required member. The kernel must carry the exact inventory digest bound by the inventory authenticator; init, devicekit, libtessera and each driver must satisfy their required native-image roles.
+        """#)
+
+        DocText(#"""
+        A detached TSG1 envelope is verified over the archive digest. The envelope can add chain and time evidence, but it cannot make archive bytes optional or substitute signer identity for member structure. The verification report distinguishes archive validation, signature proof and authentication rejection so callers do not accidentally treat unrelated failure causes as interchangeable.
+        """#)
+
+        DocText("Command surface").docHeading(1).tocID("command-surface")
+
+        DocText(#"""
+        `tarwin-image-verify` has a deliberately small stable interface. Single-image mode takes the artifact and explicit `--kind` when needed. Boot-set mode takes the archive, optional detached signature, trust roots, revocations, trusted time and driver signer policy. `--authenticate` is the boundary between structural/proof validation and installation authentication; absent `--authenticate`, the command does not claim enrollment evidence it was not given.
+        """#)
+
+        DocText(#"""
+        Reports are stable key/value lines so release automation can compare outcomes without scraping prose. They are evidence reports, not success theatre: unsigned bring-up is represented as unsigned, verification without authentication is represented distinctly from authenticated verification, and failure exits nonzero. This matters because release decisions must consume typed evidence rather than infer meaning from command output text.
+        """#)
+
+        DocText("Staged boot evidence").docHeading(1).tocID("staged-boot-evidence")
+
+        DocText(#"""
+        `tarwin-image-stage` is host-side emulator evidence, not a claim of physical firmware boot. It derives a synthetic but structurally explicit memory map, chooses exact kernel placement, emits kernel bytes, boot-set bytes, boot-information block and memory-map bytes, then re-reads the emitted handoff through TarwinBoot's deep ownership admission. The result is useful precisely because the bytes fed to the emulator are the bytes admitted by the proof.
+        """#)
+
+        DocText(#"""
+        The staging boundary therefore complements rather than replaces boot-set verification. Verification says what the archive is and whether installation evidence admits it. Staging says one exact physical arrangement of that archive is coherent handoff evidence. Physical firmware acceptance, hardware entropy and platform boot policy remain outside the package's evidence claim.
+        """#)
+
+        DocText("Failure philosophy").docHeading(1).tocID("failure-philosophy")
+
+        DocText(#"""
+        The pipeline fails closed at type boundaries. Bad ELF bytes do not become an unsigned native-image candidate. A candidate with an invalid signature proof does not become an authenticated candidate. A boot set with an invalid member does not produce partial boot-set validation. A handoff with unreadable firmware backing or overlapping ownership extents does not become a bootable handoff because the kernel bytes themselves are valid.
+        """#)
+
+        DocText(#"""
+        This separation is what makes independent verification meaningful. Each artifact either proves its next boundary or stops there with a precise rejection. No layer repairs bytes, guesses absent policy or silently downgrades authentication to structural success.
+        """#)
+    }
+}

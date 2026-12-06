@@ -23,6 +23,10 @@ public protocol PortEnterCaller {
   mutating func park(_ ticket: Scheduler.Ticket) -> PortWaitEnd
 }
 
+/// The outcome of one `Port.enter` step. `blocked` carries the scheduler
+/// ticket of an already-enrolled waiter: the ticket is parked exactly once
+/// by the caller, and readiness, a peer doorbell or a spurious wake are the
+/// only ways the wait ends.
 public enum PortEnterOutcome<Ticket> {
   case completed(CallResult)
   case blocked(Ticket)
@@ -32,6 +36,11 @@ private func enterError(_ code: UInt32) -> CallResult {
   CallResult(status: syscallStatus(code, 1))
 }
 
+/// The `Port.enter` system call in the two steps a trap layer needs when
+/// its thread switch happens outside the system call frame: `begin`
+/// validates, consumes submissions and flushes completions under the port
+/// lock, and the caller parks a blocked outcome exactly once before
+/// re-entering.
 public enum SplitPortEnterCalls {
   /// Validate, consume submissions and flush completions under the port lock.
   /// A blocked outcome is already enrolled; the caller must park it exactly

@@ -28,7 +28,7 @@ let package = Package(
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
-      ]),
+      ], swiftSettings: [.enableExperimentalFeature("SuppressedAssociatedTypes")]),
     .target(
       name: "TarwinFirmware",
       dependencies: [

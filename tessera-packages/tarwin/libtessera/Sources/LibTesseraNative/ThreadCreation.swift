@@ -16,6 +16,16 @@ public enum ThreadPointerSide: Sendable {
   case blocksAbove
   /// x64: blocks below the thread control block.
   case blocksBelow
+
+  /// The side the instruction set being compiled uses (TVISA.md section
+  /// 19.2). This is architecture fact, never a runtime choice.
+  public static var native: ThreadPointerSide {
+    #if arch(x86_64)
+      return .blocksBelow
+    #else
+      return .blocksAbove
+    #endif
+  }
 }
 
 /// One loaded image's TLS template, in load order (the executable first).
@@ -69,6 +79,7 @@ public struct TLSLayout: Sendable {
     for image in images {
       guard image.alignment != 0, image.alignment & (image.alignment - 1) == 0,
         image.initializedBytes <= image.size, image.alignment <= 1 << 30,
+        image.initializedBytes == 0 || image.template != 0,
         let end = Self.place(image, after: extent, side: side)
       else { return nil }
       extent = end
@@ -174,6 +185,26 @@ public struct ThreadRuntime: ~Copyable {
 }
 
 extension LibTessera {
+  /// Builds the process-wide thread runtime from the kernel's own Machine
+  /// and Limits system-information records. This is the correct starting
+  /// point for `threadSpawn(…runtime:)`: the page size and default stack
+  /// size are never assumed, while the TLS side is the architecture's fixed
+  /// TVISA rule. `images` must remain valid for every spawn that uses the
+  /// returned runtime.
+  public mutating func threadRuntime(
+    stackProtector: UInt64, images: UnsafeBufferPointer<TLSImage>
+  ) throws(TesseraError) -> ThreadRuntime {
+    let machine = try machineInfo()
+    let limits = try limitsInfo()
+    guard
+      let runtime = ThreadRuntime(
+        side: .native, pageSize: UInt64(machine.pageSize),
+        defaultStackSize: UInt64(limits.defaultStackSize), stackProtector: stackProtector,
+        images: images)
+    else { throw TesseraError(.badState, subsystem: .kernel) }
+    return runtime
+  }
+
   /// Train-private `Thread.create`: a suspended thread on a stack mapping
   /// with at least 64 KiB of guard below it and a control block address.
   public mutating func threadCreate(

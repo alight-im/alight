@@ -147,7 +147,7 @@ final class Blake3Tests: XCTestCase {
       }
       let proofs = proveAll(bytes, chunkCount: chunkCount)
       XCTAssertEqual(UInt64(proofs.count), chunkCount)
-      identifier.withUnsafeBytes { id in
+      withUnsafeBytes(of: identifier) { id in
         for index in 0..<chunkCount {
           var chunk = Array(chunkBytes(bytes, index))
           let verified = chunk.withUnsafeMutableBytes { chunk in
@@ -179,7 +179,7 @@ final class Blake3Tests: XCTestCase {
       return
     }
     XCTAssertEqual(proof.depth, 0)
-    let verified = identifier.withUnsafeBytes { id in
+    let verified = withUnsafeBytes(of: identifier) { id in
       blake3VerifyChunk(
         chunkBytes: .init(start: nil, count: 0), chunkIndex: 0, chunkCount: 1,
         proof: proof, buildIdentifier: id)
@@ -197,7 +197,7 @@ final class Blake3Tests: XCTestCase {
     // Flip one bit in the first byte of chunk 1; its proof must now fail
     // while a neighbor chunk still proves.
     bytes[1024] ^= 0x01
-    identifier.withUnsafeBytes { id in
+    withUnsafeBytes(of: identifier) { id in
       var chunk = Array(chunkBytes(bytes, 1))
       let corrupted = chunk.withUnsafeMutableBytes { chunk in
         blake3VerifyChunk(
@@ -224,7 +224,7 @@ final class Blake3Tests: XCTestCase {
     guard let identifier = bytes.withUnsafeBytes({ blake3Digest(of: $0) })
     else { return XCTFail("digest missing") }
     let proofs = proveAll(bytes, chunkCount: chunkCount)
-    identifier.withUnsafeBytes { id in
+    withUnsafeBytes(of: identifier) { id in
       var chunk = Array(chunkBytes(bytes, 2))
       chunk.withUnsafeMutableBytes { chunk in
         let bytes = UnsafeRawBufferPointer(
@@ -318,7 +318,7 @@ final class Blake3Tests: XCTestCase {
       let pageStart = Int(pageIndex) * pageSize
       let firstChunk = UInt64(pageStart / 1024)
       return bytes[pageStart..<pageStart + pageSize].withUnsafeBytes { page in
-        identifier.withUnsafeBytes { id in
+        withUnsafeBytes(of: identifier) { id in
           blake3VerifyPage(
             pageBytes: page, firstChunk: firstChunk, chunkCount: chunkCount,
             buildIdentifier: id,
@@ -348,7 +348,7 @@ final class Blake3Tests: XCTestCase {
     else { return XCTFail("digest missing") }
     let proofs = proveAll(bytes, chunkCount: chunkCount)
     bytes.withUnsafeBytes { page in
-      identifier.withUnsafeBytes { id in
+      withUnsafeBytes(of: identifier) { id in
         // Positive control.
         XCTAssertTrue(
           blake3VerifyPage(
@@ -384,7 +384,7 @@ final class Blake3Tests: XCTestCase {
     guard let identifier = bytes.withUnsafeBytes({ blake3Digest(of: $0) })
     else { return XCTFail("digest missing") }
     let proofs = proveAll(bytes, chunkCount: chunkCount)
-    identifier.withUnsafeBytes { id in
+    withUnsafeBytes(of: identifier) { id in
       bytes[1024..<1025].withUnsafeBytes { last in
         XCTAssertTrue(
           blake3VerifyChunk(
@@ -473,7 +473,7 @@ final class Blake3Tests: XCTestCase {
     backing.withUnsafeBufferPointer { nodes in
       guard let table = Blake3ChainTable(nodes: nodes, imageChunkCount: chunkCount)
       else { return XCTFail("filled table rejected") }
-      identifier.withUnsafeBytes { id in
+      withUnsafeBytes(of: identifier) { id in
         var intact = Array(chunkBytes(bytes, 2))
         XCTAssertTrue(
           intact.withUnsafeMutableBytes { chunk in

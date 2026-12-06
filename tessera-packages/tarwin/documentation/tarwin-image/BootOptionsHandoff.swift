@@ -1,0 +1,70 @@
+import DocKit
+
+/// Conceptual guide to boot options, physical kernel placement and validation
+/// of the Appendix A.1 kernel handoff.
+@DocPage(title: "Boot options and kernel handoff", path: "tarwin/image/boot-options")
+enum BootOptionsHandoffGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        The boot chain hands the kernel two different kinds of facts. Command options are a small policy word describing early behavior. The Appendix A.1 handoff is physical evidence: where the kernel image is, where the boot set is, what memory exists, which firmware tables are reachable, whether graphics and logging were established and how startup may recover or panic safely. `tarwin-image/bootopts` is the kernel-side authority for validating that evidence against the exact image geometry the boot chain claims to have used.
+        """#)
+
+        DocText("Command options").docHeading(1).tocID("command-options")
+
+        DocText(#"""
+        Train 26.11.1 assigns bits zero through four. In order they suppress the boot splash, suppress the early console, keep the early console, request verbose bootstrap logging and request extended startup checks. Bits five through 63 are unassigned. An unassigned bit is malformed input, not a forward-compatible hint, because the handoff is exact evidence for the current train rather than an open vendor extension word.
+        """#)
+
+        DocText(#"""
+        Keeping the early console and verbose bootstrap logging reveal internal boot state, so they are debug-image-only options. The kernel decodes the handoff together with the authenticated image's debug flag. It rejects debug-only bits on a non-debug image instead of silently masking them, because masking would turn policy corruption into a different observable boot policy.
+        """#)
+
+        DocText(#"""
+        Tarboot has a signer-class mirror of the assignment. Boot sets signed by a Tessera release or user-platform signer may request any assigned bit; device, developer and unsigned configurations receive no allowance. The mirror exists only because importing the kernel boot-option package would create a package cycle. Parity tests compare every bit position, every subset admissible under the full signer allowance and the kernel's debug-only decode behavior across the public surfaces.
+        """#)
+
+        DocText("Exact kernel placement").docHeading(1).tocID("exact-kernel-placement")
+
+        DocText(#"""
+        Kernel physical placement is not a best-effort loader hint. The architecture defines exactly 2^18 uniformly possible position indices, each separated by the strictest load alignment of the image. On 4 KiB architectures this means one-byte granularity within the position lattice even though the base address itself is page aligned. The implementation derives the position from uniform random bits with rejection only for out-of-range values, never by modulo reduction.
+        """#)
+
+        DocText(#"""
+        The complete proof has three parts. First the architecture geometry is exact: image bytes, page/alignment facts and position count match the architecture position table. Second the physical interval is memory-map backed, aligned and disjoint from all non-owned extents. Third the handoff's measured kernel extent, entry base and geometry values agree bit-for-bit with the link-time image inspection. The kernel-side validator composes those facts rather than trusting a physical address because it appears in a memory-map region.
+        """#)
+
+        DocText("Handoff shape").docHeading(1).tocID("handoff-shape")
+
+        DocText(#"""
+        A boot-information block begins with its magic, revision, size and architecture fields, then carries physical addresses and sizes for the kernel image, boot-set archive, memory map, firmware tables, event log, framebuffer, entropy, panic record and recovery data. The block itself must be in memory reserved to the handoff and must not overlap the memory-map array it names. Revision facts and reserved bytes are consumed exactly; unknown or nonzero reserved state is rejected before deeper validation.
+        """#)
+
+        DocText(#"""
+        The memory map is a sorted, non-overlapping array of physical regions with a base, length, ownership kind and attributes. Kernel memory, tarboot memory, loader-reserved memory, boot data, firmware runtime code and unusable memory are not backing for firmware tables or boot-owned byte ranges. Reserved memory, firmware runtime data, ACPI-reclaimable memory, ACPI NVS and persistent memory can back firmware tables only when the bytes are readable.
+        """#)
+
+        DocText(#"""
+        EFI read-protected memory (`EFI_MEMORY_RP`, attribute bit 0x2000) is therefore not firmware-table backing even if the region kind nominally is. This is an ownership fact shared with TarwinBoot's deep admission: an RSDP, device-tree header or fixed UEFI system-table prefix is covered only when every required byte lies in readable backing. The kernel does not partially accept a table, infer alignment or continue with a table it cannot read.
+        """#)
+
+        DocText("Ownership validation").docHeading(1).tocID("ownership-validation")
+
+        DocText(#"""
+        `validateKernelHandoffStructure` validates the complete handoff in one pass over the memory map after arithmetic-independent structural checks. It proves containment and ownership for the exact kernel extent, boot-set archive, handoff block, memory-map array, event log, framebuffer pixels and panic record, and proves the structural prefixes of firmware tables are backed and readable. It rejects overlap between every pair of owned extents, including firmware tables, logs, the kernel and framebuffer memory.
+        """#)
+
+        DocText(#"""
+        Entropy is structural evidence as well. The handoff carries eight 64-bit seed words, 64 bytes in total, and the depth validator rejects the all-zero state because a conforming platform source cannot be distinguished there from memory that was never filled. This prevents an attacker-controlled or accidentally zeroed seed from masquerading as randomness evidence.
+        """#)
+
+        DocText(#"""
+        Validation is intentionally fail-closed and non-cryptographic. Cryptographic authenticity belongs to the boot-set verification boundary; ownership validation proves that authentic metadata cannot describe impossible or unsafe machine state. A boot chain that emits correct signatures but corrupt or mutually contradictory physical evidence still must not enter the kernel.
+        """#)
+
+        DocText("Consumer parity").docHeading(1).tocID("consumer-parity")
+
+        DocText(#"""
+        The kernel-side reader first uses the byte-level handoff reader from TarwinBoot, then applies exact image geometry and ownership depth. TarwinBoot's ownership admission and the kernel-side validator therefore must agree on readable firmware backing for the same wire bytes. Tests exercise that agreement directly for accepted readable backing and for EFI read-protected backing, rather than comparing source text or duplicating a list of numeric facts.
+        """#)
+    }
+}

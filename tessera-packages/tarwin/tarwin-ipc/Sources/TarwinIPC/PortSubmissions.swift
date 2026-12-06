@@ -87,12 +87,18 @@ public enum PortSubmissionOpcode: UInt32 {
   public static func operation(_ opcode: UInt32) -> UInt32 { opcode & 0x00ff_ffff }
 }
 
+/// The firing mode of a signal wait submitted through a ring: fire once,
+/// repeat, or report only edges. The values are the wire encoding of the
+/// submission record's option bits, shared with `Object.waitAsync`.
 public enum WaitOptions: UInt64, Equatable {
   case once = 0
   case `repeat` = 1
   case edge = 2
 }
 
+/// The decoded operands of a wait-signal submission record: the signal
+/// mask, which must be nonzero because a wait on nothing could never
+/// complete, and its firing mode.
 public struct SignalWaitSubmission {
   public let mask: UInt32
   public let options: WaitOptions
@@ -103,6 +109,10 @@ public struct SignalWaitSubmission {
   }
 }
 
+/// The decoded operands of a timer submission record: the first deadline,
+/// the period of a periodic arming (zero for one-shot), the coalescing
+/// slack and whether the timer is a wake source, which the backend admits
+/// only for a process holding `tessera.power.wake`.
 public struct TimerSubmission {
   public let first: UInt64
   public let period: UInt64
@@ -116,6 +126,11 @@ public struct TimerSubmission {
   }
 }
 
+/// The decoded operands of a channel write or read submission record: the
+/// user ranges of the message bytes and handle array. For a write they are
+/// input dimensions and oversize is malformed; for a read they are output
+/// capacities the drain narrows to one maximum legal message before
+/// pinning.
 public struct ChannelMessageSubmission {
   public let bytesAddress: UInt64
   public let byteCount: UInt64
@@ -206,6 +221,10 @@ public struct ChannelCallParameters {
   }
 }
 
+/// One validated core payload of a port submission ring: the IPC, timer
+/// and signal operation set TarwinIPC itself interprets. Every other
+/// asynchronous system call travels in opcode namespace one as a
+/// `PortCallSubmission` decoded by its owning package (IP-055).
 public enum PortSubmissionPayload {
   case signalWait(SignalWaitSubmission)
   case timer(TimerSubmission, periodic: Bool)

@@ -15,6 +15,10 @@ public enum SignalArmResult: Equatable {
   case busy
 }
 
+/// The result of arming one signal wait submitted through a port ring: the
+/// arm outcome itself and the number of waiters the destination port must
+/// wake, reported separately because the ring turn cannot perform the wake
+/// while its locks are held.
 public struct SignalRingArmResult: Equatable {
   public let status: SignalArmResult
   public let wake: Int
@@ -31,6 +35,11 @@ public protocol SignalPorts: ~Copyable {
   mutating func wake(port: UInt64, count: Int)
 }
 
+/// Fixed storage of one armed signal observer: the destination port and
+/// operation token, the mask and edge selection, whether the wait is
+/// one-shot or repeating, and the embedded chain links of its object's
+/// observer list. Slots come from the pinned slab of the list they belong
+/// to and are never allocated.
 public struct ObserverSlot {
   fileprivate var next = -1
   fileprivate var linkPrevious = -1

@@ -10,6 +10,11 @@ public enum BootChainOutcome: Equatable {
   case failed(BootChainFailure)
 }
 
+/// Why running a whole boot wiring failed, exact enough for the boot-fatal
+/// panic record. Every case names a state in which nothing inconsistent was
+/// published: validation failures and capacity failures are proven before
+/// the first channel pair exists, and a service failure carries the exact
+/// wiring index and boot outcome of the service that failed.
 public enum BootChainFailure: Equatable {
   /// The wiring itself did not validate; nothing was started.
   case invalidWiring(BootWiringVerdict)

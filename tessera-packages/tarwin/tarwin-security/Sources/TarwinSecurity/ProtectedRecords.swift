@@ -294,10 +294,13 @@ public func entitlementRecordWriteAllowed(
 // MARK: Rights of resources
 
 /// The protected directory of `Resource` authorities (section 9.4): word 0 is
-/// the seal (zero while the kernel boots, one afterwards), followed by
-/// `slotCount` records of four words each — the resource object's kernel
-/// object identifier (zero when the slot is empty), its kind, the rights its
-/// handles may carry, and zero.
+/// the seal (zero while the kernel boots, one afterwards), followed by one
+/// sacrificial empty record and then `slotCount` logical records of four
+/// words each — the resource object's kernel object identifier (zero when
+/// the slot is empty), its kind, the rights its handles may carry, and zero.
+/// The sacrificial backing record is what a transiently mispredicted bounds
+/// check may read through `speculationSafeIndex`; no resource authority is
+/// ever stored there (section 25.8).
 public struct ResourceRightsDirectoryLayout: Equatable, Sendable {
   public static let recordWordCount = 4
 
@@ -314,13 +317,15 @@ public struct ResourceRightsDirectoryLayout: Equatable, Sendable {
     self.maximumRights = maximumRights
   }
 
-  public var wordCount: Int { 1 + slotCount * Self.recordWordCount }
+  public var wordCount: Int { 1 + (slotCount + 1) * Self.recordWordCount }
 
   public func firstWord(ofSlot slot: Int) -> Int? {
     guard slot >= 0, slot < slotCount else { return nil }
-    // The slot comes from a handle; a mispredicted range check yields the
-    // first record's word, never one past the directory (section 25.8).
-    return 1 + speculationSafeIndex(slot, bound: slotCount) * Self.recordWordCount
+    // The slot comes from a handle. Logical kind zero is backing record one;
+    // a mispredicted range check yields backing record zero, whose four words
+    // always stay zero, never a live resource or memory past the directory
+    // (section 25.8).
+    return 1 + speculationSafeIndex(slot + 1, bound: slotCount + 1) * Self.recordWordCount
   }
 }
 
@@ -402,9 +407,9 @@ public func resourceRightsRecordWriteAllowed(
   var other = 0
   while other < layout.slotCount {
     if other != slot {
-      let at = 1 + other * ResourceRightsDirectoryLayout.recordWordCount
-      // A slot that does not decode could be hiding the same kind: refuse.
-      guard let existing = ResourceRightsRecord(first: at, load: load) else { return false }
+      guard let at = layout.firstWord(ofSlot: other),
+        let existing = ResourceRightsRecord(first: at, load: load)
+      else { return false }
       if existing.object != 0 && (existing.kind == new.kind || existing.object == new.object) {
         return false
       }

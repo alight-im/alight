@@ -44,6 +44,10 @@ public struct ServiceTransactionSlot {
   public init() {}
 }
 
+/// The outcome of opening one asynchronous call transaction (IP-005).
+/// `opened` carries the generation-checked attachment the activation step
+/// pairs with its completion reservation; `invalidTransaction` is a zero
+/// id, which the wire format reserves for unsolicited events.
 public enum ServiceOpenResult: Equatable {
   case opened(UInt64)
   case invalidTransaction
@@ -52,6 +56,11 @@ public enum ServiceOpenResult: Equatable {
   case expired
 }
 
+/// The outcome of matching one response transaction against the table.
+/// `matched` consumes the entry and yields the pending call exactly once;
+/// `expired` means the call's deadline passed before the reply arrived, so
+/// the reply is discarded and the call ends as Timeout; `none` means the
+/// response is ordinary channel input, not a reply this table owes anyone.
 public enum ServiceMatch: Equatable {
   case none
   case matched(PendingServiceCall)

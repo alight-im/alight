@@ -193,8 +193,8 @@ final class HardwareFixture<Port: ProtectedMemoryPort>: @unchecked Sendable {
     var keep: [UnsafeMutableRawPointer] = []
     port = try XCTUnwrap(make(hardware, pages, &keep))
     let state = UnsafeMutablePointer<ProtectedDataState>.allocate(capacity: 1)
-    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: images)
-    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processes)
+    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: images + 1)
+    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processes + 1)
     let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: cpus)
     data = try XCTUnwrap(
       KernelProtectedData(

@@ -244,7 +244,7 @@ private func controlResult(_ reply: DeviceControlReply) -> CallResult {
 }
 
 public protocol SlotPowerContext {
-  associatedtype Hardware: DevicePowerHardware & ~Copyable
+  associatedtype Hardware: DevicePowerHardware
   func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult
   mutating func retire(_ header: UnsafePointer<ObjectHeader>)
   /// The hotplug/config lock spans this visit. The controller, hardware endpoint,
@@ -300,7 +300,7 @@ public struct DevicePowerCall<C: SlotPowerContext>: CallProvider {
 }
 
 public protocol SlotResetContext {
-  associatedtype Hardware: DeviceResetHardware & ~Copyable
+  associatedtype Hardware: DeviceResetHardware
   func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult
   mutating func retire(_ header: UnsafePointer<ObjectHeader>)
   /// The hotplug/config lock spans this visit. A stale object or an already

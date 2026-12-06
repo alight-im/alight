@@ -2,6 +2,10 @@ import TarwinABI
 import TarwinObject
 import TarwinSyscall
 
+/// What `Object.waitAsync` needs from its kernel composition: locked access
+/// to the calling process's handle table and the selected object's observer
+/// list together, with the kernel's monotonic clock. The composition
+/// supplies identity and time; user operands never name either.
 public protocol SignalCaller {
   associatedtype Ports: SignalPorts
   /// Use the current task's identity and locked table, the selected object's
@@ -13,6 +17,11 @@ public protocol SignalCaller {
   ) -> SignalArmResult
 }
 
+/// The system-call provider of asynchronous `Object.wait` (Tarwin §9.6).
+/// The mask must be nonzero and the mode byte one the wire defines before
+/// any observer list is locked; a wait that is taken on completes exactly
+/// once on the destination port, and exhausting observer storage or the
+/// port's completion reservations refuses the call with `OutOfMemory`.
 public struct WaitAsyncCalls<C: SignalCaller>: CallProvider {
   public var context: C
   public init(context: C) { self.context = context }

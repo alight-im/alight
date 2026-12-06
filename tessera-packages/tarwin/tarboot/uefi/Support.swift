@@ -153,27 +153,14 @@ func sameSignerClass(_ a: BootSignerClass, _ b: BootSignerClass) -> Bool {
   }
 }
 
-/// The first section 5.2 requirement the observed facts miss, for the line
-/// printed after TARWIN-B0004. Admission itself is `admitTarwinPlatform`.
+/// The exact section 5.2 requirement the observed facts miss, for the line
+/// printed after TARWIN-B0004. Admission itself is `admitTarwinPlatform`; this
+/// compatibility wrapper keeps older call sites on the shared evidence mapping
+/// rather than maintaining a second copy of the rules.
 func platformShortfall(_ facts: PlatformFacts) -> StaticString {
-  if !facts.verified { return "Secure Boot is not enforcing" }
-  if facts.firmwareMajor < 2 || (facts.firmwareMajor == 2 && facts.firmwareMinor < 9) {
-    return "firmware is older than UEFI 2.9"
-  }
-  if facts.tableMajor < 6 || (facts.tableMajor == 6 && facts.tableMinor < 4) {
-    return "ACPI is older than 6.4"
-  }
-  if !facts.iommuCoversAll { return "no IOMMU covers every DMA-capable device" }
-  if !facts.protectedRoot || !facts.monotonicCounter || !facts.sealedStorage {
-    return "no TPM 2.0 with Tarwin's slot state and rollback counter"
-  }
-  if !facts.entropySource { return "no hardware entropy source" }
-  if facts.storageBytes == 0 { return "boot storage is not an NVMe namespace" }
-  if facts.storageMajor < 1 || (facts.storageMajor == 1 && facts.storageMinor < 4) {
-    return "boot storage is older than NVMe 1.4"
-  }
-  if facts.storageBytes < 256_000_000_000 { return "boot storage is smaller than 256 GB" }
-  return "less than 16 GiB of memory"
+  guard let requirement = platformRequirementRefusal(facts)
+  else { return "the platform does not meet section 5.2" }
+  return platformAdmissionRefusalReason(.platform(requirement))
 }
 
 let efiUnsupported = (UInt(1) << 63) | 3

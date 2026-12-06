@@ -1,0 +1,90 @@
+import DocKit
+
+/// Operational semantics, durability, performance evidence and library
+/// surface of Tarwin release packaging.
+///
+/// Converted from the final sections of
+/// `tessera-packages/tarwin/packaging/README.md`. The markdown original
+/// remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "Tarwin packaging operations", path: "tarwin/packaging/operations")
+enum PackagingOperationsGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Packaging operations are release gates, not convenience copy commands. Each one separates three questions that are easy to collapse: whether bytes are intact, whether they reproduce the canonical artifact spelling and whether the signed train and recovery boot set authenticate under installation trust. Keeping those questions distinct is what lets a mirror, ZIP archive or disk image be moved through an untrusted channel without the channel becoming part of the device's trust decision.
+        """#)
+
+        DocText("Output durability").docHeading(1).tocID("output-durability")
+
+        DocText(#"""
+        Every operator-visible output of the packaging package, whether a single artifact or a staged directory tree, is written below a private temporary sibling and moved into place only after its complete bytes are synchronized. Directory trees are walked once at that boundary, children before parents, so the objects inside the tree and the directory entries that name them reach the host platform's durability barrier before the root rename. After the rename the output directory chain is synchronized upward; macOS uses its full power-cut barrier where the volume provides one.
+        """#)
+
+        DocText(#"""
+        A failure of any barrier fails the operation: release automation never receives success for output whose namespace or bytes were not ordered. The tree pass is bounded by the publication format's object count and the directory pass by path depth, so durability adds release-time work proportional to the objects being published rather than to mirror or release history.
+        """#)
+
+        DocText(#"""
+        Existing outputs are never replaced. An output conflict is part of the contract rather than a convenience overwrite, because release automation must not lose the only copy of a previously authenticated artifact or mistake a stale artifact for the one just produced. Private staging directories are removed on failure; an operator-visible output appears only after authentication and production complete.
+        """#)
+
+        DocText("Evidence interpretation").docHeading(1).tocID("evidence-interpretation")
+
+        DocText(#"""
+        `verify` is archive integrity evidence: it proves the archive's stored object extents and trailer agree with its index. `validate` is end-to-end artifact evidence: it extracts only after that integrity proof, validates the extracted publication under installation trust and cross-checks the archive header against the signed manifests. `metacheck` and `catalogcheck` are reproduction evidence for small discovery records. `releasecheck`, transport checks and bundle checks are layout, transport and family evidence respectively. `mirrorcheck`, `mirrordiscoverycheck` and `mirrorsitecheck` are post-upload evidence that the bytes a device would actually fetch are the authenticated bytes.
+        """#)
+
+        DocText(#"""
+        None of these gates is target boot acceptance. They do not prove the train boots on QEMU or hardware, that section 34 suites pass or that performance gates are met. Conversely, a boot-tested train is not releasable until these packaging gates pass: release automation needs both evidence classes and must not read one as the other.
+        """#)
+
+        DocText("Parallelism and scale").docHeading(1).tocID("parallelism-scale")
+
+        DocText(#"""
+        Large-object operations stream. Publication validation reads each image object in one pass and rereads only small metadata sectors; archive packing hashes once and copies each distinct object identity once; archive verification reads the archive sequentially; mirror comparison streams the mirror response and authenticated object together. The implementation does not hold a system image in memory.
+        """#)
+
+        DocText(#"""
+        Independent release-layout production and checking lanes run in parallel where the contract permits it. Package and metadata emission run beside recovery-image generation, reproduction checking uses the same two lanes, and the six whole-object inventory hashes use the host's processors. Multi-release mirror extraction, authentication and metadata derivation likewise run in parallel bounded to the host's processor count. Results collect in the serial contract's canonical order, so artifact bytes, reports and first failure identity do not depend on scheduling.
+        """#)
+
+        DocText(#"""
+        Operation-level benchmarks are part of the package's evidence. `LargePublicationBenchmarkTests` covers publication validation throughput, `TrainPackageArchiveTests` large packing throughput, `MirrorValidationTests` staging and layout validation duration, `MirrorReleaseTests` complete mirror trees and parallel multi-train work, `MirrorSiteTests` complete served-site validation, `TrainReleaseCatalogTests` the maximum catalog population, and `RecoveryMediaTests` recovery media, disk image, release layout, macOS transport and release-bundle staging and validation. The benchmarks print operation durations for release CI; they are development performance signals, not W12 exit evidence.
+        """#)
+
+        DocText("Library surface").docHeading(1).tocID("library-surface")
+
+        DocText(#"""
+        `TarwinPackaging` exposes `validateTrainPublication` for release CI and the `TrainPublicationValidationError` cases a caller can present. The report carries the kernel architecture established by boot-set artifact validation. `validateTrainPackage` is the end-to-end artifact gate.
+        """#)
+
+        DocText(#"""
+        The reproducible archive surface is `packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage`. Metadata discovery uses `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec. Catalog discovery uses `makeTrainReleaseCatalog`, `emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`, `checkTrainReleaseCatalog` and the `encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec.
+        """#)
+
+        DocText(#"""
+        Mirror upload and distribution use `stageTrainMirrorLayout` and `validateTrainMirrorLayout` for the exact pre-upload object tree; `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete document tree carrying `catalog.trc`, per-release metadata and object payloads; `validateTrainMirror` and the host-side `TrainMirrorConnection` for the served-mirror distribution gate; `validateTrainMirrorDiscovery` for the served discovery-document chain of `catalog.trc` and per-release metadata; `validateTrainMirrorSite` for the complete served mirror channel across every release prefix, metadata document and object payload; and `fetchTrainMirrorPackage` for reconstructing the canonical train package archive from a served mirror under installation trust, including mirrors published below a non-root document tree.
+        """#)
+
+        DocText(#"""
+        Recovery media use `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the carried-media layout, `stageBootableRecoveryMedia` and `validateBootableRecoveryMedia` for authenticated bootable recovery media, `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage` for the reproducible raw FAT recovery artifact, and `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage` for the GPT-partitioned physical recovery artifact.
+        """#)
+
+        DocText(#"""
+        Complete release artifacts use `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the self-contained release layout carrying both recovery image forms and its canonical inventory codec; `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for the macOS-native ZIP64 transport, plus `materializeMacOSTrainReleaseArchive` for atomically returning that transport to its authenticated layout; `stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage` for the attachable read-only UDIF transport, plus `materializeMacOSTrainReleaseDiskImage` for the same authenticated materialization path; and `stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic layout/ZIP64/UDIF release family and its mixed-artifact validation. The `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec is the canonical TRB1 family inventory boundary.
+        """#)
+
+        DocText("Command surfaces").docHeading(1).tocID("command-surfaces")
+
+        DocText(#"""
+        `tarwin-package-check` validates an already materialized publication directory. `tarwin-package-pack` owns artifact production and validation: packing, extraction, archive validation, metadata and catalog emission/checking, mirror staging and checking, carried and bootable recovery media, recovery volume and disk images, release layouts, macOS transports and materialization, release bundles, served-mirror validation and canonical mirror reconstruction.
+        """#)
+
+        DocText(#"""
+        Trust options are intentionally explicit on commands that authenticate installation objects. At least one release or platform root and at least one boot-driver member are required. The boot drivers are installation policy in load order. `certified` admits only Tessera release signers; `standard` also admits user-platform train signers. Supplying the train's signed revocation member is the production configuration; when omitted, validation uses an empty revocation list of the train being validated. `--security-floor` is the operator's anti-rollback floor and `--now` is the validation instant used by certificate and train policy.
+        """#)
+
+        DocText(#"""
+        Command success output is a report for automation and operators; contract violations go to standard error with a nonzero exit. This behavior is part of the release command-line pipeline evidence: repeated archive composition and envelope attachment are byte-identical, and refusals do not silently produce partial artifacts.
+        """#)
+    }
+}

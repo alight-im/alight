@@ -16,6 +16,7 @@ let package = Package(
   products: [.library(name: "TarwinBootOpts", targets: ["TarwinBootOpts"])],
   dependencies: [
     .package(name: "TarwinImage", path: ".."),
+    .package(path: "../../tarboot"),
     .package(path: "../../tarwin-boot"),
   ],
   targets: [
@@ -29,6 +30,7 @@ let package = Package(
       name: "TarwinBootOptsTests",
       dependencies: [
         "TarwinBootOpts",
+        .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinImage", package: "TarwinImage"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),

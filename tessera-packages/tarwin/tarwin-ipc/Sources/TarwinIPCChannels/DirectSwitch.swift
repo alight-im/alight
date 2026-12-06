@@ -16,6 +16,11 @@ public protocol DirectSwitchReceiver {
   var thread: UInt64 { get }
 }
 
+/// An outstanding loan of one caller's scheduling context to one server
+/// thread, as the scheduler represents it. The token is the exactly-once
+/// proof of the loan: `reply` completes it, `revoke` withdraws it without a
+/// reply, and either consumes it, so a late or double answer finds no
+/// outstanding loan.
 public protocol DirectSwitchDonation {
   associatedtype Receiver: DirectSwitchReceiver
 
@@ -42,6 +47,11 @@ public enum DirectSwitchReplyWait<Receiver: DirectSwitchReceiver> {
   case parked(Receiver)
 }
 
+/// The scheduler operations one CPU provides to the synchronous IPC state
+/// machine. Every operation is CPU-local and runs with the caller holding
+/// the service lock and preemption off; implementations perform the direct
+/// same-CPU switch without a run-queue scan and keep thread state consistent
+/// with the exactly-once token rules each operation documents.
 public protocol DirectSwitchCPU: ~Copyable {
   associatedtype Receiver: DirectSwitchReceiver
   associatedtype Donation: DirectSwitchDonation where Donation.Receiver == Receiver

@@ -71,6 +71,10 @@ public func finishCancelledChannelCall(
   queue.finishCancellation(pending.operation, at: now, destroying: destroying)
 }
 
+/// The tally of one drain of ended asynchronous calls: how many
+/// completions were published and how many port waiters they woke, kept
+/// separate because the port lock is already held when the drain runs and
+/// the wake itself must happen after it is dropped.
 public struct ChannelCallDrain: Equatable {
   public var completed: Int
   public var wake: Int

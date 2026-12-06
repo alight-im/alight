@@ -1,4 +1,9 @@
 // A.4: capture these fields from untrusted shared memory once at attach.
+/// The wire constants of the shared-memory ring layout (Appendix A.4):
+/// magic and version, the byte offsets of the producer and consumer
+/// cursors and their idle flags, and the base offset of the records. The
+/// fields are captured once at attach from untrusted shared memory; a ring
+/// is never reinterpreted after the peer has run.
 public enum RingFormat {
   public static let magic: UInt32 = 0x474e_5254
   public static let version: UInt16 = 1
@@ -13,6 +18,10 @@ public enum RingFormat {
   public static let records: UInt64 = 4096
 }
 
+/// The validated shape of one ring: its power-of-two entry count between
+/// 64 and 65,536 and its record stride. Indices are free-running and wrap
+/// by mask, so the geometry is what makes a position in the ring an exact
+/// byte offset rather than a division.
 public struct RingGeometry {
   public let count: UInt32
   public let stride: UInt32

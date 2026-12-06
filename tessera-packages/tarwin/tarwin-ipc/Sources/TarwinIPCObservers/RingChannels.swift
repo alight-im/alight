@@ -15,6 +15,12 @@ public enum RingChannelLookupResult<Value> {
   case unavailable
 }
 
+/// How a ring turn reaches the channel pair behind a submitted handle:
+/// type, right and liveness are judged under the submitting process's
+/// handle-table lock, and the body runs with the pair locked in kernel lock
+/// order so validation and transfer are one atomic step. The same mutable
+/// table threads through, so handles move without dropping the writer lock
+/// between validation and transfer.
 public protocol RingChannelLookup: ~Copyable {
   /// `right` is TarwinRights.write for a send and TarwinRights.read for a
   /// receive. The body receives the same mutable table so handles can move

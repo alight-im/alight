@@ -23,6 +23,10 @@ public struct ServiceBindingSlot {
   public init() {}
 }
 
+/// The outcome of resolving or creating the Service object bound to one
+/// channel endpoint. `duplicate` means the endpoint is already bound;
+/// `unavailable` means the object header storage for the slot could not be
+/// initialized as a kernel object.
 public enum ServiceBindResult {
   case bound(ServiceEnd)
   case duplicate
@@ -30,6 +34,10 @@ public enum ServiceBindResult {
   case unavailable
 }
 
+/// The outcome of tearing down the binding of one endpoint, carrying the
+/// koid of the Service object that was unbound so its teardown can be passed
+/// across CPUs (IP-049). `notFound` means the endpoint was never bound or
+/// its binding already ended.
 public enum ServiceUnbindResult: Equatable {
   case unbound(service: UInt64)
   case notFound

@@ -2,6 +2,10 @@ import TarwinABI
 import TarwinIPC
 import TarwinObject
 
+/// One of the two ends of a channel pair. Every transport operation is
+/// taken from the perspective of the end the caller acts on: a write from
+/// one end is queued for the other, and signals are asserted on the end
+/// that observes them.
 public enum ChannelEnd { case a, b }
 
 /// The owner serializes pair operations and keeps both distinct headers

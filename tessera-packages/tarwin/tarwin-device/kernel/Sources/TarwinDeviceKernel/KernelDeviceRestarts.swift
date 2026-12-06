@@ -586,7 +586,85 @@ public struct RestartTeardown<P: GroupTeardown, H: DeviceRestartHardware>: Group
   public mutating func reset(group: UInt64) -> Bool { run(.reset, group) }
 }
 
+/// A complete hardware inventory sampled for one hot-plug reconciliation.
+///
+/// The buffers are caller-pinned and only have to remain valid for the
+/// publication call. `devices` is the whole machine inventory in parent-first
+/// order, not only the hot-plugged subtree: `HardwareRegistry.stage` is a
+/// complete-machine comparison, so a partial list would remove every device
+/// it omitted. `replaced` names locations whose disappearance and reinsertion
+/// must not be treated as the same device generation.
+@safe
+public struct DeviceHotplugInventory {
+  public let devices: UnsafeBufferPointer<HardwareDevice>
+  public let replaced: UnsafeBufferPointer<DeviceLocation>
+  public let removalReason: Unplug
+
+  @_semantics("tarwin.context.any")
+  public init(
+    devices: UnsafeBufferPointer<HardwareDevice>,
+    replaced: UnsafeBufferPointer<DeviceLocation>, removalReason: Unplug
+  ) {
+    unsafe self.devices = devices
+    unsafe self.replaced = replaced
+    self.removalReason = removalReason
+  }
+}
+
+public enum DeviceHotplugPublication: Equatable {
+  /// The inventory was staged and every affected group finished teardown in
+  /// this call.
+  case committed
+  /// The inventory was staged, but at least one teardown step is uncertain
+  /// and the staged transaction remains owned by the registry. Retry with
+  /// `commit(restarts:teardown:hardware:)`; do not stage over it.
+  case commitPending
+  /// Enumeration or resource assignment could not produce a trustworthy
+  /// complete inventory. Admission remains frozen because the hardware change
+  /// has already been noticed; repair the platform evidence and publish again.
+  case inventoryRefused
+}
+
 extension KernelDeviceSpace {
+  /// Publish one noticed hardware change as a complete staged inventory
+  /// (Tarwin §19.1), then run the restart-aware teardown of every affected
+  /// group (Tarwin §19.6).
+  ///
+  /// This is the kernel-side hot-plug ordering boundary. Admission is frozen
+  /// before `inventory` runs, so bus enumeration, hot-plug BAR assignment and
+  /// topology discovery cannot race creation of a slot for a generation that
+  /// is already leaving. The closure receives the registry only by borrow: it
+  /// may sample platform state and fill caller-pinned inventory buffers, but
+  /// cannot mutate or reenter the registry. When it returns an inventory this
+  /// method itself stages and commits it. A complete-machine snapshot is
+  /// mandatory even when the physical event concerned one slot.
+  ///
+  /// `inventory` must not block, allocate from the kernel heap, take the
+  /// device lock or call back into this space. On the first notification of a
+  /// change, composition calls this before unmasking or enabling any new
+  /// requester. When the answer is `commitPending`, the same transaction is
+  /// finished by retrying `commit`; a later hardware event calls this method
+  /// again only after that transaction commits, while `HardwareRegistry`'s
+  /// superseded-freeze state preserves the fact that another reconciliation
+  /// is required.
+  // Invariant: `restarts` is pinned kernel storage that outlives the call;
+  // the inventory buffers are valid for the closure's synchronous use below.
+  @_semantics("tarwin.context.any")
+  public func publishHotplug<P: GroupTeardown, H: DeviceRestartHardware>(
+    restarts: UnsafePointer<KernelDeviceRestarts>, teardown: P, hardware: H,
+    inventory: (borrowing HardwareRegistry) -> DeviceHotplugInventory?
+  ) -> DeviceHotplugPublication {
+    let staged = reconcile { registry -> Bool in
+      registry.freeze()
+      guard let snapshot = inventory(registry) else { return false }
+      return unsafe registry.stage(
+        snapshot.devices, replaced: snapshot.replaced, reason: snapshot.removalReason)
+    }
+    guard staged else { return .inventoryRefused }
+    return unsafe commit(restarts: restarts, teardown: teardown, hardware: hardware)
+      ? .committed : .commitPending
+  }
+
   /// Commit the staged inventory (Tarwin §19.1) on a machine with
   /// transparent driver restart. Every affected group is torn down through
   /// `teardown` with its requests kept first; when the commit has finished,

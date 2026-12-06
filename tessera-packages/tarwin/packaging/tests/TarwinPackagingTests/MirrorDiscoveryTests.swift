@@ -201,6 +201,31 @@ final class MirrorDiscoveryTests: XCTestCase {
     }
   }
 
+  func testConflictingMetadataContentLengthsFailFraming() throws {
+    let fixture = try prepareDiscoveryFixture()
+    defer { removeDiscoveryPackage(fixture.package) }
+    let server = try serveDiscovery(
+      fixture, metadataBehavior: .conflictingDocumentLengths)
+    defer { server.stop() }
+    XCTAssertThrowsError(try validateDiscovery(fixture, server: server)) { error in
+      guard case TrainMirrorDiscoveryError.documentFraming = error else {
+        return XCTFail("expected documentFraming, got \(error)")
+      }
+    }
+  }
+
+  func testSignedMetadataContentLengthFailsFraming() throws {
+    let fixture = try prepareDiscoveryFixture()
+    defer { removeDiscoveryPackage(fixture.package) }
+    let server = try serveDiscovery(fixture, metadataBehavior: .signedDocumentLength)
+    defer { server.stop() }
+    XCTAssertThrowsError(try validateDiscovery(fixture, server: server)) { error in
+      guard case TrainMirrorDiscoveryError.documentFraming = error else {
+        return XCTFail("expected documentFraming, got \(error)")
+      }
+    }
+  }
+
   func testMissingCatalogDocumentFails() throws {
     let fixture = try prepareDiscoveryFixture()
     defer { removeDiscoveryPackage(fixture.package) }

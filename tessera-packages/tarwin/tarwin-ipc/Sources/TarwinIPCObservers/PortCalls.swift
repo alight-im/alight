@@ -279,6 +279,12 @@ public struct PortRingCreate: Equatable {
   }
 }
 
+/// What the `Port.*` system calls need from the kernel composition they
+/// are joined into: port creation and destruction accounting, locked access
+/// to one port and the caller's handle table together, the user-memory
+/// bounds and a fault-recoverable word copy taken before any lock. Every
+/// callback runs under the locks it documents, so implementations compose
+/// the port space rather than duplicating its locking.
 public protocol PortNamespace {
   associatedtype Notifications: PortNotifications
   /// Create, pin, share and publish a ring-backed port in one serialized
@@ -310,6 +316,10 @@ extension PortNamespace {
 
 private func portError(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
 
+/// The system-call provider of `Port.create`, `Port.post` and `Port.cancel`.
+/// Validation of the register words happens here, before any object lock;
+/// every outcome after a call is taken on is its one completion rather than
+/// a second result channel.
 public struct PortCalls<C: PortNamespace>: CallProvider {
   public var context: C
   public init(context: C) { self.context = context }

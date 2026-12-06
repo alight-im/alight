@@ -82,6 +82,11 @@ public struct KernelServiceLocal<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   }
 }
 
+/// The outcome of one `Service.receive` step in the kernel's service space.
+/// `received` means a queued request was copied out and the calling thread
+/// now serves it; `parked` means the thread is recorded as a receiver and
+/// must switch away, running again with a request in its message area,
+/// because a request was queued or because the wait was withdrawn.
 public enum KernelServiceReceive: Equatable {
   /// A queued request was copied out; the calling thread now serves it.
   case received(transaction: UInt64, bytes: Int, handles: Int)
@@ -139,6 +144,12 @@ public enum KernelServiceStart: Equatable {
   }
 }
 
+/// The outcome of one `Service.reply` step. `switched` and
+/// `switchedAndParked` are the direct endings: the reply is in the caller's
+/// buffers and the CPU runs the caller again, with the replying thread
+/// parked as a receiver when it answered in the waiting form (IP-082).
+/// `queued` means the reply travels as an ordered channel message and names
+/// the blocked caller to wake, zero for an asynchronous call.
 public enum KernelServiceReply: Equatable {
   /// The reply is in the caller's buffers and the CPU runs the caller again.
   case switched

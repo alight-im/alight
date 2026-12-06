@@ -60,6 +60,10 @@ public protocol BlockingChannelCallCaller {
   mutating func endCall(_ wait: BlockingCallWait)
 }
 
+/// One step of a blocking `Channel.call` whose thread switch happens
+/// outside the system call frame: either the call is over and `completed`
+/// carries its user result, or the caller is parked and `waiting` carries
+/// the move-only proof the later `resume` and `endCall` consume exactly once.
 public enum BlockingCallStep {
   case completed(CallResult)
   case waiting(BlockingCallWait)

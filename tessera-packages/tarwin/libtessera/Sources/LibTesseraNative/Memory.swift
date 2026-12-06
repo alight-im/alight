@@ -78,6 +78,14 @@ public struct MappingInfo: Equatable, Sendable {
 }
 
 extension LibTessera {
+  /// The memory object's fixed version-1 `Object.info` record, typed as
+  /// `MemoryInfo`.
+  public mutating func memoryInfo(_ memory: Handle) throws(TesseraError) -> MemoryInfo {
+    try objectRecord(memory, topic: MemoryInfo.topic, byteCount: MemoryInfo.byteCount) {
+      MemoryInfo(wire: $0)
+    }
+  }
+
   public mutating func memoryCreate(size: UInt64, options: MemoryOptions = MemoryOptions(rawValue: 0))
     throws(TesseraError) -> Handle
   {

@@ -1,5 +1,11 @@
 import TarwinABI
 
+/// The outcome of booting one early service (IP-097). Every failure edge
+/// is transactional to the kernel-held end granularity (IP-102): nothing a
+/// failed step consumed stays consumed, both ends of an unpublished pair
+/// are closed when installation fails, and the peer end is closed whenever
+/// the boot cannot complete, while the installed child end is never closed
+/// after installation because the never-started process owns what it holds.
 public enum EarlyBootOutcome: Equatable {
   /// The service's channel pair exists, its child end is the process's
   /// initial handle, its startup message with every wired entry is the one

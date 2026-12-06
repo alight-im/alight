@@ -1,0 +1,62 @@
+import DocKit
+
+/// Conceptual architecture of Tarwin-as-guest paravirtual timekeeping,
+/// steal-time accounting, directed hints and waiting policy.
+@DocPage(title: "Tarwin paravirtual timekeeping", path: "tarwin/time/paravirtual")
+enum TarwinParavirtualTimekeeping {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        When Tarwin itself runs as a guest, the host is part of the machine's time evidence. The guest must detect that environment without speculative probes, consume host-published clock and steal-time records with exact wire semantics, and avoid burning host CPU time spinning for a virtual CPU the host is not running. These mechanisms live beneath the clock, scheduler and synchronization consumers in the time package rather than in the hypervisor-hosting package above them.
+        """#)
+
+        DocText("Detection before use").docHeading(1).tocID("detection")
+
+        DocText(#"""
+        Detection is architecture-specific evidence. x64 requires the hypervisor bit and scans the bounded stacked KVM-compatible interface range for a signature whose maximum leaf covers the feature leaf. aarch64 requires SMCCC 1.1 and proves PV_TIME through architecture discovery plus the feature query; Tarwin's vendor UID separately governs directed hints. rv64 interprets the probed SBI steal-time and Tarwin extensions after virtualization mode is already established. Absence of evidence selects the architectural fallback; it never means probe the record or hypercall anyway.
+        """#)
+
+        DocText(#"""
+        Feature detection also separates clock presence from clock stability. The KVM-compatible stable-clock feature and the scaling record's stable-counter flag are both required before one x64 sample can be treated as machine-wide evidence. Without both, a sample remains evidence only for the virtual CPU whose record supplied it.
+        """#)
+
+        DocText("Registration and UTC evidence").docHeading(1).tocID("registration")
+
+        DocText(#"""
+        x64 clock registration is two different operations. The system-time MSR registers the per-vCPU scaling record; the wall-clock MSR asks the host to publish UTC at paravirtual system-time zero. Registration operands are validated as one complete plan before either MSR is written: placement outside the physical-address width, bad alignment or a record straddling a page produces no half-registered clock. Readback comparison for the enabled records is exact rather than a presence guess.
+        """#)
+
+        DocText(#"""
+        The wall-clock record is read with the same consistent-copy discipline as the scaling record. A UTC seed is composed only when two consecutive scaling-record copies are unchanged around the architectural counter sample, proving that the host did not replace the conversion across that sample. The seed names the exact counter instant it used; later clock publication must use that instant rather than pairing the computed UTC with a casually reread counter.
+        """#)
+
+        DocText("Forward and inverse conversion").docHeading(1).tocID("conversion")
+
+        DocText(#"""
+        The x64 scaling record converts a counter delta into nanoseconds with fixed-point arithmetic. Tarwin implements that conversion in the format's exact modular form, including wrapping at a published anchor. Deadline programming needs the inverse: the minimum counter delta whose forward conversion reaches the requested nanosecond instant. A truncated inverse would fire early and an over-rounded inverse would fire late, so the inverse carries exactness evidence instead of hiding either error.
+        """#)
+
+        DocText(#"""
+        The rational tick rate published by the record is exact evidence. An integer frequency exists only when the rational is exactly integral; rounding it would manufacture drift the host never published. Consumers that cannot represent the rational must refuse or use the conversion/inverse pair, never silently substitute a nearby frequency.
+        """#)
+
+        DocText("Steal time and preemption").docHeading(1).tocID("steal-time")
+
+        DocText(#"""
+        Steal-time records answer a scheduler question: how much time was this virtual CPU runnable while the host ran something else? The x64 and SBI records use versioned consistent copies; Arm PV_TIME uses its atomically stored count with revision and attribute validation. The preempted bit is evidence for contended-lock waiting, while the lifetime stolen total is accounting evidence. x64 registration is a validated per-vCPU MSR write; rv64 registration is a validated SBI STA shared-memory call whose wide address, alignment, flags and completion evidence are composed before the architecture executes one ECALL.
+        """#)
+
+        DocText(#"""
+        Accounting consumes only deltas after the accrual starts. If a coarse publication covers more stolen time than one scheduler interval, the remainder carries into later intervals. Ran plus stolen time therefore sums exactly to elapsed time, and stolen time is charged to no thread.
+        """#)
+
+        DocText("Directed hints and waiting policy").docHeading(1).tocID("waiting")
+
+        DocText(#"""
+        Kick and yield hints are architecture wire contracts. x64 uses rax with the kick target in rcx or yield target in rbx; aarch64 uses the Tarwin SMCCC vendor calls; rv64 uses Tarwin's SBI extension. Admission validates the target CPU before consulting feature evidence, and invocation makes at most one hypercall while preserving refusal as evidence.
+        """#)
+
+        DocText(#"""
+        The spin policy is deliberately small. Machine-shape corruption is explicit. If the holder is preempted and yield exists, spinning is pointless and the policy yields to that holder immediately. If the ordinary spin budget is exhausted and kick exists, the waiter may enter the paravirtual halt path because the matching wake facility exists. Otherwise it remains on the caller's architectural fallback. The policy does not own the lock, halt the CPU itself or retry failed hypercalls.
+        """#)
+    }
+}

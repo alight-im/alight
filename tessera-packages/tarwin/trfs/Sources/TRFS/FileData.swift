@@ -9,11 +9,20 @@
 /// LibTessera File.allocate option bits. They are modes despite their flag
 /// encoding: TRFS rejects a request that combines punch-hole and zero-range.
 public enum TrfsAllocateOptions {
+  /// Logically remove the bytes of a range. In v1 removal is canonical zero publication.
   public static let punchHole: UInt32 = 1 << 0
+  /// Write logical zeros over a range while preserving the same allocation semantics as punch-hole.
   public static let zeroRange: UInt32 = 1 << 1
+  /// Every mode bit understood by this implementation.
   public static let mask: UInt32 = punchHole | zeroRange
 }
 
+/// Stateless positional byte-range operations over authenticated TRFS file pages.
+///
+/// These functions are the composition point used by File objects. They keep
+/// partial-page merging in caller-owned storage, make append an atomic EOF
+/// reservation under the mount lock and publish each mutation as one anchor
+/// transaction rather than as independent page operations.
 public enum TrfsFileData {
   // Invariant: merge and I/O buffers are pinned, disjoint and live; checked bounds confine every slice.
   private static func disjoint(

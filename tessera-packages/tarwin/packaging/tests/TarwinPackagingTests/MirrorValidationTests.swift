@@ -277,6 +277,10 @@ enum MirrorBehavior {
   case chunked
   /// No such object.
   case missing
+  /// A whole-document response with two conflicting content-length fields.
+  case conflictingDocumentLengths
+  /// A whole-document response whose length field uses a non-decimal sign.
+  case signedDocumentLength
 }
 
 /// A small HTTP/1.1 mirror on a loopback port, answering range requests
@@ -443,8 +447,19 @@ final class MirrorServer: @unchecked Sendable {
       return Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)
     }
     var bytes = entry.bytes
+    if entry.behavior == .conflictingDocumentLengths, !haveRange {
+      var text = "HTTP/1.1 200 OK\r\n"
+      text += "Content-Length: \(bytes.count)\r\n"
+      text += "Content-Length: \(bytes.count + 1)\r\n\r\n"
+      return Array(text.utf8) + bytes
+    }
+    if entry.behavior == .signedDocumentLength, !haveRange {
+      var text = "HTTP/1.1 200 OK\r\n"
+      text += "Content-Length: +\(bytes.count)\r\n\r\n"
+      return Array(text.utf8) + bytes
+    }
     switch entry.behavior {
-    case .exact, .missing: break
+    case .exact, .missing, .conflictingDocumentLengths, .signedDocumentLength: break
     case .tamper:
       if bytes.count > 1 { bytes[bytes.count / 2] ^= 0x5a }
     case .extend:

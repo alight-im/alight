@@ -138,8 +138,15 @@ private func rimtIOMMU(id: UInt16, function: (segment: UInt16, bdf: UInt16)? = n
 private typealias RimtMap = (base: UInt32, count: UInt32, to: UInt32)
 
 private func rimtMaps(_ maps: [RimtMap]) -> [UInt8] {
-  maps.flatMap { le(UInt64($0.base), 4) + le(UInt64($0.count), 4) + le(UInt64($0.base), 4)
-    + le(UInt64($0.to), 4) + le(0, 4) }
+  var bytes: [UInt8] = []
+  for map in maps {
+    bytes += le(UInt64(map.base), 4)
+    bytes += le(UInt64(map.count), 4)
+    bytes += le(UInt64(map.base), 4)
+    bytes += le(UInt64(map.to), 4)
+    bytes += le(0, 4)
+  }
+  return bytes
 }
 
 private func rimtRoot(id: UInt16, segment: UInt16, maps: [RimtMap]) -> [UInt8] {

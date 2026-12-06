@@ -307,6 +307,17 @@ final class ProtectedRecordsTests: XCTestCase {
     return (Page(layout.wordCount), layout)
   }
 
+  /// Logical resource kind zero is backing record one; backing record zero
+  /// stays empty as the sacrificial target of a mispredicted masked index.
+  func testResourceDirectoryBackingRecordZeroIsReserved() throws {
+    let (page, layout) = try directory(slots: 4)
+    XCTAssertEqual(try XCTUnwrap(layout.firstWord(ofSlot: 0)), 1 + ResourceRightsDirectoryLayout.recordWordCount)
+    for word in 1..<(1 + ResourceRightsDirectoryLayout.recordWordCount) {
+      XCTAssertEqual(page.load(word), 0)
+    }
+    XCTAssertEqual(layout.wordCount, 1 + 5 * ResourceRightsDirectoryLayout.recordWordCount)
+  }
+
   func testResourcesAreMadeOnlyBeforeTheSeal() throws {
     let (page, layout) = try directory()
     var writer = GatedWriter()

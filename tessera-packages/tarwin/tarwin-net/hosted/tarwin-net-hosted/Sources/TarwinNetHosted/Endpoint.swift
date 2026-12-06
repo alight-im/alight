@@ -78,6 +78,13 @@ private var noSignalSendFlags: Int32 {
   Int32(MSG_NOSIGNAL)
   #endif
 }
+private var tcpKeepAliveIdleOption: Int32 {
+  #if os(macOS)
+  TCP_KEEPALIVE
+  #else
+  TCP_KEEPIDLE
+  #endif
+}
 #if os(macOS)
 private typealias ControlLength = socklen_t
 // Darwin keeps the RFC 3542 IPv6 constants behind a C compilation opt-in,
@@ -138,6 +145,21 @@ private struct ControlStorage {
     UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
     UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
   ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+/// Read or write one int-sized socket option. Hosted endpoint options are
+/// mechanism settings of the backing socket, never authority: policy has
+/// already decided whether the endpoint itself may exist or communicate.
+private func socketIntOption(
+  _ fd: Int32, level: Int32, option: Int32, set value: Int32?
+) throws -> Int32 {
+  var word = value ?? 0
+  var length = socklen_t(MemoryLayout<Int32>.size)
+  let rc = value == nil
+    ? getsockopt(fd, level, option, &word, &length)
+    : setsockopt(fd, level, option, &word, length)
+  guard rc == 0 else { throw NetError.host(errno) }
+  return word
 }
 
 public enum NetError: Error, Equatable {
@@ -225,7 +247,145 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   }
   public func shutdown(read: Bool, write: Bool) {
     guard read || write else { return }
-    _ = systemShutdown(fd, Int32(read && write ? SHUT_RDWR : read ? SHUT_RD : SHUT_WR))
+    _ = systemShutdown(fd, Int32(read && write ? SHUT_RDWR : (read ? SHUT_RD : SHUT_WR)))
+  }
+
+  /// Refuse listener sockets for transport endpoint options. A hosted
+  /// listener is only an accept queue; Tarwin's NoDelay, hop-limit and
+  /// TypeOfService options are state of the stream or datagram endpoint
+  /// whose packets they describe.
+  private func requirePacketEndpoint() throws {
+    guard !isClosed else { throw NetError.closed }
+    guard kind != .listener else { throw NetError.host(EINVAL) }
+  }
+
+  /// Tarwin's NoDelay option. False is the socket-standard default and
+  /// matches the native stack's small-write avoidance; true disables that
+  /// inhibition with TCP_NODELAY. The broker sets the default explicitly at
+  /// connect time so hosted behavior does not depend on host defaults.
+  public func setNoDelay(_ enabled: Bool) throws {
+    try requirePacketEndpoint()
+    guard kind == .stream else { throw NetError.host(EINVAL) }
+    _ = try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: TCP_NODELAY, set: enabled ? 1 : 0)
+  }
+
+  /// Whether this stream sends small writes without waiting for
+  /// acknowledgment of earlier payload.
+  public func noDelay() throws -> Bool {
+    try requirePacketEndpoint()
+    guard kind == .stream else { throw NetError.host(EINVAL) }
+    return try socketIntOption(fd, level: Int32(IPPROTO_TCP), option: TCP_NODELAY, set: nil) != 0
+  }
+
+  private func requireStream() throws {
+    try requirePacketEndpoint()
+    guard kind == .stream else { throw NetError.host(EINVAL) }
+  }
+
+  private func positiveSocketValue(_ value: UInt32) throws -> Int32 {
+    guard value >= 1, value <= UInt32(Int32.max) else { throw NetError.host(EINVAL) }
+    return Int32(value)
+  }
+
+  /// Tarwin's KeepAlive enable. The probe timing knobs remain independent
+  /// host socket state, so disabling probes does not erase them.
+  public func setKeepAlive(_ enabled: Bool) throws {
+    try requireStream()
+    _ = try socketIntOption(fd, level: SOL_SOCKET, option: SO_KEEPALIVE, set: enabled ? 1 : 0)
+  }
+
+  /// Whether TCP keep-alive probes are enabled on this stream.
+  public func keepAlive() throws -> Bool {
+    try requireStream()
+    return try socketIntOption(fd, level: SOL_SOCKET, option: SO_KEEPALIVE, set: nil) != 0
+  }
+
+  /// The idle time, in seconds, before the first keep-alive probe.
+  public func setKeepAliveIdle(seconds: UInt32) throws {
+    try requireStream()
+    _ = try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: tcpKeepAliveIdleOption, set: positiveSocketValue(seconds))
+  }
+
+  public func keepAliveIdle() throws -> UInt32 {
+    try requireStream()
+    return UInt32(bitPattern: try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: tcpKeepAliveIdleOption, set: nil))
+  }
+
+  /// The interval, in seconds, between keep-alive probes.
+  public func setKeepAliveInterval(seconds: UInt32) throws {
+    try requireStream()
+    _ = try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: TCP_KEEPINTVL, set: positiveSocketValue(seconds))
+  }
+
+  public func keepAliveInterval() throws -> UInt32 {
+    try requireStream()
+    return UInt32(bitPattern: try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: TCP_KEEPINTVL, set: nil))
+  }
+
+  /// The number of unanswered keep-alive probes before the host drops the
+  /// connection.
+  public func setKeepAliveCount(_ count: UInt32) throws {
+    try requireStream()
+    _ = try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: TCP_KEEPCNT, set: positiveSocketValue(count))
+  }
+
+  public func keepAliveCount() throws -> UInt32 {
+    try requireStream()
+    return UInt32(bitPattern: try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: TCP_KEEPCNT, set: nil))
+  }
+
+  private func trafficClass() throws -> UInt8 {
+    try requirePacketEndpoint()
+    let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+    let option = family == .v4 ? IP_TOS : IPV6_TCLASS
+    let raw = try socketIntOption(fd, level: level, option: option, set: nil)
+    // Linux reports -1 for an unset IPv6 traffic class. That is the host's
+    // default zero bits, not DSCP 63 with both ECN bits set.
+    return raw < 0 ? 0 : UInt8(truncatingIfNeeded: raw)
+  }
+
+  /// Tarwin's TypeOfService option: the six DSCP bits of emitted packets.
+  /// The two ECN bits belong to congestion machinery rather than this
+  /// option, so setting DSCP preserves the host socket's current ECN bits.
+  public func setTypeOfService(_ dscp: UInt8) throws {
+    guard dscp <= 63 else { throw NetError.host(EINVAL) }
+    let current = try trafficClass()
+    let byte = (dscp << 2) | (current & 0x3)
+    let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+    let option = family == .v4 ? IP_TOS : IPV6_TCLASS
+    _ = try socketIntOption(fd, level: level, option: option, set: Int32(byte))
+  }
+
+  /// The six-bit DSCP emitted by this endpoint.
+  public func typeOfService() throws -> UInt8 {
+    try trafficClass() >> 2
+  }
+
+  /// Tarwin's Ttl/HopLimit option. IPv4 writes IP_TTL and IPv6 writes
+  /// IPV6_UNICAST_HOPS; the option is one transport-independent hop count
+  /// in the endpoint surface. Zero is invalid because it would make the
+  /// packet unusable before leaving the host.
+  public func setHopLimit(_ hops: UInt8) throws {
+    guard hops != 0 else { throw NetError.host(EINVAL) }
+    try requirePacketEndpoint()
+    let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+    let option = family == .v4 ? IP_TTL : IPV6_UNICAST_HOPS
+    _ = try socketIntOption(fd, level: level, option: option, set: Int32(hops))
+  }
+
+  /// The unicast hop limit emitted by this endpoint.
+  public func hopLimit() throws -> UInt8 {
+    try requirePacketEndpoint()
+    let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+    let option = family == .v4 ? IP_TTL : IPV6_UNICAST_HOPS
+    return UInt8(truncatingIfNeeded: try socketIntOption(fd, level: level, option: option, set: nil))
   }
 
   /// Accepts one peer. Peers the filter denies are closed before the app
@@ -619,8 +779,19 @@ public final class HostedNetwork: @unchecked Sendable {
     let wirePeer = peer.unmapped
     try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: wirePeer))
     let fd = try socket(wirePeer.family, streamSocketType, app)
-    var one: Int32 = 1
-    setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, 4)
+    // Tarwin stream endpoints begin with NoDelay false, exercising the
+    // transport's small-write avoidance exactly as the native stack does.
+    // Make that explicit rather than inheriting a host-wide default.
+    var noDelay: Int32 = 0
+    var keepAlive: Int32 = 0
+    guard setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &noDelay, 4) == 0,
+      setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, 4) == 0
+    else {
+      let e = errno
+      _ = systemClose(fd)
+      release(app)
+      throw NetError.host(e)
+    }
     let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 || errno == EINPROGRESS else {
       let e = errno

@@ -36,6 +36,10 @@ public struct PortPacket {
   }
 }
 
+/// A generation-checked token for one reserved completion slot of a port.
+/// Index and serial are the port's authority: a stale token names nothing,
+/// so rearm, cancellation and close callbacks for an operation whose slot
+/// was reused cannot touch the operation now living there.
 public struct PortOperation: Equatable {
   fileprivate let index: Int
   fileprivate let serial: UInt64
@@ -73,11 +77,21 @@ public struct OperationHandle: Equatable {
   }
 }
 
+/// The publication state of one completion being committed to a port.
+/// `committed` carries the number of waiters to wake, counted under the
+/// port lock and acted on after it is dropped; `inFlight` means the slot's
+/// packet is being written and must not be observed yet.
 public enum PortPulse: Equatable {
   case inactive, inFlight
   case committed(wake: Int)
 }
 
+/// Fixed storage of one completion reservation in a port: its lifecycle
+/// state, the packet being written, the object and serial it was reserved
+/// for, the owner process and handle name it was reserved through, and the
+/// embedded chain links of every index the port keeps — object tails,
+/// cancellation keys and owner names — so no operation ever scans the pool
+/// or allocates at completion time.
 public struct PortSlot {
   fileprivate enum State { case free, spare, pending, cancelling, held, available, inRing }
   fileprivate var state: State = .free

@@ -81,4 +81,45 @@ private func readWire(
       Issue.record("a block with a nonzero reserved byte was admitted")
     }
   }
+
+  @Test func kernelDepthValidationAgreesWithBootOwnershipOnReadableBacking() {
+    func outcomes(_ info: BootInfo, _ regions: [PhysicalRegion]) -> (kernel: Bool, boot: Bool) {
+      let (block, map) = wireHandoff(info, regions)
+      let history = [TarwinTrainVersion.current]
+      return block.withUnsafeBytes { blockBytes in
+        map.withUnsafeBytes { mapBytes in
+          history.withUnsafeBufferPointer { trains in
+            let kernel = unsafe readKernelHandoff(
+              block: blockBytes, at: testBlockAddress,
+              map: mapBytes, at: 0x2_1000,
+              geometry: testGeometry(),
+              currentTrain: .current, trainHistory: trains)
+            let boot = unsafe admitHandoffOwnership(
+              block: blockBytes, at: testBlockAddress,
+              map: mapBytes, at: 0x2_1000)
+            func admitted<Success, Failure>(_ result: Result<Success, Failure>) -> Bool {
+              if case .success = result { return true }
+              return false
+            }
+            return (kernel: admitted(kernel), boot: admitted(boot))
+          }
+        }
+      }
+    }
+
+    #expect(outcomes(handoffInfo(), handoffRegions()) == (kernel: true, boot: true))
+
+    var info = handoffInfo()
+    info.deviceTree = 0x8_0000
+    var regions = handoffRegions()
+    regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 3, attributes: 0x2000))
+    // Both sides must fail closed for read-protected backing. This parity is
+    // behavioral: the kernel-side exact-geometry proof must not admit table
+    // bytes TarwinBoot's ownership proof knows the kernel cannot read.
+    #expect(outcomes(info, regions) == (kernel: false, boot: false))
+
+    regions = handoffRegions()
+    regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 3, attributes: 0))
+    #expect(outcomes(info, regions) == (kernel: true, boot: true))
+  }
 }

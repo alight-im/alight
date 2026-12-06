@@ -1,0 +1,76 @@
+import DocKit
+
+/// Conceptual guide to the Tessera native-image format as produced and
+/// validated by `tarwin-image`.
+@DocPage(title: "Tarwin native image format", path: "tarwin/image/format")
+enum NativeImageFormatGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        A Tarwin native image is still ELF64, but only a deliberately narrow Tessera profile of ELF64. It is little-endian, position-independent, linked for exactly one of aarch64, x64 or rv64, has no interpreter or dynamic-loader dependency and carries its loading contract in Tessera notes plus the native loader-record section. The format is a security boundary: bytes that merely resemble ELF are not evidence until the loader's inspection accepts every structural rule.
+        """#)
+
+        DocText("Memory image").docHeading(1).tocID("memory-image")
+
+        DocText(#"""
+        Loadable memory is divided into protection classes. Code is read-execute, read-only data is read-only, relocated data becomes read-only after relocation, and writable data never becomes executable. Classes are page separated in the producer image so no protection page is shared with another class. The first page of a kernel image is not part of a load mapping, which keeps image-relative address zero from naming valid kernel memory.
+        """#)
+
+        DocText(#"""
+        The kernel role is narrower than the other native-image roles. It has no unwind tables, no TLS template and no dynamic relocation mechanism beyond relative relocations tarboot or the soft-reboot path applies before entry. Executables, frameworks and drivers may carry the unwind, TLS, import, export, dispatch, initializer, GPU, runtime and bridge metadata their own loader contracts define, but every byte still has to be validated as signed image evidence rather than passed through as an opaque section.
+        """#)
+
+        DocText(#"""
+        `PT_TLS` is a singular contiguous template when present, not a second load mapping. Its file prefix must be authenticated file bytes at the same image displacement as its memory extent. `PT_GNU_RELRO` ranges are canonical in the Tessera profile: ascending and disjoint in program-header order, with adjacency permitted. The loader refuses ambiguous geometry rather than repairing it.
+        """#)
+
+        DocText("Tessera notes").docHeading(1).tocID("tessera-notes")
+
+        DocText(#"""
+        The Tessera notes are the image's self-describing evidence. Note 1 carries the BLAKE3-256 build identifier. Note 2 carries the hybrid signature envelope. Note 3 carries the canonical entitlement array. Note 4 carries build train, TIR version and expiry train. Note 5 carries the TVISA target, feature list and scalable-vector evidence. Note 7 carries the image profile and kind. The producer emits these in canonical form; the verifier does not infer missing facts or repair noncanonical encodings.
+        """#)
+
+        DocText(#"""
+        The build identifier is a recomputation boundary, not a string in a report. Verification removes the signature-dependent bytes in the exact way the wire format defines, recomputes the identifier over the immutable image and compares it with note 1. A signed image is then verified over the exact transcript the format fixes. The two signatures are Ed25519 and ML-DSA-65; both must verify against the leaf keys of the carried chain before the artifact is even self-contained signature evidence. Enrollment, revocation and validity time are additional installation evidence, not properties artifact bytes can grant themselves.
+        """#)
+
+        DocText("Loader records").docHeading(1).tocID("loader-records")
+
+        DocText(#"""
+        `.tirload` is the native loader directory. In the producer pipeline it is not copied blindly from the input link. Relative relocation slots are derived from the input `.rela.dyn` and emitted as the RELR-form relative table; authenticated input loader metadata is structurally consumed and re-emitted beside it. This prevents a foreign dynamic loader contract from surviving conversion under a native-image label.
+        """#)
+
+        DocText(#"""
+        The only dynamic relocations admissible for conversion are the architecture's relative relocation with symbol zero and the consumed source-binding fixups the format explicitly defines. Relative slots must be aligned, unique, inside writable file-backed data and aimed inside the mapped image extent or at the exact image-end boundary used by linker boundary symbols. Slots in the unmapped header page or alignment gaps are refused. The output stores each addend in its slot and records the slot in the relative table; it does not retain the original relocation section.
+        """#)
+
+        DocText(#"""
+        Import, runtime-entry, dispatch, TLS, GPU, feature and dispatch-field tables are validated as interconnected operands. Dispatch fields name dispatch slots and initially hold the exact featureless fallback entry. TLS symbols must lie in the one PT_TLS template. A producer or verifier that accepts one table without the others has not validated the image: the linkage consumer checks the complete write set as disjoint, inside the reservation and inside authenticated writable file bytes before any run-time write.
+        """#)
+
+        DocText("Initializer metadata").docHeading(1).tocID("initializer-metadata")
+
+        DocText(#"""
+        `.tirinit` is signed metadata, never memory mapped as part of a protection class. Its records are canonical and priority ordered, with typed native entry points. The linker validates the complete table against the output image's executable bytes because after signing the consumer can only refuse a malformed table, not sort or repair it. This is one example of the format's rule that signed metadata is exact producer evidence.
+        """#)
+
+        DocText("Section-table discipline").docHeading(1).tocID("section-table-discipline")
+
+        DocText(#"""
+        ELF section headers are optional in the wire representation but not a side channel. When a section table is present, nonzero sections use only the exact native-image, Tessera-note or native dynamic-table names assigned to the format and do not duplicate those names. A `.note.tessera` section must be the non-loaded ELF representation of exactly the PT_NOTE bytes the loader parses; it cannot claim allocated memory or a different note stream.
+        """#)
+
+        DocText(#"""
+        This rule matters because otherwise unsigned or malformed metadata could ride inside an image that passes the loaded-segment checks. The producer strips dynamic-linking apparatus rather than hiding it in sections, while keeping the native dynamic export containers TVISA assigns. Foreign allocated sections fail conversion before layout.
+        """#)
+
+        DocText("Roles").docHeading(1).tocID("roles")
+
+        DocText(#"""
+        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts.
+        """#)
+
+        DocText(#"""
+        Role is therefore part of validation input, not something inferred from a filename. Boot-set verification knows the required role of every fixed member and every policy-named driver. Single-image verification takes the role explicitly, defaulting to kernel only because the tool's primary use is kernel-image validation.
+        """#)
+    }
+}

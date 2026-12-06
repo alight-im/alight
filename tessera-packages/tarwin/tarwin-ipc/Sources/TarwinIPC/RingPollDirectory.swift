@@ -33,6 +33,10 @@ public struct RingPollPortSlot {
   public init() {}
 }
 
+/// The outcome of dedicating one CPU to one process's ring ports. One CPU
+/// serves one process and one process holds one CPU, so the busy cases
+/// report which half of the pairing is unavailable; `full` means the
+/// fixed directory storage is exhausted.
 public enum RingPollGrant: Equatable {
   /// The CPU is now dedicated to the process's rings.
   case granted
@@ -45,6 +49,11 @@ public enum RingPollGrant: Equatable {
   case full, invalid
 }
 
+/// The outcome of taking a polling grant back. Rings in the polled state
+/// are handed back to notifications by the CPU's next passes before the
+/// CPU is free, so `retiring` means the grant is ending but the CPU is not
+/// yet released; `released` means no ring was in the polled state and the
+/// CPU is free at once.
 public enum RingPollRevocation: Equatable {
   case notGranted
   /// No ring was in the polled state; the CPU is free.
@@ -54,10 +63,18 @@ public enum RingPollRevocation: Equatable {
   case retiring(cpu: UInt32)
 }
 
+/// The outcome of enrolling one ring port under its owner process when
+/// the port is created. `duplicate` means the port is already enrolled;
+/// `full` means the fixed directory storage is exhausted, which the port
+/// creation path treats as a refusal of the ring port itself.
 public enum RingPollEnrollment: Equatable {
   case enrolled, duplicate, full, invalid
 }
 
+/// The outcome of withdrawing one ring port from the directory, as its
+/// destruction does. The carried CPU is the one this withdrawal freed —
+/// the port was the last polled ring of a revoked grant — or nil when no
+/// CPU was waiting on this port.
 public enum RingPollWithdrawal: Equatable {
   case notEnrolled
   /// `released` is the CPU this withdrawal freed: the port was the last
@@ -79,6 +96,10 @@ public enum RingPollStep: Equatable {
   case retire(port: UInt64, process: UInt64)
 }
 
+/// Whether a polling pass is making progress. `quiet` means a whole round
+/// of the process's ports consumed nothing, which is the loop's one signal
+/// to relax the CPU; it never means the CPU may sleep, because the busy
+/// state of a polled ring arms no notification to wake it.
 public enum RingPollPace: Equatable {
   /// Something was consumed since the last full round of the ports.
   case busy

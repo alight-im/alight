@@ -1,0 +1,622 @@
+/// Exact identity of one execution-slot occupant. The object layer's thread
+/// identifier is stable input, but slot reuse makes the identifier alone an
+/// insufficient proof for deferred teardown or kill delivery. The generation
+/// is incremented before a slot is reused; when it is exhausted the slot is
+/// retired permanently rather than making an old token valid again.
+public struct ThreadExecutionToken: Equatable, Sendable {
+  public let id: UInt64
+  public let generation: UInt32
+
+  public init?(id: UInt64, generation: UInt32) {
+    guard id != 0, generation != 0 else { return nil }
+    self.id = id
+    self.generation = generation
+  }
+}
+
+/// Execution state owned by the thread registry. `suspended` means the thread
+/// has never run, `running` means user execution or a kernel boundary may be
+/// in flight, `stopping` means kill authority has been accepted but the safe
+/// point has not completed, and `ended` means execution is terminal while the
+/// slot still waits for machine-resource teardown and retirement.
+public enum ThreadExecutionPhase: UInt8, Equatable, Sendable {
+  case suspended
+  case running
+  case stopping
+  case ended
+}
+
+/// First exact end claimant for an execution slot. A thread that is killed
+/// while still suspended never runs; a launch rollback uses
+/// `discardedBeforeStart` instead because no kill authority was exercised.
+public enum ThreadExecutionEndCause: UInt8, Equatable, Sendable {
+  case exited
+  case killed
+  case killedBeforeStart
+  case processTerminationRequested
+  case discardedBeforeStart
+}
+
+public enum ThreadAdmissionOutcome: Equatable, Sendable {
+  case admitted(ThreadExecutionToken)
+  case invalidThread
+  case inconsistentMachineState
+  case duplicateIdentifier
+  case capacityExhausted
+}
+
+public enum ThreadStartOutcome: Equatable, Sendable {
+  case started(MachineContextRestoreContract)
+  case invalidToken
+  case badState
+}
+
+public enum ThreadStopRequestOutcome: Equatable, Sendable {
+  /// Kill authority was accepted for a running thread. The architecture or
+  /// scheduler now owes exactly one safe-point completion.
+  case stopRequested
+  /// The thread was still suspended, so kill authority ended it without any
+  /// user instruction executing.
+  case stoppedBeforeStart(processEmpty: Bool)
+  case alreadyStopping
+  case alreadyEnded
+  case invalidToken
+}
+
+public enum ThreadEndOutcome: Equatable, Sendable {
+  case ended(processEmpty: Bool)
+  case invalidToken
+  case badState
+  case alreadyStopping
+  case alreadyEnded
+}
+
+/// Observable state of one exact token. This is a snapshot for diagnostics
+/// and tests; the registry remains authoritative and the token plus generation
+/// must be validated again by every mutation.
+public struct ThreadExecutionSnapshot: Equatable, Sendable {
+  public let token: ThreadExecutionToken
+  public let phase: ThreadExecutionPhase
+  public let endCause: ThreadExecutionEndCause?
+  public let isa: TaskISA
+  public let threadPointer: UInt64
+
+  public init(
+    token: ThreadExecutionToken, phase: ThreadExecutionPhase,
+    endCause: ThreadExecutionEndCause?, isa: TaskISA, threadPointer: UInt64
+  ) {
+    self.token = token
+    self.phase = phase
+    self.endCause = endCause
+    self.isa = isa
+    self.threadPointer = threadPointer
+  }
+}
+
+/// Result of requesting termination of every resident thread of the process.
+/// The sweep visits each active thread exactly once. Its cost is proportional
+/// to the threads it must condemn, never to retired capacity or unrelated
+/// processes; process teardown cannot be cheaper than the per-thread stop
+/// edges it is required to perform.
+public struct ThreadStopSweep: Equatable, Sendable {
+  public var visited = 0
+  public var stopRequests = 0
+  public var stoppedBeforeStart = 0
+  public var alreadyStopping = 0
+  public var processEmpty = false
+
+  public init() {}
+}
+
+/// Bounded retirement pass over ended threads. `attempted` counts distinct
+/// ended slots presented to the teardown closure in this pass. A refusal is
+/// rotated behind the other ended slots rather than dropped or allowed to
+/// starve them permanently.
+public struct ThreadRetirementDrain: Equatable, Sendable {
+  public var attempted = 0
+  public var retired = 0
+  public var refusals = 0
+  public var remaining = false
+
+  public init() {}
+}
+
+public struct ThreadExecutionSlot {
+  fileprivate var id: UInt64 = 0
+  fileprivate var generation: UInt32 = 1
+  fileprivate var live = false
+  fileprivate var phase: ThreadExecutionPhase = .ended
+  fileprivate var endCause: ThreadExecutionEndCause?
+  fileprivate var contract: ThreadCreateContract?
+  fileprivate var runtime: ThreadRuntimeState?
+  fileprivate var activePrevious = -1
+  fileprivate var activeNext = -1
+  fileprivate var endedPrevious = -1
+  fileprivate var endedNext = -1
+  fileprivate var indexLeft = -1
+  fileprivate var indexRight = -1
+  fileprivate var indexParent = -1
+  fileprivate var indexPriority: UInt64 = 0
+  fileprivate var nextFree = -1
+
+  public init() {}
+}
+
+/// Fixed-capacity execution registry for the simultaneous threads of one
+/// process. The caller owns and pins the backing storage, normally as part of
+/// the exact per-image backing whose memory is charged before the process can
+/// be published. No operation allocates, scans unrelated processes or copies a
+/// machine frame through user memory.
+///
+/// The registry is the exact state machine joining the package's previously
+/// separate contracts: admission stores the validated creation geometry and
+/// lazy vector state, start composes them with the process launch contract
+/// into machine-context restore evidence before the first runnable edge, kill
+/// is a first-claimant safe-point state rather than an instant register edit,
+/// exit is terminal, and retirement is generationed so stale deferred work
+/// cannot mutate a recycled execution slot. Object-handle lifetime remains in
+/// tarwin-object; this registry ends when kernel execution resources are
+/// torn down, which is the lifetime scheduler and machine code must see.
+public struct ProcessThreadRegistry: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<ThreadExecutionSlot>
+  private var freeHead = -1
+  private var indexRoot = -1
+  private var activeHead = -1
+  private var activeTail = -1
+  private var endedHead = -1
+  private var endedTail = -1
+  public private(set) var activeCount = 0
+  public private(set) var occupiedCount = 0
+  public private(set) var endedCount = 0
+
+  @unsafe public init(storage: UnsafeMutableBufferPointer<ThreadExecutionSlot>) {
+    slots = storage
+    for index in slots.indices {
+      slots[index] = ThreadExecutionSlot()
+      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    }
+    freeHead = slots.isEmpty ? -1 : 0
+  }
+
+  public var capacity: Int { slots.count }
+
+  private static func indexPriority(_ id: UInt64) -> UInt64 {
+    var mixed = id &* 0x9E37_79B9_7F4A_7C15
+    mixed = (mixed ^ (mixed >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    mixed = (mixed ^ (mixed >> 27)) &* 0x94D0_49BB_1331_11EB
+    return mixed ^ (mixed >> 31)
+  }
+
+  private func index(of id: UInt64) -> Int? {
+    guard id != 0 else { return nil }
+    var current = indexRoot
+    while current != -1 {
+      if slots[current].id == id { return current }
+      current = id < slots[current].id ? slots[current].indexLeft : slots[current].indexRight
+    }
+    return nil
+  }
+
+  private mutating func rotateUp(_ slot: Int) {
+    let parent = slots[slot].indexParent
+    guard parent != -1 else {
+      indexRoot = slot
+      return
+    }
+    let grandparent = slots[parent].indexParent
+    if slots[parent].indexLeft == slot {
+      let middle = slots[slot].indexRight
+      slots[slot].indexRight = parent
+      slots[parent].indexLeft = middle
+      if middle != -1 { slots[middle].indexParent = parent }
+    } else {
+      let middle = slots[slot].indexLeft
+      slots[slot].indexLeft = parent
+      slots[parent].indexRight = middle
+      if middle != -1 { slots[middle].indexParent = parent }
+    }
+    slots[parent].indexParent = slot
+    slots[slot].indexParent = grandparent
+    if grandparent == -1 {
+      indexRoot = slot
+    } else if slots[grandparent].indexLeft == parent {
+      slots[grandparent].indexLeft = slot
+    } else {
+      slots[grandparent].indexRight = slot
+    }
+  }
+
+  private mutating func insertIndex(_ slot: Int, id: UInt64) {
+    slots[slot].indexPriority = Self.indexPriority(id)
+    var parent = -1
+    var current = indexRoot
+    while current != -1 {
+      parent = current
+      current = id < slots[current].id ? slots[current].indexLeft : slots[current].indexRight
+    }
+    slots[slot].indexParent = parent
+    if parent == -1 {
+      indexRoot = slot
+    } else if id < slots[parent].id {
+      slots[parent].indexLeft = slot
+    } else {
+      slots[parent].indexRight = slot
+    }
+    while slots[slot].indexParent != -1,
+      slots[slot].indexPriority > slots[slots[slot].indexParent].indexPriority
+    {
+      rotateUp(slot)
+    }
+  }
+
+  private mutating func removeIndex(_ slot: Int) {
+    while slots[slot].indexLeft != -1 || slots[slot].indexRight != -1 {
+      let left = slots[slot].indexLeft
+      let right = slots[slot].indexRight
+      let child: Int
+      if left == -1 {
+        child = right
+      } else if right == -1 || slots[left].indexPriority >= slots[right].indexPriority {
+        child = left
+      } else {
+        child = right
+      }
+      rotateUp(child)
+    }
+    let parent = slots[slot].indexParent
+    if parent == -1 {
+      if indexRoot == slot { indexRoot = -1 }
+    } else if slots[parent].indexLeft == slot {
+      slots[parent].indexLeft = -1
+    } else {
+      slots[parent].indexRight = -1
+    }
+    slots[slot].indexLeft = -1
+    slots[slot].indexRight = -1
+    slots[slot].indexParent = -1
+    slots[slot].indexPriority = 0
+  }
+
+  private mutating func takeFreeSlot() -> Int? {
+    let slot = freeHead
+    guard slot != -1 else { return nil }
+    freeHead = slots[slot].nextFree
+    slots[slot].nextFree = -1
+    return slot
+  }
+
+  private func exactIndex(of token: ThreadExecutionToken) -> Int? {
+    guard token.generation != 0, let slot = index(of: token.id), slots[slot].live,
+      slots[slot].generation == token.generation
+    else { return nil }
+    return slot
+  }
+
+  private mutating func linkActive(_ slot: Int) {
+    slots[slot].activePrevious = activeTail
+    slots[slot].activeNext = -1
+    if activeTail == -1 {
+      activeHead = slot
+    } else {
+      slots[activeTail].activeNext = slot
+    }
+    activeTail = slot
+  }
+
+  private mutating func unlinkActive(_ slot: Int) {
+    let previous = slots[slot].activePrevious
+    let next = slots[slot].activeNext
+    if previous == -1 {
+      if activeHead == slot { activeHead = next }
+    } else {
+      slots[previous].activeNext = next
+    }
+    if next == -1 {
+      if activeTail == slot { activeTail = previous }
+    } else {
+      slots[next].activePrevious = previous
+    }
+    slots[slot].activePrevious = -1
+    slots[slot].activeNext = -1
+  }
+
+  private mutating func linkEnded(_ slot: Int) {
+    slots[slot].endedPrevious = endedTail
+    slots[slot].endedNext = -1
+    if endedTail == -1 {
+      endedHead = slot
+    } else {
+      slots[endedTail].endedNext = slot
+    }
+    endedTail = slot
+  }
+
+  private mutating func unlinkEnded(_ slot: Int) {
+    let previous = slots[slot].endedPrevious
+    let next = slots[slot].endedNext
+    if previous == -1 {
+      if endedHead == slot { endedHead = next }
+    } else {
+      slots[previous].endedNext = next
+    }
+    if next == -1 {
+      if endedTail == slot { endedTail = previous }
+    } else {
+      slots[next].endedPrevious = previous
+    }
+    slots[slot].endedPrevious = -1
+    slots[slot].endedNext = -1
+  }
+
+  private mutating func rotateEndedHead() {
+    let head = endedHead
+    guard head != -1, head != endedTail else { return }
+    let next = slots[head].endedNext
+    endedHead = next
+    slots[next].endedPrevious = -1
+    slots[head].endedPrevious = endedTail
+    slots[endedTail].endedNext = head
+    slots[head].endedNext = -1
+    endedTail = head
+  }
+
+  /// Admit a suspended thread with its machine-state contracts already
+  /// validated by their own types. Admission additionally proves that the two
+  /// contracts describe the same ISA and thread pointer; otherwise a thread
+  /// could enter the registry with lazy-vector state that its creation frame
+  /// can never restore.
+  public mutating func admit(
+    id: UInt64, contract: ThreadCreateContract, runtime: ThreadRuntimeState
+  ) -> ThreadAdmissionOutcome {
+    guard id != 0 else { return .invalidThread }
+    guard contract.isa == runtime.isa, contract.tcb == runtime.threadPointerValue() else {
+      return .inconsistentMachineState
+    }
+    guard index(of: id) == nil else { return .duplicateIdentifier }
+    guard let slot = takeFreeSlot() else { return .capacityExhausted }
+    slots[slot].id = id
+    slots[slot].live = true
+    slots[slot].phase = .suspended
+    slots[slot].endCause = nil
+    slots[slot].contract = contract
+    slots[slot].runtime = runtime
+    insertIndex(slot, id: id)
+    linkActive(slot)
+    activeCount += 1
+    occupiedCount += 1
+    guard let token = ThreadExecutionToken(id: id, generation: slots[slot].generation) else {
+      // A nonzero generation is an initialization invariant. Failing closed
+      // here cannot occur on a well-formed registry, but must not manufacture
+      // identity if the invariant is broken.
+      return .invalidThread
+    }
+    return .admitted(token)
+  }
+
+  /// Make a suspended thread runnable only after proving that the process
+  /// launch contract, creation geometry and current runtime state compose
+  /// into one valid machine-context restore. ISA or thread-pointer mismatch
+  /// therefore leaves the thread suspended instead of becoming an execution
+  /// problem discovered after dispatch.
+  public mutating func start(
+    _ token: ThreadExecutionToken, process: ProcessLaunchContract
+  ) -> ThreadStartOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    guard slots[slot].phase == .suspended,
+      var contract = slots[slot].contract,
+      let runtime = slots[slot].runtime,
+      let restore = MachineContextRestoreContract(
+        process: process, thread: contract, runtime: runtime),
+      contract.start()
+    else { return .badState }
+    slots[slot].contract = contract
+    slots[slot].phase = .running
+    return .started(restore)
+  }
+
+  public func snapshot(of token: ThreadExecutionToken) -> ThreadExecutionSnapshot? {
+    guard let slot = exactIndex(of: token), let contract = slots[slot].contract else { return nil }
+    return ThreadExecutionSnapshot(
+      token: token, phase: slots[slot].phase, endCause: slots[slot].endCause,
+      isa: contract.isa, threadPointer: contract.tcb)
+  }
+
+  /// Machine-restore evidence for a dispatch of this exact live thread. A
+  /// suspended thread has no dispatch evidence because start is the edge that
+  /// makes it runnable; an ended thread must never be restored again.
+  public func restoreContract(
+    for token: ThreadExecutionToken, process: ProcessLaunchContract
+  ) -> MachineContextRestoreContract? {
+    guard let slot = exactIndex(of: token),
+      slots[slot].phase == .running || slots[slot].phase == .stopping,
+      let contract = slots[slot].contract,
+      let runtime = slots[slot].runtime
+    else { return nil }
+    return MachineContextRestoreContract(process: process, thread: contract, runtime: runtime)
+  }
+
+  /// Record lazy extended-unit first use only while the thread remains
+  /// runnable. First use is a trap-owned transition; an ended thread cannot
+  /// acquire new machine state after death.
+  public mutating func firstUse(
+    _ unit: ExtendedVectorUnit, of token: ThreadExecutionToken
+  ) -> ExtendedFirstUse? {
+    guard let slot = exactIndex(of: token), slots[slot].phase == .running,
+      var runtime = slots[slot].runtime
+    else { return nil }
+    let result = runtime.firstUse(unit)
+    slots[slot].runtime = runtime
+    return result
+  }
+
+  private mutating func end(
+    _ slot: Int, cause: ThreadExecutionEndCause
+  ) -> Bool {
+    guard slots[slot].live, slots[slot].phase != .ended else { return false }
+    slots[slot].phase = .ended
+    slots[slot].endCause = cause
+    unlinkActive(slot)
+    linkEnded(slot)
+    activeCount -= 1
+    endedCount += 1
+    return activeCount == 0
+  }
+
+  /// The running thread's voluntary terminal exit. If kill authority already
+  /// won the race, the thread remains in `stopping` and owes the safe-point
+  /// completion instead; death is not attributed twice or rewritten.
+  public mutating func threadExited(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    switch slots[slot].phase {
+    case .running:
+      return .ended(processEmpty: end(slot, cause: .exited))
+    case .suspended:
+      return .badState
+    case .stopping:
+      return .alreadyStopping
+    case .ended:
+      return .alreadyEnded
+    }
+  }
+
+  /// Accept kill authority for one thread. Running threads finish at their
+  /// next safe point; a still-suspended thread can end immediately because no
+  /// user instruction or kernel boundary is in flight.
+  public mutating func requestStop(_ token: ThreadExecutionToken) -> ThreadStopRequestOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    switch slots[slot].phase {
+    case .suspended:
+      return .stoppedBeforeStart(processEmpty: end(slot, cause: .killedBeforeStart))
+    case .running:
+      slots[slot].phase = .stopping
+      return .stopRequested
+    case .stopping:
+      return .alreadyStopping
+    case .ended:
+      return .alreadyEnded
+    }
+  }
+
+  /// Complete the architecture/scheduler safe point owed by `requestStop`.
+  /// This is the only edge that turns a stopping thread into an ended thread;
+  /// the kill request alone never mutates machine context as if execution had
+  /// already stopped.
+  public mutating func completeStop(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    guard slots[slot].phase == .stopping else {
+      return slots[slot].phase == .ended ? .alreadyEnded : .badState
+    }
+    return .ended(processEmpty: end(slot, cause: .killed))
+  }
+
+  /// End a never-started thread whose creation is being rolled back. This is
+  /// distinct from kill authority and is refused once the thread has run.
+  public mutating func discardBeforeStart(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    guard slots[slot].phase == .suspended else {
+      return slots[slot].phase == .ended ? .alreadyEnded : .badState
+    }
+    return .ended(processEmpty: end(slot, cause: .discardedBeforeStart))
+  }
+
+  /// Condemn every active thread of the process. Suspended members end
+  /// immediately, running members enter stopping, and members already stopping
+  /// keep their first claimant. The process is empty when this sweep ended or
+  /// found no remaining active threads.
+  public mutating func requestStopAll() -> ThreadStopSweep {
+    var result = ThreadStopSweep()
+    var current = activeHead
+    while current != -1 {
+      let next = slots[current].activeNext
+      result.visited += 1
+      switch slots[current].phase {
+      case .suspended:
+        if end(current, cause: .processTerminationRequested) { result.processEmpty = true }
+        result.stoppedBeforeStart += 1
+      case .running:
+        slots[current].phase = .stopping
+        result.stopRequests += 1
+      case .stopping:
+        result.alreadyStopping += 1
+      case .ended:
+        break
+      }
+      current = next
+    }
+    if activeCount == 0 { result.processEmpty = true }
+    return result
+  }
+
+  /// Visit active threads in admission order. The chain is intrusive and
+  /// exact, so process freeze/kill work costs the live membership rather
+  /// than the registry capacity. Mutating the registry from the closure is
+  /// not part of the contract.
+  public func forEachActive(_ body: (ThreadExecutionToken) -> Void) {
+    var current = activeHead
+    while current != -1 {
+      if let token = ThreadExecutionToken(id: slots[current].id, generation: slots[current].generation) {
+        body(token)
+      }
+      current = slots[current].activeNext
+    }
+  }
+
+  /// The oldest ended slot awaiting machine-resource teardown. Returning a
+  /// generationed token rather than a slot pointer keeps teardown proof exact
+  /// even if the caller interleaves unrelated registry mutations.
+  public func nextEndedForTeardown() -> ThreadExecutionToken? {
+    guard endedHead != -1 else { return nil }
+    return ThreadExecutionToken(id: slots[endedHead].id, generation: slots[endedHead].generation)
+  }
+
+  /// Retire one ended slot after its kernel stack, shadow stack, machine
+  /// context and scheduler registrations have been torn down. Retirement
+  /// removes the identifier index and increments the generation before reuse.
+  /// A slot whose token generation is exhausted is never reinserted into the
+  /// free chain, matching the fixed-storage fail-closed rule used by lifecycle
+  /// process generations.
+  @discardableResult
+  public mutating func retire(_ token: ThreadExecutionToken) -> Bool {
+    guard let slot = exactIndex(of: token), slots[slot].phase == .ended else { return false }
+    unlinkEnded(slot)
+    removeIndex(slot)
+    let generation = slots[slot].generation
+    slots[slot] = ThreadExecutionSlot()
+    occupiedCount -= 1
+    endedCount -= 1
+    if generation == .max {
+      slots[slot].generation = .max
+      slots[slot].nextFree = -1
+    } else {
+      slots[slot].generation = generation + 1
+      slots[slot].nextFree = freeHead
+      freeHead = slot
+    }
+    return true
+  }
+
+  /// Drain at most `maximum` distinct ended slots. The closure performs the
+  /// caller-owned resource teardown and returns whether it committed. A
+  /// refused slot is rotated behind the rest of the FIFO so one unready
+  /// resource cannot starve independent teardown; because the registry lock
+  /// serializes the pass, at most one attempt per resident ended slot is made
+  /// in a pass even when every attempt refuses.
+  @discardableResult
+  public mutating func drainEnded(
+    maximum: Int, teardown: (ThreadExecutionToken) -> Bool
+  ) -> ThreadRetirementDrain {
+    var result = ThreadRetirementDrain()
+    let bound = min(maximum, endedCount)
+    while result.attempted < bound, let token = nextEndedForTeardown() {
+      result.attempted += 1
+      if teardown(token), retire(token) {
+        result.retired += 1
+      } else {
+        result.refusals += 1
+        rotateEndedHead()
+      }
+    }
+    result.remaining = endedHead != -1
+    return result
+  }
+}

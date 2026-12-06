@@ -1,0 +1,219 @@
+import DocKit
+
+/// Train metadata, catalogs, mirror document trees, served-mirror validation
+/// and canonical package reconstruction.
+///
+/// Converted from the mirror and discovery sections of
+/// `tessera-packages/tarwin/packaging/README.md`, including the document-root
+/// mirror reconstruction contract. The markdown original remains canonical
+/// until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "Tarwin mirror distribution", path: "tarwin/packaging/mirror-distribution")
+enum MirrorDistributionGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        A mirror is a distribution channel, not a trust root. Discovery records let a device select a train without downloading every artifact, and object payloads are fetched through the same HTTP/1.1 range transport the update service composes. Installation trust still comes only from the signed manifests, boot sets, images and recovery boot set validated under the caller's enrolled roots and policy.
+        """#)
+
+        DocText("Train release metadata").docHeading(1).tocID("train-release-metadata")
+
+        DocText(#"""
+        `tarwin-package-pack metadata` produces the small canonical object release automation publishes beside the archive: TRM1 format version 2. It names the train, its security version, target system root, kernel architecture, kernel and system call table digests, the package's own digest and size, and every image edition with its base root, size and digest. A mirror or device learns what an update decision needs without downloading the archive; in particular it never offers an update artifact for the wrong kernel architecture.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack metadata --package <archive> --output <metadata>
+        tarwin-package-pack metacheck --package <archive> --metadata <metadata>
+        """#, language: "sh")
+
+        DocText(#"""
+        Emission verifies the archive end to end first, then decodes the signed manifests of both slots and every edition the archive carries and cross-checks them against that slot's archived objects. A manifest whose claimed boot-set archive, detached signature, kernel member digest, image size or image digest is not what the archive carries never becomes metadata. Because TRM1 names one image digest for an edition, the slot manifests must describe one train and their image objects must bind to the same size and digest; a missing or divergent slot-B object is not one metadata emission can overlook. The kernel architecture and kernel digest are read from both boot-set kernel images and emission refuses the archive when they differ.
+        """#)
+
+        DocText(#"""
+        The record is reproducible: one archive produces one byte sequence on every host. Release automation checks reproduction with `metacheck`, which byte-compares a served pair. Emission never replaces an existing output and publishes the record by rename only after its complete bytes are synchronized. Metadata binds digests and the architecture only; authenticating the signatures against enrolled roots remains `tarwin-package-check`'s contract.
+        """#)
+
+        DocText("Train release catalogs").docHeading(1).tocID("train-release-catalogs")
+
+        DocText(#"""
+        One mirror normally offers more than one train and may offer the same train for several kernel architectures. TRC1 is the small canonical discovery record `catalog.trc` at that mirror root. Each entry names a release prefix, copies the train, security version, kernel architecture, target system root, package size and digest a client needs for first selection, and binds the exact size and SHA-256 of the canonical TRM1 object at `<prefix>train.trm`. The train object tree `mirrorstage` produces is published at `<prefix>objects/`; that object-tree prefix is what a device's `HttpTrainSource` is configured with. Discovery therefore never requires downloading every train package before architecture and anti-rollback selection.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack catalog --output <catalog> \
+          --release-prefix <path> --metadata <trm> \
+          [--release-prefix <path> --metadata <trm>]...
+        tarwin-package-pack catalogcheck --catalog <catalog> \
+          --release-prefix <path> --metadata <trm> \
+          [--release-prefix <path> --metadata <trm>]...
+        """#, language: "sh")
+
+        DocText(#"""
+        Release prefixes are URL paths, never host paths: they start and end with `/`, use ASCII letters, digits, `-`, `.`, `_` or `~` inside non-empty path components and reject `.` and `..` components. Prefixes are disjoint publication namespaces: one prefix may not nest inside another, because every prefix owns the fixed `train.trm` and `objects/` names and overlap would make foreign-object validation ambiguous.
+        """#)
+
+        DocText(#"""
+        Entries are independent of input order and canonicalize to kernel architecture ascending, then train version descending, then prefix bytes. One catalog is one linear channel: a release prefix may appear once, an architecture and train pair may appear once, one train carries the same security version on every architecture, and an older entry may not carry a higher security version than a newer entry for the same architecture. The record's trailing SHA-256 makes substitution self-evident, while `catalogcheck` derives the catalog from the same metadata objects again and requires the complete bytes to reproduce. Catalog emission never replaces an existing output and publishes by rename only after its bytes are synchronized.
+        """#)
+
+        DocText(#"""
+        A catalog is discovery evidence, not installation trust. Its metadata digests bind TRM1 bytes and TRM1 binds package bytes; authenticating the train signer against enrolled roots remains the package validation gate.
+        """#)
+
+        DocText("Local mirror staging").docHeading(1).tocID("local-mirror-staging")
+
+        DocText(#"""
+        Before a mirror can serve a train, release automation has to produce the object payload tree it uploads at `<prefix>objects/`. Plain archive extraction is not that contract: it proves object digests but does not authenticate the train under installation trust. `mirrorstage` closes that pre-upload gap. It verifies and extracts the package only under a temporary sibling, authenticates the extraction end to end and cross-checks the archive header, then moves the exact tree into place atomically. An unauthenticated or incomplete train never appears at the operator-visible mirror root.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorstage --package <archive> --output <mirror-root> \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack mirrorlayoutcheck --package <archive> --mirror <mirror-root> \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        The output root must not exist: staging never merges into a tree that may carry stale objects. `mirrorlayoutcheck` authenticates the package again, then requires exactly the authenticated publication namespace and compares every object byte for byte in streaming passes. Missing, truncated, overlong or changed objects fail, as do foreign files or directories, links and other non-regular entries. The tree is deliberately exact rather than tolerant of `.DS_Store` or `._*` spill: it is the machine contract for what will be uploaded, so host metadata must be excluded before upload rather than carried into the mirror namespace. The multi-megabyte staging and validation benchmark in `MirrorValidationTests` prints both operation durations, so release CI has an operation-level performance signal for the pre-upload gate.
+        """#)
+
+        DocText("Complete mirror release document trees").docHeading(1).tocID("mirror-release-trees")
+
+        DocText(#"""
+        `mirrorstage` prepares only the object payload. The mirror document root a client discovers is the larger fixed namespace: `catalog.trc`, then for every release prefix the canonical `<prefix>train.trm` and the exact object tree at `<prefix>objects/`. `mirrorrelease` stages that complete tree from one or more authenticated train packages, and `mirrorreleasecheck` proves an operator-visible root is exactly what those same authenticated packages reproduce.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorrelease --output <mirror-root> \
+          --release-prefix <path> --package <archive> \
+          [--release-prefix <path> --package <archive>]... \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        tarwin-package-pack mirrorreleasecheck --mirror <mirror-root> \
+          --release-prefix <path> --package <archive> \
+          [--release-prefix <path> --package <archive>]... \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        Every package's archive is verified, extracted and authenticated under installation trust before the output root appears. Its canonical TRM1 bytes are derived from the same digest-bound extraction that is staged, and the catalog is derived from those exact metadata bytes; metadata is never copied from a separately supplied file that could describe different bytes. The output root must not exist and is moved into place only after every object, metadata record and the catalog are complete. Input source order does not change the resulting tree: release prefixes are processed in byte order and catalog entries use the TRC1 canonical order.
+        """#)
+
+        DocText(#"""
+        Extraction, authentication and metadata derivation of independent releases are independent work on disjoint bytes, so every multi-release operation — `mirrorrelease`, `mirrorreleasecheck` and `mirrorsitecheck` — evaluates them in parallel bounded to the host's processor count. Results collect in canonical prefix order and the first failure reported is exactly the one a sequential pass reports, so output bytes, error identity and reports are unchanged; only the wall time release automation waits on a mirror of many trains changes.
+        """#)
+
+        DocText(#"""
+        `mirrorreleasecheck` authenticates every package again, compares each `<prefix>train.trm` byte for byte with freshly derived metadata, validates each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an object payload, requires the exact whole-root namespace and finally requires `catalog.trc` to reproduce byte for byte. Foreign files or directories, `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested release prefixes and a substituted catalog all fail closed. The tree is a machine upload contract, so host metadata is excluded rather than tolerated. The benchmark in `MirrorReleaseTests` prints staging and validation durations for a multi-megabyte mirror tree, giving release CI an operation-level performance signal for the complete pre-upload layout gate.
+        """#)
+
+        DocText("Served-mirror object validation").docHeading(1).tocID("served-object-validation")
+
+        DocText(#"""
+        Neither the archive nor the release layout is what a device downloads: the mirror is. `tarwin-package-pack mirrorcheck` closes the distribution loop. It authenticates the package end to end under installation trust, then fetches every object of every edition from the mirror exactly as a device fetches it, over the same HTTP/1.1 range transport the update service composes (`HttpTrainSource`), and compares every delivered byte against the authenticated extraction.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorcheck --package <archive> \
+          --host <host> [--port <port>] --prefix <path> \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        `prefix` is the path the train's objects are published under, starting and ending with `/`, exactly as a device is configured with it; the port defaults to 80. The fetch covers the boot-set pair and the manifest, signature and image of the whole-image edition and of every delta edition under its `FROM-<base root>/` directory, for both slots. A conforming range response, the whole-object fallback, object-end answers and connection reuse behave exactly as they do on the device because the transport is the device's own implementation.
+        """#)
+
+        DocText(#"""
+        A mirror object that ends early, carries one byte past the authenticated end or serves one differing byte fails the check, as do coded responses and unreachable or stalled servers; release automation treats the upload as published only after this passes. Integrity never comes from the channel: even over a flawless connection the bytes are the authenticated publication's or they are rejected.
+        """#)
+
+        DocText("Served-mirror discovery validation").docHeading(1).tocID("served-discovery-validation")
+
+        DocText(#"""
+        `mirrorcheck` proves the object payload, but a device never starts from the objects: it discovers the train through `catalog.trc` at the mirror document root and the canonical metadata at `<prefix>train.trm` before selecting anything. `mirrordiscoverycheck` closes that half of the distribution loop.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrordiscoverycheck --package <archive> \
+          --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix exactly as it appears in the catalog. The package authenticates end to end under installation trust first; discovery validation can never describe bytes the artifact did not authenticate. The canonical TRM1 metadata is derived from the authenticated extraction, then both documents are fetched as whole documents over the same plain HTTP/1.1 transport: the served `train.trm` must reproduce the canonical bytes exactly, and the served `catalog.trc` must decode as a canonical TRC1 record carrying an entry for this release prefix whose train, security version, kernel architecture, system root, package size and digest match the authenticated train and whose metadata size and SHA-256 bind the exact metadata bytes the mirror served.
+        """#)
+
+        DocText(#"""
+        A tampered, truncated, overlong, coded or missing document, ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without an entry for the prefix, an entry whose train facts diverge and an entry that does not bind the served metadata all fail closed. Discovery documents are small bounded records — a catalog caps at 1024 fixed-size entries — so each fetch is one bounded pass with a hard size ceiling a hostile mirror cannot stream past.
+        """#)
+
+        DocText("Complete served-mirror validation").docHeading(1).tocID("complete-served-validation")
+
+        DocText(#"""
+        `mirrorcheck` and `mirrordiscoverycheck` validate one release at a time, but a mirror is one channel whose catalog is canonical across every train and architecture it offers. `mirrorsitecheck` is the complete post-upload gate: it takes every release prefix/package pair the operator published, validates the served catalog, every metadata document and every object payload as one site.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorsitecheck \
+          --host <host> [--port <port>] [--root <path>] \
+          --release-prefix <path> --package <archive> \
+          [--release-prefix <path> --package <archive>]... \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        Every package authenticates end to end under installation trust before one served byte is accepted. Canonical TRM1 metadata is derived from each authenticated extraction, the canonical TRC1 catalog is derived from those exact metadata bytes, and the served `catalog.trc` must reproduce that catalog byte for byte. A foreign entry for a release the operator did not publish, a missing entry, a substitution, a canonical-order violation or a stale train fact is therefore a site validation failure rather than an uninspected unrelated release. Each served `<prefix>train.trm` must then reproduce its canonical bytes exactly. Only after the complete discovery surface passes are the large object payloads fetched from the release prefix's `objects/` tree below the document root through the device's own HTTP/1.1 range transport and compared byte for byte with the authenticated extractions.
+        """#)
+
+        DocText(#"""
+        `root` is the document tree's URL path, starting and ending with `/` and defaulting to `/`; release prefixes remain the catalog layout prefixes inside that tree. Input source order is irrelevant: release reports are in prefix byte order and the catalog is the canonical TRC1 order. The command fails closed on duplicate or overlapping source prefixes, a tampered metadata document, a missing object, one changed object byte, transport coding and framing violations. Validation keeps each extraction private and removes it on every path; the discovery proof completes before any image object is fetched, so a broken catalog never costs an image transfer.
+        """#)
+
+        DocText("Train package reconstruction from a served mirror").docHeading(1).tocID("package-reconstruction")
+
+        DocText(#"""
+        Every downstream artifact contract of this package — carried media, bootable recovery images, release layouts and the macOS transports — begins from the authenticated train package archive, but the archive itself is not an object the mirror serves: a mirror publishes the object payload tree and the discovery documents. `mirrorfetch` closes that reproduction loop without changing the mirror namespace. Because TPK1 packing is canonical, the archive is exactly reproducible from the object tree the mirror already serves, and the served TRM1 metadata binds the archive's size and whole-object SHA-256.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorfetch \
+          --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive> \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, then every object of both slots and every edition the metadata names is fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it.
+        """#)
+
+        DocText(#"""
+        The assembled publication authenticates under installation trust exactly as `tarwin-package-check` validates a served directory before one output byte is written; a mirror serving bytes that are no authentic train fails there. The canonical archive is then reproduced from the authenticated tree and must be exactly the package the served metadata binds by size and SHA-256: a mirror whose objects authenticate as one train but whose metadata describes another, or whose objects do not reconstruct the bound package, never produces output. Archives published before shared object extents reproduce in canonical format version 1, because both spellings remain implementable; everything newer reproduces in format version 2. The output must not already exist and is published atomically by the pack contract; a failed reconstruction leaves no output behind.
+        """#)
+
+        DocText(#"""
+        Installation trust comes from the signed manifests inside the fetched objects, never from the channel or the metadata. The reconstruction is exactly what the mirror serves: metadata is discovery evidence, so a mirror that consistently drops a delta edition from both its metadata and its object tree reproduces the smaller publication it describes. Release automation holding the original artifact digest detects that substitution by comparing it against the reproduced digest the report carries.
+        """#)
+    }
+}

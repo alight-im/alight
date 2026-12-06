@@ -50,6 +50,10 @@ public protocol PortWaitUserOutput {
   ) -> CallResult?
 }
 
+/// The outcome of the first step of `Port.wait`. `blocked` carries the
+/// scheduler ticket of an already-enrolled waiter, which the caller parks
+/// without dropping; a completed outcome is the call's whole result and no
+/// wait remains.
 public enum PortWaitBegin<Ticket> {
   case completed(CallResult)
   case blocked(Ticket)
@@ -92,6 +96,10 @@ func writeCompletion(_ packet: PortPacket, at base: UnsafeMutableRawPointer) {
   unsafe writeLittleEndian(packet.timestamp, at: base, offset: 56)
 }
 
+/// The `Port.wait` system call in split form: `begin` validates, pins,
+/// authorizes and dequeues under the port lock, and the caller parks a
+/// blocked outcome exactly once, because the thread switch happens outside
+/// the system call frame in a trap-layer composition.
 public enum SplitPortWaitCalls {
   /// Validate, pin, authorize and dequeue. A blocked result is already
   /// enrolled; the caller must park it without dropping the waiter.

@@ -57,6 +57,11 @@ public struct PortCompletionPortSlot {
   public init() {}
 }
 
+/// The outcome of one pairing-table operation in `PortCompletionWaits`
+/// (IP-051). The table and the scheduler's propagation graph change together
+/// or not at all; `inconsistent` means the graph refused an update the table
+/// already made, which is a composition invariant failure, never a reason to
+/// retry or to lend twice.
 public enum PortCompletionWaitResult: Equatable {
   case done
   /// The operation or the thread is already recorded.

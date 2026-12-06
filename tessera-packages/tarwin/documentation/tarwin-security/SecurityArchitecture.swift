@@ -1,0 +1,44 @@
+import DocKit
+
+/// Conceptual architecture of Tarwin kernel security, keys, attestation,
+/// protected state and speculation defenses.
+@DocPage(title: "Tarwin security architecture", path: "tarwin/security")
+enum SecurityArchitecture {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Tarwin security is capability security end to end. A user identifier, group, superuser bit, global namespace or process identifier is never authority. The security service holds the boot-created `security` resource; applications compose its operations only through capabilities, while kernel key objects remain opaque references whose bytes never leave the kernel or secure element in clear.
+        """#)
+
+        DocText("Kernel keys and sealed storage").docHeading(1).tocID("keys")
+
+        DocText(#"""
+        `KernelKeyring` owns fixed caller-pinned slots and exposes only operations on generation-checked references. Installation destroys caller plaintext immediately after copying; destruction overwrites material, wrapped forms, identifiers and state before a slot can be reused. HMAC-SHA-256/HKDF derivation, AES key wrap, Ed25519, ML-DSA-65 and hybrid device operations write results only after proving raw input, output and scratch intervals disjoint from one another and from keyring backing. A refusal writes nothing rather than establishing address-dependent in-place semantics.
+        """#)
+
+        DocText(#"""
+        Sealed storage uses the canonical `TSD1` envelope. Opening authenticates the full canonical shape and caller context before plaintext is released, and failure leaves no unauthenticated plaintext in the output. User enrollment uses the separate canonical `TUK1` record: password stretching derives a temporary wrapping key, the user key is generated inside the keyring and the temporary key is destroyed after the enrollment is written.
+        """#)
+
+        DocText("Attestation and measured boot").docHeading(1).tocID("attestation")
+
+        DocText(#"""
+        Measured boot records canonical measurements in exact admission order, then closes admission. Attestation evidence is a canonical transcript containing the format identity, five measurements, installation kind, security-mode bits and length-bounded nonce and identity certificate. TPM, firmware, local-device and hybrid issuance share the same transcript so verifiers do not depend on which backend produced the quote. DICE evidence layers compose CDI derivation, hybrid signatures and certificate chains through the same fixed-shape, write-nothing discipline.
+        """#)
+
+        DocText("Protected security state").docHeading(1).tocID("protected-state")
+
+        DocText(#"""
+        Code-signing records, entitlement records, the resource-rights directory and revocation state live in protected pages. Ordinary kernel code may read them, but every mutation passes the canonical gated writer: validate the complete transition first, mask interrupts, open the narrow write alias, write the record in an order that never creates an intermediate widened authority, close the alias and only then unmask interrupts. A validation failure writes nothing; an interrupted writer cannot leave protected state open to ordinary kernel writes.
+        """#)
+
+        DocText("Speculation-safe indexing").docHeading(1).tocID("speculation")
+
+        DocText(#"""
+        Tarwin does not use speculative execution barriers in routine table lookup. Bounds checks are followed by branchless index masking: a mispredicted in-range edge collapses to index zero. That primitive is sound only because backing entry zero is permanently safe to read for every caller. The keyring therefore never allocates slot zero; code-signing and entitlement chains never hand out backing slot zero; and the resource-rights directory maps logical kind zero to backing record one, leaving backing record zero empty. A transiently wrong reference can speculate only over inert, undecodable state, never over live key material, an image's execution authority, entitlements or a resource object.
+        """#)
+
+        DocText(#"""
+        Generation checks remain architectural validation, not speculation mitigation. They prevent a stale reference from naming a later instance even when execution is correctly predicted. Masking is the transient-execution defense; generations, state transitions, canonical writers and write-nothing composition are the permanent security semantics.
+        """#)
+    }
+}

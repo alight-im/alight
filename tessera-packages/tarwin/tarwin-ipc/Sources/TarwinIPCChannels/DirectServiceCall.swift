@@ -91,6 +91,10 @@ public struct ServiceMessage {
   }
 }
 
+/// The pinned per-thread receive area of one parked server thread: the
+/// payload and handle buffers a direct delivery writes atomically, a read
+/// view of the thread's process handle table, and the transit storage that
+/// holds handles delivered while that table is not locked (IP-080).
 @safe
 public struct ServiceArea {
   let bytes: UnsafeMutableRawBufferPointer
@@ -155,6 +159,10 @@ public enum ServiceTransit {
   }
 }
 
+/// A server thread parked in `Service.receive` as it is recorded while the
+/// service lock is held: the scheduler's receiver token and the thread's
+/// pinned area. Withdrawing the waiter before use — or consuming it in a
+/// direct switch — is what keeps a stale token from being switched to.
 public struct WaitingService<CPU: DirectSwitchCPU & ~Copyable> {
   let wait: CPU.Receiver
   let area: ServiceArea

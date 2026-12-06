@@ -49,6 +49,11 @@ public struct BootServiceRegistration: Equatable {
   }
 }
 
+/// The outcome of registering one kernel-started service. `registered`
+/// carries the generation-checked withdrawal token and the registered object
+/// identities; `conflictingObject` refuses a process or endpoint identifier
+/// a live registration already holds, because accepting one twice would make
+/// death attribution ambiguous (IP-101).
 public enum BootServiceRegisterOutcome: Equatable {
   case registered(BootServiceRegistration)
   case invalidName

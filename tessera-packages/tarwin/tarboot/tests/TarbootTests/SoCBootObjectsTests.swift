@@ -287,7 +287,8 @@ private func chainProperties() -> [(String, [UInt8])] {
   func admitted(_ chain: SoCChainEvidence, memory: UInt64, root: Bool, entropy: Bool) -> Bool {
     admitTarwinPlatform(
       facts: socPlatformFacts(
-        chain: chain, memoryBytes: memory, rootOfTrust: root, entropySource: entropy),
+        chain: chain, memoryBytes: memory, rootOfTrust: root,
+        monotonicCounter: root, sealedStorage: root, entropySource: entropy),
       processors: processors) != nil
   }
   let eight: UInt64 = 8 << 30

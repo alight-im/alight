@@ -1,0 +1,53 @@
+import DocKit
+
+/// Conceptual documentation of Tarwin handles, handle tables and rights:
+/// the capability vocabulary, the fixed handle-table machinery, derivation
+/// rules and the enforcement boundary.
+///
+/// This is the subsystem page for the handle and rights halves of
+/// `tessera-packages/tarwin/tarwin-object`, covering Tarwin specification
+/// section 9.3 and the rights model behind it.
+@DocPage(title: "Tarwin handles and rights", path: "tarwin/object-handles")
+enum HandlesAndRights {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        A handle is a process-local capability name: a 64-bit value that is meaningful only inside one process's handle table. Handles are never global identifiers and never authority by themselves. The kernel resolves a handle by looking it up in the exact process table that the calling context names, checking the object's kind before its rights, and distinguishing the three failure outcomes — no such handle, wrong object type, missing rights — because each is a different programming error and the specification requires them told apart.
+        """#)
+
+        DocText("Handle value layout").docHeading(1).tocID("layout")
+
+        DocText(#"""
+        The handle value packs a table slot index with a generation and a per-process salt. The salt is chosen randomly when the process is created so that handle values are not predictable across processes; the generation makes a closed name stale forever, because a slot reused by a later installation carries a different generation and the old value fails lookup exactly. An entry whose generation space is exhausted is retired and never named again rather than allowing a name to repeat: the specification's never-reused rule is kept at the cost of the slot. Zero is never a valid handle.
+        """#)
+
+        DocText("The handle table").docHeading(1).tocID("table")
+
+        DocText(#"""
+        Each process has one fixed-capacity handle table in caller-pinned storage. The capacity ceiling comes from the job policy, narrowed monotonically down the job tree, and is never raised by a child. Lookups run inside a read epoch so a resolution never waits behind writers; mutations hold the writer lock. Installation retains both the object reference and the handle reference atomically with the table edge, so an object cannot be destroyed while a capability to it exists, and the kill-on-close transition counts exactly closeable capabilities.
+        """#)
+
+        DocText(#"""
+        Nothing in the table scales with unrelated population. Installation, lookup, close and derivation are exact slot operations or bounded index probes; there is no scan of other processes, other objects or unused capacity in any hot path. Free slots are intrusive chains inside the fixed storage, so the table never allocates.
+        """#)
+
+        DocText("Rights").docHeading(1).tocID("rights")
+
+        DocText(#"""
+        Rights are a 64-bit bitmask on the capability, never on the object. The generic rights occupy the low bits — duplicate, transfer, read, write, execute, manage, inspect and the signal-control rights — and the object kind may define kind-specific rights above them. An object's maximum rights are fixed at creation and bound every capability ever installed for it: no derivation can amplify a capability beyond either the rights of the capability being derived or the object's maximum.
+        """#)
+
+        DocText(#"""
+        Derivation is monotonic reduction. Duplicate produces a second handle naming the same object with at most the same rights. Replace is a downgrade of the same capability rather than close-plus-create: the object identity of the capability never changes across replacement, and operations already admitted keep their exact terminal ownership. Both derivations refuse amplification and object-ceiling violations by construction, because the derivation operation computes the intersection and refuses the empty or widening cases.
+        """#)
+
+        DocText("Enforcement boundary").docHeading(1).tocID("enforcement")
+
+        DocText(#"""
+        Enforcement happens at resolution, once per operation admission: the pinned object and the rights it was admitted under travel with the operation, so the hot path never re-resolves the handle. Rights removed later affect future admissions and revoke exactly the operations whose admitted rights intersect the rights withdrawn; operations that do not intersect are undisturbed. This is what makes rights reduction a precise instrument rather than a wholesale cancellation of the object's work.
+        """#)
+
+        DocText(#"""
+        The resolution fast path is read-only and epoch-protected: a lookup pins the object inside the caller's read epoch and the pin is dropped after the operation is admitted or refused. Type checking precedes rights checking so that a handle naming the wrong kind of object is always a type error even when the caller also lacks rights, keeping error evidence deterministic and preventing rights probing across types.
+        """#)
+    }
+}
