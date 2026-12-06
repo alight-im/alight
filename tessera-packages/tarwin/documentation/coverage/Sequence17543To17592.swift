@@ -15,19 +15,19 @@ enum CoverageSequence17543To17592 {
         """#)
 
         DocText(#"""
-        - Platform, boot and execution: boot-set image links now carry exact TLS templates for non-kernel images while kernel images still refuse TLS, the hosted loader resolves DISPATCH64 fields to the same addresses as their dispatch slots with per-field pointer signing, and rv64 has bare-metal boot-entry and SBI system-reset probes. Scheduler reclassification remains processor-local, recursion-bound analysis distinguishes direct self-edges from indirect cycles, and channel-call providers join the three-architecture kernel-profile gate. Kernel randomness consumes the exact-once boot seed through an erasing terminal handout.
-        """#)
+        Platform, boot and execution: boot-set image links now carry exact TLS templates for non-kernel images while kernel images still refuse TLS, the hosted loader resolves DISPATCH64 fields to the same addresses as their dispatch slots with per-field pointer signing, and rv64 has bare-metal boot-entry and SBI system-reset probes. Scheduler reclassification remains processor-local, recursion-bound analysis distinguishes direct self-edges from indirect cycles, and channel-call providers join the three-architecture kernel-profile gate. Kernel randomness consumes the exact-once boot seed through an erasing terminal handout.
+        """#).docListItem()
 
         DocText(#"""
-        - Devices, storage, power and time: clock refresh republishes external UTC projections inside the same snapshot before comparator repair. The production kernel packet-wake dispatcher lends the pinned wake-source registry and rollback scratch through one serialized operation. Device-tree direct IOMMU evidence composes exact translation ownership and alias groups; x64 VT-d invalidates remapped interrupt entries according to capability evidence and proves retargeted delivery on QEMU. USB serial covers FTDI HP/HA channelled bridges, PS/2 covers legacy Elantech touchpads, and TRFS external references are exercised explicitly by the platform gate.
-        """#)
+        Devices, storage, power and time: clock refresh republishes external UTC projections inside the same snapshot before comparator repair. The production kernel packet-wake dispatcher lends the pinned wake-source registry and rollback scratch through one serialized operation. Device-tree direct IOMMU evidence composes exact translation ownership and alias groups; x64 VT-d invalidates remapped interrupt entries according to capability evidence and proves retargeted delivery on QEMU. USB serial covers FTDI HP/HA channelled bridges, PS/2 covers legacy Elantech touchpads, and TRFS external references are exercised explicitly by the platform gate.
+        """#).docListItem()
 
         DocText(#"""
-        - Hypervisor, reference VMM and graphics: the SVM run path completes AVIC incomplete-IPI trap exits through the xAPIC/x2APIC command-register model. Virtio-pmem retains a pending flush descriptor chain exactly ahead of younger work, and the virtio QTest fixture can bridge frames through an fd-backed network attachment. MosaicMetal revalidates trusted execution deadlines at buffer/encoder creation and immediately before commit, with expiry during encoding a definite non-submission that leaves lane state and pixels unchanged.
-        """#)
+        Hypervisor, reference VMM and graphics: the SVM run path completes AVIC incomplete-IPI trap exits through the xAPIC/x2APIC command-register model. Virtio-pmem retains a pending flush descriptor chain exactly ahead of younger work, and the virtio QTest fixture can bridge frames through an fd-backed network attachment. MosaicMetal revalidates trusted execution deadlines at buffer/encoder creation and immediately before commit, with expiry during encoding a definite non-submission that leaves lane state and pixels unchanged.
+        """#).docListItem()
 
         DocText(#"""
-        - Updates, packaging and hosted evidence: update download backing files are opened, exclusively locked, grown without truncating resumable bytes, synchronized and unlocked deterministically. The hosted live-update case exercises production path selection, PCR 11 measurement, snapshot migration and refusal disposition. macOS train releases gain validated canonical ZIP64 transport archives, the signed boot-set fixture is regenerated through the production pipeline, and the hosted warm-remount runner proves ordered boot/measurement evidence plus data-file survival. Mach port lifecycle notifications are primitive owned messages in the hosted transport. These remain development and host/emulator gates, not release acceptance evidence.
-        """#)
+        Updates, packaging and hosted evidence: update download backing files are opened, exclusively locked, grown without truncating resumable bytes, synchronized and unlocked deterministically. The hosted live-update case exercises production path selection, PCR 11 measurement, snapshot migration and refusal disposition. macOS train releases gain validated canonical ZIP64 transport archives, the signed boot-set fixture is regenerated through the production pipeline, and the hosted warm-remount runner proves ordered boot/measurement evidence plus data-file survival. Mach port lifecycle notifications are primitive owned messages in the hosted transport. These remain development and host/emulator gates, not release acceptance evidence.
+        """#).docListItem()
     }
 }

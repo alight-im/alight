@@ -506,6 +506,10 @@ enum TarwinDocumentationIndex {
         Zoned storage drivers (`tarwin/drivers/zoned-storage`) — `drivers/ZonedStorage.swift`.
         """#)
 
+        DocText(#"""
+        SCMI platform sensors (`tarwin/drivers/scmi-sensors`) — `drivers/SCMISensors.swift`.
+        """#)
+
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
 
         DocText(#"""
@@ -744,6 +748,10 @@ enum TarwinDocumentationIndex {
         Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.
         """#)
 
+        DocText(#"""
+        Tarwin Ring objects (`tarwin/object-rings`) — `tarwin-object/RingObjects.swift`.
+        """#)
+
         DocText("Panics, watchdogs and recovery").docHeading(2).tocID("catalogue-tarwin-panic")
 
         DocText(#"""
@@ -756,6 +764,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin panic and recovery validation (`tarwin/panic/validation`) — `tarwin-panic/RecoveryValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin recovery cable (`tarwin/panic/recovery-cable`) — `tarwin-panic/RecoveryCable.swift`.
         """#)
 
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")

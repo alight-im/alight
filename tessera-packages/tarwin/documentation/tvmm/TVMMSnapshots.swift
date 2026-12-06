@@ -26,7 +26,7 @@ enum TVMMSnapshots {
         """#)
 
         DocText(#"""
-        Not every host relationship is machine state. A live virtio-fs session belongs jointly to the device and the host folder service, so a folder device has a stopped-state record only while no session is live. Attempting capture while a session is live refuses the snapshot and changes nothing; a machine snapshotted before mount restores as the same waiting machine and can mount afterwards. Similarly, host entropy, open network sockets and input-router connections are configuration or live external attachments, not bytes a guest-owned record may recreate silently.
+        Not every host relationship is machine state. A live virtio-fs session belongs jointly to the device and the host folder service, so a folder device has a stopped-state record only while no session is live. Attempting capture while a session is live refuses the snapshot and changes nothing; a machine snapshotted before mount restores as the same waiting machine and can mount afterwards. Similarly, host entropy, open network sockets and input-router connections are configuration or live external attachments, not bytes a guest-owned record may recreate silently. The media services follow the same exactness rule: virtio-sound records only initially idle streams, and virtio-gpu records only a machine in which no host image or committed scanout/cursor state exists. Neither copies the service's host objects into a payload and calls that migration.
         """#)
 
         DocText("Disks and external files").docHeading(1).tocID("disks")

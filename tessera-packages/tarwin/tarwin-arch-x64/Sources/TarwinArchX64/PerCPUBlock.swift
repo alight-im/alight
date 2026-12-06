@@ -2,7 +2,7 @@ import KCore
 
 /// The entry-control words as one per-CPU variable (Tarwin §8.4).
 ///
-/// The entry assembly reads and writes these nine words at fixed offsets
+/// The entry assembly reads and writes these sixteen words at fixed offsets
 /// from GS base (`TARWIN_X64_PERCPU_*` in `Entry.S`, mirrored by
 /// `X64PerCPULayout`); the stored properties are in that order, so the
 /// type's layout is the assembly's. `X64PerCPUSection` declares it through
@@ -27,11 +27,28 @@ public struct X64PerCPUControl {
   public var threadWork: UInt64
   /// Kernel stack top of the thread this CPU runs.
   public var threadStackTop: UInt64
+  /// Zero-based logical processor number used to index kernel per-CPU tables.
+  /// It is composition identity, not the architectural x2APIC ID.
+  public var processor: UInt64
+  /// The probe helper-frame slot table publication, or zero/absent before
+  /// native probes are armed. These words are architecture-owned publication
+  /// state; probe dispatch writes only the table entries they point at.
+  public var probeFrameTable: UInt64
+  public var probeFrameSlots: UInt64
+  /// This CPU's precomputed helper-frame slot address, zero before
+  /// publication. It is control evidence, not a frame pointer itself.
+  public var probeFrameSlot: UInt64
+  /// Reserved cache-line words. They remain zero so a future layout cannot
+  /// read stale bytes as evidence.
+  public var reserved0: UInt64
+  public var reserved1: UInt64
+  public var reserved2: UInt64
 
   @_semantics("tarwin.context.any")
   public init(
     exceptionStackTop: UInt64, syscallStackTop: UInt64,
-    speculation: X64EntrySpeculationControl, threadStackTop: UInt64 = 0
+    speculation: X64EntrySpeculationControl, threadStackTop: UInt64 = 0,
+    processor: UInt64
   ) {
     self.exceptionStackTop = exceptionStackTop
     exceptionNesting = 0
@@ -42,6 +59,13 @@ public struct X64PerCPUControl {
     self.speculation = speculation.rawValue
     threadWork = 0
     self.threadStackTop = threadStackTop
+    self.processor = processor
+    probeFrameTable = 0
+    probeFrameSlots = 0
+    probeFrameSlot = 0
+    reserved0 = 0
+    reserved1 = 0
+    reserved2 = 0
   }
 }
 
@@ -137,6 +161,9 @@ public struct X64PerCPUSection: Sendable {
       value.threadStackTop == 0
         || value.threadStackTop & 15 == 0
           && x64CanonicalKernelAddress(value.threadStackTop, la57: la57),
+      X64LogicalProcessor.valid(value.processor),
+      value.probeFrameTable == 0, value.probeFrameSlots == 0, value.probeFrameSlot == 0,
+      value.reserved0 == 0, value.reserved1 == 0, value.reserved2 == 0,
       let slot = unsafe control.slot(inBlockBase: base, section: layout),
       let words = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(base))
     else { return false }

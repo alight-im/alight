@@ -39,7 +39,7 @@ import Testing
   let speculation = X64EntrySpeculationControl(branchHistory: .long, fillReturnStack: true)!
   #expect(initializeX64PerCPUControlBlock(
     words, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop,
-    speculation: speculation))
+    speculation: speculation, processor: 37))
   #expect(words[X64PerCPULayout.speculation / 8] == speculation.rawValue)
   #expect(words[X64PerCPULayout.exceptionStackTop / 8] == exceptionTop)
   #expect(words[X64PerCPULayout.exceptionNesting / 8] == 0)
@@ -51,10 +51,19 @@ import Testing
   // composition says so.
   #expect(words[X64PerCPULayout.threadWork / 8] == 0)
   #expect(words[X64PerCPULayout.threadStackTop / 8] == 0)
+  #expect(words[X64PerCPULayout.processor / 8] == 37)
+  #expect(words[X64PerCPULayout.probeFrameTable / 8] == 0)
+  #expect(words[X64PerCPULayout.probeFrameSlots / 8] == 0)
+  #expect(words[X64PerCPULayout.probeFrameSlot / 8] == 0)
+  #expect(words[X64PerCPULayout.reserved / 8] == 0)
+  #expect(words[(X64PerCPULayout.minimumSize / 8) - 1] == 0)
   #expect(!initializeX64PerCPUControlBlock(
     words, exceptionStackTop: exceptionTop + 8, syscallStackTop: syscallTop, speculation: .none))
   #expect(!initializeX64PerCPUControlBlock(
     words, exceptionStackTop: exceptionTop, syscallStackTop: 4096, speculation: .none))
+  #expect(!initializeX64PerCPUControlBlock(
+    words, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop, speculation: .none,
+    processor: 4096))
   // A block that ends before the last word the entry assembly reads.
   let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: bytes / 8 - 1)
   #expect(!initializeX64PerCPUControlBlock(
