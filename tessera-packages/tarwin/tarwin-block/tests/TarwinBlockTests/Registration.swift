@@ -1,4 +1,5 @@
 import TarwinBlockWire
+import TarwinIPC
 import XCTest
 
 @testable import TarwinBlock
@@ -17,6 +18,17 @@ final class BlockRegistrationTests: XCTestCase {
     XCTAssertEqual(BlockDeviceRegistration(record: registration.record()), registration)
   }
 
+  func testRegistrationRecordSurvivesThe64ByteControlRingRecordBoundary() {
+    let registration = BlockDeviceRegistration(limits: limits(), queueCount: 7, queueDepth: 23)!
+    let encoded = registration.record()
+    var transported = RingRecord()
+    // A 64-byte ring record carries exactly sixteen u32 words. The control
+    // plane must not silently lose inline-encryption or cache truth at that
+    // transport boundary.
+    for index in 0..<16 { transported.words[index] = encoded.words[index] }
+    XCTAssertEqual(BlockDeviceRegistration(record: transported), registration)
+  }
+
   func testRegistrationRecordRejectsMalformedReservedAndImpossibleShape() {
     var row = BlockDeviceRegistration(limits: limits(), queueCount: 7, queueDepth: 23)!.record()
     let valid = BlockDeviceRegistration(record: row) != nil
@@ -26,9 +38,9 @@ final class BlockRegistrationTests: XCTestCase {
     row.words[9] = 0
     let depth = BlockDeviceRegistration(record: row) == nil
     row.words[9] = 23
-    row.words[1] |= 0x20
+    row.words[1] |= 1 << 10
     let feature = BlockDeviceRegistration(record: row) == nil
-    row.words[1] &= ~0x20
+    row.words[1] &= ~(1 << 10)
     row.words[0] = 1 | 1 << 16
     let dataRingRequestKind = BlockDeviceRegistration(record: row) == nil
     XCTAssertTrue(valid && reserved && depth && feature && dataRingRequestKind)

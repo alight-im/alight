@@ -55,6 +55,51 @@ final class BlockDeviceControlScaleBenchmarkTests: XCTestCase {
     }
   }
 
+  private func sessionAdmissionCost(devices: Int, admissions: Int) -> UInt64 {
+    var slotStorage = (0..<devices).map { _ in BlockDeviceControlSlot() }
+    var bucketStorage = [Int32](repeating: -1, count: devices)
+    return slotStorage.withUnsafeMutableBufferPointer { slots in
+      bucketStorage.withUnsafeMutableBufferPointer { buckets in
+        var control = BlockDeviceControl(slots: slots, buckets: buckets)!
+        let shape = registration()
+        var failures = 0
+        for index in 0..<devices {
+          if control.register(
+            device: UInt64(index + 1) * 65_537, driver: UInt64(index + 1) * 131_071,
+            registration: shape) != nil
+          { failures += 1 }
+        }
+        // Leave every other registration in the table, then use the target's
+        // real initial-session admission once before the measured health
+        // admissions. This measures the same hash lookup path under a large
+        // registered-device set rather than a special same-driver case.
+        XCTAssertTrue(control.remove(device: 65_537))
+        var session = BlockControlSession(device: 65_537, driver: 131_071, role: .initial)!
+        if session.admit(shape.record(), control: &control) != .registered(shape) { failures += 1 }
+        var best = UInt64.max
+        for round in 0..<5 {
+          let start = Self.nanoseconds()
+          for admission in 0..<admissions {
+            let generation = UInt64(round * admissions + admission + 1)
+            let event = session.admit(
+              BlockDeviceHealth(
+                generation: generation, wearMilliPercent: 100,
+                temperatureMilliKelvin: 300_000, mediaErrors: 0, selfTest: .passed)!.record(),
+              control: &control)
+            if event != .health(
+              BlockDeviceHealth(
+                generation: generation, wearMilliPercent: 100,
+                temperatureMilliKelvin: 300_000, mediaErrors: 0, selfTest: .passed)!)
+            { failures += 1 }
+          }
+          best = min(best, Self.nanoseconds() - start)
+        }
+        XCTAssertEqual(failures, 0)
+        return best
+      }
+    }
+  }
+
   func testControlLookupCostDoesNotScanTheRegisteredDeviceSet() {
     let lookups = 20_000
     let small = lookupCost(devices: 64, lookups: lookups)
@@ -62,6 +107,16 @@ final class BlockDeviceControlScaleBenchmarkTests: XCTestCase {
     print(
       "block control lookup: \(small / UInt64(lookups)) ns with 64 devices, "
         + "\(large / UInt64(lookups)) ns with 4,096")
+    XCTAssertLessThanOrEqual(large, small * 4)
+  }
+
+  func testControlSessionAdmissionCostDoesNotScanTheRegisteredDeviceSet() {
+    let admissions = 10_000
+    let small = sessionAdmissionCost(devices: 64, admissions: admissions)
+    let large = sessionAdmissionCost(devices: 4096, admissions: admissions)
+    print(
+      "block control admission: \(small / UInt64(admissions)) ns with 64 devices, "
+        + "\(large / UInt64(admissions)) ns with 4,096")
     XCTAssertLessThanOrEqual(large, small * 4)
   }
 }

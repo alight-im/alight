@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §25, Security. Status: Partial.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29104.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29103.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§25 Security — Partial", path: "tarwin/spec-audit/systems/25-security")
 enum Section25SecurityAudit {

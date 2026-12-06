@@ -147,6 +147,48 @@ final class KernelLockTests: XCTestCase {
     XCTAssertEqual(KernelMutex.adaptiveSpinLimit(ownerRunning: false), 0)
   }
 
+  /// A try acquisition never queues and therefore can never overtake the
+  /// sleeping FIFO chain. Contention leaves handoff to the earliest sleeper,
+  /// while success after release has exactly normal ownership and release.
+  func testMutexTryLockNeverOvertakesQueuedWaiter() {
+    withMutex { mutex in
+      XCTAssertEqual(mutex.tryLock(thread: 1, context: 101, precedence: 5), .acquired)
+      XCTAssertEqual(mutex.tryLock(thread: 1, context: 101, precedence: 5), .invalid)
+      XCTAssertEqual(mutex.tryLock(thread: 3, context: 303, precedence: 9), .contended)
+      guard case .queued(let ticket, _) = mutex.lock(
+        thread: 2, context: 202, precedence: 6, ownerRunning: false)
+      else { return XCTFail("second thread did not queue") }
+      XCTAssertEqual(mutex.tryLock(thread: 3, context: 303, precedence: 9), .contended)
+      guard case .handedOff(let handoff) = mutex.unlock(thread: 1)
+      else { return XCTFail("missing handoff") }
+      XCTAssertEqual(handoff.thread, 2)
+      XCTAssertFalse(mutex.cancel(ticket))
+      XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
+      XCTAssertEqual(mutex.tryLock(thread: 3, context: 303, precedence: 9), .acquired)
+      XCTAssertEqual(mutex.currentOwner(), 3)
+      XCTAssertEqual(mutex.unlock(thread: 3), .unlocked)
+    }
+  }
+
+  /// The interrupt form is the same nonblocking acquisition with the exact
+  /// caller token restored around only the mutex state gate.
+  func testMutexTryLockInterruptsRestoresExactToken() {
+    withMutex { mutex in
+      var events: [String] = []
+      XCTAssertEqual(
+        mutex.tryLockInterrupts(
+          thread: 1, context: 101, precedence: 5,
+          mask: {
+            events.append("mask")
+            return 44
+          },
+          restore: { events.append("restore:\($0)") }),
+        .acquired)
+      XCTAssertEqual(events, ["mask", "restore:44"])
+      XCTAssertEqual(mutex.unlock(thread: 1), .unlocked)
+    }
+  }
+
   /// Concurrent exercise rig for a primitive whose correctness is the test
   /// subject. The pointer is shared only because Foundation threads require a
   /// sendable capture; every thread is joined before storage is deinitialized.
@@ -238,6 +280,63 @@ final class KernelLockTests: XCTestCase {
       return XCTFail("rwlock setup")
     }
     body(lock)
+  }
+
+  /// Nonblocking shared admission uses the same fixed owner storage as a
+  /// sleeping fast-path reader, reports capacity separately from contention
+  /// and then honors writer preference instead of overtaking the writer.
+  func testRwTryReadDistinguishesCapacityAndWriterPreference() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.tryReadLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.tryReadLock(thread: 2, context: 202, precedence: 5), .acquired)
+      XCTAssertEqual(lock.tryReadLock(thread: 3, context: 303, precedence: 6), .full)
+      guard case .queued = lock.writeLock(thread: 4, context: 404, precedence: 8)
+      else { return XCTFail("writer did not queue") }
+      XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+      XCTAssertEqual(lock.tryReadLock(thread: 3, context: 303, precedence: 6), .contended)
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 2) { wakes.append($0) }, .handedOff)
+      XCTAssertEqual(wakes.map(\.thread), [4])
+      XCTAssertEqual(lock.tryWriteLock(thread: 5, context: 505, precedence: 7), .contended)
+      XCTAssertEqual(lock.unlockWrite(thread: 4), .unlocked)
+      XCTAssertEqual(lock.tryWriteLock(thread: 5, context: 505, precedence: 7), .acquired)
+      XCTAssertEqual(lock.tryWriteLock(thread: 5, context: 505, precedence: 7), .invalid)
+      XCTAssertEqual(lock.tryReadLock(thread: 6, context: 606, precedence: 3), .contended)
+      XCTAssertEqual(lock.unlockWrite(thread: 5), .unlocked)
+      XCTAssertEqual(lock.tryReadLock(thread: 6, context: 606, precedence: 3), .acquired)
+      XCTAssertEqual(lock.tryReadLock(thread: 6, context: 606, precedence: 3), .invalid)
+      XCTAssertEqual(lock.unlockRead(thread: 6), .unlocked)
+    }
+  }
+
+  /// Interrupt-safe try forms preserve exact token pairing. Success is real
+  /// ownership, and failure neither consumes waiter storage nor wakes or
+  /// reorders any sleeper.
+  func testRwTryLockInterruptsRestoreExactTokens() {
+    withRwLock { lock in
+      var events: [String] = []
+      XCTAssertEqual(
+        lock.tryWriteLockInterrupts(
+          thread: 1, context: 101, precedence: 4,
+          mask: {
+            events.append("mask")
+            return 55
+          },
+          restore: { events.append("restore:\($0)") }),
+        .acquired)
+      XCTAssertEqual(events, ["mask", "restore:55"])
+      XCTAssertEqual(
+        lock.tryReadLockInterrupts(
+          thread: 2, context: 202, precedence: 5,
+          mask: {
+            events.append("mask")
+            return 56
+          },
+          restore: { events.append("restore:\($0)") }),
+        .contended)
+      XCTAssertEqual(events, ["mask", "restore:55", "mask", "restore:56"])
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+    }
   }
 
   func testRwLockPrefersWriterAndThenWakesQueuedReaders() {

@@ -77,12 +77,15 @@ private enum NativeImageAuthenticationOutcome {
 /// certificate chains and both image signatures, applies certificate and
 /// build-identifier revocations at `at`, and returns the artifact report with
 /// the enrolled signer class of the exact common root. Certificate bytes in
-/// the image never enroll themselves. Execution admission still has separate
-/// train, CPU, finalization, signer-policy and installation-context decisions;
-/// the result is cryptographic and enrollment evidence only.
+/// the image never enroll themselves. When `finalizationEvidence` is supplied
+/// the artifact's note 6 must also match that independent evidence exactly.
+/// Execution admission still has separate train, CPU, signer-policy and
+/// installation-context decisions; the result is cryptographic, finalization
+/// and enrollment evidence only.
 public func verifyNativeImageSignature(
   image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole = .kernel,
-  revocations: [UInt8], at: Int64, enrolledRoots: [NativeImageEnrolledRoot]
+  revocations: [UInt8], at: Int64, enrolledRoots: [NativeImageEnrolledRoot],
+  finalizationEvidence: LoaderFinalizationEvidence? = nil
 ) throws(NativeImageSignatureVerificationRejection) -> NativeImageSignatureAuthentication {
   guard !enrolledRoots.isEmpty else { throw .noEnrolledRoots }
   guard enrolledRoots.allSatisfy({ !$0.certificate.isEmpty }) else {
@@ -97,11 +100,14 @@ public func verifyNativeImageSignature(
 
   let artifact: InspectedImageArtifact
   switch inspectImageArtifact(
-    image, architecture: architecture, role: role, verifySignatureProof: false)
+    image, architecture: architecture, role: role, verifySignatureProof: false,
+    finalizationEvidence: finalizationEvidence)
   {
   case .success(let inspectedArtifact): artifact = inspectedArtifact
   case .failure(.notAnImage): throw .malformedImage
-  case .failure(.signatureProofInvalid): throw .authenticationRefused
+  case .failure(.signatureProofInvalid), .failure(.finalizationEvidenceWithoutNote),
+    .failure(.finalizationEvidenceMismatch):
+    throw .authenticationRefused
   case .failure(.roleMismatch(let profile, let kind)):
     throw .roleMismatch(profile: profile, kind: kind)
   }

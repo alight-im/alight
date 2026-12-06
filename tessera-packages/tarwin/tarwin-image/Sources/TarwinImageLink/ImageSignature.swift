@@ -94,6 +94,28 @@ func certificateChainLeafKeys(_ chain: [UInt8]) -> (ed25519: [UInt8], mldsa65: [
   }
 }
 
+/// Whether the artifact's authenticated note inventory is the unfinalized or
+/// finalized shape. Note 6 itself is the descriptor: callers never select a
+/// mode that could disagree with bytes the signature is about to cover.
+func nativeImageFinalizationState(
+  _ raw: UnsafeRawBufferPointer, machine: UInt16, requiresEntry: Bool,
+  unsigned: Bool = false
+) -> Bool? {
+  func accepted(finalized: Bool) -> Bool {
+    if unsigned {
+      return unsignedInspectionScratchCount(
+        raw, machine: machine, addressLimit: .max, finalized: finalized,
+        requiresEntry: requiresEntry) != nil
+    }
+    return TarwinLoader.inspectELF(
+      raw, target: machine, addressLimit: .max, finalized: finalized,
+      requiresEntry: requiresEntry, requiresLoaderRecords: true) != nil
+  }
+  if accepted(finalized: false) { return false }
+  if accepted(finalized: true) { return true }
+  return nil
+}
+
 /// Add note 2 to an unsigned image and fix its build identifier. `chain` is
 /// the signer's certificate chain exactly as verifiers will read it.
 public func prepareImageSignature(
@@ -113,6 +135,11 @@ public func prepareImageSignature(
   // arrival. Extract both keys now, exactly as the consumer's chain parsing
   // reads them.
   guard let keys = certificateChainLeafKeys(chain) else { throw .malformedChain }
+  let machine = architecture.machine
+  let finalized = image.withUnsafeBytes { raw in
+    nativeImageFinalizationState(raw, machine: machine, requiresEntry: role.hasEntry, unsigned: true)
+  }
+  guard let finalized else { throw .notAnUnsignedImage }
   // The linker's notes are one file-only stream named by one PT_NOTE and one
   // SHT_NOTE. The stream is rewritten at the end of the file with note 2
   // appended; nothing that is loaded moves.
@@ -163,7 +190,6 @@ public func prepareImageSignature(
   }
   out += stream
 
-  let machine = architecture.machine
   var identifier: [UInt8] = []
   var identifierAt: Range<Int>?
   out.withUnsafeBytes { raw in
@@ -172,7 +198,7 @@ public func prepareImageSignature(
     scratch.initialize(repeating: zeroChainingValue)
     guard
       let inspected = TarwinLoader.inspectELF(
-        raw, target: machine, addressLimit: .max, finalized: false,
+        raw, target: machine, addressLimit: .max, finalized: finalized,
         requiresEntry: role.hasEntry, requiresLoaderRecords: true),
       let at = inspected.notes.buildID,
       let id = nativeSigningID(raw, image: inspected, scratch: scratch)
@@ -191,7 +217,7 @@ public func prepareImageSignature(
     out.withUnsafeBytes { raw in
       guard
         let inspected = TarwinLoader.inspectELF(
-          raw, target: machine, addressLimit: .max, finalized: false,
+          raw, target: machine, addressLimit: .max, finalized: finalized,
           requiresEntry: role.hasEntry, requiresLoaderRecords: true),
         let note = inspected.notes.signature,
         let parsed = HybridEnvelope(raw, descriptor: note),
@@ -258,16 +284,17 @@ public func imageSignatureProofIsValid(
 ) -> Bool {
   image.withUnsafeBytes { raw in
     let machine = architecture.machine
-    guard
+    guard let finalized = nativeImageFinalizationState(
+      raw, machine: machine, requiresEntry: role.hasEntry),
       let scratchCount = signingInspectionScratchCount(
-        raw, machine: machine, addressLimit: .max, finalized: false,
+        raw, machine: machine, addressLimit: .max, finalized: finalized,
         requiresEntry: role.hasEntry)
     else { return false }
     var scratch = [BlakeCv](repeating: zeroChainingValue, count: scratchCount)
     return scratch.withUnsafeMutableBufferPointer { scratchBuffer in
       guard
         let inspected = inspectSigningCandidate(
-          raw, machine: machine, addressLimit: .max, finalized: false,
+          raw, machine: machine, addressLimit: .max, finalized: finalized,
           requiresEntry: role.hasEntry, scratch: scratchBuffer)
       else { return false }
       return imageSignatureProofIsValid(raw, inspected: inspected)

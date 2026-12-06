@@ -9,6 +9,7 @@ let package = Package(
     .library(name: "TarwinImageLink", targets: ["TarwinImageLink"]),
     .executable(name: "tarwin-image-link", targets: ["tarwin-image-link"]),
     .executable(name: "tarwin-image-sign", targets: ["tarwin-image-sign"]),
+    .executable(name: "tarwin-image-finalize", targets: ["tarwin-image-finalize"]),
     .executable(name: "tarwin-image-bootsign", targets: ["tarwin-image-bootsign"]),
     .executable(name: "tarwin-image-compose", targets: ["tarwin-image-compose"]),
     .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
@@ -40,6 +41,8 @@ let package = Package(
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
     // Hosted: adds the signature note to a linked image; holds no key.
     .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),
+    // Hosted: adds finalization note 6 to a verified unsigned image; holds no key.
+    .executableTarget(name: "tarwin-image-finalize", dependencies: ["TarwinImageLink"]),
     // Hosted: signs a boot-set archive with its detached TSG1 envelope;
     // holds no key.
     .executableTarget(

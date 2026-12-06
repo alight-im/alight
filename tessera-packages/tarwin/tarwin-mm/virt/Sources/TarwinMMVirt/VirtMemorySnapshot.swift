@@ -51,7 +51,8 @@ public func virtBackingIdentity(
 ) -> VirtBackingIdentity {
   VirtBackingIdentity(
     object: virtObjectEvidence(object), page: page,
-    backing: virtBackingKey(of: identity, object: object, page: page))
+    backing: virtBackingKey(of: identity, object: object, page: page),
+    objectGeneration: object.coordinationGeneration)
 }
 
 /// Transparent large-page evidence of the memory owner, proved through the

@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §21, Networking. Status: Partial.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 24823–25972.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 24823–25971.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§21 Networking — Partial", path: "tarwin/spec-audit/systems/21-networking")
 enum Section21NetworkingAudit {

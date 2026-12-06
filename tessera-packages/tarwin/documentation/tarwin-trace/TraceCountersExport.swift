@@ -34,6 +34,16 @@ enum TraceCountersExport {
     Kernel and user rings are not merged by trusting their raw shared memory. User evidence is first copied into stable storage and validated; malformed evidence detaches that ring and emits a loss marker rather than poisoning the whole export. Kernel shared memory is kernel-owned, but consumer tails still move only after output acceptance. Backpressure therefore preserves evidence rather than converting a temporary output stall into silent loss.
     """#)
 
+    DocText("Sample export").docHeading(1).tocID("sample-export")
+
+    DocText(#"""
+    `PerfettoPerformanceSampleSeries` is the export half of one session's sample evidence. The transport that delivers samples supplies a stable canonical record snapshot; the series validates that whole snapshot before any output, declares its session track exactly once, and makes backpressure a retry of the same sample rather than consumption. Timestamps cannot regress on the track, so a transport cannot silently reorder evidence after the fact.
+    """#)
+
+    DocText(#"""
+    Sample PCs are evidence, not symbols. The kernel knows that a frame-pointer chain, shadow stack, SPE, PEBS or IBS capture produced particular addresses; it does not know which image or function those addresses name. Export therefore carries target, backend, counts and every frame or shadow PC as exact hexadecimal annotations in capture order. A future symbol service can resolve them, but the packet itself does not invent names or mappings.
+    """#)
+
     DocText("Loss semantics").docHeading(1).tocID("loss-semantics")
 
     DocText(#"""

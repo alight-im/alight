@@ -24,6 +24,12 @@ public enum ImageVerificationRejection: Error, Equatable, Sendable {
   /// The image verifies, but note 7's profile and kind are not the role the
   /// caller required the artifact to be.
   case roleMismatch(profile: UInt8, kind: UInt8)
+  /// Independent finalization evidence was supplied for an image that carries
+  /// no note 6. Evidence for a finalizer cannot validate an unfinalized image.
+  case finalizationEvidenceWithoutNote
+  /// Note 6's TVISA-input or `libtirrt` build hash is not the independently
+  /// established finalization evidence supplied by the caller.
+  case finalizationEvidenceMismatch
 }
 
 /// Census of the ELF program headers of a verified image. The census is
@@ -87,6 +93,72 @@ public struct ImageVerification: Equatable, Sendable {
   /// Note 7's profile and kind bytes.
   public var profile: UInt8
   public var kind: UInt8
+  /// Whether the image carries note 6. The signed note itself decides this;
+  /// verification never treats finalization as a caller-supplied format flag.
+  public var finalized: Bool
+  /// Note 6's TVISA-input BLAKE3-256 bytes when the image is finalized.
+  public var finalizerTVISAHash: [UInt8]?
+  /// Note 6's finalizer-build BLAKE3-256 bytes when the image is finalized.
+  public var finalizerBuildHash: [UInt8]?
+}
+
+/// Whether an already structurally validated kernel-profile artifact carries
+/// the role-specific machinery Tarwin §7.5 and §8.1 forbid: a PT_TLS template
+/// or the unwind/TLS sections that name it. The generic native-image inventory
+/// admits those sections for executables, frameworks and drivers; role
+/// validation must narrow them for the kernel rather than trusting a producer.
+private func kernelProfileFormatViolation(_ raw: UnsafeRawBufferPointer) -> Bool {
+  func u16(_ at: Int) -> UInt16 {
+    UInt16(raw[at]) | UInt16(raw[at + 1]) << 8
+  }
+  func u32(_ at: Int) -> UInt32 {
+    var value: UInt32 = 0
+    for index in 0..<4 { value |= UInt32(raw[at + index]) << (index * 8) }
+    return value
+  }
+  func u64(_ at: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for index in 0..<8 { value |= UInt64(raw[at + index]) << (index * 8) }
+    return value
+  }
+  guard raw.count >= 64 else { return true }
+  let programsAt = Int(u64(32))
+  let programCount = Int(u16(56))
+  guard programsAt >= 64, programsAt + programCount * 56 <= raw.count else { return true }
+  for index in 0..<programCount {
+    if u32(programsAt + index * 56) == 7 { return true }
+  }
+
+  let sectionsAt = Int(u64(40))
+  let sectionCount = Int(u16(60))
+  let strings = Int(u16(62))
+  if sectionsAt == 0 { return false }
+  guard sectionCount > 0, strings > 0, strings < sectionCount,
+    sectionsAt >= 64, sectionsAt + sectionCount * 64 <= raw.count
+  else { return true }
+  let stringHeader = sectionsAt + strings * 64
+  let namesAt = Int(u64(stringHeader + 24))
+  let namesCount = Int(u64(stringHeader + 32))
+  guard namesAt >= 0, namesCount > 0, namesAt + namesCount <= raw.count else { return true }
+
+  func named(_ section: Int, _ expected: String) -> Bool {
+    let nameOffset = Int(u32(section))
+    guard nameOffset < namesCount else { return false }
+    let start = namesAt + nameOffset
+    let wanted = Array(expected.utf8)
+    guard start + wanted.count < namesAt + namesCount else { return false }
+    for index in wanted.indices where raw[start + index] != wanted[index] { return false }
+    return raw[start + wanted.count] == 0
+  }
+  for index in 1..<sectionCount where index != strings {
+    let section = sectionsAt + index * 64
+    if named(section, ".eh_frame_hdr") || named(section, ".eh_frame")
+      || named(section, ".tdata") || named(section, ".tbss")
+    {
+      return true
+    }
+  }
+  return false
 }
 
 /// Count the entries of a canonical entitlement array whose spelling the
@@ -169,31 +241,38 @@ struct InspectedImageArtifact {
 /// evidence.
 func inspectImageArtifact(
   _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole,
-  verifySignatureProof: Bool
+  verifySignatureProof: Bool, finalizationEvidence: LoaderFinalizationEvidence? = nil
 ) -> Result<InspectedImageArtifact, ImageVerificationRejection> {
   image.withUnsafeBytes { raw in
     let machine = architecture.machine
     let requiresEntry = role.hasEntry
     let limit: UInt64 = role == .kernel ? kernelImageByteLimit : .max
 
+    func unsignedArtifact(finalized: Bool) -> UnsignedArtifact? {
+      guard let count = unsignedInspectionScratchCount(
+        raw, machine: machine, addressLimit: limit, finalized: finalized,
+        requiresEntry: requiresEntry)
+      else { return nil }
+      var scratch = [BlakeCv](repeating: zeroChainingValue, count: count)
+      return scratch.withUnsafeMutableBufferPointer { buffer -> UnsignedArtifact? in
+        inspectUnsignedArtifact(
+          raw, machine: machine, addressLimit: limit, finalized: finalized,
+          requiresEntry: requiresEntry, scratch: buffer)
+      }
+    }
+
     var signed = false
+    var finalized = false
     var notes: ImageNotes?
     var signedImage: InspectedImage?
     var hasLoaderRecords = false
-    if let count = unsignedInspectionScratchCount(
-      raw, machine: machine, addressLimit: limit, finalized: false,
-      requiresEntry: requiresEntry)
-    {
-      var scratch = [BlakeCv](repeating: zeroChainingValue, count: count)
-      let artifact = scratch.withUnsafeMutableBufferPointer { buffer in
-        inspectUnsignedArtifact(
-          raw, machine: machine, addressLimit: limit, finalized: false,
-          requiresEntry: requiresEntry, scratch: buffer)
-      }
-      if let artifact {
-        notes = artifact.notes
-        hasLoaderRecords = true
-      }
+    if let artifact = unsignedArtifact(finalized: false) {
+      notes = artifact.notes
+      hasLoaderRecords = true
+    } else if let artifact = unsignedArtifact(finalized: true) {
+      finalized = true
+      notes = artifact.notes
+      hasLoaderRecords = true
     }
     if notes == nil {
       // Not an unsigned artifact. A signed image is evidence in two exact
@@ -202,20 +281,31 @@ func inspectImageArtifact(
       // signature values against the carried chain's leaf keys — must verify.
       // Structural validity without the proof is the signature failure
       // evidence; no structure at all is simply not an image of this role.
-      guard
-        inspectELF(
-          raw, target: machine, addressLimit: limit, finalized: false,
-          requiresEntry: requiresEntry, requiresLoaderRecords: true) != nil
-      else { return .failure(.notAnImage) }
+      // As in the kernel trust boundary, note 6 itself decides whether the
+      // signed candidate is finalized; the signature covers that note either way.
+      let signedFinalized: Bool
+      if inspectELF(
+        raw, target: machine, addressLimit: limit, finalized: false,
+        requiresEntry: requiresEntry, requiresLoaderRecords: true) != nil
+      {
+        signedFinalized = false
+      } else if inspectELF(
+        raw, target: machine, addressLimit: limit, finalized: true,
+        requiresEntry: requiresEntry, requiresLoaderRecords: true) != nil
+      {
+        signedFinalized = true
+      } else {
+        return .failure(.notAnImage)
+      }
       guard
         let count = signingInspectionScratchCount(
-          raw, machine: machine, addressLimit: limit, finalized: false,
+          raw, machine: machine, addressLimit: limit, finalized: signedFinalized,
           requiresEntry: requiresEntry)
       else { return .failure(.signatureProofInvalid) }
       var scratch = [BlakeCv](repeating: zeroChainingValue, count: count)
       let candidate = scratch.withUnsafeMutableBufferPointer { buffer in
         inspectSigningCandidate(
-          raw, machine: machine, addressLimit: limit, finalized: false,
+          raw, machine: machine, addressLimit: limit, finalized: signedFinalized,
           requiresEntry: requiresEntry, scratch: buffer)
       }
       guard let candidate else { return .failure(.signatureProofInvalid) }
@@ -224,6 +314,7 @@ func inspectImageArtifact(
         else { return .failure(.signatureProofInvalid) }
       }
       signed = true
+      finalized = signedFinalized
       notes = candidate.notes
       signedImage = candidate
       hasLoaderRecords = candidate.loaderRecords != nil
@@ -232,6 +323,7 @@ func inspectImageArtifact(
     // consumer. Verification performs that admission exactly rather than
     // reporting a structurally ambiguous template as a verified image.
     guard validImageTLSHeaders(raw) else { return .failure(.notAnImage) }
+    if role == .kernel, kernelProfileFormatViolation(raw) { return .failure(.notAnImage) }
     guard let notes, let buildID = notes.buildID, let entitlements = notes.entitlements,
       let train = notes.train, let target = notes.target, let profile = notes.profile,
       train.count == 9, profile.count == 2
@@ -244,6 +336,21 @@ func inspectImageArtifact(
       return .failure(.roleMismatch(profile: foundProfile, kind: foundKind))
     }
     guard let targetNote = parseTargetNote(raw, target) else { return .failure(.notAnImage) }
+
+    var finalizerTVISAHash: [UInt8]?
+    var finalizerBuildHash: [UInt8]?
+    if let finalizer = notes.finalizer {
+      guard finalizer.count == 64 else { return .failure(.notAnImage) }
+      finalizerTVISAHash = Array(raw[finalizer.lowerBound..<(finalizer.lowerBound + 32)])
+      finalizerBuildHash = Array(raw[(finalizer.lowerBound + 32)..<finalizer.upperBound])
+      if let finalizationEvidence,
+        !loaderFinalizationEvidenceMatches(raw, note: finalizer, evidence: finalizationEvidence)
+      {
+        return .failure(.finalizationEvidenceMismatch)
+      }
+    } else if finalizationEvidence != nil {
+      return .failure(.finalizationEvidenceWithoutNote)
+    }
 
     // Entry and segment census come from the ELF header of bytes whose whole
     // layout the inspection just proved; the census is reporting, never
@@ -302,7 +409,9 @@ func inspectImageArtifact(
           entitlementCount: entitlementNameCount(entitlementArray),
           buildTrain: version(0), tirVersion: version(3), expiryTrain: version(6),
           target: targetNote.target, featureCount: targetNote.features,
-          scalableVectors: targetNote.vectors, profile: foundProfile, kind: foundKind),
+          scalableVectors: targetNote.vectors, profile: foundProfile, kind: foundKind,
+          finalized: finalized, finalizerTVISAHash: finalizerTVISAHash,
+          finalizerBuildHash: finalizerBuildHash),
         signedImage: signedImage))
   }
 }
@@ -312,11 +421,19 @@ func inspectImageArtifact(
 /// The kernel role is held to the kernel image's byte limit exactly as
 /// tarboot holds it; the other roles are verified against the same proofs at
 /// the unrestricted address limit the producer proves them with.
+///
+/// Finalization is self-describing: note 6 decides whether the finalized or
+/// unfinalized consumer inspection applies. Supplying `finalizationEvidence`
+/// additionally requires that note to exist and match both independent hashes
+/// byte for byte; it never makes an unfinalized image finalizable after the
+/// fact.
 public func verifyImageArtifact(
-  _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole = .kernel
+  _ image: [UInt8], architecture: KernelImageArchitecture, role: ImageRole = .kernel,
+  finalizationEvidence: LoaderFinalizationEvidence? = nil
 ) throws(ImageVerificationRejection) -> ImageVerification {
   switch inspectImageArtifact(
-    image, architecture: architecture, role: role, verifySignatureProof: true)
+    image, architecture: architecture, role: role, verifySignatureProof: true,
+    finalizationEvidence: finalizationEvidence)
   {
   case .success(let artifact): return artifact.verification
   case .failure(let rejection): throw rejection

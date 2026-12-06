@@ -265,6 +265,158 @@ final class EpochReclaimTests: XCTestCase {
     storage.deallocate()
   }
 
+  /// Backpressure reporting partitions the three reclamation chains exactly
+  /// at each gate edge. Bounded handback can leave safe work in `ready` while
+  /// newer work is already waiting in a later grace period; those are not one
+  /// undifferentiated backlog.
+  func testReportPartitionsPendingGraceReadyAndOutstandingExactly() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    XCTAssertEqual(
+      reclaimer.report(),
+      EpochReclaimReport(
+        pendingCount: 0, graceCount: 0, readyCount: 0,
+        outstandingCount: 0, graceTicket: 0))
+    let first = node()
+    let second = node()
+    let third = node()
+    reclaimer.retire(first)
+    reclaimer.retire(second)
+    XCTAssertEqual(
+      reclaimer.report(),
+      EpochReclaimReport(
+        pendingCount: 2, graceCount: 0, readyCount: 0,
+        outstandingCount: 2, graceTicket: 0))
+
+    XCTAssertEqual(reclaimer.advance(limit: 0) { _ in XCTFail("nothing is ready") }, 0)
+    let firstReport = reclaimer.report()
+    XCTAssertEqual(firstReport.pendingCount, 0)
+    XCTAssertEqual(firstReport.graceCount, 2)
+    XCTAssertEqual(firstReport.readyCount, 0)
+    XCTAssertEqual(firstReport.outstandingCount, 2)
+    XCTAssertNotEqual(firstReport.graceTicket, 0)
+
+    reclaimer.retire(third)
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    XCTAssertEqual(reclaimer.advance(limit: 1) { returned.append($0) }, 1)
+    XCTAssertEqual(returned, [first])
+    let secondReport = reclaimer.report()
+    XCTAssertEqual(secondReport.pendingCount, 0)
+    XCTAssertEqual(secondReport.graceCount, 1)
+    XCTAssertEqual(secondReport.readyCount, 1)
+    XCTAssertEqual(secondReport.outstandingCount, 2)
+    XCTAssertNotEqual(secondReport.graceTicket, 0)
+    XCTAssertNotEqual(secondReport.graceTicket, firstReport.graceTicket)
+
+    XCTAssertEqual(reclaimer.advance(limit: 1) { returned.append($0) }, 1)
+    XCTAssertEqual(returned, [first, second])
+    XCTAssertEqual(
+      reclaimer.report(),
+      EpochReclaimReport(
+        pendingCount: 0, graceCount: 0, readyCount: 1,
+        outstandingCount: 1, graceTicket: 0))
+    XCTAssertEqual(reclaimer.advance(limit: 1) { returned.append($0) }, 1)
+    XCTAssertEqual(returned, [first, second, third])
+    XCTAssertEqual(reclaimer.report().outstandingCount, 0)
+    for p in returned { p.deallocate() }
+  }
+
+  /// The reclaimer's lag inspection composes its current ticket with the
+  /// domain's exact participant scan. It names a lagging CPU slot while a
+  /// reader holds the batch, then becomes an active empty scan when the
+  /// reader leaves but completion has not yet been driven.
+  func testInspectLagNamesHoldingSlotThenNoLaggers() {
+    let shared = Box()
+    let entered = DispatchSemaphore(value: 0)
+    let leave = DispatchSemaphore(value: 0)
+    let left = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      shared.reclaimer.domain.withRead(slot: 5) {
+        entered.signal()
+        _ = leave.wait(timeout: .now() + 10)
+      }
+      left.signal()
+    }
+    XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
+    XCTAssertEqual(shared.reclaimer.inspectLag(), .noGrace)
+    let retired = node()
+    shared.reclaimer.retire(retired)
+    XCTAssertEqual(shared.reclaimer.advance(limit: 0) { _ in XCTFail("nothing is ready") }, 0)
+    let ticket = shared.reclaimer.report().graceTicket
+    XCTAssertNotEqual(ticket, 0)
+    var visited: [EpochReaderLag] = []
+    XCTAssertEqual(
+      shared.reclaimer.inspectLag { visited.append($0) },
+      .active(ticket: ticket, laggingSlots: 1, readers: 1))
+    XCTAssertEqual(visited, [EpochReaderLag(slot: 5, readers: 1)])
+
+    leave.signal()
+    XCTAssertEqual(left.wait(timeout: .now() + 10), .success)
+    visited.removeAll()
+    XCTAssertEqual(
+      shared.reclaimer.inspectLag { visited.append($0) },
+      .active(ticket: ticket, laggingSlots: 0, readers: 0))
+    XCTAssertTrue(visited.isEmpty)
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    XCTAssertEqual(shared.reclaimer.advance(limit: 1) { returned.append($0) }, 1)
+    XCTAssertEqual(returned, [retired])
+    XCTAssertEqual(shared.reclaimer.inspectLag(), .noGrace)
+    retired.deallocate()
+  }
+
+  /// The interrupt-safe report is the same constant-time snapshot and keeps
+  /// the caller's architecture token paired with the gate critical section.
+  func testInterruptReportRestoresExactToken() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    let retired = node()
+    reclaimer.retire(retired)
+    var events: [String] = []
+    let report = reclaimer.reportInterrupts(
+      mask: {
+        events.append("mask")
+        return 77
+      },
+      restore: { events.append("restore:\($0)") })
+    XCTAssertEqual(events, ["mask", "restore:77"])
+    XCTAssertEqual(report.pendingCount, 1)
+    XCTAssertEqual(report.outstandingCount, 1)
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    for _ in 0..<4 {
+      if reclaimer.outstandingCount == 0 { break }
+      _ = reclaimer.advance(limit: 1) { returned.append($0) }
+    }
+    XCTAssertEqual(returned, [retired])
+    retired.deallocate()
+  }
+
+  /// Chain accounting remains constant-time when the backlog is large. This
+  /// benchmark measures report acquisition over a million retired nodes;
+  /// correctness of the exact counts is pinned behaviorally above.
+  func testReportBenchmarkWithAMillionQueued() {
+    let count = 1_000_000
+    let nodes = UnsafeMutablePointer<EpochRetired>.allocate(capacity: count)
+    nodes.initialize(repeating: EpochRetired(), count: count)
+    defer { nodes.deallocate() }
+    let slots = EpochSlots()
+    var reclaimer = EpochReclaimer(slots: slots.buffer)!
+    for i in 0..<count { reclaimer.retire(nodes + i) }
+    var checksum: UInt64 = 0
+    withUnsafeMutablePointer(to: &reclaimer) { reclaimerPointer in
+      measure {
+        for _ in 0..<100_000 {
+          checksum &+= reclaimerPointer.pointee.report().outstandingCount
+        }
+      }
+    }
+    XCTAssertEqual(checksum % UInt64(count), 0)
+    var handed = 0
+    while reclaimer.outstandingCount != 0 {
+      handed += reclaimer.advance(limit: 1024) { _ in }
+    }
+    XCTAssertEqual(handed, count)
+  }
+
   /// Retirement and reclamation cost the same with a million nodes queued as
   /// with one: no step walks the backlog.
   func testRetireAndAdvanceBenchmarkWithAMillionQueued() {

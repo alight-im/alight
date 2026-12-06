@@ -33,7 +33,7 @@ enum ArtifactVerificationGuide {
         DocText("Boot-set verification").docHeading(1).tocID("boot-set-verification")
 
         DocText(#"""
-        A boot set is a TIRA archive whose fixed members and policy drivers are named by an authenticated inventory and a canonical TSSC configuration. `verifyBootSetArtifact` authenticates the inventory and configuration before member validation, proves canonical image equivalence where the composition format requires it, checks debug-option coherence and then verifies every required member. The kernel must carry the exact inventory digest bound by the inventory authenticator; init, devicekit, libtessera and each driver must satisfy their required native-image roles.
+        A boot set is a TIRA archive whose fixed members and policy drivers are named by an authenticated inventory and a canonical TSSC configuration. `verifyBootSetArtifact` authenticates the inventory and configuration before member validation, proves canonical image equivalence where the composition format requires it, checks debug-option coherence and then verifies every required member. The kernel must carry the exact inventory digest bound by the inventory authenticator; init, devicekit, libtessera and each driver must satisfy their required native-image roles. Every member must also be unfinalized: note 6 can be valid image evidence in the device finalization flow, but section 6.3 does not admit finalized native code as boot-set content.
         """#)
 
         DocText(#"""
@@ -43,7 +43,7 @@ enum ArtifactVerificationGuide {
         DocText("Command surface").docHeading(1).tocID("command-surface")
 
         DocText(#"""
-        `tarwin-image-verify` has a deliberately small stable interface. Single-image mode takes the artifact and explicit `--kind` when needed. Boot-set mode takes the archive, optional detached signature, trust roots, revocations, trusted time and driver signer policy. `--authenticate` is the boundary between structural/proof validation and installation authentication; absent `--authenticate`, the command does not claim enrollment evidence it was not given.
+        `tarwin-image-verify` has a deliberately small stable interface. Single-image mode takes the artifact and explicit `--role` when needed. Boot-set mode takes the archive, optional detached signature, trust roots, revocations, trusted time and driver signer policy. `--authenticate` is the boundary between structural/proof validation and installation authentication; absent `--authenticate`, the command does not claim enrollment evidence it was not given. `--finalization-evidence` supplies the independently established TVISA-input and finalizer-build hashes in hexadecimal; verification then refuses both unfinalized images and finalized images whose note 6 disagrees. Boot-set mode does not take that single-image option because member finalization policy belongs to boot-set member admission rather than archive parsing. `tarwin-image-finalize` is the matching producer command: it writes a reproducible unsigned finalized artifact before signing and never performs signature or trust enrollment itself.
         """#)
 
         DocText(#"""

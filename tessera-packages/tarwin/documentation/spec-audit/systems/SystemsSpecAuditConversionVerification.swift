@@ -13,7 +13,7 @@ enum SystemsSpecAuditConversionVerification {
         DocText("Fidelity invariant").docHeading(1).tocID("fidelity-invariant")
 
         DocText(#"""
-        The systems shard is faithfully converted only when three independent checks pass for every section page. First, every nonblank transformed markdown ledger line must equal the corresponding nonblank DocKit payload line exactly and in order. Second, every Swift source in the shard must parse as Swift. Third, the strict DocKit compiler extraction must produce one page at each declared canonical path with zero diagnostics. Page scaffolding, the leading status node, section headings and blank layout lines are outside the payload comparison; no ledger content line is outside it.
+        The systems shard is faithfully converted only when four independent checks pass for every section page. First, every nonblank transformed markdown ledger line must equal the corresponding nonblank DocKit payload line exactly and in order. Second, every Swift source in the shard must parse as Swift. Third, the strict DocKit compiler extraction must produce one page at each declared canonical path with zero diagnostics. Fourth, the source-range and status provenance must agree with the markdown heading. Page scaffolding, the leading status node, section headings and blank layout lines are outside the payload comparison; no ledger content line is outside it.
         """#)
 
         DocText(#"""
@@ -41,7 +41,7 @@ enum SystemsSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        The scan check then looks for conversion residue in the seventeen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue.
+        The scan check then looks for conversion residue in the seventeen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, and the page title, leading status node and documentation comment carry the section title and status exactly. It also requires the shard index to name every section page exactly once with that same title, status and canonical path.
         """#)
 
         DocText(#"""
@@ -87,11 +87,11 @@ enum SystemsSpecAuditConversionVerification {
         DocText("Checkpoint result").docHeading(1).tocID("checkpoint-result")
 
         DocText(#"""
-        At this conversion checkpoint all seventeen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown scan is clean across those pages, every Swift file in the systems shard passes the parse gate, and strict `dockit` extraction produces nineteen pages and 727 flat nodes with zero warnings or other diagnostics.
+        At this conversion checkpoint all seventeen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status and shard-index scans are clean, every Swift file in the systems shard passes the parse gate, and strict `dockit` extraction produces nineteen pages and 727 flat nodes with zero warnings or other diagnostics.
         """#)
 
         DocText(#"""
-        A later fold of the rolling audit invalidates this census when it changes the systems ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and rerun the exact line comparison, residue scan, parse gate and strict structural extraction in the same request.
+        A later fold of the rolling audit invalidates this census when it changes the systems ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and rerun the exact line comparison, residue, provenance and shard-index scans, parse gate and strict structural extraction in the same request.
         """#)
     }
 }

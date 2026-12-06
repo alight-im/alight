@@ -35,7 +35,7 @@ enum CoverageConversionIntegrity {
         """#)
 
         DocText(#"""
-        Markdown lines that were hard-wrapped for the source file are joined with single spaces. Words, punctuation, ordering, caveats and evidence classes are otherwise unchanged. Markdown links intentionally remain in their inline `[label](target)` form because the flat DocKit core surface does not yet carry inline links; dropping the target or rewriting it into vague prose would lose part of the evidence reference. Inline code and emphasis markers likewise remain explicit until the core has an inline-markup surface.
+        Markdown lines that were hard-wrapped for the source file are joined with single spaces. Words, punctuation, ordering, caveats and evidence classes are otherwise unchanged. Markdown links intentionally remain in their inline `[label](target)` form and the text nodes stay plain `DocText` rather than `DocMarkdown`: most targets are repository file paths rather than DocKit pages, and declaring them as markdown links before the compile pipeline has a file-link policy would manufacture unresolvable-link diagnostics rather than evidence. Dropping a target or rewriting it into vague prose would lose part of the evidence reference, so the inline form stays exact until that policy exists. Inline code and emphasis markers likewise remain explicit.
         """#)
 
         DocText(#"""

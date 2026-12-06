@@ -115,6 +115,17 @@ final class VirtMemorySnapshotTests: XCTestCase {
         XCTFail("expected a resident-frame key")
         return false
       }
+      // Fault publication composition needs more than the slot evidence: it
+      // must be able to reacquire the same generation of the logical object
+      // under the memory lock. A stale generation is reconstruction evidence
+      // the owner will reject rather than a resurrection capability.
+      let identity = snapshot.backing.identity
+      XCTAssertNotEqual(identity.objectGeneration, 0)
+      XCTAssertEqual(identity.objectGeneration, object.coordinationGeneration)
+      let reacquired = MemoryObjectHandle(
+        coordinationObject: identity.object, generation: identity.objectGeneration)
+      XCTAssertEqual(reacquired, object)
+      XCTAssertNil(MemoryObjectHandle(coordinationObject: 0, generation: identity.objectGeneration))
       return true
     }
     XCTAssertEqual(result, true)

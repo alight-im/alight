@@ -10,6 +10,48 @@ public struct EpochRetired {
   public init() {}
 }
 
+/// Consistent fixed-chain accounting for one `EpochReclaimer` at the edge
+/// of its state gate. `graceTicket` is zero when no grace period is in
+/// flight. The three chain counts partition the outstanding nodes: pending
+/// nodes retired after the latest flip, grace nodes whose reader bank is
+/// still draining and ready nodes already safe to reclaim but not yet handed
+/// to a bounded `advance` quantum.
+///
+/// This report is constant-time even when the chains are long because the
+/// counts are maintained beside the intrusive links. It is diagnostic and
+/// backpressure evidence, not a second ownership protocol: only `advance`
+/// hands nodes back.
+public struct EpochReclaimReport: Equatable, Sendable {
+  public let pendingCount: UInt64
+  public let graceCount: UInt64
+  public let readyCount: UInt64
+  public let outstandingCount: UInt64
+  public let graceTicket: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(
+    pendingCount: UInt64, graceCount: UInt64, readyCount: UInt64,
+    outstandingCount: UInt64, graceTicket: UInt64
+  ) {
+    self.pendingCount = pendingCount
+    self.graceCount = graceCount
+    self.readyCount = readyCount
+    self.outstandingCount = outstandingCount
+    self.graceTicket = graceTicket
+  }
+}
+
+/// Result of asking a reclaimer which participant slots still pin its
+/// current grace period. `inactive` is distinct from `noGrace`: the reclaimer
+/// had a ticket when interrogated, but that ticket completed before a full
+/// scan could be proven race-free. An active report carries aggregate exact
+/// evidence while the visitor receives every lagging slot in slot order.
+public enum EpochReclaimLagReport: Equatable, Sendable {
+  case noGrace
+  case inactive(ticket: UInt64)
+  case active(ticket: UInt64, laggingSlots: Int, readers: UInt64)
+}
+
 /// Deferred reclamation over one `EpochDomain` (Tarwin §15.1): readers enter
 /// the domain without locking, writers unpublish storage and retire it here,
 /// and it is handed back for freeing only after every reader that could have
@@ -51,6 +93,12 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
   // Zero means no grace period is in flight; EpochDomain tickets are odd.
   private let graceTicket = Atomic<UInt64>(0)
   private let outstanding = Atomic<UInt64>(0)
+  // Exact node cardinalities of the three chains. They change only under
+  // the gate, so a report taken there is one consistent chain snapshot even
+  // though readers outside the gate can inspect each word independently.
+  private let pendingCount = Atomic<UInt64>(0)
+  private let graceCount = Atomic<UInt64>(0)
+  private let readyCount = Atomic<UInt64>(0)
 
   /// `slots` is the domain's per-CPU reader storage (`EpochDomain.init`).
   // Invariant: The caller's promise for `EpochDomain.init`, passed on.
@@ -78,6 +126,7 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
       unsafe pendingHead.store(node, ordering: .relaxed)
     }
     unsafe pendingTail.store(node, ordering: .relaxed)
+    pendingCount.wrappingAdd(1, ordering: .relaxed)
     outstanding.wrappingAdd(1, ordering: .relaxed)
   }
 
@@ -111,6 +160,68 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     gate.unlockInterrupts(ticket, restore: restore)
   }
 
+  // Caller holds the gate. The atomics are relaxed because the gate is the
+  // consistency edge: every mutation of these counts happens in this same
+  // critical section.
+  @_semantics("tarwin.context.any")
+  private borrowing func reportLocked() -> EpochReclaimReport {
+    EpochReclaimReport(
+      pendingCount: pendingCount.load(ordering: .relaxed),
+      graceCount: graceCount.load(ordering: .relaxed),
+      readyCount: readyCount.load(ordering: .relaxed),
+      outstandingCount: outstanding.load(ordering: .relaxed),
+      graceTicket: graceTicket.load(ordering: .relaxed))
+  }
+
+  /// Take one consistent constant-time account of the fixed reclamation
+  /// chains. The report lets a writer distinguish work not yet assigned to a
+  /// grace period, work waiting on readers and work already safe but outside
+  /// the current bounded handback quantum. It does not scan any chain, so its
+  /// cost is independent of both backlog and participant count. Use
+  /// `reportInterrupts` where interrupt context can enter this reclaimer.
+  @_semantics("tarwin.context.any")
+  public borrowing func report() -> EpochReclaimReport {
+    gate.lock()
+    let result = reportLocked()
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `report`. Only the tiny accounting snapshot is
+  /// masked; no chain or participant slot is walked inside the critical
+  /// section.
+  @_semantics("tarwin.context.any")
+  public borrowing func reportInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> EpochReclaimReport {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = reportLocked()
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  /// Identify the participant slots still pinning the reclaimer's current
+  /// grace period. The ticket is sampled atomically and the domain scan
+  /// rechecks it after visiting every slot, so `.active` evidence is known
+  /// not to have raced completion. If completion won concurrently the result
+  /// is `.inactive` with the ticket that was being inspected, never a
+  /// half-valid mixture of reader evidence. This operation takes no
+  /// reclaimer gate and therefore needs no interrupt-safe variant; it is
+  /// already a bounded scan of atomic reader slots.
+  @_semantics("tarwin.context.any")
+  public borrowing func inspectLag(
+    visit: (EpochReaderLag) -> Void = { _ in }
+  ) -> EpochReclaimLagReport {
+    let ticket = graceTicket.load(ordering: .acquiring)
+    guard ticket != 0 else { return .noGrace }
+    switch domain.scanLaggingReaders(ticket: ticket, visit: visit) {
+    case .notActive:
+      return .inactive(ticket: ticket)
+    case .complete(let laggingSlots, let readers):
+      return .active(ticket: ticket, laggingSlots: laggingSlots, readers: readers)
+    }
+  }
+
   // Caller holds the gate. Finish the batch in flight when its readers have
   // left, then start the next one. Both happen under the gate, so a node is
   // in `pending` exactly when it was retired after the last flip.
@@ -131,6 +242,8 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
         unsafe readyTail.store(graceTail.load(ordering: .relaxed), ordering: .relaxed)
         unsafe graceHead.store(nil, ordering: .relaxed)
         unsafe graceTail.store(nil, ordering: .relaxed)
+        readyCount.wrappingAdd(graceCount.load(ordering: .relaxed), ordering: .relaxed)
+        graceCount.store(0, ordering: .relaxed)
       }
     }
     guard let head = unsafe pendingHead.load(ordering: .relaxed),
@@ -140,6 +253,8 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     unsafe graceTail.store(pendingTail.load(ordering: .relaxed), ordering: .relaxed)
     unsafe pendingHead.store(nil, ordering: .relaxed)
     unsafe pendingTail.store(nil, ordering: .relaxed)
+    graceCount.store(pendingCount.load(ordering: .relaxed), ordering: .relaxed)
+    pendingCount.store(0, ordering: .relaxed)
     graceTicket.store(next, ordering: .relaxed)
   }
 
@@ -161,6 +276,7 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     }
     unsafe readyHead.store(cursor, ordering: .relaxed)
     if unsafe cursor == nil { unsafe readyTail.store(nil, ordering: .relaxed) }
+    readyCount.wrappingSubtract(UInt64(taken), ordering: .relaxed)
     outstanding.wrappingSubtract(UInt64(taken), ordering: .relaxed)
     return unsafe (first, taken)
   }

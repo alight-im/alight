@@ -134,4 +134,74 @@ final class EpochTests: XCTestCase {
     XCTAssertGreaterThan(state.reads.load(ordering: .relaxed), 0)
     XCTAssertGreaterThan(flips, 0)
   }
+
+  /// Lag diagnostics name the exact participant slots and nested reader
+  /// counts pinning an active grace ticket. They remain available after the
+  /// readers leave but before the grace period is completed, and a stale or
+  /// malformed ticket is distinct evidence rather than an empty scan.
+  func testLagScanNamesExactReaderSlotsAndCounts() {
+    let shared = SharedDomain(8)
+    var ticket: UInt64 = 0
+    shared.epoch.withRead(slot: 2) {
+      shared.epoch.withRead(slot: 2) {
+        ticket = shared.epoch.beginGracePeriod()!
+        var visited: [EpochReaderLag] = []
+        XCTAssertEqual(
+          shared.epoch.scanLaggingReaders(ticket: ticket) { visited.append($0) },
+          .complete(laggingSlots: 1, readers: 2))
+        XCTAssertEqual(visited, [EpochReaderLag(slot: 2, readers: 2)])
+      }
+      var visited: [EpochReaderLag] = []
+      XCTAssertEqual(
+        shared.epoch.scanLaggingReaders(ticket: ticket) { visited.append($0) },
+        .complete(laggingSlots: 1, readers: 1))
+      XCTAssertEqual(visited, [EpochReaderLag(slot: 2, readers: 1)])
+    }
+    XCTAssertEqual(
+      shared.epoch.scanLaggingReaders(ticket: ticket),
+      .complete(laggingSlots: 0, readers: 0))
+    XCTAssertTrue(shared.epoch.finishGracePeriod(ticket))
+    XCTAssertEqual(shared.epoch.scanLaggingReaders(ticket: ticket), .notActive)
+    XCTAssertEqual(shared.epoch.scanLaggingReaders(ticket: ticket + 1), .notActive)
+  }
+
+  /// A scan reports visitor callbacks before its post-scan ticket recheck.
+  /// If the last reader leaves and completion wins in that window, the scan
+  /// must retract the whole result as inactive evidence rather than returning
+  /// a mixture whose beginning and end describe different grace states.
+  func testLagScanRefusesEvidenceWhenCompletionRacesTheScan() {
+    final class ScanBox: @unchecked Sendable { var result: EpochLagScan? }
+    let shared = SharedDomain(1)
+    let entered = DispatchSemaphore(value: 0)
+    let leave = DispatchSemaphore(value: 0)
+    let left = DispatchSemaphore(value: 0)
+    let visiting = DispatchSemaphore(value: 0)
+    let releaseVisit = DispatchSemaphore(value: 0)
+    let scanDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      shared.epoch.withRead(slot: 0) {
+        entered.signal()
+        _ = leave.wait(timeout: .now() + 5)
+      }
+      left.signal()
+    }
+    XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+    guard let ticket = shared.epoch.beginGracePeriod() else { return XCTFail("no grace ticket") }
+    let box = ScanBox()
+    DispatchQueue.global().async {
+      box.result = shared.epoch.scanLaggingReaders(ticket: ticket) { lag in
+        XCTAssertEqual(lag, EpochReaderLag(slot: 0, readers: 1))
+        visiting.signal()
+        _ = releaseVisit.wait(timeout: .now() + 5)
+      }
+      scanDone.signal()
+    }
+    XCTAssertEqual(visiting.wait(timeout: .now() + 5), .success)
+    leave.signal()
+    XCTAssertEqual(left.wait(timeout: .now() + 5), .success)
+    XCTAssertTrue(shared.epoch.finishGracePeriod(ticket))
+    releaseVisit.signal()
+    XCTAssertEqual(scanDone.wait(timeout: .now() + 5), .success)
+    XCTAssertEqual(box.result, .notActive)
+  }
 }

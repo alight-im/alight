@@ -53,6 +53,10 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
   /// The canonical archive reproduced from the authenticated objects is not
   /// the package the served metadata binds by size and SHA-256.
   case packageMismatch(String)
+  /// The mirror streams more bytes than the discovery-bound object contract
+  /// can ever contain. Reconstruction refuses them instead of letting a
+  /// hostile mirror fill the staging volume.
+  case objectOverlong(String)
   /// A fetch was interrupted or refused; `HttpTrainFailure` says how.
   case transport(String, HttpTrainFailure)
 
@@ -67,6 +71,8 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
       return "served catalog does not bind the fetched train metadata: \(detail)"
     case .packageMismatch(let detail):
       return "reproduced archive is not the metadata's package: \(detail)"
+    case .objectOverlong(let object):
+      return "mirror object \(object) exceeds its discovery-bound size"
     case .transport(let object, let failure):
       return "mirror fetch of \(object) failed: \(failure)"
     }
@@ -163,6 +169,35 @@ private func editionDirectoryName(_ base: Digest256) -> String {
   return text
 }
 
+/// The most bytes reconstruction can accept for one object. Manifest and
+/// signature sizes are fixed by the device transport. An image object's exact
+/// size is discovery evidence in TRM1. A boot-set archive has no separate
+/// device-facing bound, but it is one member of the package whose byte count
+/// TRM1 binds, so anything at or beyond that count can never reconstruct the
+/// same archive.
+private func mirrorFetchMaximumBytes(
+  _ object: MirrorFetchObject, metadata: TrainReleaseMetadata
+) throws -> UInt64 {
+  switch object.artifact {
+  case .manifest:
+    return UInt64(trainManifestBytes)
+  case .signature, .bootSetSignature:
+    return UInt64(trainSignatureCapacity)
+  case .delta:
+    let base: Digest256
+    switch object.edition {
+    case .wholeImage: base = .zero
+    case .delta(let root): base = root
+    }
+    guard let edition = metadata.editions.first(where: { $0.baseRoot == base }) else {
+      throw TrainMirrorFetchError.metadataMismatch("image object has no edition record")
+    }
+    return edition.imageSize
+  case .bootSet:
+    return metadata.packageBytes
+  }
+}
+
 /// Fetch one publication object through the device's transport into its
 /// staging file, in one streaming pass. The object's end is the mirror's
 /// own end-of-object answer; everything the object authenticates as is
@@ -170,7 +205,7 @@ private func editionDirectoryName(_ base: Digest256) -> String {
 /// follow, never by the channel.
 private func fetchMirrorObject<Connection: TrainConnection>(
   _ object: MirrorFetchObject, source: inout HttpTrainSource<Connection>,
-  staging: URL, buffer: UnsafeMutableRawBufferPointer
+  staging: URL, buffer: UnsafeMutableRawBufferPointer, maximumBytes: UInt64
 ) throws -> UInt64 {
   source.ask(for: object.edition)
   let destination = staging.appendingPathComponent(object.name)
@@ -186,15 +221,29 @@ private func fetchMirrorObject<Connection: TrainConnection>(
   var written: UInt64 = 0
   do {
     while true {
+      // Ask for at most one byte past the discovery-bound size. A conforming
+      // object ends at the bound; one additional byte is already proof that
+      // the mirror cannot reconstruct the bound package, and no more than
+      // that byte is ever read or written for it.
+      let room = maximumBytes - written
+      let requestBytes: Int
+      if room < UInt64(buffer.count) {
+        requestBytes = Int(room + 1)
+      } else {
+        requestBytes = buffer.count
+      }
       guard
         let count = source.read(
           object.artifact, at: written,
-          into: UnsafeMutableRawBufferPointer(rebasing: buffer[0..<buffer.count]))
+          into: UnsafeMutableRawBufferPointer(rebasing: buffer[0..<requestBytes]))
       else {
         throw TrainMirrorFetchError.transport(
           object.name, source.lastFailure ?? .connectionLost)
       }
       if count == 0 { break }
+      guard UInt64(count) <= room else {
+        throw TrainMirrorFetchError.objectOverlong(object.name)
+      }
       do {
         try handle.write(contentsOf: Data(bytes: buffer.baseAddress!, count: count))
       } catch {
@@ -379,7 +428,8 @@ func fetchTrainMirrorPackage(
       }
       for object in mirrorFetchObjects(slot: slot, deltaBases: deltaBases) {
         byteCount += try fetchMirrorObject(
-          object, source: &source, staging: staging, buffer: buffer)
+          object, source: &source, staging: staging, buffer: buffer,
+          maximumBytes: try mirrorFetchMaximumBytes(object, metadata: metadata))
         objectCount += 1
       }
       source.underlying.close()

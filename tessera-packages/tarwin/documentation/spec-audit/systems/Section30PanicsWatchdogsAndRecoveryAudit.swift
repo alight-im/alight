@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §30, Panics, watchdogs and recovery. Status: Partial.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 32524–33275.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 32524–33274.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§30 Panics, watchdogs and recovery — Partial", path: "tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery")
 enum Section30PanicsWatchdogsAndRecoveryAudit {

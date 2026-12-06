@@ -124,4 +124,38 @@ final class MutexPerformanceTests: XCTestCase {
     XCTAssertFalse(failed)
     XCTAssertGreaterThan(publications, 0)
   }
+
+  /// Uncontended nonblocking acquisition is the hot path used when a
+  /// composition cannot sleep but must not pay sleeping-queue admission. It
+  /// is serialized owner publication plus release, with no waiter storage or
+  /// adaptive-spin loop.
+  func testUncontendedTryLockBenchmark() {
+    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 1)
+    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
+    waiters.initialize(repeating: MutexWaiter())
+    state.initialize(to: MutexQueueState())
+    defer {
+      waiters.deinitialize()
+      waiters.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+    }
+    guard var mutex = KernelMutex(waiters: waiters, state: state) else {
+      return XCTFail("mutex setup")
+    }
+    var failed = false
+    withUnsafeMutablePointer(to: &mutex) { mutexPointer in
+      measure {
+        for _ in 0..<1_000_000 {
+          guard mutexPointer.pointee.tryLock(thread: 1, context: 101, precedence: 5) == .acquired,
+            mutexPointer.pointee.unlock(thread: 1) == .unlocked
+          else {
+            failed = true
+            break
+          }
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+  }
 }

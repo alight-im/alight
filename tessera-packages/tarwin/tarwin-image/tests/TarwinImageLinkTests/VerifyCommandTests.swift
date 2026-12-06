@@ -2,6 +2,7 @@ import Foundation
 import TarbootSet
 import TarwinImageLink
 import TarwinImageVerify
+import TarwinLoader
 import Testing
 
 private func cliEmptyRevocations() -> [UInt8] {
@@ -9,6 +10,22 @@ private func cliEmptyRevocations() -> [UInt8] {
   var bytes = [UInt8](repeating: 0, count: 20)
   bytes.replaceSubrange(0..<7, with: [0x54, 0x52, 0x56, 0x31, 26, 11, 1])
   return bytes
+}
+
+private func cliFinalizationEvidence() -> LoaderFinalizationEvidence {
+  func cv(_ base: UInt32) -> BlakeCv {
+    BlakeCv(
+      w0: base, w1: base &+ 3, w2: base &+ 5, w3: base &+ 7,
+      w4: base &+ 11, w5: base &+ 13, w6: base &+ 17, w7: base &+ 19)
+  }
+  return LoaderFinalizationEvidence(tvisaInput: cv(0x7100_0001), libtirrtBuild: cv(0x7200_0001))
+}
+
+private func cliHexDigest(_ value: BlakeCv) -> String {
+  [value.w0, value.w1, value.w2, value.w3, value.w4, value.w5, value.w6, value.w7]
+    .flatMap { word in (0..<4).map { UInt8(truncatingIfNeeded: word >> ($0 * 8)) } }
+    .map { String(format: "%02x", $0) }
+    .joined()
 }
 
 private func cliSigningRoot() throws -> [UInt8] {
@@ -156,6 +173,76 @@ private func makeCLIAuthenticationFixture(
         && report.contains("segment-census-relro=")
         && report.contains("segment-census-note=")
         && report.contains("segment-census-other="))
+  }
+
+  /// The command consumes independent finalization evidence as hexadecimal
+  /// BLAKE3-256 digests, reports note 6's hashes and marks that evidence as
+  /// verified only after byte equality inside the validated note stream.
+  @Test func finalizationEvidenceProducesAStableVerifiedReport() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let evidence = cliFinalizationEvidence()
+    let finalized = try finalizeNativeImage(
+      bootSetImage(.kernel), architecture: .aarch64, evidence: evidence)
+    let image = try writeCLIFile(finalized, named: "kernel-final.timg", in: directory)
+    let inputHex = cliHexDigest(evidence.tvisaInput)
+    let buildHex = cliHexDigest(evidence.libtirrtBuild)
+    let report = try runTarwinImageVerify(arguments: [
+      "aarch64", "--finalization-evidence", "\(inputHex):\(buildHex)", image,
+    ])
+    #expect(
+      report.contains("finalized=yes\n")
+        && report.contains("finalizer-tvisa-blake3-256=\(inputHex)\n")
+        && report.contains("finalizer-build-blake3-256=\(buildHex)\n")
+        && report.contains("finalization-evidence=verified\n"))
+  }
+
+  /// Finalization evidence is exact admission input. The same finalized
+  /// artifact fails closed when either independent hash differs rather than
+  /// reporting merely informational note contents.
+  @Test func wrongFinalizationEvidenceRefusesTheImage() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let evidence = cliFinalizationEvidence()
+    let finalized = try finalizeNativeImage(
+      bootSetImage(.kernel), architecture: .aarch64, evidence: evidence)
+    let image = try writeCLIFile(finalized, named: "kernel-final.timg", in: directory)
+    let wrongBuild = String(repeating: "0", count: 64)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--finalization-evidence",
+        "\(cliHexDigest(evidence.tvisaInput)):\(wrongBuild)", image,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("note 6 does not match") == true)
+  }
+
+  /// The finalizer command is the producer half of the same evidence flow:
+  /// it writes bytes the verifier independently admits with the supplied
+  /// hashes, and repeating the transformation produces identical bytes.
+  @Test func finalizerCommandProducesReproducibleVerifiableImages() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let input = try writeCLIFile(bootSetImage(.kernel), named: "kernel.timg", in: directory)
+    let output = directory.appendingPathComponent("kernel-final.timg").path
+    let repeated = directory.appendingPathComponent("kernel-final-again.timg").path
+    let evidence = cliFinalizationEvidence()
+    let evidenceText = "\(cliHexDigest(evidence.tvisaInput)):\(cliHexDigest(evidence.libtirrtBuild))"
+    for path in [output, repeated] {
+      _ = try runImageToolSuccessfully(
+        "tarwin-image-finalize",
+        arguments: ["aarch64", "--evidence", evidenceText, input, path])
+    }
+    let bytes = try readCLIFile(output)
+    let repeatedBytes = try readCLIFile(repeated)
+    #expect(bytes == repeatedBytes)
+    let report = try runTarwinImageVerify(arguments: [
+      "aarch64", "--finalization-evidence", evidenceText, output,
+    ])
+    #expect(report.contains("finalized=yes\n") && report.contains("finalization-evidence=verified\n"))
   }
 
   /// A root file that is not the independently enrolled issuer of the image's

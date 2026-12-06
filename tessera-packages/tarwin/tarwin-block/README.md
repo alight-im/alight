@@ -94,8 +94,24 @@ in a record kind outside the data-ring operation range so it cannot decode as
 a request. Its scheduler constructors reuse exactly that shape and refuse a
 caller-pinned slab too narrow for the registered queue count, so composition
 cannot accidentally narrow features or fan out after registration. Decode is
-strict: unknown feature bits, nonzero reserved words, impossible geometry and
-zero queue shape are all rejected rather than silently downgraded.
+strict: unknown feature or enumeration bits, nonzero reserved words,
+impossible geometry and zero queue shape are all rejected rather than
+silently downgraded. The entire shape, including write-cache, zoned-model
+and inline-encryption key-slot evidence, fits inside the sixteen words a
+64-byte control record transports; nothing important is left to be zeroed
+accidentally at the ring boundary.
+
+`BlockControlSession` consumes the driver instance's control ring in order.
+The composition binds one session to an authenticated nonzero device and
+driver-instance identity and to either the initial or replacement role. The
+first admitted record must be a registration; initial registration creates
+the directory entry, while replacement registration is admitted only when it
+preserves the published shape exactly. Later health reports pass the
+directory's current-driver and per-instance generation rules. A malformed or
+rejected record consumes only that record and is reported as evidence; a
+corrupted ring cursor is terminal endpoint evidence. Drains are bounded by
+the caller, allocate nothing and cost only the records consumed, so control
+ingestion cannot scan the registered-device set or retain unbounded history.
 
 Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whole-zone operations. Zone open/close/finish/reset actions are scheduler-owned command state and are replayed byte-exactly after driver restart; payload resolution supplies only DMA vector-list pins. Zone operations order against overlapping data or zone commands but do not act as device-wide barriers across disjoint zones. There is no downgrade from FUA/atomic to an ordinary write. The baseline virtio service currently registers scatter/gather reads and writes plus negotiated flush, single-range discard and write-zeroes. The package-local QTest in the guest driver drives this scheduler/driver exchange against a QEMU disk; it is not a Tarwin boot or a performance gate.
 

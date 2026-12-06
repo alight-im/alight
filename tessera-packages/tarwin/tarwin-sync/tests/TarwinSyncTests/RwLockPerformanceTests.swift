@@ -181,4 +181,50 @@ final class RwLockPerformanceTests: XCTestCase {
     XCTAssertFalse(failed)
     XCTAssertGreaterThan(publications, 0)
   }
+
+  /// Uncontended nonblocking reader and writer acquisition are the hot paths
+  /// for callers that cannot sleep. They exercise the same fixed owner
+  /// records as sleeping fast paths without allocating or scanning waiters.
+  func testUncontendedTryLockBenchmark() {
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 2)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 1)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock try benchmark setup")
+    }
+    var failed = false
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for round in 0..<500_000 {
+          if round & 1 == 0 {
+            guard lockPointer.pointee.tryReadLock(thread: 1, context: 101, precedence: 4) == .acquired,
+              lockPointer.pointee.unlockRead(thread: 1) == .unlocked
+            else {
+              failed = true
+              break
+            }
+          } else {
+            guard lockPointer.pointee.tryWriteLock(thread: 1, context: 101, precedence: 4) == .acquired,
+              lockPointer.pointee.unlockWrite(thread: 1) == .unlocked
+            else {
+              failed = true
+              break
+            }
+          }
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+  }
 }

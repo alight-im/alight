@@ -1,5 +1,6 @@
 import TarwinImage
 import TarwinImageLink
+import TarwinLoader
 import Testing
 
 // Verification of the artifacts the producer tools write, through the exact
@@ -25,12 +26,88 @@ private func verifyKernelImage(
   return try linkKernelImage(link.bytes(), architecture: architecture, metadata: metadata).bytes
 }
 
+private func finalizationTestEvidence(seed: UInt32 = 0x1000_0001) -> LoaderFinalizationEvidence {
+  func cv(_ base: UInt32) -> BlakeCv {
+    BlakeCv(
+      w0: base, w1: base &+ 1, w2: base &+ 2, w3: base &+ 3,
+      w4: base &+ 4, w5: base &+ 5, w6: base &+ 6, w7: base &+ 7)
+  }
+  return LoaderFinalizationEvidence(tvisaInput: cv(seed), libtirrtBuild: cv(seed &+ 0x40))
+}
+
 private func signedKernelImage() throws -> [UInt8] {
   let unsigned = try verifyKernelImage()
   let prepared = try prepareImageSignature(
     unsigned, architecture: .aarch64, chain: testChain().chain)
   let proof = testSignatures(prepared.message)
   return try completeImageSignature(prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+}
+
+/// Restamp note 7 of an unsigned test image as the kernel role and recompute
+/// note 1 honestly. This constructs cross-role bytes for validation tests;
+/// it never treats the producer's original role as evidence.
+private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
+  func u16(_ at: Int) -> Int { Int(image[at]) | Int(image[at + 1]) << 8 }
+  func u32(_ at: Int) -> Int {
+    var value = 0
+    for index in 0..<4 { value |= Int(image[at + index]) << (index * 8) }
+    return value
+  }
+  func u64(_ at: Int) -> Int {
+    var value = 0
+    for index in 0..<8 { value |= Int(image[at + index]) << (index * 8) }
+    return value
+  }
+  guard image.count >= 64 else { return nil }
+  let programsAt = u64(32)
+  let programCount = u16(56)
+  var noteProgram: Int?
+  for index in 0..<programCount {
+    let at = programsAt + index * 56
+    guard at + 56 <= image.count else { return nil }
+    if u32(at) == 4 { noteProgram = at }
+  }
+  guard let noteProgram else { return nil }
+  let notesAt = u64(noteProgram + 8)
+  let notesEnd = notesAt + u64(noteProgram + 32)
+  guard notesAt >= 0, notesEnd <= image.count else { return nil }
+  var position = notesAt
+  var buildIDAt: Int?
+  var profileAt: Int?
+  while position < notesEnd {
+    guard position + 12 <= notesEnd else { return nil }
+    let nameBytes = u32(position)
+    let descriptorBytes = u32(position + 4)
+    let type = u32(position + 8)
+    let descriptorAt = position + 12 + ((nameBytes + 3) & ~3)
+    guard descriptorAt + descriptorBytes <= notesEnd else { return nil }
+    if type == 1 { buildIDAt = descriptorAt }
+    if type == 7 { profileAt = descriptorAt }
+    position = descriptorAt + ((descriptorBytes + 3) & ~3)
+  }
+  guard position == notesEnd, let buildIDAt, let profileAt,
+    buildIDAt + 32 <= image.count, profileAt + 2 <= image.count
+  else { return nil }
+  var output = image
+  output[profileAt] = 3
+  output[profileAt + 1] = 4
+  for index in 0..<32 { output[buildIDAt + index] = 0 }
+  var scratch = [BlakeCv](
+    repeating: BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
+  let root = output.withUnsafeBytes { bytes in
+    scratch.withUnsafeMutableBufferPointer { buffer in
+      unsignedBuildID(bytes, descriptor: buildIDAt..<(buildIDAt + 32), scratch: buffer)
+    }
+  }
+  guard let root else { return nil }
+  for (wordIndex, word) in [root.w0, root.w1, root.w2, root.w3, root.w4, root.w5, root.w6, root.w7]
+    .enumerated()
+  {
+    for byte in 0..<4 {
+      output[buildIDAt + wordIndex * 4 + byte] = UInt8(truncatingIfNeeded: word >> (byte * 8))
+    }
+  }
+  return output
 }
 
 @Suite struct ImageVerificationTests {
@@ -78,6 +155,20 @@ private func signedKernelImage() throws -> [UInt8] {
       census.programHeaders == 8 && census.loads == verification.loadSegments
         && census.readWriteLoads == 3 && census.tlsDescriptions == 1
         && census.relroDescriptions == 1 && census.noteDescriptions == 1)
+  }
+
+  /// A driver image honestly restamped as a kernel is still not kernel
+  /// evidence when it carries TLS machinery. Verification applies the kernel
+  /// role's section 7.5 narrowing itself instead of trusting note 7.
+  @Test func kernelRoleRejectsTLSMachineryEvenWithAnHonestBuildID() throws {
+    let driver = try verifyKernelImage(role: .driver, tlsDataBytes: 16)
+    let restamped = try #require(restampAsKernelRole(driver))
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(restamped, architecture: .aarch64, role: .kernel)
+    }
+    let asDriver = try verifyKernelImage(role: .driver, tlsDataBytes: 16)
+    let verification = try verifyImageArtifact(asDriver, architecture: .aarch64, role: .driver)
+    #expect(verification.segmentCensus.tlsDescriptions == 1)
   }
 
   /// A signed image verifies only through the proof path: the report says
@@ -150,6 +241,69 @@ private func signedKernelImage() throws -> [UInt8] {
     #expect(asDriver.profile == 2 && asDriver.kind == 3)
     #expect(throws: ImageVerificationRejection.roleMismatch(profile: 2, kind: 3)) {
       try verifyImageArtifact(driver, architecture: .aarch64, role: .kernel)
+    }
+  }
+
+  /// Finalization enlarges an unsigned artifact with note 6, recomputes the
+  /// build identifier over exactly those bytes, and leaves the result
+  /// self-describing: verification discovers finalization from the signed
+  /// note inventory rather than a caller-supplied mode.
+  @Test func finalizedKernelImageVerifiesWithItsEvidence() throws {
+    let evidence = finalizationTestEvidence()
+    let original = try verifyKernelImage()
+    let originalVerification = try verifyImageArtifact(original, architecture: .aarch64)
+    #expect(!originalVerification.finalized && originalVerification.finalizerTVISAHash == nil)
+
+    let finalized = try finalizeNativeImage(
+      original, architecture: .aarch64, evidence: evidence)
+    let verification = try verifyImageArtifact(
+      finalized, architecture: .aarch64, finalizationEvidence: evidence)
+    #expect(
+      verification.finalized && verification.buildID != originalVerification.buildID
+        && verification.finalizerTVISAHash?.count == 32
+        && verification.finalizerBuildHash?.count == 32
+        && verification.target == originalVerification.target
+        && verification.entry == originalVerification.entry)
+    #expect(throws: ImageVerificationRejection.finalizationEvidenceWithoutNote) {
+      try verifyImageArtifact(
+        original, architecture: .aarch64, finalizationEvidence: evidence)
+    }
+    #expect(throws: ImageVerificationRejection.finalizationEvidenceMismatch) {
+      try verifyImageArtifact(
+        finalized, architecture: .aarch64,
+        finalizationEvidence: finalizationTestEvidence(seed: 0x2000_0001))
+    }
+  }
+
+  /// A signed finalized image remains proof evidence: the signature covers
+  /// note 6 and the recomputed identifier, while verification still reports
+  /// the finalizer hashes from the authenticated bytes.
+  @Test func signedFinalizedKernelImageVerifiesAsSignedAndFinalized() throws {
+    let evidence = finalizationTestEvidence()
+    let finalized = try finalizeNativeImage(
+      verifyKernelImage(), architecture: .aarch64, evidence: evidence)
+    let prepared = try prepareImageSignature(
+      finalized, architecture: .aarch64, chain: testChain().chain)
+    let proof = testSignatures(prepared.message)
+    let signed = try completeImageSignature(prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+    let verification = try verifyImageArtifact(
+      signed, architecture: .aarch64, finalizationEvidence: evidence)
+    #expect(
+      verification.signed && verification.finalized
+        && verification.finalizerTVISAHash != nil && verification.finalizerBuildHash != nil)
+  }
+
+  /// Finalization is ordered before signing and is not repeatable: applying
+  /// it to its own output or to signed bytes is exact refusal evidence.
+  @Test func finalizationRejectsRepeatAndSignedInputs() throws {
+    let evidence = finalizationTestEvidence()
+    let finalized = try finalizeNativeImage(
+      verifyKernelImage(), architecture: .aarch64, evidence: evidence)
+    #expect(throws: NativeImageFinalizationRejection.alreadyFinalized) {
+      try finalizeNativeImage(finalized, architecture: .aarch64, evidence: evidence)
+    }
+    #expect(throws: NativeImageFinalizationRejection.signedImage) {
+      try finalizeNativeImage(signedKernelImage(), architecture: .aarch64, evidence: evidence)
     }
   }
 
