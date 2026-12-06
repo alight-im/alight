@@ -24,6 +24,10 @@ enum SystemsSpecAuditIndex {
         A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
 
+        DocText(#"""
+        The shard-local verification procedure, exact checkpoint census and refresh discipline are recorded at `tarwin/spec-audit/systems/conversion-verification` — `spec-audit/systems/SystemsSpecAuditConversionVerification.swift`.
+        """#)
+
         DocText("Reading the ledger").docHeading(1).tocID("reading-the-ledger")
 
         DocText(#"""

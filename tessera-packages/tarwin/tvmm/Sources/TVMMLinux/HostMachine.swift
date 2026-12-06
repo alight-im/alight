@@ -13,7 +13,8 @@ import TarwinBoot
 //
 // The machine: RAM from zero, the precise-time clock in slot 0, a virtio
 // console in slot 1, virtio disks from slot 2, the virtio-fs devices of its
-// folders after them and its virtio-input devices after those, a virtio
+// folders after them, its virtio-input devices after those and the optional
+// virtio-sound and virtio-gpu functions after those, a virtio
 // socket device in slot 28 when the guest has sockets with its host,
 // virtio-pmem in slot 27 when the machine has persistent memory, a
 // virtio memory balloon in slot 29, a virtio entropy device in slot 30, a
@@ -47,6 +48,14 @@ public struct HostMachineConfiguration {
   /// The guest's input devices and the socket of their router (§24.3
   /// virtio-input; nil: no input device).
   public var input: HostMachineInput?
+  /// The guest's audio service attachment (§24.3 virtio-sound; nil: no
+  /// sound device). The service is VM-scoped and remains owned by the
+  /// embedder; the machine only composes the virtio boundary around it.
+  public var sound: HostMachineSound?
+  /// The guest's display service attachment (§24.3 virtio-gpu; nil: no
+  /// display device). The service owns host images, scanout surfaces and
+  /// cursors for this machine alone.
+  public var display: HostMachineDisplay?
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -75,6 +84,51 @@ public struct HostMachinePersistentMemory: Sendable {
   public init(path: String, bytes: UInt64) {
     self.path = path
     self.bytes = bytes
+  }
+}
+
+/// A machine's virtio-sound attachment. Stream identifiers are their
+/// configuration indexes: output streams come first, input streams after
+/// them. The fixed reference profile is mono/stereo interleaved S16 at
+/// 48 kHz in message transport, with no jacks, channel maps, controls or
+/// event generation (VM-014).
+public struct HostMachineSound {
+  public var service: any VirtioSoundService
+  public var outputStreams: Int
+  public var inputStreams: Int
+  /// The largest PCM buffer either direction may configure, in bytes.
+  public var streamBufferBytes: UInt64
+
+  public init(
+    service: any VirtioSoundService, outputStreams: Int = 1, inputStreams: Int = 1,
+    streamBufferBytes: UInt64 = 65536
+  ) {
+    self.service = service
+    self.outputStreams = outputStreams
+    self.inputStreams = inputStreams
+    self.streamBufferBytes = streamBufferBytes
+  }
+}
+
+/// A machine's virtio-gpu attachment. Each scanout's `surface` is the
+/// display-service surface granted to this VM; surface handles never enter
+/// the virtio wire. The non-VGA 2D profile has control and cursor queues,
+/// no VIRGL, blobs, UUIDs, EDID or capsets (VM-021).
+public struct HostMachineDisplay {
+  public var service: any VirtioDisplayService
+  public var scanouts: [Scanout]
+  /// Total pixel memory the device charges to live images, in bytes.
+  public var memoryBytes: UInt64
+  public var imageLimit: Int
+
+  public init(
+    service: any VirtioDisplayService, scanouts: [Scanout],
+    memoryBytes: UInt64 = 256 << 20, imageLimit: Int = 256
+  ) {
+    self.service = service
+    self.scanouts = scanouts
+    self.memoryBytes = memoryBytes
+    self.imageLimit = imageLimit
   }
 }
 
@@ -268,6 +322,16 @@ public struct HostMachineMemory: Sendable, Equatable {
   public var residentBytes: UInt64
 }
 
+/// Strong runtime owner for a media device while `HostMachine.run` is on
+/// the stack. Device-held continuation closures capture this box weakly,
+/// preventing the device/service boundary from becoming a reference cycle.
+private final class SoundRuntime {
+  var device: VirtioSound?
+}
+private final class DisplayRuntime {
+  var device: VirtioGPU?
+}
+
 /// What the machine's builder gives the boot-image installer.
 struct HostMachineParts {
   let ram: GuestRam
@@ -354,15 +418,43 @@ enum HostMachine {
     guard Set(kinds).count == kinds.count else {
       return .failure(.configuration("an input device of each kind at most"))
     }
+    if let sound = configuration.sound {
+      guard sound.outputStreams >= 0, sound.inputStreams >= 0,
+        sound.outputStreams <= VirtioSound.streamLimit,
+        sound.inputStreams <= VirtioSound.streamLimit
+      else {
+        return .failure(.configuration("sound has 1 to 64 streams with a bounded PCM buffer"))
+      }
+      let streams = sound.outputStreams + sound.inputStreams
+      guard (1...VirtioSound.streamLimit).contains(streams),
+        sound.streamBufferBytes >= 2, sound.streamBufferBytes <= DeviceIoLimit.bytes
+      else {
+        return .failure(.configuration("sound has 1 to 64 streams with a bounded PCM buffer"))
+      }
+    }
+    if let display = configuration.display {
+      guard (1...16).contains(display.scanouts.count), (1...8192).contains(display.imageLimit),
+        display.memoryBytes != 0,
+        display.scanouts.allSatisfy({
+          $0.surface != 0 && $0.width != 0 && $0.height != 0 && $0.width <= 16384
+            && $0.height <= 16384
+        }),
+        Set(display.scanouts.map(\.surface)).count == display.scanouts.count
+      else {
+        return .failure(.configuration("display scanouts are unique granted surfaces"))
+      }
+    }
     // Slot 27 stays persistent memory's even in a machine without one, so
     // that bit of a snapshot shape's required devices never names an ordinary
     // dynamic device (VM-069).
+    let mediaCount = (configuration.sound == nil ? 0 : 1) + (configuration.display == nil ? 0 : 1)
     let lastDynamicSlot = persistentMemorySlot
     guard
-      configuration.disks.count + configuration.folders.count + kinds.count <= lastDynamicSlot - 2
+      configuration.disks.count + configuration.folders.count + kinds.count + mediaCount
+        <= lastDynamicSlot - 2
     else {
       return .failure(
-        .configuration("at most \(lastDynamicSlot - 2) disks, folders and input devices"))
+        .configuration("at most \(lastDynamicSlot - 2) disks, folders, input and media devices"))
     }
     if let backing = configuration.persistentMemory {
       // The direct aperture begins at 1 TiB and, with the machine's
@@ -620,6 +712,104 @@ enum HostMachine {
       inputRouter = router
     }
 
+    // The optional media devices occupy the next dynamic slots. Their
+    // services are external grants, but the queue-memory/pinning and PCI
+    // interrupt boundary is composed here exactly as for every other device.
+    let mediaBase = 2 + disks.count + folders.count + inputs.count
+    var soundRuntime: SoundRuntime?
+    var soundDevice: VirtioSound?
+    var soundService: (any VirtioSoundService)?
+    var displayRuntime: DisplayRuntime?
+    var displayDevice: VirtioGPU?
+    // Keep the strong runtime owners alive for the whole machine run; the
+    // devices' continuation closures capture them only weakly.
+    defer {
+      _ = soundRuntime
+      _ = displayRuntime
+    }
+    defer { soundService?.setSoundReadinessHandler(nil) }
+    if let sound = configuration.sound {
+      let slot = mediaBase
+      let runtime = SoundRuntime()
+      let transport = DeviceHost(memory: ram, lane: lane, deliver: deliver(slot: slot))
+      let operations = VirtioServiceOperations(
+        pinQueue: { transport.pin(queue: $0, layout: $1) },
+        resetQueues: { true },
+        setBusMaster: { transport.setBusMaster($0) },
+        validatePayload: { ram.pointer($0.address, $0.length) != nil },
+        readByte: { transport.readByte($0) },
+        writeByte: { transport.writeByte($0, $1) },
+        scheduleContinuation: { queue in
+          lane.later { [weak runtime] in
+            guard let device = runtime?.device else { return }
+            _ = device.resume(queue: queue)
+          }
+        },
+        injectInterrupt: { transport.inject(message: $0, data: $1) },
+        setInterruptLine: { transport.setINTx(asserted: $0) })
+      let host = VirtioSoundServiceHost(
+        ram: ram.aperture, memory: transport, operations: operations, service: sound.service,
+        readiness: { [weak runtime] in
+          // Audio readiness is ordinarily signalled from a host service
+          // thread. Re-enter the machine lane before touching the device.
+          lane.serialized {
+            guard let device = runtime?.device else { return }
+            for queue in [0, 2, 3] { _ = device.resume(queue: queue) }
+          }
+        })
+      var streams: [PcmStream] = []
+      for index in 0..<sound.outputStreams {
+        streams.append(
+          PcmStream(id: UInt64(index), maxBuffer: sound.streamBufferBytes, input: false))
+      }
+      for index in 0..<sound.inputStreams {
+        streams.append(
+          PcmStream(
+            id: UInt64(sound.outputStreams + index), maxBuffer: sound.streamBufferBytes,
+            input: true))
+      }
+      guard
+        let device = VirtioSound(queueSize: queueSize, vectors: 5, streams: streams, host: host),
+        bridge.install(device.function, slot: slot)
+      else { return .failure(.host) }
+      runtime.device = device
+      soundRuntime = runtime
+      soundDevice = device
+      soundService = sound.service
+    }
+
+    if let display = configuration.display {
+      let slot = mediaBase + (configuration.sound == nil ? 0 : 1)
+      let runtime = DisplayRuntime()
+      let transport = DeviceHost(memory: ram, lane: lane, deliver: deliver(slot: slot))
+      let operations = VirtioServiceOperations(
+        pinQueue: { transport.pin(queue: $0, layout: $1) },
+        resetQueues: { true },
+        setBusMaster: { transport.setBusMaster($0) },
+        validatePayload: { ram.pointer($0.address, $0.length) != nil },
+        readByte: { transport.readByte($0) },
+        writeByte: { transport.writeByte($0, $1) },
+        scheduleContinuation: { queue in
+          lane.later { [weak runtime] in
+            guard let device = runtime?.device else { return }
+            _ = device.resume(queue: queue)
+          }
+        },
+        injectInterrupt: { transport.inject(message: $0, data: $1) },
+        setInterruptLine: { transport.setINTx(asserted: $0) })
+      let host = VirtioDisplayServiceHost(
+        ram: ram.aperture, memory: transport, operations: operations, service: display.service)
+      guard
+        let device = VirtioGPU(
+          queueSize: queueSize, vectors: 3, memoryLimit: display.memoryBytes,
+          maxImages: display.imageLimit, outputs: display.scanouts, host: host),
+        bridge.install(device.function, slot: slot)
+      else { return .failure(.host) }
+      runtime.device = device
+      displayRuntime = runtime
+      displayDevice = device
+    }
+
     // The machine's persistent memory (§24.3 virtio-pmem, VM-068): one
     // memory object whose whole extent is the backing file's shared pages,
     // directly mapped at 1 TiB. The PCI device is only its flush control.
@@ -765,6 +955,10 @@ enum HostMachine {
       if let device = port.device {
         functions.append((2 + disks.count + folders.count + index, device.function))
       }
+    }
+    if let device = soundDevice { functions.append((mediaBase, device.function)) }
+    if let device = displayDevice {
+      functions.append((mediaBase + (configuration.sound == nil ? 0 : 1), device.function))
     }
     if let device = persistent?.device { functions.append((persistentMemorySlot, device.function)) }
     if let device = socketLink?.device { functions.append((socketSlot, device.function)) }

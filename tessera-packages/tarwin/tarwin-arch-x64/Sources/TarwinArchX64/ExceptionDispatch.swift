@@ -21,10 +21,12 @@ public enum X64ExtendedVectorTrap: UInt8, Equatable, Sendable {
   case amx = 0
 }
 
-/// The architecture half of x64 exception dispatch. `copyFixup` is the only
-/// recoverable kernel-fault outcome: the exact RIP match proves the fault came
-/// from a §10.3 user-permission copy access. Every other kernel synchronous
-/// fault is a panic candidate. Interrupt routing, machine-check ownership,
+/// The architecture half of x64 exception dispatch. The only recoverable
+/// kernel-fault outcomes are native-probe recovery and copy fixup: a
+/// dispatcher-proved native-probe trap resumes the hit's fixed recovery pad,
+/// and the exact RIP match proves a
+/// §10.3 user-permission copy access. Every other kernel synchronous fault is
+/// a panic candidate. Interrupt routing, machine-check ownership,
 /// syscall decoding and user exception-channel delivery remain composition
 /// responsibilities above this classification.
 public enum X64ExceptionDisposition: Equatable, Sendable {
@@ -32,6 +34,7 @@ public enum X64ExceptionDisposition: Equatable, Sendable {
   case interrupt
   case machineCheck
   case copyFixup(UInt64)
+  case nativeProbeTrap(X64ProbeTrapRecovery)
   case enableExtendedVector(X64ExtendedVectorTrap)
   case userFault(X64UserExceptionKind)
   case kernelPanic
@@ -97,8 +100,11 @@ private func x64LowerUserExceptionKind(
 /// Classify one architectural vector without allocating or consulting mutable
 /// global state. `xfdError` is the IA32_XFD_ERR value preserved in the trap
 /// frame by entry for a user #NM; pass zero when XFD is absent or the vector
-/// is not #NM. The frame still owns exact registers and error state; this
-/// result says which kernel path may consume them.
+/// is not #NM. `probeRecovery` is not evidence the architecture discovers:
+/// it is the answer the probe dispatcher returned after proving that this
+/// kernel-origin trap's program counter belongs to the hit current on this
+/// CPU. The frame still owns exact registers and error state; this result
+/// says which kernel path may consume them.
 @_semantics("tarwin.context.any")
 public func x64ExceptionDisposition(
   vector rawVector: UInt64,
@@ -106,6 +112,7 @@ public func x64ExceptionDisposition(
   instructionPointer: UInt64,
   fromUser: Bool,
   xfdError: UInt64 = 0,
+  probeRecovery: X64ProbeTrapRecovery? = nil,
   copyFaults: X64ExpectedUserCopyFaults
 ) -> X64ExceptionDisposition {
   if rawVector == X64TrapLayout.syscallVector {
@@ -118,6 +125,11 @@ public func x64ExceptionDisposition(
   if vector == .nonMaskableInterrupt || rawVector >= 32 { return .interrupt }
 
   if !fromUser {
+    // Probe-trap ownership is established by the dispatcher before exception
+    // classification. It precedes every other kernel-fault outcome, including
+    // copy fixup, because a program counter in the current probe image is a
+    // failed hit by PR-042/PR-045 rather than kernel text.
+    if let probeRecovery { return .nativeProbeTrap(probeRecovery) }
     if vector == .pageFault, let fixup = copyFaults.fixup(for: instructionPointer) {
       return .copyFixup(fixup)
     }

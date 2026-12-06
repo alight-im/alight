@@ -13,7 +13,7 @@ enum TVMMArchitecture {
         DocText("Machine composition").docHeading(1).tocID("machine-composition")
 
         DocText(#"""
-        The KVM-hosted x64 machine has guest RAM, a precise-time virtio clock in PCI slot 0, a virtio console in slot 1, virtio disks from slot 2, virtio-fs devices after the disks, virtio-input devices after those, virtio-pmem at slot 27 when present, virtio-vsock at slot 28 when present, virtio-balloon at slot 29, virtio-rng at slot 30 and virtio-net at slot 31 when present. The fixed slots are part of machine shape, not incidental numbering: snapshots, ACPI/device firmware description and guest discovery have to agree about them.
+        The KVM-hosted x64 machine has guest RAM, a precise-time virtio clock in PCI slot 0, a virtio console in slot 1, virtio disks from slot 2, virtio-fs devices after the disks, virtio-input devices after those, optional virtio-sound and virtio-gpu functions after the input devices, virtio-pmem at slot 27 when present, virtio-vsock at slot 28 when present, virtio-balloon at slot 29, virtio-rng at slot 30 and virtio-net at slot 31 when present. The fixed slots are part of machine shape, not incidental numbering: snapshots, ACPI/device firmware description and guest discovery have to agree about them. Dynamic slots are assigned deterministically from configuration order so a restored shape cannot accidentally name a different device.
         """#)
 
         DocText(#"""

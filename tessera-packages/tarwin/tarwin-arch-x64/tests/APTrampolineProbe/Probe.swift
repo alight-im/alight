@@ -154,7 +154,7 @@ func main() -> UInt64 {
       base: cpu1BlockAddress(),
       control: X64PerCPUControl(
         exceptionStackTop: secondaryStackTop(), syscallStackTop: secondaryStackTop(),
-        speculation: .none, threadStackTop: secondaryStackTop()))
+        speculation: .none, threadStackTop: secondaryStackTop(), processor: 1))
   else { return 0x02 }
 
   // Copy the production template byte-for-byte into the low SIPI page. Both

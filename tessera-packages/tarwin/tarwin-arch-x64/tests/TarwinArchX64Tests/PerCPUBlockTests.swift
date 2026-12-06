@@ -33,6 +33,11 @@ private func assemblyLayout() throws -> [String: Int] {
     ("TARWIN_X64_PERCPU_SPECULATION", \.speculation, X64PerCPULayout.speculation),
     ("TARWIN_X64_PERCPU_THREAD_WORK", \.threadWork, X64PerCPULayout.threadWork),
     ("TARWIN_X64_PERCPU_THREAD_STACK_TOP", \.threadStackTop, X64PerCPULayout.threadStackTop),
+    ("TARWIN_X64_PERCPU_PROCESSOR", \.processor, X64PerCPULayout.processor),
+    ("TARWIN_X64_PERCPU_PROBE_FRAME_TABLE", \.probeFrameTable, X64PerCPULayout.probeFrameTable),
+    ("TARWIN_X64_PERCPU_PROBE_FRAME_SLOTS", \.probeFrameSlots, X64PerCPULayout.probeFrameSlots),
+    ("TARWIN_X64_PERCPU_PROBE_FRAME_SLOT", \.probeFrameSlot, X64PerCPULayout.probeFrameSlot),
+    ("TARWIN_X64_PERCPU_RESERVED", \.reserved0, X64PerCPULayout.reserved),
   ]
   for (name, field, swiftOffset) in fields {
     let stored = MemoryLayout<X64PerCPUControl>.offset(of: field)
@@ -77,7 +82,7 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
         base: base,
         control: X64PerCPUControl(
           exceptionStackTop: exceptionTop(cpu), syscallStackTop: exceptionTop(cpu) + 0x4000,
-          speculation: mitigation, threadStackTop: exceptionTop(cpu) + 0x8000)))
+          speculation: mitigation, threadStackTop: exceptionTop(cpu) + 0x8000, processor: UInt64(cpu))))
   }
   // What the entry assembly will load, at its own offsets, and zeroed
   // variables behind it.
@@ -93,6 +98,12 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
     #expect(word(X64PerCPULayout.userStackScratch) == 0)
     #expect(word(X64PerCPULayout.userSS) == X64SegmentLayout.userData)
     #expect(word(X64PerCPULayout.userCS) == X64SegmentLayout.userCode)
+    #expect(word(X64PerCPULayout.processor) == UInt64(cpu))
+    #expect(word(X64PerCPULayout.probeFrameTable) == 0)
+    #expect(word(X64PerCPULayout.probeFrameSlots) == 0)
+    #expect(word(X64PerCPULayout.probeFrameSlot) == 0)
+    #expect(word(X64PerCPULayout.reserved) == 0)
+    #expect(word(X64PerCPULayout.minimumSize - 8) == 0)
     #expect(block[X64PerCPULayout.minimumSize...].allSatisfy { $0 == 0 })
   }
 
@@ -136,13 +147,14 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
     section.initializeBlock(
       base: UInt64(UInt(bitPattern: try #require(bySection.baseAddress))),
       control: X64PerCPUControl(
-        exceptionStackTop: exceptionTop(1), syscallStackTop: exceptionTop(2), speculation: mitigation)))
+        exceptionStackTop: exceptionTop(1), syscallStackTop: exceptionTop(2), speculation: mitigation, processor: 1)))
   #expect(
     initializeX64PerCPUControlBlock(
       UnsafeMutableBufferPointer(
         start: try #require(byWords.baseAddress).assumingMemoryBound(to: UInt64.self),
         count: X64PerCPULayout.minimumSize / 8),
-      exceptionStackTop: exceptionTop(1), syscallStackTop: exceptionTop(2), speculation: mitigation))
+      exceptionStackTop: exceptionTop(1), syscallStackTop: exceptionTop(2), speculation: mitigation,
+      processor: 1))
   let size = X64PerCPULayout.minimumSize
   #expect(bySection[..<size].elementsEqual(byWords[..<size]))
 }
@@ -157,10 +169,13 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
   let first = UInt64(UInt(bitPattern: try #require(arena.baseAddress)))
   let mitigation = try #require(X64EntrySpeculationControl(branchHistory: .long, fillReturnStack: true))
   let top = exceptionTop(0)
-  func control(_ exception: UInt64, _ second: UInt64, thread: UInt64 = 0) -> X64PerCPUControl {
+  func control(
+    _ exception: UInt64, _ second: UInt64, thread: UInt64 = 0,
+    processor: UInt64 = 0
+  ) -> X64PerCPUControl {
     X64PerCPUControl(
       exceptionStackTop: exception, syscallStackTop: second, speculation: mitigation,
-      threadStackTop: thread)
+      threadStackTop: thread, processor: processor)
   }
 
   // A block base the assembly's alignment rule excludes.
@@ -177,6 +192,9 @@ private func exceptionTop(_ cpu: Int) -> UInt64 { 0xffff_8000_0010_0000 + UInt64
   #expect(!section.initializeBlock(base: first, control: control(top, top + 4)))
   #expect(!section.initializeBlock(base: first, control: control(top, top, thread: top + 4)))
   #expect(!section.initializeBlock(base: first, control: control(top, top, thread: 0x1000)))
+  #expect(
+    !section.initializeBlock(
+      base: first, control: control(top, top, processor: X64LogicalProcessor.limit)))
   #expect(section.initializeBlock(base: first, control: control(top, top)))
 
   // A variable declared in another section does not resolve in this one

@@ -145,7 +145,7 @@ public struct DisplayController {
       let w = vword(cmd, 32, 4)
       let h = vword(cmd, 36, 4)
       if (fmt < 1 || (fmt > 4 && fmt != 67 && fmt != 68 && fmt != 121 && fmt != 134))
-        || w == 0 || h == 0
+        || w == 0 || h == 0 || w > 16384 || h > 16384
       {
         return .some(gpuReply(0x1205, cmd))
       }

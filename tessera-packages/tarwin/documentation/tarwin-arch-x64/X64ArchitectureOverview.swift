@@ -51,7 +51,7 @@ enum X64ArchitectureOverview {
         """#)
 
         DocText(#"""
-        The observation surfaces are deliberately narrow. The hard-lockup source owns the NMI-delivered watchdog counter; the instruction meter owns one free-running kernel-mode retired-instruction counter for probe enforcement; generic statistical profiling belongs to the trace package. Keeping those owners separate prevents a profiling session, watchdog and probe meter from silently contending for the same architectural register.
+        The observation surfaces are deliberately narrow. The hard-lockup source owns the NMI-delivered watchdog counter; the instruction meter owns one free-running kernel-mode retired-instruction counter for probe enforcement; generic statistical profiling belongs to the trace package. Keeping those owners separate prevents a profiling session, watchdog and probe meter from silently contending for the same architectural register. Native-probe execution likewise has only the machine facts it needs in this package: dense logical-processor publication, the CPU-local helper-frame lookup symbol and exact kernel-trap redirection. Probe images, helpers, maps and verdict policy stay in the probe and observability packages.
         """#)
     }
 }

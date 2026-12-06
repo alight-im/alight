@@ -135,7 +135,7 @@ func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
       base: block,
       control: X64PerCPUControl(
         exceptionStackTop: exceptionTop, syscallStackTop: threadStackTop(cpu),
-        speculation: .none)),
+        speculation: .none, processor: UInt64(cpu))),
     x64InstallPerCPUBase(block, section: perCPU.section),
     let owner = unsafe x64PerCPUVariable(perCPU.owner, in: perCPU.section)
   else { return 1 }

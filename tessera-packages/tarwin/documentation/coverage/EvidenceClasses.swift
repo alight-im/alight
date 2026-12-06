@@ -34,76 +34,76 @@ enum CoverageEvidenceClasses {
         """#)
 
         DocText(#"""
-        - All of this remains `tarwin-hosted` development evidence, never native or reference-ISA acceptance. (sequences 19105–19160).
-        """#)
+        All of this remains `tarwin-hosted` development evidence, never native or reference-ISA acceptance. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - This is host-tested transport behavior, not a hardware family queue or native GPU acceptance result. (sequences 19053–19104).
-        """#)
+        This is host-tested transport behavior, not a hardware family queue or native GPU acceptance result. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - These are energy accounting and host power-policy integration facts, not physical power endurance or native frequency hardware evidence. (sequences 19053–19104).
-        """#)
+        These are energy accounting and host power-policy integration facts, not physical power endurance or native frequency hardware evidence. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - Both remain `tarwin-hosted` development evidence, not native acceptance or a complete verified guest application launch path. (sequences 19053–19104).
-        """#)
+        Both remain `tarwin-hosted` development evidence, not native acceptance or a complete verified guest application launch path. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - This is broader `tarwin-hosted` development evidence, still not native or reference-ISA acceptance. (sequences 19035–19052).
-        """#)
+        This is broader `tarwin-hosted` development evidence, still not native or reference-ISA acceptance. (sequences 19035–19052).
+        """#).docListItem()
 
         DocText(#"""
-        - This is host-backend behavior, not a Tarwin-native network acceptance gate. (sequences 18863–18946).
-        """#)
+        This is host-backend behavior, not a Tarwin-native network acceptance gate. (sequences 18863–18946).
+        """#).docListItem()
 
         DocText(#"""
-        - This is macOS user-mode scheduler-hint evidence, not native scheduler acceptance. (sequences 18820–18862).
-        """#)
+        This is macOS user-mode scheduler-hint evidence, not native scheduler acceptance. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - This remains macOS development evidence, not guest application I/O or native storage acceptance. (sequences 18820–18862).
-        """#)
+        This remains macOS development evidence, not guest application I/O or native storage acceptance. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - These are package-composition facts, not native-boot evidence. (sequences 18789–18819).
-        """#)
+        These are package-composition facts, not native-boot evidence. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - This is a package-composition fact, not native memory-management acceptance. (sequences 18789–18819).
-        """#)
+        This is a package-composition fact, not native memory-management acceptance. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - This is macOS user-mode development evidence, not native scheduler acceptance. (sequences 18789–18819).
-        """#)
+        This is macOS user-mode development evidence, not native scheduler acceptance. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - These are hosted user-mode facts, not native boot evidence. (sequences 18716–18788).
-        """#)
+        These are hosted user-mode facts, not native boot evidence. (sequences 18716–18788).
+        """#).docListItem()
 
         DocText(#"""
-        - This is macOS media-exclusion development evidence, not native storage acceptance. (sequences 18649–18715).
-        """#)
+        This is macOS media-exclusion development evidence, not native storage acceptance. (sequences 18649–18715).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host composition and hosted-machine facts, not native secondary CPU or MMU acceptance. (sequences 18573–18648).
-        """#)
+        These are host composition and hosted-machine facts, not native secondary CPU or MMU acceptance. (sequences 18573–18648).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host composition and real restoration-path tests, not native MMU or device acceptance. (sequences 18540–18572).
-        """#)
+        These are host composition and real restoration-path tests, not native MMU or device acceptance. (sequences 18540–18572).
+        """#).docListItem()
 
         DocText(#"""
-        - This remains host, ring-host, xHCI-model and QEMU development evidence, not a native DeviceKit launch or physical USB test. (sequences 18510–18539).
-        """#)
+        This remains host, ring-host, xHCI-model and QEMU development evidence, not a native DeviceKit launch or physical USB test. (sequences 18510–18539).
+        """#).docListItem()
 
         DocText(#"""
-        - These rows execute production probe machinery on hosted virtual CPUs; the compiler's source verifier and signed native-image loading remain separate evidence and the rows are not acceptance-catalog completion. (sequences 18510–18539).
-        """#)
+        These rows execute production probe machinery on hosted virtual CPUs; the compiler's source verifier and signed native-image loading remain separate evidence and the rows are not acceptance-catalog completion. (sequences 18510–18539).
+        """#).docListItem()
 
         DocText(#"""
-        - This corrects hosted user-mode timing evidence; it is not native timer hardware acceptance. (sequences 18510–18539).
-        """#)
+        This corrects hosted user-mode timing evidence; it is not native timer hardware acceptance. (sequences 18510–18539).
+        """#).docListItem()
 
         DocText("Not physical-hardware acceptance").docHeading(1).tocID("not-physical-hardware-acceptance")
 
@@ -112,104 +112,104 @@ enum CoverageEvidenceClasses {
         """#)
 
         DocText(#"""
-        - It is QEMU page-table-walker evidence, not physical FEAT_HAFDBS acceptance. (sequences 19105–19160).
-        """#)
+        It is QEMU page-table-walker evidence, not physical FEAT_HAFDBS acceptance. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - These are model/host-backend ownership proofs, not hardware nested-virtualization acceptance. (sequences 19105–19160).
-        """#)
+        These are model/host-backend ownership proofs, not hardware nested-virtualization acceptance. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - These are simulation/package proofs, not physical USB-device or remote MPTCP-peer interoperability results. (sequences 19105–19160).
-        """#)
+        These are simulation/package proofs, not physical USB-device or remote MPTCP-peer interoperability results. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain QEMU/host probes, not physical CPU or watchdog acceptance. (sequences 19053–19104).
-        """#)
+        These remain QEMU/host probes, not physical CPU or watchdog acceptance. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - The walker evidence covers exact permission, reserved-encoding and accessed/dirty behavior in the nested translation model, not a hardware rv64 shadow-stack execution. (sequences 19035–19052).
-        """#)
+        The walker evidence covers exact permission, reserved-encoding and accessed/dirty behavior in the nested translation model, not a hardware rv64 shadow-stack execution. (sequences 19035–19052).
+        """#).docListItem()
 
         DocText(#"""
-        - The evidence is behavioral report decoding against the HID descriptor in host tests; it is not physical keyboard or operating-system input-stack evidence. (sequences 19035–19052).
-        """#)
+        The evidence is behavioral report decoding against the HID descriptor in host tests; it is not physical keyboard or operating-system input-stack evidence. (sequences 19035–19052).
+        """#).docListItem()
 
         DocText(#"""
-        - This is device-model host-test evidence, not a new Linux-guest or physical-network acceptance result. (sequences 19035–19052).
-        """#)
+        This is device-model host-test evidence, not a new Linux-guest or physical-network acceptance result. (sequences 19035–19052).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host, embedded-compile and QEMU probe facts, not physical-hardware acceptance. (sequences 19022–19034).
-        """#)
+        These are host, embedded-compile and QEMU probe facts, not physical-hardware acceptance. (sequences 19022–19034).
+        """#).docListItem()
 
         DocText(#"""
-        - This is hosted power-policy integration evidence, not physical battery or thermal endurance evidence. (sequences 19022–19034).
-        """#)
+        This is hosted power-policy integration evidence, not physical battery or thermal endurance evidence. (sequences 19022–19034).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host and QEMU probe facts, not firmware or physical-hardware acceptance. (sequences 18947–18995).
-        """#)
+        These are host and QEMU probe facts, not firmware or physical-hardware acceptance. (sequences 18947–18995).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host/package evidence, not firmware or hardware boot acceptance. (sequences 18863–18946).
-        """#)
+        These are host/package evidence, not firmware or hardware boot acceptance. (sequences 18863–18946).
+        """#).docListItem()
 
         DocText(#"""
-        - These are simulation, package and QEMU evidence, not physical-device acceptance. (sequences 18863–18946).
-        """#)
+        These are simulation, package and QEMU evidence, not physical-device acceptance. (sequences 18863–18946).
+        """#).docListItem()
 
         DocText(#"""
-        - This is architecture-package and QEMU probe evidence, not physical-power or hardware acceptance. (sequences 18820–18862).
-        """#)
+        This is architecture-package and QEMU probe evidence, not physical-power or hardware acceptance. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - The evidence covers scans, allocation and compaction appearing with input history; it remains hosted driver evidence rather than physical-input acceptance. (sequences 18820–18862).
-        """#)
+        The evidence covers scans, allocation and compaction appearing with input history; it remains hosted driver evidence rather than physical-input acceptance. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - This is device-simulation evidence, not physical USB-audio acceptance. (sequences 18820–18862).
-        """#)
+        This is device-simulation evidence, not physical USB-audio acceptance. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - These are QEMU machine-boundary facts, not physical-processor acceptance. (sequences 18789–18819).
-        """#)
+        These are QEMU machine-boundary facts, not physical-processor acceptance. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host and firmware-description facts, not physical-device acceptance. (sequences 18716–18788).
-        """#)
+        These are host and firmware-description facts, not physical-device acceptance. (sequences 18716–18788).
+        """#).docListItem()
 
         DocText(#"""
-        - This strengthens host media validation; it is not physical removable media or power-loss evidence. (sequences 18510–18539).
-        """#)
+        This strengthens host media validation; it is not physical removable media or power-loss evidence. (sequences 18510–18539).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain emulator and host gates, not physical acceptance. (sequences 18365–18471).
-        """#)
+        These remain emulator and host gates, not physical acceptance. (sequences 18365–18471).
+        """#).docListItem()
 
         DocText(#"""
-        - These are still emulator/boot-chain development gates, not physical acceptance. (sequences 18293–18364).
-        """#)
+        These are still emulator/boot-chain development gates, not physical acceptance. (sequences 18293–18364).
+        """#).docListItem()
 
         DocText(#"""
-        - This is emulator firmware evidence, not physical performance acceptance. (sequences 18293–18364).
-        """#)
+        This is emulator firmware evidence, not physical performance acceptance. (sequences 18293–18364).
+        """#).docListItem()
 
         DocText(#"""
-        - These are still emulator/host gates, not physical acceptance. (sequences 18265–18292).
-        """#)
+        These are still emulator/host gates, not physical acceptance. (sequences 18265–18292).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain composition and hosted/emulator evidence, not confidential-machine or hardware GPU acceptance. (sequences 18265–18292).
-        """#)
+        These remain composition and hosted/emulator evidence, not confidential-machine or hardware GPU acceptance. (sequences 18265–18292).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain emulator and hosted-machine development gates, not physical acceptance. (sequences 18102–18264).
-        """#)
+        These remain emulator and hosted-machine development gates, not physical acceptance. (sequences 18102–18264).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host/emulator composition facts, not hardware GPU or confidential-machine acceptance. (sequences 18102–18264).
-        """#)
+        These are host/emulator composition facts, not hardware GPU or confidential-machine acceptance. (sequences 18102–18264).
+        """#).docListItem()
 
         DocText("Not booted-kernel, firmware-boot or target acceptance").docHeading(1).tocID("not-booted-kernel-firmware-boot-or-target-acceptance")
 
@@ -218,80 +218,80 @@ enum CoverageEvidenceClasses {
         """#)
 
         DocText(#"""
-        - These are host composition and package proofs, not a new firmware boot or signed userland launch. (sequences 19105–19160).
-        """#)
+        These are host composition and package proofs, not a new firmware boot or signed userland launch. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - This is release/compose tooling evidence, not target boot acceptance. (sequences 19105–19160).
-        """#)
+        This is release/compose tooling evidence, not target boot acceptance. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host memory-composition proofs, not booted-kernel pressure evidence. (sequences 19105–19160).
-        """#)
+        These are host memory-composition proofs, not booted-kernel pressure evidence. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - This closes a wrong-process/wrong-level accounting race in lifecycle host tests; it is not target memory-pressure acceptance. (sequences 19105–19160).
-        """#)
+        This closes a wrong-process/wrong-level accounting race in lifecycle host tests; it is not target memory-pressure acceptance. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - This closes direct-entry substitution evidence in host composition tests; it is not a new firmware boot result. (sequences 19053–19104).
-        """#)
+        This closes direct-entry substitution evidence in host composition tests; it is not a new firmware boot result. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - These are concurrency-unit and compile/profile proofs, not linked-kernel or scheduler acceptance evidence. (sequences 19053–19104).
-        """#)
+        These are concurrency-unit and compile/profile proofs, not linked-kernel or scheduler acceptance evidence. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - These are artifact-validation facts, not proof that a release booted. (sequences 19053–19104).
-        """#)
+        These are artifact-validation facts, not proof that a release booted. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - These are hosted macOS process-supervision facts, not proof of the complete guest application launch path. (sequences 19035–19052).
-        """#)
+        These are hosted macOS process-supervision facts, not proof of the complete guest application launch path. (sequences 19035–19052).
+        """#).docListItem()
 
         DocText(#"""
-        - This strengthens CI evidence hygiene but does not itself add a boot, conformance or performance verdict. (sequences 19022–19034).
-        """#)
+        This strengthens CI evidence hygiene but does not itself add a boot, conformance or performance verdict. (sequences 19022–19034).
+        """#).docListItem()
 
         DocText(#"""
-        - This is host-side admission evidence, not a booted user process. (sequences 18996–19021).
-        """#)
+        This is host-side admission evidence, not a booted user process. (sequences 18996–19021).
+        """#).docListItem()
 
         DocText(#"""
-        - This is planner and artifact-reproduction evidence, not boot acceptance. (sequences 18863–18946).
-        """#)
+        This is planner and artifact-reproduction evidence, not boot acceptance. (sequences 18863–18946).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host and package-composition facts, not target filesystem acceptance. (sequences 18820–18862).
-        """#)
+        These are host and package-composition facts, not target filesystem acceptance. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - This is host artifact-verification evidence, not a firmware boot. (sequences 18820–18862).
-        """#)
+        This is host artifact-verification evidence, not a firmware boot. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - This closes the wrong-process death-attribution and accounting class that generation wrap would reintroduce, and is host package evidence rather than a booted lifecycle conformance capture. (sequences 18820–18862).
-        """#)
+        This closes the wrong-process death-attribution and accounting class that generation wrap would reintroduce, and is host package evidence rather than a booted lifecycle conformance capture. (sequences 18820–18862).
+        """#).docListItem()
 
         DocText(#"""
-        - These are boot-composition facts, not linked-kernel boot evidence. (sequences 18789–18819).
-        """#)
+        These are boot-composition facts, not linked-kernel boot evidence. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - These are host-side and hosted-composition facts, not target-captured §35 diagnostic evidence beyond what the table records. (sequences 18789–18819).
-        """#)
+        These are host-side and hosted-composition facts, not target-captured §35 diagnostic evidence beyond what the table records. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - These are package-level facts with host tests, not guest-boot evidence on a hypervisor machine. (sequences 18789–18819).
-        """#)
+        These are package-level facts with host tests, not guest-boot evidence on a hypervisor machine. (sequences 18789–18819).
+        """#).docListItem()
 
         DocText(#"""
-        - These are composition facts, not linked-kernel boot evidence. (sequences 18716–18788).
-        """#)
+        These are composition facts, not linked-kernel boot evidence. (sequences 18716–18788).
+        """#).docListItem()
 
         DocText(#"""
-        - These are composition and freestanding-compile facts, not linked-kernel boot evidence. (sequences 18649–18715).
-        """#)
+        These are composition and freestanding-compile facts, not linked-kernel boot evidence. (sequences 18649–18715).
+        """#).docListItem()
 
         DocText("Not interoperability results").docHeading(1).tocID("not-interoperability-results")
 
@@ -300,12 +300,12 @@ enum CoverageEvidenceClasses {
         """#)
 
         DocText(#"""
-        - The evidence is package behavior plus allocation-free compilation, not production kernel composition or a remote-peer interoperability result. (sequences 19053–19104).
-        """#)
+        The evidence is package behavior plus allocation-free compilation, not production kernel composition or a remote-peer interoperability result. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText(#"""
-        - This improves fail-closed diagnostic behavior but is still host/protocol evidence rather than a live cross-machine debug acceptance gate. (sequences 19053–19104).
-        """#)
+        This improves fail-closed diagnostic behavior but is still host/protocol evidence rather than a live cross-machine debug acceptance gate. (sequences 19053–19104).
+        """#).docListItem()
 
         DocText("Not release or suite acceptance").docHeading(1).tocID("not-release-or-suite-acceptance")
 
@@ -314,32 +314,32 @@ enum CoverageEvidenceClasses {
         """#)
 
         DocText(#"""
-        - The supplemental `hosted.syscall.*` row remains outside acceptance traceability, and every row is hosted development evidence rather than three-ISA acceptance. (sequences 18863–18946).
-        """#)
+        The supplemental `hosted.syscall.*` row remains outside acceptance traceability, and every row is hosted development evidence rather than three-ISA acceptance. (sequences 18863–18946).
+        """#).docListItem()
 
         DocText(#"""
-        - These are packaging-composition facts, not release acceptance. (sequences 18716–18788).
-        """#)
+        These are packaging-composition facts, not release acceptance. (sequences 18716–18788).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17966–17985).
-        """#)
+        These remain host, emulator, compile-gate and release-tooling development evidence, not release acceptance evidence. (sequences 17966–17985).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain host, emulator and driver-contract development gates, not release acceptance evidence. (sequences 17865–17879).
-        """#)
+        These remain host, emulator and driver-contract development gates, not release acceptance evidence. (sequences 17865–17879).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain development, host/emulator and release-automation gates, not release acceptance evidence. (sequences 17837–17864).
-        """#)
+        These remain development, host/emulator and release-automation gates, not release acceptance evidence. (sequences 17837–17864).
+        """#).docListItem()
 
         DocText(#"""
-        - These remain development and host/emulator gates, not release acceptance evidence. (sequences 17816–17836).
-        """#)
+        These remain development and host/emulator gates, not release acceptance evidence. (sequences 17816–17836).
+        """#).docListItem()
 
         DocText(#"""
-        - These are development gates, not acceptance evidence. (sequences 17489–17542).
-        """#)
+        These are development gates, not acceptance evidence. (sequences 17489–17542).
+        """#).docListItem()
 
         DocText("Not machine behaviour or machine contracts").docHeading(1).tocID("not-machine-behaviour-or-machine-contracts")
 
@@ -348,24 +348,24 @@ enum CoverageEvidenceClasses {
         """#)
 
         DocText(#"""
-        - These are evidence hygiene and compile-profile facts, not additional machine behavior. (sequences 19105–19160).
-        """#)
+        These are evidence hygiene and compile-profile facts, not additional machine behavior. (sequences 19105–19160).
+        """#).docListItem()
 
         DocText(#"""
-        - These are wiring and missing-evidence corrections, not new machine contracts. (sequences 18863–18946).
-        """#)
+        These are wiring and missing-evidence corrections, not new machine contracts. (sequences 18863–18946).
+        """#).docListItem()
 
         DocText(#"""
-        - These are validation supply-chain and cost controls, not machine behavior evidence. (sequences 18573–18648).
-        """#)
+        These are validation supply-chain and cost controls, not machine behavior evidence. (sequences 18573–18648).
+        """#).docListItem()
 
         DocText(#"""
-        - These changes improve evidence selection and reproducibility accounting; they are not machine behavior evidence. (sequences 18510–18539).
-        """#)
+        These changes improve evidence selection and reproducibility accounting; they are not machine behavior evidence. (sequences 18510–18539).
+        """#).docListItem()
 
         DocText(#"""
-        - This is validation-infrastructure resilience, not machine behavior evidence. (sequences 18487–18509).
-        """#)
+        This is validation-infrastructure resilience, not machine behavior evidence. (sequences 18487–18509).
+        """#).docListItem()
 
     }
 }

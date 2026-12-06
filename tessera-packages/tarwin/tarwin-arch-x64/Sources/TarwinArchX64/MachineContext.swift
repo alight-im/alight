@@ -38,6 +38,17 @@ public enum X64MachineContextLayout {
   }
 }
 
+/// Tarwin's machine-wide dense logical-processor facts. Logical numbers are
+/// assigned once by boot composition in admission order and index fixed kernel
+/// tables; they are deliberately not the sparse architectural x2APIC IDs.
+public enum X64LogicalProcessor {
+  /// Highest logical-processor number plus one.
+  public static let limit: UInt64 = 4096
+
+  @_semantics("tarwin.context.any")
+  public static func valid(_ number: UInt64) -> Bool { number < limit }
+}
+
 /// Per-CPU control-block offsets consumed by the privileged entry assembly.
 /// The block is kernel-private, pinned, 64-byte aligned and addressed by GS
 /// base.  The composition publishes every fact before installing the IDT
@@ -56,7 +67,26 @@ public enum X64PerCPULayout {
   public static let threadWork = 56
   /// Top of the kernel stack of the thread this CPU runs.
   public static let threadStackTop = 64
-  public static let minimumSize = 72
+  /// The composition's zero-based logical processor number. It is not the
+  /// architectural x2APIC ID: the number indexes fixed kernel tables such as
+  /// the native-probe helper-frame slots.
+  public static let processor = 72
+  /// Base of the native-probe helper-frame slot table this CPU uses,
+  /// or zero before native probes are published. Entries are pointer-sized
+  /// and indexed by `processor`.
+  public static let probeFrameTable = 80
+  /// Number of pointer-sized entries in `probeFrameTable`, or zero when no
+  /// table is published.
+  public static let probeFrameSlots = 88
+  /// This CPU's precomputed helper-frame slot address, or zero before native
+  /// probes are published. Publication validates it once so the hot helper
+  /// lookup does not repeat table arithmetic.
+  public static let probeFrameSlot = 96
+  /// Three reserved words keep the architectural control publication one
+  /// whole number of cache lines. They must remain zero so future control
+  /// words cannot be mistaken for valid data in an old block.
+  public static let reserved = 104
+  public static let minimumSize = 128
   public static let alignment = 64
 
   @_semantics("tarwin.context.any")
@@ -70,9 +100,10 @@ public enum X64PerCPULayout {
 /// words start at zero because no user frame is active; user CS/SS are the
 /// fixed Tarwin segment facts consumed on the syscall return path. The
 /// speculation word is the one `x64SpeculationAdmission` resolved for this
-/// CPU; there is no default, so a block cannot be published without one. The two
-/// stack tops are architecture evidence only here: their backing topology and
-/// page-table ownership remain composition obligations.
+/// CPU; there is no default, so a block cannot be published without one. The
+/// logical processor is this CPU's dense composition index, never its x2APIC
+/// ID. The two stack tops are architecture evidence only here: their backing
+/// topology and page-table ownership remain composition obligations.
 // Invariant: The guard proved the block holds `X64PerCPULayout.minimumSize /
 // 8` words at a non-nil base, and every index written is an `X64PerCPULayout`
 // offset below that size. The caller of this `@unsafe` function owns the
@@ -81,7 +112,7 @@ public enum X64PerCPULayout {
 @unsafe public func initializeX64PerCPUControlBlock(
   _ words: UnsafeMutableBufferPointer<UInt64>,
   exceptionStackTop: UInt64, syscallStackTop: UInt64,
-  speculation: X64EntrySpeculationControl, la57: Bool = false
+  speculation: X64EntrySpeculationControl, la57: Bool = false, processor: UInt64 = 0
 ) -> Bool {
   guard words.count >= X64PerCPULayout.minimumSize / 8,
     let base = words.baseAddress,
@@ -89,7 +120,8 @@ public enum X64PerCPULayout {
       address: UInt64(UInt(bitPattern: base)), count: X64PerCPULayout.minimumSize),
     exceptionStackTop & 15 == 0, syscallStackTop & 15 == 0,
     x64CanonicalKernelAddress(exceptionStackTop, la57: la57),
-    x64CanonicalKernelAddress(syscallStackTop, la57: la57)
+    x64CanonicalKernelAddress(syscallStackTop, la57: la57),
+    X64LogicalProcessor.valid(processor)
   else { return false }
   unsafe words[X64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
   unsafe words[X64PerCPULayout.exceptionNesting / 8] = 0
@@ -100,6 +132,15 @@ public enum X64PerCPULayout {
   unsafe words[X64PerCPULayout.speculation / 8] = speculation.rawValue
   unsafe words[X64PerCPULayout.threadWork / 8] = 0
   unsafe words[X64PerCPULayout.threadStackTop / 8] = 0
+  unsafe words[X64PerCPULayout.processor / 8] = processor
+  unsafe words[X64PerCPULayout.probeFrameTable / 8] = 0
+  unsafe words[X64PerCPULayout.probeFrameSlots / 8] = 0
+  unsafe words[X64PerCPULayout.probeFrameSlot / 8] = 0
+  var reserved = X64PerCPULayout.reserved / 8
+  while reserved < X64PerCPULayout.minimumSize / 8 {
+    unsafe words[reserved] = 0
+    reserved += 1
+  }
   return true
 }
 

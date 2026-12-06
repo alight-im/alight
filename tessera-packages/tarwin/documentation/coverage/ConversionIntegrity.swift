@@ -23,7 +23,7 @@ enum CoverageConversionIntegrity {
         """#)
 
         DocText(#"""
-        Sequence supplements: each `Landed evidence supplement` section becomes one page under `tarwin/coverage/sequences-*`. The pages and their contents keep the source's newest-first order. Introductory paragraphs come first, then every bullet in source order. Because the current flat DocKit surface has no list node, a bullet remains explicit text beginning with `- ` rather than being reworded into a claim about the evidence.
+        Sequence supplements: each `Landed evidence supplement` section becomes one page under `tarwin/coverage/sequences-*`. The pages and their contents keep the source's newest-first order. Introductory paragraphs come first, then every bullet in source order. Each bullet is a `.docListItem()` node whose text is the bullet's content exactly, without the markdown `- ` marker: the marker is list syntax rather than content, and the node carries the list structure instead. No bullet is reworded into a claim about the evidence.
         """#)
 
         DocText(#"""

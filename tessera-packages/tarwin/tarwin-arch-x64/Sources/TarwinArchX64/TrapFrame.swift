@@ -177,11 +177,14 @@ public struct X64TrapFrame: ~Copyable {
   /// comes from the frame because the entry assembly has already consumed the
   /// per-CPU architectural MSR.
   @_semantics("tarwin.context.any")
-  public func disposition(copyFaults: X64ExpectedUserCopyFaults) -> X64ExceptionDisposition {
+  public func disposition(
+    copyFaults: X64ExpectedUserCopyFaults,
+    probeRecovery: X64ProbeTrapRecovery? = nil
+  ) -> X64ExceptionDisposition {
     x64ExceptionDisposition(
       vector: vector, errorCode: errorCode, instructionPointer: instructionPointer,
       fromUser: isUserException, xfdError: extendedFeatureDisableError ?? 0,
-      copyFaults: copyFaults)
+      probeRecovery: probeRecovery, copyFaults: copyFaults)
   }
 
   /// Replace the stopped user frame's control-flow state. This is deliberately
@@ -266,6 +269,48 @@ public struct X64TrapFrame: ~Copyable {
       : x64CanonicalKernelAddress(value, la57: la57)
     guard valid else { return false }
     storeWord(X64TrapLayout.rip, value)
+    return true
+  }
+
+  /// Redirect a kernel-mode trap to a kernel recovery landing pad with its
+  /// first architecture argument in RDI. This is the x64 frame operation a
+  /// native-probe trap performs after `ProbeTrapResume` has proved ownership:
+  /// the interrupted stack pointer, interrupt-enable state, error evidence
+  /// and every other general register are preserved exactly, while RIP and
+  /// the first argument register are replaced in one validated repair.
+  ///
+  /// The target must be canonical kernel text. Whether it is the probe
+  /// package's landing pad, and whether that pad begins with ENDBR64 where
+  /// indirect-branch tracking is active, are composition proofs rather than
+  /// facts this frame can inspect. A FRED frame's wait-for-ENDBRANCH
+  /// auxiliary bit is cleared because the original interrupted control-flow
+  /// expectation belongs to the trapping instruction stream, not to the
+  /// recovery landing pad. Legacy interrupt delivery has no such frame word.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func resumeKernelTrap(
+    programCounter: UInt64, argument: UInt64, la57: Bool = false
+  ) -> Bool {
+    guard let recovery = X64ProbeTrapRecovery(
+      programCounter: programCounter, argument: argument, la57: la57)
+    else { return false }
+    return resumeKernelTrap(recovery)
+  }
+
+  /// Apply dispatcher-proved native-probe recovery to this kernel trap frame.
+  /// The recovery value already proved its landing pad canonical for the
+  /// machine's paging mode when it was constructed; this operation still
+  /// proves the frame's kernel origin and then performs exactly the PR-045
+  /// mutation.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func resumeKernelTrap(_ recovery: X64ProbeTrapRecovery) -> Bool {
+    guard !isUserException else { return false }
+    storeWord(X64TrapLayout.rip, recovery.programCounter)
+    storeWord(X64TrapLayout.rdi, recovery.argument)
+    if usesFRED {
+      storeWord(X64TrapLayout.fredCS, loadWord(X64TrapLayout.fredCS) & ~(UInt64(1) << 18))
+    }
     return true
   }
 
