@@ -11,7 +11,7 @@ enum Section25SecurityAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29104. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29104. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "28313-29104")
@@ -19,8 +19,8 @@ enum Section25SecurityAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 16204 (the changes of 16166, 16173, 16186 and 16201; read, not
+        DocMarkdown(#"""
+        Folded at 16204 (the changes of 16166, 16173, 16186 and 16201; read, not
           run), §25.2 and §25.3. Protected-memory ports now distinguish a failed open
           from proof that the opening mechanism is closed: settling withdrawal runs
           while the failing CPU is still masked, an uncertain alias or key is marked
@@ -32,10 +32,11 @@ enum Section25SecurityAudit {
           metadata and option allowances. These do not complete target security-suite
           acceptance. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the changes of 15945, 16007, 16118 and 16145; read, not
+        DocMarkdown(#"""
+        Folded at 16161 (the changes of 15945, 16007, 16118 and 16145; read, not
           run), §25.3 and §25.6. Verified-probe sealing now synchronizes instruction
           fetch before writable-to-executable publication and treats verification
           storage as untrusted input rather than a safe side copy. Live PCR validation
@@ -46,10 +47,11 @@ enum Section25SecurityAudit {
           developer-mode measurement test was corrected. No production measured-boot
           chain or physical TPM acceptance is claimed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15783 (the change of 15768, SE-070; read, not run),
+        DocMarkdown(#"""
+        Folded at 15783 (the change of 15768, SE-070; read, not run),
           §25.2.1. `tarwin-security/hosted` now composes the protection-key
           form of the gated writer as `HostedKeyedProtectedData`:
           `HostedProtectionKey` conforms to `ProtectionKeyHardware`, stores pass
@@ -62,10 +64,11 @@ enum Section25SecurityAudit {
           pages. This is hosted fault-model evidence; no linked kernel installs
           the port. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15783 (the change of 15781, LT-069; read, not run),
+        DocMarkdown(#"""
+        Folded at 15783 (the change of 15781, LT-069; read, not run),
           §25.3 and §7.4. `LibTesseraNative` no longer pre-refuses a
           writable-or-executable protection request: `memoryMap` and
           `memoryProtect` validate only caller-owned shape facts and enter the
@@ -75,10 +78,11 @@ enum Section25SecurityAudit {
           This corrects the client boundary; it does not itself implement the
           kernel entitlement check. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the change of 15684; read, not run), §25.
+        DocMarkdown(#"""
+        Folded at 15710 (the change of 15684; read, not run), §25.
           Attestation evidence deepens: PCR word-storage comparison,
           scale-ratio benchmarks and multi-epoch verification tests
           (`tarwin-security/attest/Sources/TarwinAttest/PCRs.swift`,
@@ -86,10 +90,11 @@ enum Section25SecurityAudit {
           `MeasuredBootVerificationTests.swift`). Host tests only. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15432 (the change of 15375; read, not run), §25.1 and
+        DocMarkdown(#"""
+        Folded at 15432 (the change of 15375; read, not run), §25.1 and
           §6.4. `tarwin-security/attest` verifies measured boot as ordered
           evidence: PCRs 8 through 12 accept only their assigned measurements,
           boot-set/configuration events are unique and ordered, developer mode
@@ -102,20 +107,22 @@ enum Section25SecurityAudit {
           (`AttestationState.swift:91` to `:157`). No production boot-chain
           caller was found. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14948 (the change of 14926; read, not run): page-table entry
+        DocMarkdown(#"""
+        Folded at 14948 (the change of 14926; read, not run): page-table entry
           validation (`tarwin-security/Sources/TarwinSecurity/PageTableEntryValidation.swift`)
           now decodes AArch64 UXN as user access — an executable-at-user check
           rather than a separate bit — correcting what §25.3's W^X enforcement
           admits in a translation. Read at title and path only in this round; the
           entry is refined when section 25 is next re-read. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14905 (the change of 14804, AC-048; read, not run): the
+        DocMarkdown(#"""
+        Folded at 14905 (the change of 14804, AC-048; read, not run): the
           conformance acceptance collection now seals the behavior health of the
           `security.capability-only` guest case in the strict collection-bound
           shape (header `tarwin-security-health` v1, one `security-behavior` row,
@@ -127,10 +134,11 @@ enum Section25SecurityAudit {
           the trust store, the keyring or the boot information's security byte —
           are unaffected. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14593 (the change of 14571, SE-067; read, not run), §25.1
+        DocMarkdown(#"""
+        Folded at 14593 (the change of 14571, SE-067; read, not run), §25.1
           rule 1 and §25.9. The conformance guest gains `security.capability-only`
           on each machine (`conformance/guest/Sources/GuestCases/Security.swift:41`
           to `:132`): the production `sandboxAccessVerdict` admits a live handle
@@ -145,10 +153,11 @@ enum Section25SecurityAudit {
           prove page-table, keyring, attestation or control-flow enforcement. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the changes of 13330 and 13394, GP-073; section 22's
+        DocMarkdown(#"""
+        Folded at 13568 (the changes of 13330 and 13394, GP-073; section 22's
           entry records the passed parity and driver tests), §25.4. The seven KMetal
           operation entitlements are exact individual signed names, not a wildcard
           prefix; canonical translation maps them to bits 32 through 38 and exact
@@ -156,10 +165,11 @@ enum Section25SecurityAudit {
           specification correction at 13548 removed the leftover `tessera.kmetal.*`
           shorthand from §9.5. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
+        DocMarkdown(#"""
+        §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
           record layouts and write invariants for code-signing state, entitlement
           records and rights of resources
           `tarwin-security/Sources/TarwinSecurity/ProtectedRecords.swift` (SE-049);
@@ -213,10 +223,11 @@ enum Section25SecurityAudit {
           and still uses `HostedImageLoader(space:cache:)`, which maps verified
           segments without it.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 5046 (AH-049, the change of 5006; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 5046 (AH-049, the change of 5006; read, tests not run),
           §25.2 and §25.2.1 ("with FEAT_S1POE permission overlays where
           present", "with PKS where present"): the hosted machine has
           protection keys
@@ -232,7 +243,7 @@ enum Section25SecurityAudit {
           (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/HardwarePorts.swift:166`),
           which a test of the package asserts by a protocol of the same shape
           (`Tests/TarwinArchHostedMachineTests/ProtectionKeyTests.swift:10`,
-          eight tests). Gap: nothing outside `tarwin-arch-hosted` names
+          eight tests). **Gap:** nothing outside `tarwin-arch-hosted` names
           `HostedProtectionKey`, `HostedKeyedMemory` or
           `installProtectionKeys`; `tarwin-arch-hosted` does not depend on
           `tarwin-security`, so the type does not conform to
@@ -240,17 +251,19 @@ enum Section25SecurityAudit {
           `KernelProtectedData`. The gaps above stand: no kernel, hosted or
           linked, constructs the protected data.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.3: page-in verification
+        DocMarkdown(#"""
+        §25.3: page-in verification
           `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
           revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Corrected at 2839 (TW-038): §25.4 now lists `tessera.power.wake` and
+        DocMarkdown(#"""
+        Corrected at 2839 (TW-038): §25.4 now lists `tessera.power.wake` and
           `tessera.power.wakelock`. The kernel checked both without the list
           having them: the `Wake` option of `Timer.set`
           (`tarwin-ipc/Sources/TarwinIPCObservers/TimerObjects.swift:401`),
@@ -263,16 +276,17 @@ enum Section25SecurityAudit {
           `powerWake`, `powerWakeLock`), and the decisions are
           `wakeSourcePermitted` and `systemWakeLockPermitted`
           (`tarwin-security/Sources/TarwinSecurity/EntitlementOperations.swift`).
-          Gap: nothing calls the two decisions: `PowerCallHost.holds` and
+          **Gap:** nothing calls the two decisions: `PowerCallHost.holds` and
           `TimerCaller.wakeEntitled` are still answered only by test hosts and by
           a flag of the hosted kernel that nothing but a test sets
           (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Storage.swift:60`);
           this is gap (1) of the next entry.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.4 by entitlement, read at 2494: the signed note becomes a mask in
+        DocMarkdown(#"""
+        §25.4 by entitlement, read at 2494: the signed note becomes a mask in
           `kernelEntitlementTranslation`
           (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`,
           SE-054), one table for every kernel-enforced name: either realtime
@@ -289,7 +303,7 @@ enum Section25SecurityAudit {
           Ember query `emberEntitlementGranted` (`CanonicalEntitlements.swift`).
           The intersection with the job ceiling (§9.5) is
           `tarwin-object/Sources/TarwinObject/Entitlements.swift:43`.
-          Gaps. (1) No kernel composition passes the admitted mask on: the
+          **Gaps.** (1) No kernel composition passes the admitted mask on: the
           packages that enforce an entitlement read a word from their call
           context (`callerEntitlements()` in
           `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift:32` and
@@ -313,18 +327,20 @@ enum Section25SecurityAudit {
           `testDriverEntitlementIsReadOnlyFromSystemAndDriverImages`,
           `testDriverClaimAdmitsOnlySystemAndDriverImages`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.5: installation kind, developer mode and debug image in the
+        DocMarkdown(#"""
+        §25.5: installation kind, developer mode and debug image in the
           attestation statement
           `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
           `AttestationTranscript.swift:123`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`;
+        DocMarkdown(#"""
+        §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`;
           DICE certificate chain `tarwin-security/Sources/TarwinSecurity/DiceAttestation.swift:1`.
           §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
           in-kernel keyring and its operations
@@ -332,10 +348,11 @@ enum Section25SecurityAudit {
           ML-DSA-65 key generation and signing for kernel-held keys
           `tarwin-security/Sources/TarwinSecurity/MLDSA65Signing.swift:1`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.8: prediction barrier on process switch
+        DocMarkdown(#"""
+        §25.8: prediction barrier on process switch
           `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:431`.
           The model table's class half `tarwin-security/Sources/TarwinSecurity/CpuMitigationTable.swift`
           covers every model the aarch64 and x64 entry-sequence halves know
@@ -348,15 +365,16 @@ enum Section25SecurityAudit {
           `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Speculation.swift`:
           `hostedSpeculationAdmission` `:103`, `admitSpeculation` `:154`,
           `crossProcessBoundary` `:223`; the entry mitigation is applied in
-          `takeException` on entries from user mode). Gap: none of the three
+          `takeException` on entries from user mode). **Gap:** none of the three
           is called outside `tarwin-arch-hosted`; the hosted kernel
           (`tessera/build/tarwin-hosted`) admits no CPU and takes no barrier
           between jobs.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.2, §34.1 "Security" on target:
+        DocMarkdown(#"""
+        §25.2, §34.1 "Security" on target:
           `tarwin-security/tests/SecurityExecutionProbe/run.sh` runs the freestanding
           security module in a bare-metal guest for each ISA with the hardware
           controls on: kernel access to and execution of user pages, the
@@ -369,10 +387,11 @@ enum Section25SecurityAudit {
           the runtime's `__stack_chk_fail` on all three; the failure entry there is
           the probe's, not the panic package's.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §25.8 "no kernel data accessed speculatively from user-controlled indices
+        DocMarkdown(#"""
+        §25.8 "no kernel data accessed speculatively from user-controlled indices
           without masking": the mask
           `tarwin-security/Sources/TarwinSecurity/SpeculativeIndex.swift` (SE-052),
           held to straight-line code on the three targets by
@@ -385,10 +404,11 @@ enum Section25SecurityAudit {
           by a value from user space are still unmasked, and nothing lists those
           reads or checks that each is masked.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §34.1 "speculative-execution test suites per CPU model":
+        DocMarkdown(#"""
+        §34.1 "speculative-execution test suites per CPU model":
           `tarwin-security/tests/SpeculationExecutionProbe/run.sh` (SE-053) runs on
           an x64 host's own CPU under KVM: the model has a mitigation-table row,
           admission refuses it without index masking, a bounds-check-bypass attack
@@ -400,17 +420,18 @@ enum Section25SecurityAudit {
           barrier, none with it); no run on any other supported model, none on
           aarch64 or rv64, and no attack on the user-to-kernel, return,
           store-bypass, guest or sibling-thread classes. When a control attack is
-          not observable the case is `not-run`. Gap: under KVM on that machine
+          not observable the case is `not-run`. **Gap:** under KVM on that machine
           a write of zero to `IA32_PRED_CMD` ends the attack as the barrier does
           (the row is `not-attributed`), so the barrier bit has not been told apart
           from the hypervisor exit that carries it; and attacker and victim are two
           uses of one branch in one guest, not two processes switched by the
           kernel.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gaps: no kernel path yet keeps its state in the protected records of
+        DocMarkdown(#"""
+        Gaps: no kernel path yet keeps its state in the protected records of
           §25.2: process start does not allocate a code-signing or entitlement
           record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks
           are ordinary kernel memory; §25.8 "Core scheduling: SMT siblings run threads of the same job or
@@ -432,18 +453,20 @@ enum Section25SecurityAudit {
           stacks are still not activated (its README), against §25.2; the compile-service role of §25.3 rule 1 is
           not wired into process start (see §7).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read clause by clause, caller by caller, at 3633. Searches were
+        DocMarkdown(#"""
+        Re-read clause by clause, caller by caller, at 3633. Searches were
           made in the sources (not the tests, the fuzz targets, the probes or
           `conformance/`) of every package and of `tessera/build`. Changes of
           fact against the entries above:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §25.2, row "Heap and stack safety" ("stack protector"): the last
+        DocMarkdown(#"""
+        §25.2, row "Heap and stack safety" ("stack protector"): the last
             entry above is out of date. The linked kernel's `__stack_chk_fail`
             (`tessera/build/tarwin-kernel/Sources/TarwinKernelAsm/Platform.S:84`,
             `:169`, and the rv64 routine after `:244`) no longer halts: it moves
@@ -460,10 +483,11 @@ enum Section25SecurityAudit {
             `tarboot/soc/build.sh` and `libtessera/Tests/embedded.sh`), so the
             conformance guest and tarboot's SoC stage run without it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.2.1 and §25.4: `KernelProtectedData` is still constructed only
+        DocMarkdown(#"""
+        §25.2.1 and §25.4: `KernelProtectedData` is still constructed only
             by `HostedProtectedData`
             (`tarwin-security/hosted/Sources/TarwinSecurityHosted/ProtectedData.swift`);
             neither `tessera/build/tarwin-kernel` nor
@@ -485,10 +509,11 @@ enum Section25SecurityAudit {
             LD-137), which a `ProcessLaunchMachine` conformer would call; no
             conformer in a kernel composition does yet.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.4, the decisions: `deadlineSchedulingPermitted`,
+        DocMarkdown(#"""
+        §25.4, the decisions: `deadlineSchedulingPermitted`,
             `virtualMachineCreationPermitted`,
             `extendedMemoryFootprintLimitPermitted`,
             `driverMemoryOperationPermitted`, `wakeSourcePermitted`,
@@ -499,10 +524,11 @@ enum Section25SecurityAudit {
             entitlement is `process.hasPowerWakeGrant`
             (`tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:70`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.3 rule 3, the trust-store table, was not cited above: it is
+        DocMarkdown(#"""
+        §25.3 rule 3, the trust-store table, was not cited above: it is
             `signerPermitted`
             (`tarwin-security/Sources/TarwinSecurity/Trust.swift:21`), by role
             (`release`, `device`, `developer`, `enrolledPlatform`) and purpose,
@@ -516,10 +542,11 @@ enum Section25SecurityAudit {
             LD-146), which also refuses a revocation member that forgets a
             revocation (rule 4); no kernel image owns one yet.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.8 "without masking": `speculationSafeIndex` has a third user,
+        DocMarkdown(#"""
+        §25.8 "without masking": `speculationSafeIndex` has a third user,
             the protected record tables
             (`tarwin-security/Sources/TarwinSecurity/ProtectedRecordTables.swift:140`,
             `:270`), with the keyring (`Keyring.swift:94`) and the resource
@@ -527,10 +554,11 @@ enum Section25SecurityAudit {
             `tarwin-security` calls it, as before. The three hosted speculation
             functions are still named only in `tarwin-arch-hosted`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap, §25.6 and §25.7, new in this reading. §25.7 has "Keys are
+        DocMarkdown(#"""
+        **Gap, §25.6 and §25.7, new in this reading.** §25.7 has "Keys are
             kernel key objects that are never exported in clear" and
             "Cryptographic operations with key objects run in the kernel (or in
             the secure element when it holds the key), and their results, never
@@ -552,10 +580,11 @@ enum Section25SecurityAudit {
             (`libtessera/Sources/LibTesseraNative/Diagnostics.swift:43`). The
             specification gives them no way either: open question 25.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Everything else in the entries above was searched again and stands:
+        DocMarkdown(#"""
+        Everything else in the entries above was searched again and stands:
             no boot path admits a CPU against the mitigation table, no kernel
             runs core scheduling, x64 supervisor shadow stacks are not activated
             (`tessera/build/tarwin-kernel/README.md:91`), and the compile-service
@@ -563,19 +592,21 @@ enum Section25SecurityAudit {
             is named outside that file only by `ExecutableMappings.swift` and
             `Trust.swift` of the same module.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Re-read clause by clause, caller by caller, at 10377 (sources only:
+        DocMarkdown(#"""
+        Re-read clause by clause, caller by caller, at 10377 (sources only:
           the 2,137 `.swift`, `.S`, `.c` and `.h` files of `tarwin` and
           `tessera/build` outside tests, fuzz targets, probes, benchmarks and
           `conformance/`). The status stays Partial. What changed since 3633,
           what stands, and what is new:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §25.8, changed: the statement of 3633 above that "no boot path
+        DocMarkdown(#"""
+        §25.8, changed: the statement of 3633 above that "no boot path
             admits a CPU against the mitigation table" no longer holds for two
             targets of the linked kernel. On aarch64 `archInstallTraps` admits
             the boot processor with `armSpeculationAdmission(midr:pfr0:mmfr1:
@@ -619,10 +650,11 @@ enum Section25SecurityAudit {
                outside their package. The rv64 kernel therefore comes up on
                any core.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.8, stands: "Process to process: indirect-branch prediction
+        DocMarkdown(#"""
+        §25.8, stands: "Process to process: indirect-branch prediction
             barrier on context switch between different security domains" is
             still decided only inside the architecture packages
             (`armProcessPredictionBarrierRequired(fromJob:toJob:)`,
@@ -643,10 +675,11 @@ enum Section25SecurityAudit {
             `ProtectedRecordTables.swift`, `ProtectedRecords.swift`), none
             outside `tarwin-security`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.2 and §25.2.1, stands with moved evidence: `KernelProtectedData`
+        DocMarkdown(#"""
+        §25.2 and §25.2.1, stands with moved evidence: `KernelProtectedData`
             is constructed only inside `HostedProtectedData` (`tarwin-security/
             hosted/Sources/TarwinSecurityHosted/ProtectedData.swift:86`) and is
             held as a field by `ProcessImageMemoryInstaller` (`tarwin-loader/
@@ -669,10 +702,11 @@ enum Section25SecurityAudit {
             one of them, and `installKernelStackGuard` is named only by
             `tarwin-security/stack-protector/StackProtectorRuntime.swift`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Corrected: older text of this entry (the fold of LD-127) says the
+        DocMarkdown(#"""
+        Corrected: older text of this entry (the fold of LD-127) says the
             hosted kernel "still uses `HostedImageLoader(space:cache:)`". It no
             longer names `HostedImageLoader`. It admits an image with
             `TarwindAppTrust.admit` (`tessera/build/tarwin-hosted/Sources/
@@ -684,10 +718,11 @@ enum Section25SecurityAudit {
             Loader.swift:128`) and `HostedCodeSigning` (`CodeSigning.swift:13`)
             are constructed by no source.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.3: rule 1 to 3's decision `signerPermitted`
+        DocMarkdown(#"""
+        §25.3: rule 1 to 3's decision `signerPermitted`
             (`tarwin-security/Sources/TarwinSecurity/Trust.swift:21`) is called
             by the compile service (`CompileService.swift:64`, `:323`) and now
             by `tarwin-probe/Sources/TarwinProbeSecurity/
@@ -702,10 +737,11 @@ enum Section25SecurityAudit {
             table; the hosted kernel's one debug key is the "Developer |
             Images on devices in developer mode" row at most.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.4, changed in three ways, none of which closes a gap:
+        DocMarkdown(#"""
+        §25.4, changed in three ways, none of which closes a gap:
             1. The enforcing packages now read the caller's entitlement word
                through a machine boundary instead of a stored constant:
                memory through `MemoryCallMachine.entitlements(of:)`
@@ -755,10 +791,11 @@ enum Section25SecurityAudit {
             files; the enforcing packages test the bit themselves. Gaps (1) to
             (3) of the entry read at 2494 stand.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.4, new findings in the hosted kernel (the one composition where
+        DocMarkdown(#"""
+        §25.4, new findings in the hosted kernel (the one composition where
             a process holds entitlements at all):
             1. `tessera.driver` grants every entitlement bit to the memory
                calls: `guard let entitlements = process.launchEntitlements else
@@ -788,19 +825,21 @@ enum Section25SecurityAudit {
                further entitlements of their own") covers it since the hosted
                kernel plays the launcher.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.4, `tessera.hypervisor`: `admitGuest` takes the answer as two
+        DocMarkdown(#"""
+        §25.4, `tessera.hypervisor`: `admitGuest` takes the answer as two
             flags (`tarwin-hv/Sources/TarwinHV/Guest.swift:80-102`,
             `hasEntitlement`, `hasResource`) and no source computes either from
             a process; with no `Hypervisor` resource created at boot (the
             section 9 entry) both are unreachable.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.5 to §25.7, stands: the bootloader sets the boot information's
+        DocMarkdown(#"""
+        §25.5 to §25.7, stands: the bootloader sets the boot information's
             security byte (debug image, developer mode, standard installation:
             `tarboot/.../KernelPlacement.swift:169`,
             `SoCKernelBootPreparation.swift:348`, `UEFIKernelBoot.swift:451`)
@@ -816,18 +855,20 @@ enum Section25SecurityAudit {
             keys, attestation or sealing and the object layer no key kind (open
             question 25 stands).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §25.1 and §25.9: no user or group identity and no superuser is
+        DocMarkdown(#"""
+        §25.1 and §25.9: no user or group identity and no superuser is
             named in `tarwin-object`, `tarwin-task` or `tarwin-syscall`, as
             §25.1 rule 1 requires; §25.9's sandbox is the resource set, whose
             state the section 9 entry of 10344 holds.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Run for this entry (`nice -n 10 swift test -j 2 --filter
+        DocMarkdown(#"""
+        Run for this entry (`nice -n 10 swift test -j 2 --filter
             'EntitlementParityTests|EntitlementOperation|SpeculationAdmission|
             Trust'` in `tarwin-security`): the five tests the filter selects
             pass, among them the parity of the signed names with the object
@@ -835,26 +876,28 @@ enum Section25SecurityAudit {
             here is 6.2, and the x64 admission needs a host processor), the
             hosted kernel's suites.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 11421 (SE-063, the change of 11393; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 11421 (SE-063, the change of 11393; read, tests not run),
           §25.2/§25.2.1's aarch64 protected-data mechanism. `Aarch64PermissionOverlay`
           (`tarwin-security/ports/Sources/TarwinSecurityPorts/Aarch64.swift:71`) is
           the FEAT_S1POE gate: assembly reads and writes `POR_EL2`, a gate uses a
           nonzero overlay index, `leafWithOverlayIndex` marks the leaf read-write
           and never executable, `install` sets TCR2_EL2.POE on the calling CPU,
           reads it back and closes the index, and open/close change only that
-          index's four-bit field. Gaps, stated by SE-063 and confirmed by grep:
+          index's four-bit field. **Gaps, stated by SE-063 and confirmed by grep:**
           the aarch64 feature decoder does not yet report S1POE and no kernel image
           installs the overlay or marks protected-data leaves with it; the evidence
           is host tests and the Embedded Swift compile, not a target. Status
           unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12129 (FZ-033 and the rv64 probe, the changes of 12043 and
+        DocMarkdown(#"""
+        Folded at 12129 (FZ-033 and the rv64 probe, the changes of 12043 and
           12020; read, neither run), §25.8. The hardening fuzz target now
           compares the train-versioned CPU mitigation table with an independent
           restatement of architecture-specific row matching, wildcards, ranges,
@@ -867,7 +910,7 @@ enum Section25SecurityAudit {
           deltas under `-icount` to prove each control word's exact iteration
           count (`tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh` and
           `Boot.S`); it is registered as `probe.rv64.speculation-entry`
-          (`conformance/Sources/HostSuites/Registry.swift:1280`). Gaps: the
+          (`conformance/Sources/HostSuites/Registry.swift:1280`). **Gaps:** the
           fuzz target and probe were not run here, QEMU on this machine is too
           old for the probe's stated requirement, and the kernel still needs a
           composition that admits and publishes these mitigation words on every
@@ -876,10 +919,11 @@ enum Section25SecurityAudit {
           packed 512-byte tag-image round trip through real tagged-memory
           translations, but changes no kernel composition.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12537 (the change of 12468; `PageTableEntryValidationTests`
+        DocMarkdown(#"""
+        Folded at 12537 (the change of 12468; `PageTableEntryValidationTests`
           run here, 10 passed), §25.2.1's fail-closed validation of protected
           page-table writes. The aarch64 decoder of
           `tarwin-security/Sources/TarwinSecurity/PageTableEntryValidation.swift`
@@ -889,15 +933,16 @@ enum Section25SecurityAudit {
           decoder is given no feature evidence and the kernel never produces it.
           The filtered test passed, including
           `testReservedAndUnproducedEncodingsAreRefused`, and its benchmark sample
-          did not grow from 10k to 1M entries on this shared host. Gaps:
+          did not grow from 10k to 1M entries on this shared host. **Gaps:**
           this narrows one validator input only; the gated writer itself, the
           protected-data composition and the target evidence gaps of the section
           stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12750 (SE-065, the change of 12736; `KernelProtectedPageTableTests`
+        DocMarkdown(#"""
+        Folded at 12750 (SE-065, the change of 12736; `KernelProtectedPageTableTests`
           run here, 6 passed), §25.2 and §25.2.1. `KernelProtectedData` now has a
           caller-chosen whole-page translation-table region after its fixed
           protected records; `writeProtectedPageTableEntry` opens exactly the
@@ -907,15 +952,16 @@ enum Section25SecurityAudit {
           (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift:330`
           to `:367`). The tests cover valid/refused stores, independent CPUs,
           nested-write refusal, alias-close failure, layout and a regionless
-          protected object. Gaps: a search outside tests finds no caller of
+          protected object. **Gaps:** a search outside tests finds no caller of
           either function, so no memory manager writes page tables through the
           gate and no target or kernel composition evidence exists. The earlier
           protected-data composition gaps stand; the status stays Partial.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13079 (FZ-038, the change of 13078; read, not run), §25.3
+        DocMarkdown(#"""
+        Folded at 13079 (FZ-038, the change of 13078; read, not run), §25.3
           rule 2's requirement that a sealed code page verify against the build
           identifier at page-in. The sealed-code half of `ImagePagingFuzz`
           (`conformance/fuzz/Sources/ImageFuzz/ImagePagingFuzz.swift`, especially
@@ -924,14 +970,15 @@ enum Section25SecurityAudit {
           objects, including out-of-range pages and attempts after invalidation.
           The independent oracle knows the valid geometry and next-chunk state;
           defects that cannot alter the proof actually offered are sound rather
-          than falsely negative. Gaps: this is registered fuzz evidence only;
+          than falsely negative. **Gaps:** this is registered fuzz evidence only;
           it was not run here, it exercises package state machines rather than a
           target kernel, and it does not close the signed-code composition gaps.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13243 (SE-066, the change of 13243; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 13243 (SE-066, the change of 13243; read, tests not run),
           §9.4's boot resources and §25.2's protected data. Resource creation now
           distinguishes `created`, invalid input, sealed, duplicate kind/object,
           corrupt directory and the exact gate-store failure
@@ -943,14 +990,15 @@ enum Section25SecurityAudit {
           to `:404`). `resourceObject` resolves a kind fail-closed to zero for an
           empty or corrupt record (`:406` to `:410`). The duplicate scan is over
           the fixed kind directory, not a scan that grows with unrelated kernel
-          state. Gap: searched at 13327, only tests call either API; no boot
+          state. **Gap:** searched at 13327, only tests call either API; no boot
           composition creates resources through it and no consumer resolves a
           resource object before handles exist. Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15123 (SE-068, the change of 14773; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 15123 (SE-068, the change of 14773; read, tests not run),
           §25.2/§25.2.1 protected translation tables.
           `KernelProtectedData.clearProtectedPageTablePage` zeros one
           region-local table page through one masked per-CPU writable-alias open
@@ -961,15 +1009,16 @@ enum Section25SecurityAudit {
           every architecture. The test fills words in two pages, clears only the
           first and proves the second unchanged
           (`ProtectedPageTableTests.swift:176` to `:205`), and the benchmark is
-          the required scale evidence. Gap: at 15074 the only callers found
+          the required scale evidence. **Gap:** at 15074 the only callers found
           are tests and the benchmark; no memory-manager production path or
           kernel composition uses the gate to initialize a table page. The
           protected-data composition gap stands.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15123 (LD-155, the change of 14681; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 15123 (LD-155, the change of 14681; read, tests not run),
           §25.3, §25.5 and §25.6's shared boot facts. Appendix A.1's security
           byte now has one canonical decoder, `TarwinSecurity.BootSecurityState`
           (`tarwin-security/Sources/TarwinSecurity/BootSecurityState.swift:1` to
@@ -983,11 +1032,12 @@ enum Section25SecurityAudit {
           debug image from the same value
           (`tarwin-security/Sources/TarwinSecurityService/Attestation.swift:46`
           to `:57`). Tests cover independent bits, reserved-bit refusal, signer
-          admission and the attestation mode. Gaps: this removes a decoder
+          admission and the attestation mode. **Gaps:** this removes a decoder
           divergence hazard; it does not prove that a production kernel writes,
           reads or attests the byte in a linked boot, and the signer/attestation
           composition gaps stand. Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
     }

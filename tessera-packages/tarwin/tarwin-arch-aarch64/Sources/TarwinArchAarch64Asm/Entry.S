@@ -24,6 +24,10 @@
  * the composition calls their entry points only after machine-wide MTE proof.
  * Assembling them does not make the baseline require the feature. */
 .arch_extension memtag
+/* FEAT_SPE is optional at execution time and some toolchains do not name its
+ * registers. Its entry points therefore use architectural system-register
+ * encodings and the PSB hint encoding directly, exactly as the other optional
+ * privileged register shims do; they are called only after PMSVer proof. */
 
 /* TBIB entropy seed offset within the Appendix A.1 block. */
 .equ TARWIN_TBIB_ENTROPY, 96
@@ -3353,6 +3357,13 @@ tarwin_aarch64_pmu_read_pmceid0:
     ret
 
 .balign 16
+.globl tarwin_aarch64_pmu_read_pmceid1
+tarwin_aarch64_pmu_read_pmceid1:
+    bti c
+    mrs x0, pmceid1_el0
+    ret
+
+.balign 16
 .globl tarwin_aarch64_pmu_read_pmuserenr
 tarwin_aarch64_pmu_read_pmuserenr:
     bti c
@@ -3466,6 +3477,83 @@ tarwin_aarch64_pmu_read_pmovsclr:
 tarwin_aarch64_pmu_write_pmovsclr:
     bti c
     msr pmovsclr_el0, x0
+    isb
+    ret
+
+/* Statistical Profiling Extension registers.  PMSCR_EL2 is deliberate:
+ * Tarwin profiles its EL2 kernel and host EL0 users with E2SPE/E0HSPE; the
+ * EL1 enables belong to guest profiling composition and are not aliases for
+ * the host boundary.  Writes complete with ISB because several of them gate
+ * or resume asynchronous record generation. */
+.macro TARWIN_SPE_RW name, reg
+.balign 16
+tarwin_aarch64_spe_read_\name\():
+    bti c
+    mrs x0, \reg
+    ret
+
+.balign 16
+tarwin_aarch64_spe_write_\name\():
+    bti c
+    msr \reg, x0
+    isb
+    ret
+.endm
+
+.balign 16
+.globl tarwin_aarch64_spe_read_pmsidr
+tarwin_aarch64_spe_read_pmsidr:
+    bti c
+    mrs x0, s3_0_c9_c9_7
+    ret
+
+.balign 16
+.globl tarwin_aarch64_spe_read_pmbidr
+tarwin_aarch64_spe_read_pmbidr:
+    bti c
+    mrs x0, s3_0_c9_c10_7
+    ret
+
+.globl tarwin_aarch64_spe_read_pmscr_el2
+.globl tarwin_aarch64_spe_write_pmscr_el2
+TARWIN_SPE_RW pmscr_el2, s3_4_c9_c9_0
+.globl tarwin_aarch64_spe_read_pmsicr
+.globl tarwin_aarch64_spe_write_pmsicr
+TARWIN_SPE_RW pmsicr, s3_0_c9_c9_2
+.globl tarwin_aarch64_spe_read_pmsirr
+.globl tarwin_aarch64_spe_write_pmsirr
+TARWIN_SPE_RW pmsirr, s3_0_c9_c9_3
+.globl tarwin_aarch64_spe_read_pmsfcr
+.globl tarwin_aarch64_spe_write_pmsfcr
+TARWIN_SPE_RW pmsfcr, s3_0_c9_c9_4
+.globl tarwin_aarch64_spe_read_pmsevfr
+.globl tarwin_aarch64_spe_write_pmsevfr
+TARWIN_SPE_RW pmsevfr, s3_0_c9_c9_5
+.globl tarwin_aarch64_spe_read_pmsnevfr
+.globl tarwin_aarch64_spe_write_pmsnevfr
+TARWIN_SPE_RW pmsnevfr, s3_0_c9_c9_1
+.globl tarwin_aarch64_spe_read_pmsdsfr
+.globl tarwin_aarch64_spe_write_pmsdsfr
+TARWIN_SPE_RW pmsdsfr, s3_0_c9_c10_4
+.globl tarwin_aarch64_spe_read_pmslatfr
+.globl tarwin_aarch64_spe_write_pmslatfr
+TARWIN_SPE_RW pmslatfr, s3_0_c9_c9_6
+.globl tarwin_aarch64_spe_read_pmbptr
+.globl tarwin_aarch64_spe_write_pmbptr
+TARWIN_SPE_RW pmbptr, s3_0_c9_c10_1
+.globl tarwin_aarch64_spe_read_pmblimitr
+.globl tarwin_aarch64_spe_write_pmblimitr
+TARWIN_SPE_RW pmblimitr, s3_0_c9_c10_0
+.globl tarwin_aarch64_spe_read_pmbsr
+.globl tarwin_aarch64_spe_write_pmbsr
+TARWIN_SPE_RW pmbsr, s3_0_c9_c10_3
+
+.balign 16
+.globl tarwin_aarch64_spe_synchronize
+tarwin_aarch64_spe_synchronize:
+    bti c
+    hint #17
+    dsb nsh
     isb
     ret
 

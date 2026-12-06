@@ -33,6 +33,19 @@ final class ObjectRightsModelTests: XCTestCase {
       TarwinRights.defaultCreated)
   }
 
+  func testThreadCreationRightsAreTheExactSpawnGrant() {
+    let expected =
+      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage
+      | TarwinRights.setProperty | TarwinRights.duplicate
+    XCTAssertEqual(TarwinObjectRights.threadCreated, expected)
+    XCTAssertEqual(
+      TarwinObjectRights.defaultCreatedRights(
+        kind: TarwinKind.thread, nodeFilesystemRightsAllowed: true),
+      expected)
+    XCTAssertEqual(expected & TarwinRights.transfer, 0)
+    XCTAssertEqual(expected & (TarwinRights.read | TarwinRights.write | TarwinRights.signal), 0)
+  }
+
   func testPresenceDefaultRightsNeverIncludeDuplicateOrTransfer() {
     let rights = TarwinObjectRights.defaultCreatedRights(
       kind: TarwinKind.presence, nodeFilesystemRightsAllowed: true)

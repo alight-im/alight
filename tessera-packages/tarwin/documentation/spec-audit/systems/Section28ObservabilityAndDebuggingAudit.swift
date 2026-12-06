@@ -11,7 +11,7 @@ enum Section28ObservabilityAndDebuggingAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31492. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30596–31492. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "30596-31492")
@@ -19,8 +19,8 @@ enum Section28ObservabilityAndDebuggingAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 16204 (the change of 16180; read, not run), §28.5. The debug
+        DocMarkdown(#"""
+        Folded at 16204 (the change of 16180; read, not run), §28.5. The debug
           network device boundary is a fixed-scratch polled Ethernet device, with a
           version-1 virtio-net implementation over MMIO or PCI: exact feature and
           generation-stable configuration validation, fixed receive/transmit pages,
@@ -29,10 +29,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           (OB-107). This gives the stopped-machine debugger a device mechanism; it is
           not yet a live cross-machine debug acceptance. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the change of 15996; read, not run), §28.4 and §28.5. The
+        DocMarkdown(#"""
+        Folded at 16161 (the change of 15996; read, not run), §28.4 and §28.5. The
           central decision log now records OB-092, OB-093 and OB-101 through OB-106:
           service-owned Perfetto track UUID allocation, the per-CPU probe instruction
           meter, exact polled Ethernet/IPv4/TCP wire forms, one-connection
@@ -43,10 +44,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           production debug-service composition and live target debugging evidence
           stand. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the change of 15629; read, not run), §28.1. The
+        DocMarkdown(#"""
+        Folded at 15710 (the change of 15629; read, not run), §28.1. The
           kernel log and trace rings gain composed consumers: output
           backpressure is handled before the shared consumer tail moves, with
           malformed-record behavior defined
@@ -55,10 +57,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           `tests/TarwinTraceTests/ServiceRings.swift`). Host tests only. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15526 (the change of 15499; read, not run), §28.3. The
+        DocMarkdown(#"""
+        Folded at 15526 (the change of 15499; read, not run), §28.3. The
           debug image composes a serial GDB remote transport beside the network
           endpoint: polled and machine-stopped 16550 serial transports with an
           output buffer
@@ -66,10 +69,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           `:123`). Host-tested composition; the standing hook-site gap is
           unchanged. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15225 (the change of 15136; read, not run), §28.5. The
+        DocMarkdown(#"""
+        Folded at 15225 (the change of 15136; read, not run), §28.5. The
           polled TCP debug transport now propagates a protocol interrupt byte as
           an explicit result while keeping endpoint, byte pump, packet scratch and
           output scratch as separate pinned composition values
@@ -79,20 +83,22 @@ enum Section28ObservabilityAndDebuggingAudit {
           publication step; no linked debug image or release-image exclusion
           evidence changed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14948 (the change of 14946; read, not run): the debug
+        DocMarkdown(#"""
+        Folded at 14948 (the change of 14946; read, not run): the debug
           network endpoint now resets overflowed asynchronous debug output rather
           than jamming the byte stream
           (`tarwin-trace/debug-image/Sources/TarwinDebugImage/NetworkEndpoint.swift`),
           continuing OB-102's discard-and-reset discipline on the output side.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14905 (the change of 14880, OB-102; read, not run): the
+        DocMarkdown(#"""
+        Folded at 14905 (the change of 14880, OB-102; read, not run): the
           debug network transport is now one fixed-port, one-connection,
           stop-and-wait TCP endpoint over OB-101's wire forms
           (`tarwin-trace/debug-image/Sources/TarwinDebugImage/NetworkEndpoint.swift`),
@@ -107,10 +113,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           mechanism the panic and debugger paths can drive; it is composed into no
           linked kernel or debug-image boot yet. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14593 (the changes of 14565 and 14572, OB-101 and AR-072;
+        DocMarkdown(#"""
+        Folded at 14593 (the changes of 14565 and 14572, OB-101 and AR-072;
           host wire tests run here, the rv64 QEMU probe read but not run), §28.5.
           `tarwin-trace/debug-image` gains the first wire layer of a polled
           network debug transport: canonical Ethernet II, fixed-shape ARP,
@@ -132,10 +139,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           debug-register evidence. No debugger stub composition uses either piece.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14096 (the change of 14050, OB-097; read, not run): the same
+        DocMarkdown(#"""
+        Folded at 14096 (the change of 14050, OB-097; read, not run): the same
           `HostedObservation` composition owns page-aligned per-CPU kernel trace
           rings and exposes their regions for later trace-service Memory objects.
           Its behavioral test reads back an exact context-switch record through
@@ -147,10 +155,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           observer, and no production composition consumes the ring regions. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13693 (the change of 13672, OB-092; `CounterTrack` tests run
+        DocMarkdown(#"""
+        Folded at 13693 (the change of 13672, OB-092; `CounterTrack` tests run
           here, 2 passed): Perfetto export track UUIDs now come from one
           service-owned allocator shared by kernel-CPU, user-thread and interned
           user-counter tracks. A validated `(category, name)` counter is interned
@@ -161,10 +170,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           service composition yet uses it with kernel or user rings. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13659 (the changes of 13598 and 13621, AR-069 with the OB-091
+        DocMarkdown(#"""
+        Folded at 13659 (the changes of 13598 and 13621, AR-069 with the OB-091
           revision; read, not run): rv64 stopped trap frames now have debugger
           writes for x1 through x31, a 16-byte-aligned canonical stack pointer and
           a two-byte-aligned canonical program counter, with x0 and noncanonical or
@@ -177,10 +187,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           stub or trace service composition uses either mechanism yet. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the changes of 13488, 13530 and 13568; read, not run):
+        DocMarkdown(#"""
+        Folded at 13568 (the changes of 13488, 13530 and 13568; read, not run):
           kernel log lists have a canonical train-private binary `TKLL` wire form
           with whole-list refusal of malformed input (OB-090); per-thread user trace
           rings have a canonical page-aligned `TUTR`
@@ -188,16 +199,17 @@ enum Section28ObservabilityAndDebuggingAudit {
           validated service-side consumption (OB-091); and the x64 architecture
           package owns the four shared debug-address registers, exact DR6/DR7
           status decoding, kernel-only breakpoint/watchpoint programming and
-          debugger writes of the trap frame (AX-069). Gaps: no logger or trace
+          debugger writes of the trap frame (AX-069). **Gaps:** no logger or trace
           service composes the new wire formats with a kernel, and no debugger stub
           uses the x64 debug set. The kernel's fallback per-CPU attributed rings and
           the new per-thread ring are distinct association contexts; the audit found
           no evidence that one is mistaken for the other. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §28.1: `tarwin-trace/Sources/TarwinTrace/KernelLog.swift:3`. §28.2: rings
+        DocMarkdown(#"""
+        §28.1: `tarwin-trace/Sources/TarwinTrace/KernelLog.swift:3`. §28.2: rings
           `Rings.swift`, user records `UserTrace.swift`, Perfetto export
           `tarwin-trace/export/Sources/PerfettoExport/Perfetto.swift`. §28.3:
           `PerformanceSample.swift:9`. §28.4 rule 2: 1 MiB record `Panic.swift:7`,
@@ -205,10 +217,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           `tarwin-trace/debug-image/Sources/TarwinDebugImage/KernelDump.swift`.
           §28.5: `tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §28.2 shared rings: `tarwin-trace/Sources/TarwinTrace/RingMemory.swift`
+        DocMarkdown(#"""
+        §28.2 shared rings: `tarwin-trace/Sources/TarwinTrace/RingMemory.swift`
           (`KernelTraceRingLayout`, kernel side `KernelTraceRingMemory`, service side
           `KernelTraceRingView`, all CPUs behind one gate `KernelTraceRings`; OB-037,
           OB-038). Every §28.2 kernel event has an emit function on `KernelObserver`
@@ -216,41 +229,46 @@ enum Section28ObservabilityAndDebuggingAudit {
           block and power events are adapted from their packages' own event types
           (`TarwinObserveSites/Sites.swift`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §28.1 shared ring and writer: `tarwin-trace/Sources/TarwinTrace/LogMemory.swift`
+        DocMarkdown(#"""
+        §28.1 shared ring and writer: `tarwin-trace/Sources/TarwinTrace/LogMemory.swift`
           (`KernelLogRingLayout`, service side `KernelLogRingView`, any-CPU writer
           `KernelLog` with the one-compare disabled site, counted losses and the
           panic log tail; OB-044, OB-045).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
+        DocMarkdown(#"""
+        §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
           (`KernelTraceRings.tail`, `KernelLog.tailBytes`, and the readers
           `panicTraceTailItem` and `panicLogTailEntry`; OB-047). The panic side
           reads them through `tarwin-panic/record` (`StoppedMachineSnapshots`,
           `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
-          the hosted kernel. Gap: the linked kernel does not call it yet.
+          the hosted kernel. **Gap:** the linked kernel does not call it yet.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: no booted kernel image constructs the observer and maps the ring
+        DocMarkdown(#"""
+        **Gap:** no booted kernel image constructs the observer and maps the ring
           regions into a trace service; the interrupt, page-fault, network and
           fence adapters (OB-060, OB-061) are therefore called by no kernel path
           yet.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gaps, read at 2449:
+        DocMarkdown(#"""
+        **Gaps, read at 2449:**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §28.1: the seventeen categories are `KernelCategory`
+        DocMarkdown(#"""
+        §28.1: the seventeen categories are `KernelCategory`
             (`Rings.swift:1`) and the one-compare filter is `KernelLogFilter`
             (`KernelLog.swift:73`), but no source outside
             `tarwin-trace` and tests imports `TarwinTrace`, so no kernel package
@@ -259,10 +277,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             (`tarwin-syscall/providers/Tests/TarwinProviderTests/ProviderTests.swift:1038`,
             `libtessera/Tests/LibTesseraNativeTests/Support.swift:90`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.3: the `PerformanceSession` object and its owner and `Debug`
+        DocMarkdown(#"""
+        §28.3: the `PerformanceSession` object and its owner and `Debug`
             scope rule are in `Native.swift:7` and `ObjectAuthority.swift:6`; the
             sample record and its sources (frame pointers, shadow stack, SPE, PEBS,
             IBS) in `PerformanceSample.swift`; the frame-chain walk checked against
@@ -279,10 +298,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             `counters/tests/Aarch64CounterProbe/run.sh` (cycles and instructions
             per session, the privilege filter, one sample a period). Still open:
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-            ▪ nothing constructs it: the session calls are bound to the counters
+        DocMarkdown(#"""
+        nothing constructs it: the session calls are bound to the counters
               in `counters/Sources/TarwinCounterCalls/Calls.swift`
               (`performanceSessionCall`, `performanceSessionDestroyed`; OB-053,
               tests `counters/tests/TarwinCounterCallsTests`), but no composition
@@ -295,25 +315,28 @@ enum Section28ObservabilityAndDebuggingAudit {
               2643 and restored at 2645, when both functions still had no caller
               outside their tests);
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ no architecture package routes a unit's overflow interrupt (the PMU
+        DocMarkdown(#"""
+        no architecture package routes a unit's overflow interrupt (the PMU
               PPI, the local APIC performance vector, the rv64 counter-overflow
               interrupt) to `CpuCounters.overflow`; the aarch64 probe polls the
               overflow flags with interrupts masked;
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ the x64 and rv64 units have run only against their register models:
+        DocMarkdown(#"""
+        the x64 and rv64 units have run only against their register models:
               QEMU's TCG x86 CPU has no counters and the rv64 probes boot without
               SBI firmware;
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ the statistical profiling extensions are programmed in the units
+        DocMarkdown(#"""
+        the statistical profiling extensions are programmed in the units
               (OB-054 to OB-058): Arm SPE in `ArmProfiling.swift` (the profiling
               buffer and its packet decoder), Intel PEBS (the debug store area,
               record formats 2 to 5) and AMD IBS operation sampling in
@@ -336,10 +359,11 @@ enum Section28ObservabilityAndDebuggingAudit {
               and a second sampling session on the same CPU are sampled by the
               counter's interrupt.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ At 2750 (AH-041, landed at 2742): the hosted machine has a
+        DocMarkdown(#"""
+        At 2750 (AH-041, landed at 2742): the hosted machine has a
               performance monitoring unit as registers
               (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PerformanceUnit.swift`,
               `installPerformanceUnit`, `HostedPerformanceUnit`): up to eight
@@ -347,7 +371,7 @@ enum Section28ObservabilityAndDebuggingAudit {
               and an optional statistical profiling extension with a bounded
               record buffer, with the members of `CounterHardware` by name; tests
               `Tests/TarwinArchHostedMachineTests/PerformanceUnitTests.swift`.
-              Gap: AH-041 says "the conformance in tarwin-trace is a wrapper";
+              **Gap:** AH-041 says "the conformance in tarwin-trace is a wrapper";
               that wrapper does not exist. `HostedPerformanceUnit` is named by no
               source outside `tarwin-arch-hosted`, and
               `tarwin-trace/counters/Package.swift` does not depend on the hosted
@@ -355,10 +379,11 @@ enum Section28ObservabilityAndDebuggingAudit {
               sampling have not run over it and the hosted kernel has no
               performance session; the open items above are unchanged.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-            ▪ At 3629 (OB-062): the wrapper exists, the nested package
+        DocMarkdown(#"""
+        At 3629 (OB-062): the wrapper exists, the nested package
               `tarwin-trace/counters/hosted` (`TarwinCountersHosted`).
               `HostedCounterUnit` (`Sources/TarwinCountersHosted/Unit.swift`) is
               `HostedPerformanceUnit` as `CounterHardware`, and `HostedCounters`
@@ -374,16 +399,17 @@ enum Section28ObservabilityAndDebuggingAudit {
               there found that `CpuCounters.scheduleIn` took the first counter a
               unit offered and gave up when it was too narrow for a unit without
               an overflow interrupt, although a 64-bit counter stood free; it now
-              asks the unit again with that counter excluded. Gap that
-              stands: the hosted kernel (`tessera/build/tarwin-hosted`) does not
+              asks the unit again with that counter excluded. **Gap that
+              stands:** the hosted kernel (`tessera/build/tarwin-hosted`) does not
               depend on the package, so its scheduler calls neither `switched`
               nor `tick`, its interrupt handler does not route `.performance` to
               `interrupt`, and it still has no performance session.
         """#)
+            .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
 
-        DocText(#"""
-          ◦ §28.4 rule 2 ("and to the firmware's persistent error store where one
+        DocMarkdown(#"""
+        §28.4 rule 2 ("and to the firmware's persistent error store where one
             exists"): the store is ACPI's Error Record Serialization
             Table: a bounded instruction interpreter, the panic record framed as a
             CPER section, and collection and clearing at the next boot
@@ -393,10 +419,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             booted image writes a firmware store, and nothing has run against real
             firmware.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.5 ("Release images contain no kernel debugger"): the image build
+        DocMarkdown(#"""
+        §28.5 ("Release images contain no kernel debugger"): the image build
             has one kind of image and lists `TarwinDebugImage` among its modules
             (`tessera/build/tarwin-kernel/build-kernel.sh:101`). Nothing in the
             composition calls the stub and the link drops unreached sections
@@ -405,23 +432,26 @@ enum Section28ObservabilityAndDebuggingAudit {
             or serial) is bound to `DebugTransport`
             (`tarwin-trace/debug-image/Sources/TarwinDebugImage/Transport.swift:5`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `KernelObserverPlatform`, `CrashSnapshot` and `TraceCallContext` have
+        DocMarkdown(#"""
+        `KernelObserverPlatform`, `CrashSnapshot` and `TraceCallContext` have
             conformers only in host tests; `PanicSnapshots` only there and in
             `tarwin-panic/tests/LivePanicProbe`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Re-read clause by clause at 2645. The gaps of 2449 stand, with these
+        DocMarkdown(#"""
+        Re-read clause by clause at 2645. The gaps of 2449 stand, with these
           changes of fact:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §28.1: `TarwinTrace` is now imported outside its package by
+        DocMarkdown(#"""
+        §28.1: `TarwinTrace` is now imported outside its package by
             `tarwin-panic/record/Sources/TarwinPanicRecord/PanicRecord.swift`
             (whose `StoppedMachineSnapshots`, `:83`, is the one `PanicSnapshots`
             in non-test sources) and by the conformance guest. Still no kernel
@@ -435,10 +465,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             log entries reach the logger service through a ring": no logger
             service and no mapping of the ring into one exist.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.2 ("The trace service exports traces in the Perfetto trace
+        DocMarkdown(#"""
+        §28.2 ("The trace service exports traces in the Perfetto trace
             format"): the exporter is a host library
             (`tarwin-trace/export/Sources/PerfettoExport/Perfetto.swift`); there is
             no trace service process to run it. "user trace events written by
@@ -447,32 +478,36 @@ enum Section28ObservabilityAndDebuggingAudit {
             (`ProviderTests.swift:1190`, `Support.swift:90`), so no kernel gives a
             thread its ring.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.4 rule 2: `ErstPlatform` has a second test conformer over the
+        DocMarkdown(#"""
+        §28.4 rule 2: `ErstPlatform` has a second test conformer over the
             hosted machine,
             `tarwin-panic/tests/HostedPanic/Tests/HostedPanicTests/HostedErrorStore.swift:8`;
             none in non-test sources.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.5: `TarwinDebugImage` is at `build-kernel.sh:116` and
+        DocMarkdown(#"""
+        §28.5: `TarwinDebugImage` is at `build-kernel.sh:116` and
             `--gc-sections` at `:211`; the build still has no release or debug
             switch.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.5 at 4581 ("over the network or a serial line"): the hosted
+        DocMarkdown(#"""
+        §28.5 at 4581 ("over the network or a serial line"): the hosted
             machine now models the serial line (AH-048, section 5); nothing
             joins `TarwinDebugImage`'s remote protocol to it or to any UART.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Evidence on a target, new at 2629 (AC-033): six Trace cases of the
+        DocMarkdown(#"""
+        Evidence on a target, new at 2629 (AC-033): six Trace cases of the
             conformance guest run `TarwinTrace` on the aarch64, x64 and rv64 QEMU
             machines (`conformance/guest/Sources/GuestCases/Trace.swift:1690`:
             `trace.log-filter-ring`, `trace.counters-ownership`,
@@ -488,10 +523,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             the shared machine and was stopped when the tree moved to 2679 under
             it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • §28.1 at 2868 (PW-069 to PW-071, folded at 2904): the power and
+        DocMarkdown(#"""
+        §28.1 at 2868 (PW-069 to PW-071, folded at 2904): the power and
           thermal paths have log sites, the nested package `tarwin-power/log`
           (`TarwinPowerLog`): a `PowerLogEvent` for a state change, a refused
           sleep, a pending recovery, the end of a shutdown, a wake lock that
@@ -501,17 +537,18 @@ enum Section28ObservabilityAndDebuggingAudit {
           `:299`, `:315`); the thermal poll logs a change, not every poll
           (`ThermalLogState`, `:272`). It is the third importer of `TarwinTrace`
           outside that package, after `tarwin-panic/record` and the conformance
-          guest. Gap that stands: no source imports `TarwinPowerLog` (the
+          guest. **Gap that stands:** no source imports `TarwinPowerLog` (the
           host-suite registry names its tests,
           `conformance/Sources/HostSuites/Registry.swift:582`), so the sites are
           called by their tests. Of the seventeen categories three now have a
           site (`power`, `thermal`, and `panic` through `tarwin-panic/record`),
           and no kernel path writes an entry under any.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §28.3 at 3633: the entry "At 3629 (OB-062)" above was written by the
+        DocMarkdown(#"""
+        §28.3 at 3633: the entry "At 3629 (OB-062)" above was written by the
           change's author (the change of 3639). Read here against the sources
           and it stands: `HostedCounterUnit`
           (`tarwin-trace/counters/hosted/Sources/TarwinCountersHosted/Unit.swift:10`),
@@ -519,10 +556,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           passed; and no source outside the package imports
           `TarwinCountersHosted`, so the gap it states stands as well.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §28.4 rule 3 at 4399 (OB-063 to OB-066, folded at 4400; read, tests
+        DocMarkdown(#"""
+        §28.4 rule 3 at 4399 (OB-063 to OB-066, folded at 4400; read, tests
           not run). "Debug images include a polled storage writer for the boot
           device that writes full kernel memory dumps to a dump partition":
           `tarwin-trace/debug-image` now has the writers. `writeKernelDump`
@@ -538,12 +576,13 @@ enum Section28ObservabilityAndDebuggingAudit {
           reserved at boot (`PolledWorkArea`, `:30`) and registers reached
           through `PolledDeviceAccess` (`:17`); memory is copied through the
           work area and the device is never given the address of dumped
-          memory. Gaps that remain:
+          memory. **Gaps that remain:**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ No source outside the tests conforms to `PolledDeviceAccess`,
+        DocMarkdown(#"""
+        No source outside the tests conforms to `PolledDeviceAccess`,
             constructs a `PolledWorkArea`, a `DumpPartition` or either device,
             or calls `writeKernelDump` (searched in every package and
             `tessera/build`). The linked kernel's hook answers false
@@ -553,18 +592,20 @@ enum Section28ObservabilityAndDebuggingAudit {
             records no dump on any image, debug or release; nothing reserves
             the work area at boot or finds the dump partition.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "the boot device": the two writers cover NVMe and virtio-blk.
+        DocMarkdown(#"""
+        "the boot device": the two writers cover NVMe and virtio-blk.
             `drivers/` also has UFS and USB storage drivers, and there is no
             polled writer for either, so an image that boots from one of them
             has no dump writer.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • §28.4 rule 3 at 4873 (OB-067, folded at 4943; read, tests not run).
+        DocMarkdown(#"""
+        §28.4 rule 3 at 4873 (OB-067, folded at 4943; read, tests not run).
           The second gap of the 4399 entry above ("there is no polled writer"
           for UFS or USB storage) is closed for UFS: `PolledUfs`
           (`tarwin-trace/debug-image/Sources/TarwinDebugImage/PolledUfs.swift:100`)
@@ -575,7 +616,7 @@ enum Section28ObservabilityAndDebuggingAudit {
           interrupt, completion read from the doorbell. Tests
           `debug-image/tests/TarwinDebugImageTests/KernelDump.swift` and
           `PolledUfsModel.swift` (a model written from the standards);
-          benchmark in `DumpScaleBenchmarks.swift`. Gaps that stand: the
+          benchmark in `DumpScaleBenchmarks.swift`. **Gaps that stand:** the
           first of the 4399 entry (no source outside the tests conforms to
           `PolledDeviceAccess` or constructs a device: `PolledUfs(` is named
           only by `KernelDump.swift:134` of the tests, and the linked kernel's
@@ -587,10 +628,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           against a controller or QEMU's `ufs` device". OB-067 is recorded in
           `tarwin-trace/decisions.md`, not in `docs/decisions.md`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read clause by clause, caller by caller, at 5719 (last re-read at
+        DocMarkdown(#"""
+        Re-read clause by clause, caller by caller, at 5719 (last re-read at
           2645). Importers of the section's modules outside `tarwin-trace`, in
           sources that are not tests, searched in every package and in
           `tessera/build`: `TarwinTrace` by the linked kernel
@@ -603,10 +645,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           nothing. The hosted kernel (`tessera/build/tarwin-hosted`) depends on
           none of them.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §28.1 ("The kernel logs through the system logging framework under
+        DocMarkdown(#"""
+        §28.1 ("The kernel logs through the system logging framework under
             subsystem `tessera.kernel`"): unchanged in the linked kernel, which
             constructs no `KernelLog` and no `KernelLogFilter`; outside
             `tarwin-trace` and tests they are constructed by the conformance
@@ -617,7 +660,7 @@ enum Section28ObservabilityAndDebuggingAudit {
             `libtessera/Sources/LibTesseraNative/Diagnostics.swift:6`), and a
             log list is compiled into the 119 outcomes when it is installed
             (`KernelLogFilter.init?(subsystemByteCount:…)`, `KernelLog.swift:116`);
-            gap: no call, service message or boot option reaches that
+            **gap:** no call, service message or boot option reaches that
             initializer, so nothing can set "what is recorded per category" on
             a kernel. `LogCallContext` has a fourth conformer and the first in
             a kernel: the hosted kernel's `CallContext`
@@ -632,10 +675,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             log entries reach the logger service through a ring": still no
             logger service on any kernel.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.2 ("Per-CPU trace rings shared with the trace service carry
+        DocMarkdown(#"""
+        §28.2 ("Per-CPU trace rings shared with the trace service carry
             kernel trace events"): the nine kinds of the sentence are the first
             nine of `TraceKind` (`Rings.swift:5`). `KernelTraceRings` is
             constructed by the conformance guest alone (`Trace.swift:227`,
@@ -643,7 +687,7 @@ enum Section28ObservabilityAndDebuggingAudit {
             tests, so no kernel path emits one event; the gap of the first
             entries stands as written. ("user trace events written by
             LibTessera's `Trace` calls into per-thread rings without system
-            calls"): gap, and open question 36. What exists is the
+            calls"): **gap, and open question 36.** What exists is the
             opposite path: the call table has six trace calls
             (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:130` to
             `:135`), `TraceCalls`
@@ -660,10 +704,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             `LogCalls` and not `TraceCalls`. ("The trace service exports traces
             in the Perfetto trace format"): no source imports `PerfettoExport`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.3: unchanged since the entries of 3629 and 3633.
+        DocMarkdown(#"""
+        §28.3: unchanged since the entries of 3629 and 3633.
             `performanceSessionCall`
             (`tarwin-trace/counters/Sources/TarwinCounterCalls/Calls.swift:31`)
             has no caller outside its tests, although the call table has the
@@ -671,10 +716,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             is called outside `tarwin-trace` by the guest case alone
             (`Trace.swift:1493`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.4 rule 1 ("User-space crashes produce reports (section 11.4)
+        DocMarkdown(#"""
+        §28.4 rule 1 ("User-space crashes produce reports (section 11.4)
             for the crash handler service"): `captureCrashReport`
             (`CrashReport.swift:125`) and `CrashReportWriter` (`:34`) are named
             by no source outside `tarwin-trace`, and `CrashSnapshot` is
@@ -683,10 +729,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             `.processTerminated(recordCrashReport: true)`); nothing acts on it,
             and no crash handler service exists.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.4 rule 2: the second entry's "Gap: the linked kernel does
+        DocMarkdown(#"""
+        §28.4 rule 2: the second entry's "**Gap:** the linked kernel does
             not call it yet" is superseded. The linked kernel finds the
             panic-record extent in the memory map of the boot information block
             (`Panic.swift:74`, `establishPanicPath`, bounded by
@@ -712,10 +759,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             other reader is `BootDiagnosticSource` of the recovery module
             (section 30), which no boot set holds.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.4 rule 3 at 5684 (OB-068; read): the first gap of the 4399
+        DocMarkdown(#"""
+        §28.4 rule 3 at 5684 (OB-068; read): the first gap of the 4399
             entry is narrowed and OB-067's "Not yet run against a controller or
             QEMU's `ufs` device" is superseded. The conformance guest case
             `trace.debug-dump`
@@ -733,11 +781,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             with the regenerated memory and requires every byte outside the
             dump to be the filler. Running it found that `PolledUfs` treated
             the unit attention every unit raises after a reset as fatal; it now
-            reads the outcome from the SCSI status. Not run here:
+            reads the outcome from the SCSI status. **Not run here:**
             `conformance/check-dump-guest.sh` requires QEMU 8.2 or later for
             the UFS device (`:27`) and this machine's QEMU is 6.2; the host
             test, run here without a capture, is skipped by its own condition.
-            Gaps that stand: the composition is the guest's, not a
+            **Gaps that stand:** the composition is the guest's, not a
             kernel's: the linked kernel's dump hook still answers false
             (`Panic.swift:316`) and its image kind is the constant `.release`
             (`:132`), so no kernel reserves a work area, finds a dump partition
@@ -747,10 +795,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             so the writers have not run behind an IOMMU. OB-068 is in
             `tarwin-trace/decisions.md`, not in `docs/decisions.md`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.5 ("Debug images include a kernel debugger stub … Release
+        DocMarkdown(#"""
+        §28.5 ("Debug images include a kernel debugger stub … Release
             images contain no kernel debugger"): `handleDebugPacket`
             (`tarwin-trace/debug-image/Sources/TarwinDebugImage/RemoteProtocol.swift:151`)
             and `DebugTransport` (`Transport.swift:5`, whose `connect` takes the
@@ -765,10 +814,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             no case of either name, so both rest on the host suite
             `trace.debug-image` (`conformance/Sources/HostSuites/Registry.swift:469`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Status stays Partial. Of the section's sentences a kernel performs
+        DocMarkdown(#"""
+        Status stays Partial. Of the section's sentences a kernel performs
             two in part: the linked kernel writes a panic record to the
             reserved RAM region (rule 2, without the log, the trace or the
             firmware store), and the hosted kernel accepts `Log.write`. No
@@ -776,10 +826,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             performance session, produces a crash report, writes a dump or
             holds a debugger stub.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 6700 (AH-057, the change of 6618; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 6700 (AH-057, the change of 6618; read, tests not run),
           §28.4 rule 2 ("and to the firmware's persistent error store where
           one exists"). The hosted machine now has such a store:
           `HostedFirmwareErrorStore`
@@ -788,8 +839,8 @@ enum Section28ObservabilityAndDebuggingAudit {
           operations take time, are lost with a reset that arrives before they
           finish, and survive a soft reboot; `HostedErrorStoreAccess` (`:509`)
           reaches it in the member shapes of `ErstPlatform` (table bytes,
-          registers, the address range as physical memory, a delay). Gap
-          that stands: nothing joins the two. `HostedErrorStoreAccess` does
+          registers, the address range as physical memory, a delay). **Gap
+          that stands:** nothing joins the two. `HostedErrorStoreAccess` does
           not conform to `ErstPlatform` (`tarwin-arch-hosted` does not depend
           on `tarwin-trace`), and its tests drive the store with an
           interpreter of their own
@@ -805,20 +856,22 @@ enum Section28ObservabilityAndDebuggingAudit {
           firmware store on any machine. What changed is that the store a
           hosted kernel would write to now exists.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 7912 (OB-069 to OB-072, the change of 7877; read, tests
+        DocMarkdown(#"""
+        Folded at 7912 (OB-069 to OB-072, the change of 7877; read, tests
           run), §28.5 ("a kernel debugger stub speaking the GDB remote
           protocol (used by LLDB) over the network or a serial line; it stops
           all CPUs while connected"). Until this change the stub had a
           protocol and a transport and nothing that stopped a processor or
           drove a line.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ "it stops all CPUs while connected": `DebugStopBoard`
+        DocMarkdown(#"""
+        "it stops all CPUs while connected": `DebugStopBoard`
             (`tarwin-trace/debug-image/Sources/TarwinDebugImage/StopAll.swift:14`,
             OB-070) is a generation word, a count of parked processors and,
             for each processor, a state word and its saved registers, in
@@ -829,17 +882,19 @@ enum Section28ObservabilityAndDebuggingAudit {
             target description for the three architectures
             (`TargetDescription.swift:5`, `DebugTargetArchitecture`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ "a serial line": `PolledSerial16550` (`Serial16550.swift:13`,
+        DocMarkdown(#"""
+        "a serial line": `PolledSerial16550` (`Serial16550.swift:13`,
             OB-071), polled with interrupts off, over register access the
             composition gives (`DebugSerialRegisters`, `:8`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ On a target (OB-072): the conformance guest's case
+        DocMarkdown(#"""
+        On a target (OB-072): the conformance guest's case
             `trace.stop-all`
             (`conformance/guest/Sources/GuestCases/TraceStopAll.swift:370`)
             composes the transport, the board, the serial port (a PCI serial
@@ -850,25 +905,28 @@ enum Section28ObservabilityAndDebuggingAudit {
             in the entry above for `trace.stop-all`; the guest still has no
             `trace.release-no-debugger`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Run here: the stop, remote and transport tests of
+        DocMarkdown(#"""
+        Run here: the stop, remote and transport tests of
             `tarwin-trace/debug-image` (26 passed).
             `conformance/check-stop-guest.sh` was not run to a result here: a run
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          of the aarch64 machine with two processors built the image and was
-          refused by the case itself, which requires three to 64 processors
-          (`TraceStopAll.swift:282`), and the run with the script's default of
-          four was not repeated, so the on-target evidence is the change's own
-          statement.
+        DocMarkdown(#"""
+        of the aarch64 machine with two processors built the image and was
+        refused by the case itself, which requires three to 64 processors
+        (`TraceStopAll.swift:282`), and the run with the script's default of
+        four was not repeated, so the on-target evidence is the change's own
+        statement.
         """#)
+            .docAttribute("audit-continuation-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by OB-069 to OB-072 and recorded
+        DocMarkdown(#"""
+        Not in the specification, chosen by OB-069 to OB-072 and recorded
             here: processors as GDB threads, refusing a partial stop, the
             16550 as the line, and, in the guest, refusing continue, step and
             writes to the stub's own processor. OB-072 states that kernel
@@ -876,10 +934,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             with §28.5 was found. The four rows are in
             `tarwin-trace/decisions.md` only.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside `tarwin-trace` and the
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside `tarwin-trace` and the
             conformance guest names `DebugStopBoard`, `PolledSerial16550` or
             `DebugTargetArchitecture`: the linked kernel
             (`tessera/build/tarwin-kernel`) composes no stub and its build
@@ -891,10 +950,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             not a kernel with a system-call boundary. The status stays
             Partial.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 8572 (OB-073, the change of 8424; read, its tests run
+        DocMarkdown(#"""
+        Folded at 8572 (OB-073, the change of 8424; read, its tests run
           here, 11 passed), §28.4 rule 2 ("the tail of the kernel log and
           trace"). A ring that refuses a new record when it is full keeps the
           oldest records, which is not a tail when no service reads it. Now a
@@ -909,41 +969,45 @@ enum Section28ObservabilityAndDebuggingAudit {
           tail sections of a committed record for whoever collects it, and
           answers nothing for a record that fails its checksum.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Gaps that stand. `setUnattended` and `panicRecordTails` are
+        DocMarkdown(#"""
+        **Gaps that stand.** `setUnattended` and `panicRecordTails` are
             called by no source outside `tarwin-trace`'s tests. The linked
             kernel's panic path is as read above: its log tail is the bytes
             of the panic cause and its trace tail is empty, since it
             constructs no rings. OB-073 is a row of
             `tarwin-trace/decisions.md` only. It changes no status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9032 (the change of 8618, which wrote no decision row in
-          `docs/decisions.md`; read, not built or booted here), §28.1, §28.2 and §28.4 rule 2. The linked kernel has a
+        DocMarkdown(#"""
+        Folded at 9032 (the change of 8618, which wrote no decision row in
+          `docs/decisions.md`; read, not built or booted here), §28.1, §28.2 and §28.4 rule 2. **The linked kernel has a
           log ring and a trace ring, and its panic record carries their
-          tails. The "Gaps that stand" of the OB-073 entry above
+          tails.** The "Gaps that stand" of the OB-073 entry above
           (`setUnattended` and `panicRecordTails` called by no source outside
           tests; the log tail being the bytes of the panic cause and the trace
           tail empty) are of before 8618.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `startObservation` (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Observation.swift:67`, called by the
+        DocMarkdown(#"""
+        `startObservation` (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Observation.swift:67`, called by the
             scheduler stage at `Scheduler.swift:339` once its clock exists)
             constructs `KernelLog` and `KernelTraceRings` on whole pages from
             the page allocator, reached through the direct map, and sets both
             unattended (`:84`), since no logger or trace service is composed.
             Timestamps are Monotonic (§28.1).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Sites: the stages log (`kernelLog`, `:98`; `Scheduler.swift:340`,
+        DocMarkdown(#"""
+        Sites: the stages log (`kernelLog`, `:98`; `Scheduler.swift:340`,
             `:360`, `:375`), a section 35 diagnostic is logged under its own
             category (`:105`; the panic path logs its cause at
             `Panic.swift:312`), every reschedule emits a context-switch event
@@ -954,10 +1018,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             observation-probe build (`TARWIN_KERNEL_OBSERVE_PROBE`) turns the
             two classes on, standing in for the trace service.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §28.4 rule 2: `ObservationTails` (`:131`) gives the capture the
+        DocMarkdown(#"""
+        §28.4 rule 2: `ObservationTails` (`:131`) gives the capture the
             log and trace tails of the stopped machine
             (`Panic.swift:316`), and the kernel that boots after the reset
             parses the previous record's tails with `panicRecordTails` and
@@ -967,10 +1032,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             entry is the diagnostic the record names and a trace tail holding
             the run's context switches and timer interrupts.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. The rings are written for the boot processor
+        DocMarkdown(#"""
+        **Gaps that stand.** The rings are written for the boot processor
             only (`cpu: 0` at every site). No logger service or trace service
             reads them, so §28.1's "Kernel log
             entries reach the logger service through a ring" and §28.2's "The
@@ -983,10 +1049,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             so the record is in RAM only (the README says so). The status
             stays Partial.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9032 (OB-075 to OB-077, the change of 8898; read), §28.3
+        DocMarkdown(#"""
+        Folded at 9032 (OB-075 to OB-077, the change of 8898; read), §28.3
           ("`PerformanceSession` objects give access to CPU performance
           counters: per thread or process for its owner, system-wide with the
           `Debug` resource"). The object and its four calls now exist over
@@ -1000,19 +1067,21 @@ enum Section28ObservabilityAndDebuggingAudit {
           creating process. A destroyed session is only queued by `destroy`
           and stopped by `settle` with no lock held.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by OB-075 and OB-076: which
+        DocMarkdown(#"""
+        Not in the specification, chosen by OB-075 and OB-076: which
             handle and right prove "its owner" (the specification names none),
             the rights of the session handle, the error set, and that a second
             call on a session being worked on is refused as `busy` rather than
             made to wait. No contradiction was found; no text was changed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. `TarwinCounterKernel` is imported by no
+        DocMarkdown(#"""
+        **Gaps that stand.** `TarwinCounterKernel` is imported by no
             source outside its own package (searched every package and
             `tessera/build`), and `CounterCallMachine` has no conformer but
             the tests' host, so no kernel dispatches the four calls. OB-075 to
@@ -1022,10 +1091,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             stacks") is unchanged. The
             status stays Partial.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9247 (LT-040, the change of 9205; read), §28.3. The gap of
+        DocMarkdown(#"""
+        Folded at 9247 (LT-040, the change of 9205; read), §28.3. The gap of
           the OB-075 entry above, "`TarwinCounterKernel` is imported by no
           source outside its own package", is closed for tests:
           `libtessera/Package.swift:28` takes the package and
@@ -1035,15 +1105,16 @@ enum Section28ObservabilityAndDebuggingAudit {
           kernel's handle calls, object space, task space and sealed resource
           directory (`PerformanceSessionKernelTests.swift`, 13 tests). So the
           words LT-034 chose and the words the provider decodes are shown to
-          be the same by a run, not by reading. What stands: the importer
+          be the same by a run, not by reading. **What stands:** the importer
           is a test target; `CounterCallMachine` still has no conformer in a
           kernel, each CPU's counter unit and the timer tick are the test's,
           and no kernel dispatches the four calls. The status stays Partial.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 9598 (OB-078 to OB-082, the change of 9513; read,
+        DocMarkdown(#"""
+        Folded at 9598 (OB-078 to OB-082, the change of 9513; read,
           `TarwinDebugImageTests` run), §28.5 ("a kernel debugger stub speaking the GDB remote
           protocol"). The stub gained what a debugger needs beyond stopping:
           software breakpoints (`Z0` and `z0`, `DebugBreakpointTable`,
@@ -1062,10 +1133,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           OB-082). Section 28.5 names the protocol and not which of its
           packets a stub answers, so the rows are where that is chosen.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ What stands: `DebugBreakpointTable` and `armStep` are named
+        DocMarkdown(#"""
+        **What stands:** `DebugBreakpointTable` and `armStep` are named
             only by `tarwin-trace/debug-image` and its tests (`Breakpoints`,
             `Step` and `Transport`, 25 tests): no kernel composition and no
             case of the conformance guest sets a breakpoint or steps, so the
@@ -1073,10 +1145,11 @@ enum Section28ObservabilityAndDebuggingAudit {
             `tarwin-trace/decisions.md` only; §1.4 rule 1 names
             `docs/decisions.md`. The status stays Partial.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 11219 (OB-083 to OB-086, the change of 11157; read,
+        DocMarkdown(#"""
+        Folded at 11219 (OB-083 to OB-086, the change of 11157; read,
           the guest run not made here), §28.5. The mechanisms of the OB-078
           entry above now have target evidence in the same `trace.stop-all`
           case: on the aarch64, x64 and rv64 QEMU machines, with LLDB attached
@@ -1089,7 +1162,7 @@ enum Section28ObservabilityAndDebuggingAudit {
           `Step.swift`). OB-085 records the target-specific parts: stepping at
           the kernel's exception level on aarch64, and instruction-cache or
           fence synchronization on the writing processor and the other harts.
-          What stands: this is still the conformance guest's own
+          **What stands:** this is still the conformance guest's own
           composition over processors that count, not the linked kernel or its
           scheduler; the first processor polls the line and is not stepped;
           the stop interrupt is maskable on aarch64 and rv64; there is no
@@ -1097,10 +1170,11 @@ enum Section28ObservabilityAndDebuggingAudit {
           to OB-086 are rows of `tarwin-trace/decisions.md` only, while §1.4
           rule 1 names `docs/decisions.md`. The status stays Partial.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 11264 (AA-066, the change of 11253; read, the probe not
+        DocMarkdown(#"""
+        Folded at 11264 (AA-066, the change of 11253; read, the probe not
           run here), §28.5. The aarch64 architecture package now has the
           register half the stub needs (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelDebug.swift`):
           EL2-only kernel breakpoints and watchpoints within the machine's
@@ -1111,16 +1185,17 @@ enum Section28ObservabilityAndDebuggingAudit {
           stopped frame limited to x0–x30, an aligned stack pointer and
           program counter, NZCV, the step bit and, for a kernel frame, DAIF.
           `tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh` is its target
-          probe. Gaps that stand: nothing composes it with
+          probe. **Gaps that stand:** nothing composes it with
           `tarwin-trace/debug-image` in the linked kernel, the probe is not in
           the host-suite registry entry set read here, and there is still no
           network transport or release-image exclusion evidence. The status
           stays Partial.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 11387 (OB-087 of 11337 and AA-067 of 11377; read, probes
+        DocMarkdown(#"""
+        Folded at 11387 (OB-087 of 11337 and AA-067 of 11377; read, probes
           not run), §28.2 and §28.5. The linked kernel image now emits wake-up
           trace records where its run queue accepts a wake
           (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift:260`
@@ -1133,16 +1208,17 @@ enum Section28ObservabilityAndDebuggingAudit {
           intersects breakpoint count, watchpoint count and the backward-compatible
           debug baseline across CPUs, failing closed for an empty machine or a CPU
           below the architecture baseline; the probe now uses that machine-wide
-          value. Gaps: neither probe was run here, the wake counter is
+          value. **Gaps:** neither probe was run here, the wake counter is
           harness evidence rather than a debugger/client surface, and
           `sessionFeatures` has no user outside the architecture package's tests
           and probe, so no composed machine-wide debug session yet exists. The
           rest of §28's external trace, debugger and panic-wire gaps stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12129 (OB-088, the change of 12062; `userTraceEnable` tests
+        DocMarkdown(#"""
+        Folded at 12129 (OB-088, the change of 12062; `userTraceEnable` tests
           run here, 3 passed), §28.2 and open
           question 36. `UserTraceEnableBitmap`
           (`tarwin-trace/Sources/TarwinTrace/UserTraceEnable.swift:41` to
@@ -1150,31 +1226,33 @@ enum Section28ObservabilityAndDebuggingAudit {
           category-enable bitmap: 8 to 16,384 power-of-two bytes, atomic 64-bit
           word publication, the canonical folded FNV-1a category hash, and a
           fixed `UInt16` reference count per bit so colliding categories remain
-          enabled until the last disable. Gaps: no mechanism yet maps the
+          enabled until the last disable. **Gaps:** no mechanism yet maps the
           bitmap into processes, no LibTessera reader uses it, and the
           per-thread/per-process ring ownership question of open question 36 is
           unanswered; the six trace system calls remain the only composed
           user-trace path. Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12654 (AA-067, the change of 12645; read, the probe not
+        DocMarkdown(#"""
+        Folded at 12654 (AA-067, the change of 12645; read, the probe not
           run), §28.5 with §5.1. `tarwin-arch-aarch64/tests/KernelDebugSMPProbe`
           now starts a second QEMU CPU through the production secondary entry,
           intersects the two processors' debug-feature decodes and runs one
           breakpoint and one watchpoint from a single replicated debug set on
           each CPU; `platform-tests.sh` wires it beside the one-CPU kernel-debug
           probe. This is real target-probe machinery for §28.5's replicated
-          kernel-debug state rather than only per-CPU host mechanism. Gaps:
+          kernel-debug state rather than only per-CPU host mechanism. **Gaps:**
           it was not run here, it remains two QEMU CPUs rather than physical or
           larger SMP evidence, and no linked kernel debug image composes the
           support. The section's live-debug composition gaps stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12645 (request #13357; `KernelDebugSMPProbe` run here),
+        DocMarkdown(#"""
+        Folded at 12645 (request #13357; `KernelDebugSMPProbe` run here),
           §28.5. `tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh` starts a
           second QEMU CPU through `tarwin_aarch64_secondary_entry`, intersects the
           two CPUs' ID_AA64DFR0 evidence with
@@ -1184,16 +1262,17 @@ enum Section28ObservabilityAndDebuggingAudit {
           arrives through that CPU's vectors and trap frame, the breakpoint report
           precedes its instruction and the watchpoint report precedes its store,
           and the matched instruction or access is stepped over; CPU 1 then goes
-          through architectural CPU_OFF. Gaps: this is an architecture-package
+          through architectural CPU_OFF. **Gaps:** this is an architecture-package
           probe, not `tarwin-trace/debug-image` composed in the linked kernel;
           `KernelDebugSMPProbe` is not in the host-suite registry entry set read
           here; and network transport, release-image exclusion and physical-CPU
           evidence still stand. The status stays Partial.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15123 (the decision-only change of 14633; read), §28.4's
+        DocMarkdown(#"""
+        Folded at 15123 (the decision-only change of 14633; read), §28.4's
           evidence record rather than new implementation. OB-067 no longer says
           the UFS polled dump writer is untested against QEMU's `ufs` device; it
           now points at OB-068's target evidence, with controllers needing
@@ -1201,6 +1280,7 @@ enum Section28ObservabilityAndDebuggingAudit {
           itself was already folded at 5684 and stands; nothing in source or
           target behavior changed here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
     }

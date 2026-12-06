@@ -70,6 +70,78 @@ private struct DiagnosticNameBuffer: ~Copyable {
   }
 }
 
+/// Validation for the userspace-visible diagnostic object name of
+/// LibTessera §3.5. The storage object cannot depend on a text library, so
+/// this is the exact RFC 3629 byte grammar implemented directly: overlong
+/// forms, surrogate halves, values above U+10FFFF and truncated sequences are
+/// malformed, while an empty name is valid.
+public enum TarwinObjectDiagnosticName {
+  public static let maximumByteCount = 64
+
+  @_semantics("tarwin.context.any")
+  private static func continuation(_ byte: UInt8) -> Bool {
+    byte & 0xc0 == 0x80
+  }
+
+  // Invariant: `bytes` is read only below its count.
+  @_semantics("tarwin.context.any")
+  public static func validUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    var index = 0
+    while index < bytes.count {
+      let first = unsafe bytes[index]
+      if first < 0x80 {
+        index += 1
+        continue
+      }
+      if first >= 0xc2 && first <= 0xdf {
+        guard index + 1 < bytes.count, continuation(unsafe bytes[index + 1]) else { return false }
+        index += 2
+        continue
+      }
+      if first >= 0xe0 && first <= 0xef {
+        guard index + 2 < bytes.count else { return false }
+        let second = unsafe bytes[index + 1]
+        let third = unsafe bytes[index + 2]
+        guard continuation(third) else { return false }
+        switch first {
+        case 0xe0:
+          guard second >= 0xa0 && second <= 0xbf else { return false }
+        case 0xed:
+          guard second >= 0x80 && second <= 0x9f else { return false }
+        default:
+          guard continuation(second) else { return false }
+        }
+        index += 3
+        continue
+      }
+      if first >= 0xf0 && first <= 0xf4 {
+        guard index + 3 < bytes.count else { return false }
+        let second = unsafe bytes[index + 1]
+        guard continuation(unsafe bytes[index + 2]), continuation(unsafe bytes[index + 3])
+        else { return false }
+        switch first {
+        case 0xf0:
+          guard second >= 0x90 && second <= 0xbf else { return false }
+        case 0xf4:
+          guard second >= 0x80 && second <= 0x8f else { return false }
+        default:
+          guard continuation(second) else { return false }
+        }
+        index += 4
+        continue
+      }
+      return false
+    }
+    return true
+  }
+
+  // Invariant: `bytes` is read only below its count.
+  @_semantics("tarwin.context.any")
+  public static func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    bytes.count <= maximumByteCount && validUTF8(bytes)
+  }
+}
+
 /// Hold a live reference or a read epoch before touching the header. Only
 /// the final releaser cancels operations and queues storage for reclamation.
 public struct ObjectHeader: ~Copyable, Sendable {
@@ -188,12 +260,35 @@ public struct ObjectHeader: ~Copyable, Sendable {
     }
   }
 
-  /// Store a validated diagnostic name (at most 64 bytes). The inactive fixed
-  /// buffer is completed fully before the publication atomic selects it, so a
-  /// reader never waits behind a writer that was interrupted mid-update.
+  /// Publish an already validated diagnostic name. Use
+  /// `setDiagnosticNameIfValid` at a userspace boundary; this trapping form is
+  /// for callers that have themselves made malformed input impossible.
   @_semantics("tarwin.context.any")
   public borrowing func setDiagnosticName(_ bytes: UnsafeRawBufferPointer) {
-    precondition(bytes.count <= 64)
+    precondition(TarwinObjectDiagnosticName.valid(bytes))
+    publishDiagnosticName(bytes)
+  }
+
+  /// Store a diagnostic name only when it is at most 64 bytes and exact UTF-8.
+  /// The object layer is the last common boundary beneath all object-kind call
+  /// providers, so malformed strings fail closed here even when a caller did
+  /// not use the syscall provider's earlier validation. No bytes are published
+  /// on refusal, making the operation atomic rather than truncate-and-accept.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func setDiagnosticNameIfValid(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    guard TarwinObjectDiagnosticName.valid(bytes) else { return false }
+    publishDiagnosticName(bytes)
+    return true
+  }
+
+  /// The inactive fixed buffer is completed fully before the publication
+  /// atomic selects it, so a reader never waits behind a writer that was
+  /// interrupted mid-update.
+  // Invariant: `bytes` is valid UTF-8 and at most 64 bytes, checked by both
+  // public entry points before they reach this private publication half.
+  @_semantics("tarwin.context.any")
+  private borrowing func publishDiagnosticName(_ bytes: UnsafeRawBufferPointer) {
     while !nameLock.compareExchange(expected: 0, desired: 1, ordering: .acquiring).exchanged {}
     let publication = namePublished.load(ordering: .acquiring)
     let inactive = 1 - Int(publication & 1)

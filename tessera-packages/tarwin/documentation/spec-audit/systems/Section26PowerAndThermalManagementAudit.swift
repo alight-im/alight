@@ -11,7 +11,7 @@ enum Section26PowerAndThermalManagementAudit {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30034. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30034. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "29105-30034")
@@ -19,8 +19,8 @@ enum Section26PowerAndThermalManagementAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 16204 (the change of 16174; read, not run), §26.4. Thermal state
+        DocMarkdown(#"""
+        Folded at 16204 (the change of 16174; read, not run), §26.4. Thermal state
           publication revises the serialized power writer's last valid PowerInfo sample
           rather than reconstructing it: only the visible band, machine-wide throttle
           and update time change, power-service facts are preserved, absent baselines,
@@ -29,10 +29,11 @@ enum Section26PowerAndThermalManagementAudit {
           normalisation at 16193 changed no rule. No native power-state or endurance
           acceptance is claimed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the changes of 15897, 15981, 15993 and 16127; read, not
+        DocMarkdown(#"""
+        Folded at 16161 (the changes of 15897, 15981, 15993 and 16127; read, not
           run), §26.1 and §26.2. Deep timer idle evidence now fails closed when
           deadline state is unproven, so idle selection does not confuse absence of
           evidence with an infinite sleep. Terminal power-off/reset primitives are
@@ -42,10 +43,11 @@ enum Section26PowerAndThermalManagementAudit {
           and 16136 are mechanical and add no behavior. No board power plane or
           physical thermal actuator evidence changed. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15879 (the change of 15792, TH-004 and TH-005; read, not
+        DocMarkdown(#"""
+        Folded at 15879 (the change of 15792, TH-004 and TH-005; read, not
           run), §26.4. Thermal propagation is now multi-cluster and ordered as
           the section requires: every live frequency cluster's governor/actuator
           step is committed before any cluster's scheduler-class enforcement is
@@ -60,10 +62,11 @@ enum Section26PowerAndThermalManagementAudit {
           tests only; no actuator hardware or kernel power composition ran it.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15783 (the change of 15738, PW-128; read, not run),
+        DocMarkdown(#"""
+        Folded at 15783 (the change of 15738, PW-128; read, not run),
           §26.2. `HostedWakeSources.interrupt` now reads the armed token before
           anything else: an interrupt of the running machine costs one atomic
           load and is never scanned against wake lines, while line matching
@@ -73,20 +76,22 @@ enum Section26PowerAndThermalManagementAudit {
           The hosted benchmark holds interrupt cost level from 8 to 512 wake
           lines. Host evidence only. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15710 (the change of 15709; read, not run), §26.4.
+        DocMarkdown(#"""
+        Folded at 15710 (the change of 15709; read, not run), §26.4.
           Thermal enforcement evidence lands in energy scheduling: the energy
           coordinator's scheduling behavior under thermal pressure is exercised
           against the enforcement composition
           (`tarwin-sched/energy/Sources/TarwinSchedEnergy/EnergyCoordinator.swift`).
           Host tests only. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15604 (the change of 15594; read, not run), §26.1. The
+        DocMarkdown(#"""
+        Folded at 15604 (the change of 15594; read, not run), §26.1. The
           conformance guest's power suite lands the connected-standby case
           itself: the same suspend machine offered as a mobile platform with
           `connectedStandbySupported`, a `StandbyPolicy` maintenance budget and
@@ -100,10 +105,11 @@ enum Section26PowerAndThermalManagementAudit {
           lands it. Guest-harness evidence; no platform power driver stands
           behind it in a kernel. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15526 (the changes of 15514, 15413, 15461 and 15462; read,
+        DocMarkdown(#"""
+        Folded at 15526 (the changes of 15514, 15413, 15461 and 15462; read,
           not run), §26.4. The new `tarwin-power/thermal` package propagates
           thermal pressure: zone evaluations map to enforcement bands
           (`tarwin-power/thermal/Sources/TarwinThermal/Pressure.swift:8` to
@@ -114,10 +120,11 @@ enum Section26PowerAndThermalManagementAudit {
           no platform power or thermal driver stands behind it in a kernel. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14096 (the change of 14010, PW-122; read, not run), §26.4
+        DocMarkdown(#"""
+        Folded at 14096 (the change of 14010, PW-122; read, not run), §26.4
           rule 1's first enforcement step. `KernelThermalSpace.evaluateAndApply`
           (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelThermalSpace.swift`)
           stores one evaluation as the state in force and, before releasing the
@@ -126,33 +133,36 @@ enum Section26PowerAndThermalManagementAudit {
           governor with that same evaluation, with actuator refusal already
           fail-closed to a zero maximum. The package test exercises two clusters,
           Nominal/Serious/Critical transitions, actuator refusal and capacity
-          scaling. Gap: the only conformer of the new machine requirement is
+          scaling. **Gap:** the only conformer of the new machine requirement is
           the package test host (`PowerThermalCallTests/Host.swift`); no linked
           kernel composition or production machine implements it. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13729 (the change of 13699; read, not run): the acceptance
+        DocMarkdown(#"""
+        Folded at 13729 (the change of 13699; read, not run): the acceptance
           syscall inventory now tracks `powerSleep` at 67952. This is conformance
           bookkeeping only; it neither implements sleep entry nor composes power
           policy, clocks, wake sources and device recovery. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13693 (the change of 13680; read, not run): the thermal
+        DocMarkdown(#"""
+        Folded at 13693 (the change of 13680; read, not run): the thermal
           throttle test expectation now matches the TS-148 class-band outcome in
           which Default and UserInitiated share the cap, so unclassified work cannot
           escape a thermal step by staying unclassified. This is a correction of package
           test evidence, not a new production mechanism or composition. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13659 (the changes of 13570 and 13650; read, not run): the power
+        DocMarkdown(#"""
+        Folded at 13659 (the changes of 13570 and 13650; read, not run): the power
           implementation decisions PW-112 through PW-119 are now central rather than
           package-only. They record the train-private power calls and kernel-space
           mechanisms for polling-CPU policy, cluster frequency ceilings, paged
@@ -164,10 +174,11 @@ enum Section26PowerAndThermalManagementAudit {
           composition exposes the calls. The strict-memory-safety annotations of
           13650 are hygiene evidence only. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the changes of 13429, 13452 and 13492; read, not run):
+        DocMarkdown(#"""
+        Folded at 13568 (the changes of 13429, 13452 and 13492; read, not run):
           `KernelPowerPolicySpace.recoverSleep` and `recoverShutdown` are serialized
           recovery continuations for degraded sleep/shutdown transitions (PW-119),
           using the same pinned controller, board-operation adapter and lock order
@@ -178,10 +189,11 @@ enum Section26PowerAndThermalManagementAudit {
           composition calls the recovery entries after a degraded answer, and no
           target platform uses the hosted frequency port. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
+        DocMarkdown(#"""
+        §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
           table and connected-standby maintenance phases `PowerState.swift`. §26.2:
           `Wake.swift:9`, `WakeSources.swift`. §26.4: `Thermal.swift:2`; thresholds
           from firmware trip points `ThermalFirmware.swift`. §26.5:
@@ -226,10 +238,11 @@ enum Section26PowerAndThermalManagementAudit {
           `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
           (AH-028, `IdleStateTests`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: no kernel composition links `TarwinPowerKernel` yet, so the power
+        DocMarkdown(#"""
+        Gap: no kernel composition links `TarwinPowerKernel` yet, so the power
           system calls do not run in a booted kernel. The kernel side exists
           (PW-080 to PW-085): `KernelPowerContext`
           (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelPowerContext.swift`)
@@ -267,10 +280,11 @@ enum Section26PowerAndThermalManagementAudit {
           policy from zone samples to the programmed frequency ceiling and the
           service a `SchedulerHeart` gives each class.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
+        DocMarkdown(#"""
+        §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
           in dependency order and resumes them in reverse order"), read at 2456:
           the order is planned by `planSuspend`
           (`tarwin-power/Sources/TarwinPower/PowerPlane.swift:26`, called from
@@ -291,10 +305,11 @@ enum Section26PowerAndThermalManagementAudit {
           DeviceKit.md section 16.3's 300 ms bound is measured by
           `DeviceSleepDriver.times` and has not run on a reference device.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2516 the hosted machine suspends
+        DocMarkdown(#"""
+        At 2516 the hosted machine suspends
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Suspend.swift`,
           AH-022): secondary CPUs parked by a maskable interrupt within a bound,
           memory self-refresh, wake-capable lines, a wake alarm, and
@@ -303,16 +318,17 @@ enum Section26PowerAndThermalManagementAudit {
           `tarwin-power/Sources/TarwinPowerHosted` (PW-063) is the conformer over
           it, with the wake alarm and wake-capable lines signalling the wake gate,
           and `tests/TarwinPowerHostedTests` runs admission, the plane, the gate
-          and the cycle runner over a multi-CPU machine. Gap: no hosted kernel
+          and the cycle runner over a multi-CPU machine. **Gap:** no hosted kernel
           composition builds it into a running kernel (its device plane is the
           test's, and nothing calls it from a `Power.setPolicy` request); the
           other conformers remain the conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
           `PowerWake.swift:20`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 5173 (PW-086 to PW-088; `ClockedSuspendTests` run here, 10 tests
+        DocMarkdown(#"""
+        At 5173 (PW-086 to PW-088; `ClockedSuspendTests` run here, 10 tests
           passed) the suspend path takes the kernel's timers and tells the clocks.
           `SuspendPlatform.timersOwed()`
           (`tarwin-power/Sources/TarwinPower/SuspendCycleSuite.swift`) is the
@@ -326,16 +342,17 @@ enum Section26PowerAndThermalManagementAudit {
           not advance over it and `Boot` does (§17.1). This closes "the suspend
           path of `tarwin-power` ... tells no clock that the system slept" and
           "builds no `SystemSleepTimers`" of the §17 entries for the hosted
-          platform. Gaps that remain: the tables in the tests are one
+          platform. **Gaps that remain:** the tables in the tests are one
           `OneShotTimers` queue and two words standing for a timer-object table,
           not `KernelTimerSpace`; the hosted kernel
           (`tessera/build/tarwin-hosted`) still constructs neither the
           timekeeper nor this platform, and the native kernel has no sleep path.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 5245 (PW-089, PW-090; `MachineFormTests` run here, 8 tests passed)
+        DocMarkdown(#"""
+        At 5245 (PW-089, PW-090; `MachineFormTests` run here, 8 tests passed)
           the two facts §26.1 and §26.4 rule 3 hang on the kind of machine have
           a source. `MachineForm` (`tarwin-power/Sources/TarwinPower/MachineForm.swift`)
           is read by `deviceTreeMachineForm` from the root's `chassis-type` and
@@ -345,32 +362,35 @@ enum Section26PowerAndThermalManagementAudit {
           `ThermalZones.evaluate(now:form:)` applies skin zones on handheld ones.
           This answers "nothing derives it from the machine" and "nothing takes
           it from the machine's description" above for the decoders.
-          Gaps that remain: no kernel composition calls either reader (the
+          **Gaps that remain:** no kernel composition calls either reader (the
           native kernel builds no `SystemSleep` or `ThermalZones`), the QEMU
           device trees carry no `chassis-type`, and no reference device's
           description has been read.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: no suspend or wake on a reference device. No board implements
+        DocMarkdown(#"""
+        Gap: no suspend or wake on a reference device. No board implements
           `SuspendPlatform`, so memory self-refresh, device power states, drain and
           wake by network pattern have not run on hardware; the emulated machines
           have a wake timer and one alarm device and no network device, so a pattern
           is matched and its arming refused there, never used to wake.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: no thermal policy on a reference device. The emulated machines have
+        DocMarkdown(#"""
+        Gap: no thermal policy on a reference device. The emulated machines have
           no temperature sensor and no frequency actuator: `power.thermal` supplies
           the temperatures and records the frequency it was told, so firmware zones,
           sensors, actuators and skin temperature have not run on hardware.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • At 2620 (landed at 2606), §26.1 (suspend-to-idle: "CPUs in their
+        DocMarkdown(#"""
+        At 2620 (landed at 2606), §26.1 (suspend-to-idle: "CPUs in their
           deepest idle state") with the Power suite of §34.1 ("10,000
           suspend-resume cycles per reference device"): the conformance guest's `power.10000-cycles` case now idles
           every processor in the state the machine's firmware gives as deepest
@@ -383,17 +403,19 @@ enum Section26PowerAndThermalManagementAudit {
           device is involved, so the §34.1 suite is not met by it. Not run for
           this audit.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read clause by clause at 2719, each operation searched for its
+        DocMarkdown(#"""
+        Re-read clause by clause at 2719, each operation searched for its
           callers outside `tarwin-power` and outside tests. What follows adds to
           the entries above; nothing above was found wrong.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §26.1, "Tarwin does not hibernate": present by absence.
+        DocMarkdown(#"""
+        §26.1, "Tarwin does not hibernate": present by absence.
             `SystemPowerState` has the four states of the table
             (`tarwin-power/Sources/TarwinPower/PowerState.swift:3`), `SleepMode`
             the two sleeping ones (`SystemSleep.swift:3`), and no source of any
@@ -401,21 +423,22 @@ enum Section26PowerAndThermalManagementAudit {
             occurs once, in that file's comment). "Connected standby ... on
             mobile devices": a capability given when `SystemSleep` is built,
             false unless stated (`SystemSleep.swift:43`, refused at `:85`,
-            PW-004). Gap: nothing derives it from the machine; outside tests
+            PW-004). **Gap:** nothing derives it from the machine; outside tests
             no source names `connectedStandbySupported`. "Off": `SystemShutdown`
             (`Shutdown.swift:23`) over the same plane, reached for the `Power`
             resource holder by `TarwinPowerPolicy/PowerResourcePolicy.swift:244`.
-            Gap: nothing calls either (open question 9), and no port's
+            **Gap:** nothing calls either (open question 9), and no port's
             power-off primitive is given to it. "Devices are required to sustain
             suspend-to-idle with low drain" is a requirement on hardware with no
             figure; no drain has been measured (the package's README says so).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.2, "network packets matching registered wake patterns": the
+        DocMarkdown(#"""
+        §26.2, "network packets matching registered wake patterns": the
             registration and the match exist (`WakeSources.swift:1`, `:12`,
-            `activate(id:rawPacket:)` `:474`). Gap: no network driver and no
+            `activate(id:rawPacket:)` `:474`). **Gap:** no network driver and no
             source of `tarwin-net` registers a pattern, arms one in a device or
             hands a received packet to `activate`; its only callers are the
             conformance guest's (`conformance/guest/Sources/GuestCases/PowerWake.swift:538`),
@@ -424,17 +447,18 @@ enum Section26PowerAndThermalManagementAudit {
             admission by `preventsSystemSleep` (`:451`), one slot's by
             `preventsSleep` (`:455`). "each is attributed to its process, and the
             power service sees who holds what": `WakeHolder` (`:73`) and
-            `forEachHolder` (`:425`). Gap: the only caller of `forEachHolder`
+            `forEachHolder` (`:425`). **Gap:** the only caller of `forEachHolder`
             is the conformance guest (`PowerWake.swift:485`); no call gives the
             list to the power service (open question 9).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.4 rule 1, "Thermal zones come from firmware tables and from
+        DocMarkdown(#"""
+        §26.4 rule 1, "Thermal zones come from firmware tables and from
             sensor drivers": both origins are registrations of one registry
             (`ThermalZones.swift:1`, `register` `:214`, `record` `:245`).
-            Gap: outside tests the registry is built only in the conformance
+            **Gap:** outside tests the registry is built only in the conformance
             guest (`GuestCases/PowerThermal.swift:224`), which calls its own
             zones sensor-driver zones and supplies their temperatures. DeviceKit.md
             section 14.2 has the policy consume the `Thermal` family "through the
@@ -453,14 +477,15 @@ enum Section26PowerAndThermalManagementAudit {
             hosted machine the zones reach the frequency pass since 2719
             (TS-123, section 12 above).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.4 rule 2, "Processes see the thermal state ... through
+        DocMarkdown(#"""
+        §26.4 rule 2, "Processes see the thermal state ... through
             LibTessera": the state is the thermal word of the power page
             (`PowerPage.swift:47`), which LibTessera reads without a call
             (`libtessera/Sources/LibTesseraNative/Power.swift:9`, `:58`).
-            Gap: nothing publishes the kernel policy's band there. The page
+            **Gap:** nothing publishes the kernel policy's band there. The page
             is written in two places outside tests: the conformance guest, and
             `drivers/mac-power` (`Sources/MacPowerDriver/Driver.swift:7`, `:74`),
             whose band is the Mac host's own thermal state
@@ -469,22 +494,24 @@ enum Section26PowerAndThermalManagementAudit {
             `:2403`), so the service needs the band from the kernel, and no call
             gives it (open question 9).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.4 rule 3, "Skin-temperature targets apply to handheld devices,
+        DocMarkdown(#"""
+        §26.4 rule 3, "Skin-temperature targets apply to handheld devices,
             including when they are docked": skin zones count when the machine
             is handheld, a handheld with no skin zone is Critical, and being
             docked is not an input, so it changes nothing
-            (`ThermalZones.swift:293`, `:321`). Gap: `handheld` is the
+            (`ThermalZones.swift:293`, `:321`). **Gap:** `handheld` is the
             caller's argument and the only non-test caller is the conformance
             guest, which passes both values; nothing takes it from the machine's
             description.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.5: "CPU energy from the energy model and its run time per
+        DocMarkdown(#"""
+        §26.5: "CPU energy from the energy model and its run time per
             frequency" is `EnergyLedger.switchCPU` (`EnergyLedger.swift:206`),
             called at dispatch, at an observed frequency change and at idle, over
             `CPUEnergyModelSet` (`CPUEnergyModel.swift:82`, lookup `:120`: exact
@@ -493,7 +520,7 @@ enum Section26PowerAndThermalManagementAudit {
             drivers" is `EnergySource` (`EnergyLedger.swift:6`) with
             `bindCounter` (`:227`) and `report` (`:246`). "The power service
             exposes it for battery usage reporting" is `sampleActiveAccounts`
-            (`:299`, PW-023). Gaps: none of it has a caller outside the
+            (`:299`, PW-023). **Gaps:** none of it has a caller outside the
             package's tests. No scheduler composition calls `switchCPU` (the
             dependency runs from `tarwin-power` to `tarwin-sched`, so it is the
             kernel composition's to do, and neither `tessera/build/tarwin-kernel`
@@ -507,19 +534,21 @@ enum Section26PowerAndThermalManagementAudit {
             into a kernel or opens accounts for real processes. The conformance guest has no
             energy case, and §34.1's Power row does not ask for one.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ DeviceKit.md section 23's milestone D5 has "1,000 suspend–resume
+        DocMarkdown(#"""
+        DeviceKit.md section 23's milestone D5 has "1,000 suspend–resume
             cycles" as its exit test, §34.1 "10,000 suspend-resume cycles per
             reference device". They are a milestone's exit and the release's
             suite, not the same measurement, so neither was changed; the
             runner's count is the lab's (`SuspendCyclePlan`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • At 2732 (PW-064 to PW-068), §26.1 and §26.4 rule 1 ("Thermal zones
+        DocMarkdown(#"""
+        At 2732 (PW-064 to PW-068), §26.1 and §26.4 rule 1 ("Thermal zones
           come from firmware tables"): ACPI is decoded. The product
           `TarwinPowerACPI` reads, from the namespace `tarwin-device`'s
           interpreter holds, each CPU's `_LPI` (flattened with its processor
@@ -533,7 +562,7 @@ enum Section26PowerAndThermalManagementAudit {
           `tests/TarwinPowerACPITests` over definition blocks compiled by `iasl`
           (`tests/AcpiFixtures`); `check-acpi-profile.sh` builds it as Embedded
           Swift for the three instruction sets. Not run for this audit.
-          Gaps: the three functions are called only by the tests and by
+          **Gaps:** the three functions are called only by the tests and by
           `profile/AcpiProfile.swift`; no kernel composition reads the machine's
           namespace with them, registers the zones or samples `_TMP` on the
           zone's period, as none calls the devicetree decoders. Cooling-device
@@ -544,10 +573,11 @@ enum Section26PowerAndThermalManagementAudit {
           are written in the ports since 3012 and this request (AR-061, AX-053;
           first entry of this section); nothing passes a decoded state to them.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §26.5 at 3717 (PW-072 to PW-079): the energy model is read from
+        DocMarkdown(#"""
+        §26.5 at 3717 (PW-072 to PW-079): the energy model is read from
           firmware, closing "nothing fills a `CPUEnergyPoint` table" in the gap
           above. From the devicetree `deviceTreeOperatingPoints`
           (`tarwin-power/Sources/TarwinPowerFirmware/DeviceTreeOperatingPoints.swift:114`)
@@ -559,7 +589,7 @@ enum Section26PowerAndThermalManagementAudit {
           without stated power is left out of the model, and a malformed object
           refuses the read whole (PW-079). Tests `AcpiPerformanceStateTests`
           over `tests/AcpiFixtures/perf.asl` and `perf-defects.asl`, run for
-          this entry, as was `check-acpi-profile.sh`. Gaps: both decoders
+          this entry, as was `check-acpi-profile.sh`. **Gaps:** both decoders
           are called only by tests and the profiles; no kernel composition
           builds the model from the boot tables or calls `switchCPU`, and no
           port programs the `_PCT` or CPPC registers or re-reads `_PPC` on its
@@ -567,10 +597,11 @@ enum Section26PowerAndThermalManagementAudit {
           CPPC states no power. The `_PSS` fixtures are written for the tests,
           not taken from a machine.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §26.4, §26.5 at 2901 (AH-031, AH-043, folded at 2904, not read
+        DocMarkdown(#"""
+        §26.4, §26.5 at 2901 (AH-031, AH-043, folded at 2904, not read
           clause by clause): the hosted machine models cluster operating
           points, a per-cluster energy meter and thermal zones heated by what
           the CPUs draw
@@ -580,25 +611,27 @@ enum Section26PowerAndThermalManagementAudit {
           no finding about a target, where no sensor or meter driver is
           composed.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §26.5, §12.7 folded at 3028 (PW-072 to PW-075, the change of 2966;
+        DocMarkdown(#"""
+        §26.5, §12.7 folded at 3028 (PW-072 to PW-075, the change of 2966;
           read, not run). A decoder of the device tree's operating points and
           idle states exists: `deviceTreeOperatingPoints` and
           `deviceTreeSchedulerPowerStates`
           (`tarwin-power/Sources/TarwinPowerFirmware/DeviceTreeOperatingPoints.swift`)
           give §12.7's energy model its per-cluster points from
-          `operating-points-v2` and the capacity and power properties. Gap
-          that stands: their only caller outside the tests is the kernel
+          `operating-points-v2` and the capacity and power properties. **Gap
+          that stands:** their only caller outside the tests is the kernel
           profile compile check (`tarwin-power/profile/FirmwareProfile.swift:45`,
           `:55`); no composition fills a `CPUEnergyModelSet` from firmware, and
           on ACPI (`_CPC`, `_PSD`) nothing decodes the same data.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 5609 (PW-091 to PW-094, the change of 5602; read, tests not
+        DocMarkdown(#"""
+        Folded at 5609 (PW-091 to PW-094, the change of 5602; read, tests not
           run), §26.1 with §12.7 rule 2 ("The idle governor chooses CPU idle
           states"): what the governor chose can now be entered.
           `CPUIdleStateSet.enterIdle`
@@ -610,21 +643,23 @@ enum Section26PowerAndThermalManagementAudit {
           ports are a nested package, `tarwin-power/power-ports`
           (`TarwinPowerPorts`): `ArmIdlePort` (WFI and PSCI `CPU_SUSPEND`),
           `RvIdlePort` (WFI and SBI `hart_suspend`) and `X64IdlePort`
-          (MONITOR and MWAIT). Gaps:
+          (MONITOR and MWAIT). **Gaps:**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ No source outside `tarwin-power` names `enterIdle`,
+        DocMarkdown(#"""
+        No source outside `tarwin-power` names `enterIdle`,
             `IdleEntryPort` or `TarwinPowerPorts`: the linked kernel's idle
             thread does not call it and `build-kernel.sh` does not list the
             module, so no processor of a linked kernel enters a state deeper
             than its architectural wait.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ x64 (PW-094): a `_CST` state entered by reading a
+        DocMarkdown(#"""
+        x64 (PW-094): a `_CST` state entered by reading a
             processor-control I/O port is not admitted, and a CPU without
             MONITOR and MWAIT gets no port at all, so it has no idle entry
             from this package. §26.1 does not exempt such a CPU; §5.1's x64
@@ -632,24 +667,27 @@ enum Section26PowerAndThermalManagementAudit {
             (Closed in the package at 6440, PW-095 and PW-096; last entry of
             this section.)
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The four decisions are in `tarwin-power/decisions.md` and not in
+        DocMarkdown(#"""
+        The four decisions are in `tarwin-power/decisions.md` and not in
             `docs/decisions.md` (§1.4 rule 1; section 38).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Section re-read at 6370 (last at 2719), clause by clause, caller
+        DocMarkdown(#"""
+        **Section re-read at 6370** (last at 2719), clause by clause, caller
           by caller; read, tests not run. Every operation named below was
           searched for outside `tarwin-power` and outside tests and benchmarks.
           No gap of the entries above is closed; the status stays Mechanism.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ What changed since 2719. `tarwin-power/Sources/TarwinPower` is
+        DocMarkdown(#"""
+        **What changed since 2719.** `tarwin-power/Sources/TarwinPower` is
             in the linked kernel's module list
             (`tessera/build/tarwin-kernel/build-kernel.sh:153`), so the module
             is compiled for the kernel profile and linked. No source of the
@@ -659,10 +697,11 @@ enum Section26PowerAndThermalManagementAudit {
             are named outside the package only by the host-suite registry
             (`conformance/Sources/HostSuites/Registry.swift`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.1 ("Suspend-to-idle … CPUs in their deepest idle state,
+        DocMarkdown(#"""
+        §26.1 ("Suspend-to-idle … CPUs in their deepest idle state,
             devices in low-power states, memory in self-refresh, wake on
             configured interrupts"). `SuspendPlatform` has two kinds of
             conformer: the conformance guest
@@ -670,7 +709,7 @@ enum Section26PowerAndThermalManagementAudit {
             `PowerWake.swift`) and the hosted machine
             (`tarwin-arch-hosted/.../Suspend.swift`). `planSuspend`,
             `KernelPowerSpace`, `KernelPowerContext` and `PowerCallMachine`
-            have no caller outside the package. Gap, new observation: no
+            have no caller outside the package. **Gap, new observation:** no
             source issues PSCI `SYSTEM_SUSPEND` (only the function identifiers
             are declared,
             `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCIStart.swift:39`–`:40`),
@@ -681,10 +720,11 @@ enum Section26PowerAndThermalManagementAudit {
             reader outside the package. "Tarwin does not hibernate": no source
             writes memory to storage for a power state; conformant by absence.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.2 ("interrupts from devices DeviceKit marks wake-capable,
+        DocMarkdown(#"""
+        §26.2 ("interrupts from devices DeviceKit marks wake-capable,
             timers flagged as wake sources, and network packets matching
             registered wake patterns"). Timers: the kernel timer space carries
             the flag and the entitlement (`wakeEntitled`,
@@ -694,7 +734,7 @@ enum Section26PowerAndThermalManagementAudit {
             host driver suspends its controller with a wake policy
             (`drivers/usb/Sources/UsbHostDriver/Driver.swift:385`,
             `drivers/usb/Sources/UsbHost/Power.swift:272`), which is the one
-            driver-side wake arming under `drivers/`. Gap, new observation:
+            driver-side wake arming under `drivers/`. **Gap, new observation:**
             `registerPattern` and `WakePattern` are named outside the package
             only by the conformance guest (`GuestCases/PowerWake.swift`); no
             source of `drivers/usb-net`, `drivers/virtio`, `tarwin-net` or
@@ -707,10 +747,11 @@ enum Section26PowerAndThermalManagementAudit {
             (`grantRingPolling` is still only defined, in
             `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.3 ("the kernel asks DeviceKit to suspend devices in dependency
+        DocMarkdown(#"""
+        §26.3 ("the kernel asks DeviceKit to suspend devices in dependency
             order and resumes them in reverse order"). `SystemShutdown`,
             `DeviceManagerLink` and `DevicePowerPlane` have one new user
             outside the package and the conformance guest:
@@ -719,10 +760,11 @@ enum Section26PowerAndThermalManagementAudit {
             is still driven only by the conformance guest and the hosted
             machine.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.4 rule 1 ("Thermal zones come from firmware tables and from
+        DocMarkdown(#"""
+        §26.4 rule 1 ("Thermal zones come from firmware tables and from
             sensor drivers. The kernel's thermal policy caps cluster
             frequencies, then restricts `Background` and `Utility` work, then
             caps `UserInitiated`"). `acpiThermalZones`,
@@ -731,7 +773,7 @@ enum Section26PowerAndThermalManagementAudit {
             exists, `drivers/acpi-thermal` (section 19), which supersedes "no
             driver of that family under `drivers/`" above; it imports nothing
             of `TarwinPower`, and no path carries a zone reading from a driver
-            host to the kernel's registry. Gap, narrowed: the first
+            host to the kernel's registry. **Gap, narrowed:** the first
             step of the order has an actuator that no composition builds.
             `SchedulerFrequencyHardware`
             (`tarwin-sched/Sources/TarwinSched/FrequencyControl.swift:12`) now
@@ -750,10 +792,11 @@ enum Section26PowerAndThermalManagementAudit {
             by the conformance guest and by
             `tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.4 rule 2 ("Processes see the thermal state (`Nominal`, `Fair`,
+        DocMarkdown(#"""
+        §26.4 rule 2 ("Processes see the thermal state (`Nominal`, `Fair`,
             `Serious`, `Critical`) through LibTessera"). The four names agree:
             `ThermalLevel` (`tarwin-power/Sources/TarwinPower/Thermal.swift:2`–`:5`)
             and LibTessera's reader, which accepts `thermalLevel <= 3`
@@ -762,19 +805,21 @@ enum Section26PowerAndThermalManagementAudit {
             conformance guest and by `drivers/mac-power`; no kernel
             composition maps it into a process.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.4 rule 3 ("Skin-temperature targets apply to handheld
+        DocMarkdown(#"""
+        §26.4 rule 3 ("Skin-temperature targets apply to handheld
             devices, including when they are docked and driving a display").
             `handheld` and the chassis kind are named outside the package only
             by the conformance guest (`GuestCases/PowerThermal.swift`); no
             firmware decoder or DeviceKit source sets a machine's chassis.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §26.5 ("CPU energy from the energy model and its run time per
+        DocMarkdown(#"""
+        §26.5 ("CPU energy from the energy model and its run time per
             frequency, plus GPU, display and radio energy reported by
             drivers. The power service exposes it"). `switchCPU`,
             `bindCounter`, `sampleActiveAccounts`, `CPUEnergyModelSet` and
@@ -782,26 +827,29 @@ enum Section26PowerAndThermalManagementAudit {
             context switch does not account run time per frequency, no driver
             reports a component's energy, and there is no power service.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Decisions. `tarwin-power/decisions.md` has 100 rows (PW-001 to
+        DocMarkdown(#"""
+        Decisions. `tarwin-power/decisions.md` has 100 rows (PW-001 to
             PW-100) and `docs/decisions.md` has all of them (§1.4 rule 1;
             section 38).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 6511 (PW-095 and PW-096, the change of 6440; read,
+        DocMarkdown(#"""
+        Folded at 6511 (PW-095 and PW-096, the change of 6440; read,
           `tests/HaltIdleProbe/run.sh` run here on QEMU 6.2: "passed emulated
           and under hardware virtualization"; the package's host tests not
           run), §26.1. The x64 gap of the entry folded at 5609 is closed in
           the package:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ A CPU without usable MONITOR and MWAIT has `X64HaltIdlePort`
+        DocMarkdown(#"""
+        A CPU without usable MONITOR and MWAIT has `X64HaltIdlePort`
             (`tarwin-power/power-ports/Sources/TarwinPowerPorts/X64.swift:278`):
             its architectural wait is `sti; hlt; cli` in the package's own
             assembly (`Sources/TarwinPowerPortsX64Asm/Idle.S`), and its wake is
@@ -809,20 +857,22 @@ enum Section26PowerAndThermalManagementAudit {
             `:164`), two atomic words with which a waker sends an interrupt
             only to a CPU that marked itself waiting (PW-095).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Both x64 ports admit a `_CST` state entered by a processor-control
+        DocMarkdown(#"""
+        Both x64 ports admit a `_CST` state entered by a processor-control
             port read when the board gives them an `X64PortReadIdle`
             (`:81`; `x64IdleAdmits` `:32`, `x64HaltIdleAdmits` `:48`); port
             zero is never admitted, and a board is to make the value only for
             a processor that needs neither bus-master arbitration turned off
             nor a cache flush in those states (PW-096).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside `tarwin-power` constructs
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside `tarwin-power` constructs
             `X64HaltIdlePort`, `X64PortReadIdle` or `X64IdleInterruptWake`
             (searched in `tarwin-arch-x64`, `tarwin-sched`, the conformance
             guest and `tessera/build/tarwin-kernel`), and
@@ -834,25 +884,28 @@ enum Section26PowerAndThermalManagementAudit {
             says why: an `IdleEntry` carries a port and no C type). The probe
             is not in the host-suite registry (section 34).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
+        DocMarkdown(#"""
+        Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
             PW-096); PW-049 to PW-096 are only in the package file.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7069 (AX-056, the change of 6763; read, the probe not run
+        DocMarkdown(#"""
+        Folded at 7069 (AX-056, the change of 6763; read, the probe not run
           here), §12.7 rule 2 ("The idle governor chooses CPU idle states")
           and §26.1, with §18.4 and §25.8. `tarwin-arch-x64` now has the two
           x64 idle entries that need no wake word, beside the MONITOR and
           MWAIT of AX-053:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `x64HaltWait(clearBuffers:)`
+        DocMarkdown(#"""
+        `x64HaltWait(clearBuffers:)`
             (`tarwin-arch-x64/Sources/TarwinArchX64/IdleWait.swift:70`): STI
             directly before HLT, CLI after, so an interrupt pending at the
             call ends the halt; `x64PortWait(_:clearBuffers:)` (`:90`) enters
@@ -863,10 +916,11 @@ enum Section26PowerAndThermalManagementAudit {
             `x64PortWrite8/16/32` (`PortIO.swift:27` to `:62`;
             `x64PortAccessValid`, `:73`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Two changes to the exception path, which bear on §18.4
+        DocMarkdown(#"""
+        Two changes to the exception path, which bear on §18.4
             ("Exception entry saves the interrupted context ... and
             dispatches"): a trap delivered exactly on the HLT or MWAIT of a
             wait resumes past it, and a return to a kernel address other than
@@ -876,16 +930,18 @@ enum Section26PowerAndThermalManagementAudit {
             has CET shadow stacks); `tests/check-entry-assembly.sh` checks
             only that the instructions are in the exit.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The probe is registered: `probe.x64.idle-wait`, suite `power`
+        DocMarkdown(#"""
+        The probe is registered: `probe.x64.idle-wait`, suite `power`
             (`conformance/Sources/HostSuites/Registry.swift:1081`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside `tarwin-arch-x64` names
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside `tarwin-arch-x64` names
             `x64HaltWait`, `x64PortWait`, `X64PortIdleState` or the port
             accessors (searched in every package's sources, the conformance
             guest and `tessera/build/tarwin-kernel`). So there are now two
@@ -899,19 +955,21 @@ enum Section26PowerAndThermalManagementAudit {
             decide before one is linked; §12.7 and §26.1 name no entry
             mechanism, so the specification is not what decides it.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7266 (PW-101 to PW-104, the change of 7088; read,
+        DocMarkdown(#"""
+        Folded at 7266 (PW-101 to PW-104, the change of 7088; read,
           `EnergyRunBookTests` and `EnergyAccountingMachineTests` run here: 9
           tests passed), §26.5 ("CPU energy from the energy model and its run
           time per frequency") with §12.5. The package now has the form the
           dispatch path of a kernel with more than one CPU can use:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `EnergyRunBook`
+        DocMarkdown(#"""
+        `EnergyRunBook`
             (`tarwin-power/Sources/TarwinPower/EnergyRunBook.swift:23`): one
             cache-line slot a CPU and one cell a process, added to atomically
             at each boundary (`switchCPU` `:99`, `frequencyChanged` `:150`,
@@ -922,28 +980,31 @@ enum Section26PowerAndThermalManagementAudit {
             up to its last boundary (PW-102), and a close while a CPU runs
             for the account is refused (PW-103).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `EnergyAccountingMachine`
+        DocMarkdown(#"""
+        `EnergyAccountingMachine`
             (`EnergyAccountingMachine.swift:35`) wraps a CPU's
             `SchedulerMachine` and makes the scheduler's accounting hooks the
             boundaries (`endCPUAccounting` `:84`, `beginCPUAccounting` `:93`),
-            charging the process of the charging thread, which is §12.5's
+            charging the process of the *charging* thread, which is §12.5's
             donated service billed to the caller (PW-104); its inputs are an
             `EnergyDispatchBinding` (`:4`: the clock, a thread's account, the
             CPU's frequency).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ `check-energy-profile.sh:23` compiles `EnergyRunBook.swift` in
+        DocMarkdown(#"""
+        `check-energy-profile.sh:23` compiles `EnergyRunBook.swift` in
             the kernel profile for the three targets (not run here).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside `tarwin-power` and its
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside `tarwin-power` and its
             tests names `EnergyRunBook`, `EnergyAccountingMachine` or
             `EnergyDispatchBinding` (searched in every package's sources, the
             conformance guest and `tessera/build/tarwin-kernel`): no
@@ -955,16 +1016,18 @@ enum Section26PowerAndThermalManagementAudit {
             `EnergyLedger.switchCPU` is called outside the package only by
             `conformance/tests/PowerConformanceTests/Power.swift`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
+        DocMarkdown(#"""
+        Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
             PW-104) and `docs/decisions.md` has all of them.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 8116 (AH-062, the change of 8109; read, tests run). §12.7
+        DocMarkdown(#"""
+        Folded at 8116 (AH-062, the change of 8109; read, tests run). §12.7
           item 1 ("Frequency is chosen per cluster by the scheduler ... and
           capped by thermal policy (section 26.4)") and §26.4 rule 1 ("The
           kernel's thermal policy caps cluster frequencies") have, on the hosted
@@ -977,16 +1040,17 @@ enum Section26PowerAndThermalManagementAudit {
           kernel is given; `setPerformanceRequestsRefused` (`:302`) is the
           test's fault. Tests `PerformanceRequestTests.swift` and a benchmark in
           `Benchmarks.swift`, run here (see the header).
-          Gap that stands: this is the test machine's half. Nothing outside
+          **Gap that stands:** this is the test machine's half. Nothing outside
           `tarwin-arch-hosted` calls `installPerformanceControls`: no scheduler
           or thermal policy of a linked kernel writes a request through it, and
           no bare-metal architecture package writes a real performance register
           from the scheduler's choice.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 9032 (PW-105 to PW-107, the change of 8887; read), §26.2
+        DocMarkdown(#"""
+        Folded at 9032 (PW-105 to PW-107, the change of 8887; read), §26.2
           ("network packets matching registered wake patterns"). The gap
           recorded above was that nothing hands a received packet to the
           match. The kernel side now exists: `WakeSourceRegistry.matchPacket`
@@ -1001,28 +1065,31 @@ enum Section26PowerAndThermalManagementAudit {
           the packet. `WakePattern.matches(count:byteAt:)` (`:81`) matches a
           packet in place in a ring or a buffer chain.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ PW-107 changes the Power suite's cycle runner: a cycle whose own
+        DocMarkdown(#"""
+        PW-107 changes the Power suite's cycle runner: a cycle whose own
             self-wake came due before admission is planned again (bounded)
             and counted as `replanned`, since the refusal was correct (§26.2)
             and the cycle never suspended. The 10,000 cycles of §34.1 are
             still 10,000 suspensions; a replanned one is neither counted nor
             failed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by PW-105: who matches. A device
+        DocMarkdown(#"""
+        Not in the specification, chosen by PW-105: who matches. A device
             that matches in hardware raises its wake interrupt; for one that
             cannot, the kernel matches on its receive path. §26.2 names the
             source and not the matcher; no text was changed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap that stands. No source outside `tarwin-power` and the
+        DocMarkdown(#"""
+        **Gap that stands.** No source outside `tarwin-power` and the
             conformance guest names `matchPacket` or `PacketWakeWatch`
             (searched every package and `tessera/build`): no network driver
             and no receive path of `tarwin-net` opens a watch or hands it a
@@ -1030,10 +1097,11 @@ enum Section26PowerAndThermalManagementAudit {
             received packet" still holds with the new entry points in place
             of `activate(id:rawPacket:)`. It changes no status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9598 (AH-070, the change of 9531; read,
+        DocMarkdown(#"""
+        Folded at 9598 (AH-070, the change of 9531; read,
           `IdleEntryTests` run), §26.1 with §12.7 and §5.2. The hosted machine has a firmware idle entry:
           `HostedIdleEntryPort`
           (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleEntry.swift:247`)
@@ -1045,19 +1113,21 @@ enum Section26PowerAndThermalManagementAudit {
           composition and no power suite enters idle through it. Host
           evidence of the hosted HAL only; the status stays Mechanism.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Read at 9598 (the change of 9491; not run): the Power suite's
+        DocMarkdown(#"""
+        Read at 9598 (the change of 9491; not run): the Power suite's
           cycle runner as PW-107 describes it (the entry of 9032 above) is
           what `tarwin-power/Sources/TarwinPower/SuspendCycleSuite.swift` and
           `conformance/guest/Sources/GuestCases/Power.swift:225` hold; the
           change adds no decision row and no finding.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 10423 (PW-108, the change of 10412; read and run). §26.2:
+        DocMarkdown(#"""
+        Folded at 10423 (PW-108, the change of 10412; read and run). §26.2:
           "Wake sources are registered by drivers and gated by policy". PW-105
           and PW-106 left the receive path that feeds a device's
           `PacketWakeWatch` unnamed; the nested package `tarwin-power/net-wake`
@@ -1074,10 +1144,11 @@ enum Section26PowerAndThermalManagementAudit {
           reaches the network worker, not yet a sleep. The status stays
           Mechanism.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 11326 (PW-109 to PW-111, the change of 11297; read; test
+        DocMarkdown(#"""
+        Folded at 11326 (PW-109 to PW-111, the change of 11297; read; test
           result in the header), §26.2 and §26.4 with §9.4. The operations the
           power service makes with its `Power` resource now have train-private
           numbers and a native provider:
@@ -1094,23 +1165,24 @@ enum Section26PowerAndThermalManagementAudit {
           owner's zones are dropped, and the service reads the same evaluation
           the governors were given rather than a fresh walk. The resource handle
           is checked as the registered `Power` resource with `Inspect`.
-          Gaps: no kernel composition constructs the thermal space or
+          **Gaps:** no kernel composition constructs the thermal space or
           registers this provider, no `PowerCallMachine` outside tests backs
           the context, no user-space power service calls it, no driver of the
           `Thermal` family reports zones through it, and the conformance
           registry only names the new numbers (`conformance/Sources/Acceptance/SyscallCalls.swift:209`
           to `:214`). Sleep, shutdown, frequency ceilings, polling CPUs, wake
           sources and energy accounts remain unnumbered. Status unchanged.
-          Decision-record finding: the central rows PW-110 and PW-111 say
+          **Decision-record finding:** the central rows PW-110 and PW-111 say
           the banks are `0x10600` and `0x10610`, but `extensions.txt:93` and
           `:98`, the generated call numbers and the implementation use
           `0x10900` and `0x10910` (`0x10600` is the Launch bank). The rows are
           their writer's to correct; the implemented numbers are the latter.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 11326 (AH-076, the change of 11275; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 11326 (AH-076, the change of 11275; read, tests not run),
           §26.1's bounded suspend transition with §29.3's handoff scan. The
           hosted machine now keeps online CPUs in eight seq-cst bitmap words
           (`HostedOnlineCPUSet`,
@@ -1123,16 +1195,17 @@ enum Section26PowerAndThermalManagementAudit {
           bitmap before confirming each selected CPU under its monitor
           (`Suspend.swift:194`, `:359`; `SoftReboot.swift:137`). The publication
           protocol is the same as the scan it replaces, while an offline CPU no
-          longer costs a cache miss. Limit of evidence: eight words are the
+          longer costs a cache miss. **Limit of evidence:** eight words are the
           hosted machine's own `maximumCPUCount` of 512 (`Machine.swift:339`),
           so the flat-cost evidence does not reach §32's kernel limit of 4,096
           CPUs; and this remains the hosted model, not a target suspend or soft
           reboot. No status changes.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 11421 (TS-148, the change of 11404; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 11421 (TS-148, the change of 11404; read, tests not run),
           §26.4 rule 1. `Default` work now shares the `UserInitiated` CPU-time cap
           when the power composer supplies one, the least restrictive reading that
           does not invert §12.1's class order. The scheduler-side throttle remains
@@ -1141,10 +1214,11 @@ enum Section26PowerAndThermalManagementAudit {
           open question 18 records the choice. The wake-lock, thermal-call and
           composition gaps of this section stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12609 (PD-122, the change of 12591; read, `TimeAlarmTests`
+        DocMarkdown(#"""
+        Folded at 12609 (PD-122, the change of 12591; read, `TimeAlarmTests`
           not run), §26.1/§26.2 wake-source evidence. An ACPI Time and Alarm
           driver now publishes the defined `_GCP` bits as
           `acpi.timeAlarmCapabilities`, preserving expiration-status validity and
@@ -1152,27 +1226,29 @@ enum Section26PowerAndThermalManagementAudit {
           generic `power.wakeCapable` boolean remains separate
           (`drivers/rtc/Sources/RealTimeClockDriver/ACPITimeAlarm.swift` and
           `Driver.swift`). Together with PD-121 this gives the power service
-          machine-declared reach instead of a mere wake boolean. Gaps: the
+          machine-declared reach instead of a mere wake boolean. **Gaps:** the
           fact is driver-publication evidence only; no power service consumes it
           in a booted composition, no sleep is armed or observed on target, and
           the power/thermal composition gaps stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12654 (the change of 12654; read, tests not run), §26 wake
+        DocMarkdown(#"""
+        Folded at 12654 (the change of 12654; read, tests not run), §26 wake
           fact validation. The RTC driver's ACPI Time and Alarm interpreter now
           validates the complete time record rather than trusting partial
           firmware-shaped fields, with `TimeAlarmTests` covering the added
           refusals. This strengthens the input side of the PD-122 capability
-          publication recorded at 12609. Gaps: still no power-service
+          publication recorded at 12609. **Gaps:** still no power-service
           consumer, armed sleep or target wake evidence; driver tests were not
           run here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13136 (PW-117, the change of 13136; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 13136 (PW-117, the change of 13136; read, tests not run),
           the first wire path for §26.1–3's suspend-to-idle and connected-standby
           transitions. `Power.sleep(power, mode)` is decoded in
           `tarwin-power/power-kernel/Sources/TarwinPowerKernel/PowerServiceCalls.swift:135`
@@ -1184,7 +1260,7 @@ enum Section26PowerAndThermalManagementAudit {
           CPU parking, memory self-refresh and timer evidence. The synchronous
           first-word outcome distinguishes wake interrupt, wake timer, network
           packet, policy wake, arming failure, device refusal, platform refusal,
-          missing wake evidence and an unfinished rollback. Gaps: at 13194 the
+          missing wake evidence and an unfinished rollback. **Gaps:** at 13194 the
           only conformer of the machine hooks is the package test host (searched
           `withPowerSleepController`/`powerSleepArmWakeSources`); the default
           machine fails closed with nothing armed, no linked kernel or target
@@ -1192,10 +1268,11 @@ enum Section26PowerAndThermalManagementAudit {
           exists. PW-117 is a package-only decision row at 13194 and its row has
           four cells rather than Appendix B's three (section 38). Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13285 (LT-057, the change of 13285; read, tests not run) and
+        DocMarkdown(#"""
+        Folded at 13285 (LT-057, the change of 13285; read, tests not run) and
           13294 (PW-118, the change of 13294; read, tests not run), §26.1–3. The
           power service now has a thin typed user-side `powerSleep(_:mode:)`
           (`libtessera/Sources/LibTesseraNative/PowerService.swift:512` to `:527`)
@@ -1208,17 +1285,18 @@ enum Section26PowerAndThermalManagementAudit {
           to `:126`) now supply the pinned rollback scratch and invoke the board's
           per-source callbacks under the wake-source lock, with the lock order
           PW-118 states. This connects the registry mechanism to the shape of the
-          sleep path. Gaps: searched at 13327, the only composition that wires
+          sleep path. **Gaps:** searched at 13327, the only composition that wires
           those callbacks is the package test host; the default machine hooks still
           fail closed, no production board implementation arms a real interrupt,
           timer or network pattern, no power-service process consumes
           `powerSleep`, and no linked kernel or target enters either state. PW-118
           is a package-only decision row (section 38). Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15123 (PW-125, the change of 14616; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 15123 (PW-125, the change of 14616; read, tests not run),
           §26.1's transition to Off and the shutdown path the new TW-054 text
           now states. `KernelPowerPolicySpace.shutdown` invokes the machine
           requirement `powerShutdownAccepted` only for `.finished(.accepted)`,
@@ -1230,10 +1308,11 @@ enum Section26PowerAndThermalManagementAudit {
           the transition is terminal to later shutdown calls
           (`power-kernel/Tests/TarwinPowerKernelTests/PowerShutdownCallTests.swift:1`
           to `:187`). Device quiesce remains dependent-before-provider and
-          rollback reverse-order. Gaps: the only machine behind the hook is
+          rollback reverse-order. **Gaps:** the only machine behind the hook is
           the package test host; no production power service, board power plane
           or linked kernel performs the transition. Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
     }

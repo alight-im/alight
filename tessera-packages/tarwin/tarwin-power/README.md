@@ -619,14 +619,32 @@ tree position, validates voltage and current minima/maxima, offset,
 input-current limit, uncaptured system load, power budget, maximum safe
 voltage step, active-discharge choice, ramp and settling times, initial
 and allowed modes, and the exact always-on/boot-on/bypass/set-load,
-soft-start, pull-down, system-critical and over-current flags. A malformed or
-repeated known fact or an inverted range fails the whole table; unknown
-`regulator-` properties keep the node in the namespace without becoming
-kernel facts, so newer binding fields cannot silently alter power policy. Coupling arrays, protection-limit
-families and suspend-state subnodes are deliberately unmodelled until their
-graph and state semantics have exact kernel surfaces. The decoder reports the
-facts only: a composition or regulator driver still decides which requests
-are legal for the actual controller.
+soft-start, pull-down, system-critical and over-current flags. The same row
+carries the binding's exact over-current, over-voltage, under-voltage and
+temperature protection/error/warning cells and the under-voltage
+less-critical window, preserving zero as an explicit disable and one as
+enable-without-a-numeric-limit rather than treating either as absence. A
+malformed or repeated known fact or an inverted range fails the whole table;
+unknown `regulator-` properties keep the node in the namespace without
+becoming kernel facts, so newer binding fields cannot silently alter power
+policy. The decoder reports the facts only: a composition or regulator driver
+still decides which requests are legal for the actual controller.
+
+`deviceTreeRegulatorSuspendStates` decodes the `regulator-state-standby`,
+`regulator-state-mem` and `regulator-state-disk` children of regulator nodes
+in the same atomic two-pass style. It validates the closed property set,
+duplicate states and properties, on/off contradiction and voltage ranges,
+and preserves the deprecated explicit suspend voltage separately from the
+minimum rather than silently substituting one for the other.
+`deviceTreeRegulatorCouplings` decodes coupling references into directed,
+handle-sorted fixed rows. Following the regulator core's parity rule, an
+enabled reference must resolve to an enabled regulator that links back, both
+sides must carry the same number of coupled regulators, and their matching
+positive spread cells must agree. Graph validation happens in caller-pinned
+sorted scratch before the first output byte is written. Supply ordering
+remains the separate supply-link surface: whether a coupling is also a
+prohibited supplier relationship is decided by joining the two exact firmware
+graphs, not by embedding supply decoding in coupling rows.
 
 `DeviceSleepDriver` asks the manager to suspend or resume one node and waits
 for the answer. A board's `SuspendPlatform` forwards `suspendDevice` and

@@ -1,8 +1,34 @@
+import TarwinObject
 import XCTest
 
 @testable import TarwinObjectCoverage
 
 final class ObjectCoverageTests: XCTestCase {
+  func testPopulationIsTheCompleteObjectAndSignalNumbering() {
+    XCTAssertEqual(ObjectCoveragePopulation.types.count, 257)
+    XCTAssertEqual(ObjectCoveragePopulation.types.first, 0)
+    XCTAssertEqual(ObjectCoveragePopulation.types.last, 256)
+    XCTAssertEqual(ObjectCoveragePopulation.signals, Array(0...31))
+    XCTAssertEqual(ObjectCoveragePopulation.expectedTypeOutcome(33), "reserved-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedTypeOutcome(255), "reserved-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedTypeOutcome(256), "unknown-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(7), "undefined-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(15), "undefined-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(16), "reserved-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(23), "reserved-rejected")
+    XCTAssertEqual(ObjectCoveragePopulation.expectedSignalOutcome(24), "observed")
+  }
+
+  func testSignalRowsProveBothDeliveryAndKindSpecificRefusal() {
+    XCTAssertEqual(objectSignalOutcome(bit: 0), "observed")
+    XCTAssertEqual(objectSignalOutcome(bit: 6), "observed")
+    XCTAssertEqual(objectSignalOutcome(bit: 7), "undefined-rejected")
+    XCTAssertEqual(objectSignalOutcome(bit: 16), "reserved-rejected")
+    XCTAssertEqual(objectSignalOutcome(bit: 31), "observed")
+    XCTAssertTrue(objectSignalRefused(kind: TarwinKind.event, bit: 0))
+    XCTAssertTrue(objectSignalObserved(kind: TarwinKind.port, bit: 0))
+  }
+
   func testBehavioralProbePassesTheSealedPopulation() {
     let report = ObjectCoverageReport()
     XCTAssertTrue(report.healthy)
@@ -24,11 +50,15 @@ final class ObjectCoverageTests: XCTestCase {
     XCTAssertTrue(lines.contains("object-type\t0\tdefined-pass"))
     XCTAssertTrue(lines.contains("object-type\t17\treserved-rejected"))
     XCTAssertTrue(lines.contains("object-type\t18\treserved-rejected"))
+    XCTAssertTrue(lines.contains("object-type\t33\treserved-rejected"))
+    XCTAssertTrue(lines.contains("object-type\t255\treserved-rejected"))
+    XCTAssertTrue(lines.contains("object-type\t256\tunknown-rejected"))
     for bit in ObjectCoveragePopulation.rights {
       XCTAssertTrue(lines.contains("object-right\t\(bit)\tenforced"))
     }
     for bit in ObjectCoveragePopulation.signals {
-      XCTAssertTrue(lines.contains("object-signal\t\(bit)\tobserved"))
+      XCTAssertTrue(lines.contains(
+        "object-signal\t\(bit)\t\(ObjectCoveragePopulation.expectedSignalOutcome(bit))"))
     }
     XCTAssertEqual(lines.dropLast().last, "end\ttarwin-object-coverage")
   }

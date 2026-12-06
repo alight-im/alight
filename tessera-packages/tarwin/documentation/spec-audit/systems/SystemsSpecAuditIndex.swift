@@ -7,7 +7,7 @@ import DocKit
 enum SystemsSpecAuditIndex {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, evidence citations, mechanism, partial or gap status and every unresolved gap.
+        This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, hard-wrapped evidence lines, list nesting, mechanism, partial or gap status, evidence citations and every unresolved gap. The seventeen section catalogue entries below are validated DocKit links whose visible text retains the exact section title, status and canonical path.
         """#)
 
         DocText("Conversion contract").docHeading(1).tocID("conversion-contract")
@@ -17,17 +17,12 @@ enum SystemsSpecAuditIndex {
         """#)
 
         DocText(#"""
-        The conversion invariant is line exact after the flat-DocKit transformations documented on every page: markdown emphasis delimiters are removed, markdown links are flattened to their visible label and target in prose, top-level dash list markers become `•`, first-level nested markers become `◦` and second-level nested markers become `▪`. Hard-wrapped evidence lines and indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
+        The conversion invariant is line exact after only the structural flat-DocKit transformations documented on every page: markdown list indentation and dash markers become typed DocKit list levels, and parent-continuation indentation becomes `audit-continuation-level` metadata, while every inline code span, emphasis delimiter, link label and link target remains exact markdown source inside `DocMarkdown` nodes. Hard-wrapped evidence lines and uninterrupted continuation indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
         """#)
 
         DocText(#"""
-        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata (`mechanism`, `partial` or `gap`), the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance, and every bullet payload node carries `audit-list-level` metadata recording its zero-based markdown nesting depth. The fidelity note also carries an `audit-source-sha256` digest of the exact inclusive markdown span, so auditors can detect input drift before comparing lines. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose or inferring list structure after whitespace normalisation. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata, the fidelity note carries exact source-span metadata and an `audit-source-sha256` digest, and every ledger bullet carries zero-based `audit-list-level` metadata beside its one-based typed DocKit list level. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
-
-        DocText(#"""
-        The shard-local verification procedure, exact checkpoint census and refresh discipline are recorded at `tarwin/spec-audit/systems/conversion-verification` — `spec-audit/systems/SystemsSpecAuditConversionVerification.swift`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/conversion-verification")
 
         DocText("Reading the ledger").docHeading(1).tocID("reading-the-ledger")
 
@@ -36,95 +31,102 @@ enum SystemsSpecAuditIndex {
         """#)
 
         DocText(#"""
-        Within each page every source bullet starts a payload node in source scan order. A top-level `•` node begins one audit ledger entry; nested `◦` and `▪` nodes are the evidence rows nested beneath it. Each of those bullet nodes carries `audit-list-level` metadata with values `0`, `1` or `2` respectively. When a parent bullet resumes after nested rows, that continuation block is a separate node without list-level metadata so list ownership remains exact. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
+        Within each page every source bullet starts a `DocMarkdown` payload node in source scan order. Top-level audit entries have zero-based audit level `0` and typed DocKit list level `1`; first-level and second-level nested rows use audit levels `1` and `2` with typed list levels `2` and `3`. When a parent bullet resumes after nested rows, that resumed continuation block is a separate unlisted markdown node carrying `audit-continuation-level` metadata, so its parent relationship remains structural evidence without being misread as a new list item or normalised away as whitespace. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")
 
-        DocText(#"""
-        §19 Device access and the kernel side of DeviceKit — Partial. DocKit path `tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit")
+        DocLink(
+            title: "§19 Device access and the kernel side of DeviceKit — Partial. DocKit path `tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`.",
+            destination: "doc:tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit"
+        )
 
-        DocText(#"""
-        §20 Storage — Partial. DocKit path `tarwin/spec-audit/systems/20-storage`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/20-storage")
+        DocLink(
+            title: "§20 Storage — Partial. DocKit path `tarwin/spec-audit/systems/20-storage`.",
+            destination: "doc:tarwin/spec-audit/systems/20-storage"
+        )
 
-        DocText(#"""
-        §21 Networking — Partial. DocKit path `tarwin/spec-audit/systems/21-networking`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/21-networking")
+        DocLink(
+            title: "§21 Networking — Partial. DocKit path `tarwin/spec-audit/systems/21-networking`.",
+            destination: "doc:tarwin/spec-audit/systems/21-networking"
+        )
 
-        DocText(#"""
-        §22 GPU and accelerator support — Partial. DocKit path `tarwin/spec-audit/systems/22-gpu-and-accelerator-support`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/22-gpu-and-accelerator-support")
+        DocLink(
+            title: "§22 GPU and accelerator support — Partial. DocKit path `tarwin/spec-audit/systems/22-gpu-and-accelerator-support`.",
+            destination: "doc:tarwin/spec-audit/systems/22-gpu-and-accelerator-support"
+        )
 
-        DocText(#"""
-        §23 The hypervisor — Partial. DocKit path `tarwin/spec-audit/systems/23-the-hypervisor`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/23-the-hypervisor")
+        DocLink(
+            title: "§23 The hypervisor — Partial. DocKit path `tarwin/spec-audit/systems/23-the-hypervisor`.",
+            destination: "doc:tarwin/spec-audit/systems/23-the-hypervisor"
+        )
 
-        DocText(#"""
-        §24 The reference virtual machine monitor — Partial. DocKit path `tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor")
+        DocLink(
+            title: "§24 The reference virtual machine monitor — Partial. DocKit path `tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor`.",
+            destination: "doc:tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor"
+        )
 
-        DocText(#"""
-        §25 Security — Partial. DocKit path `tarwin/spec-audit/systems/25-security`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/25-security")
+        DocLink(
+            title: "§25 Security — Partial. DocKit path `tarwin/spec-audit/systems/25-security`.",
+            destination: "doc:tarwin/spec-audit/systems/25-security"
+        )
 
-        DocText(#"""
-        §26 Power and thermal management — Mechanism. DocKit path `tarwin/spec-audit/systems/26-power-and-thermal-management`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/26-power-and-thermal-management")
+        DocLink(
+            title: "§26 Power and thermal management — Mechanism. DocKit path `tarwin/spec-audit/systems/26-power-and-thermal-management`.",
+            destination: "doc:tarwin/spec-audit/systems/26-power-and-thermal-management"
+        )
 
-        DocText(#"""
-        §27 Probes — Partial. DocKit path `tarwin/spec-audit/systems/27-probes`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/27-probes")
+        DocLink(
+            title: "§27 Probes — Partial. DocKit path `tarwin/spec-audit/systems/27-probes`.",
+            destination: "doc:tarwin/spec-audit/systems/27-probes"
+        )
 
-        DocText(#"""
-        §28 Observability and debugging — Partial. DocKit path `tarwin/spec-audit/systems/28-observability-and-debugging`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/28-observability-and-debugging")
+        DocLink(
+            title: "§28 Observability and debugging — Partial. DocKit path `tarwin/spec-audit/systems/28-observability-and-debugging`.",
+            destination: "doc:tarwin/spec-audit/systems/28-observability-and-debugging"
+        )
 
-        DocText(#"""
-        §29 Updates and soft reboot — Mechanism. DocKit path `tarwin/spec-audit/systems/29-updates-and-soft-reboot`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/29-updates-and-soft-reboot")
+        DocLink(
+            title: "§29 Updates and soft reboot — Mechanism. DocKit path `tarwin/spec-audit/systems/29-updates-and-soft-reboot`.",
+            destination: "doc:tarwin/spec-audit/systems/29-updates-and-soft-reboot"
+        )
 
-        DocText(#"""
-        §30 Panics, watchdogs and recovery — Partial. DocKit path `tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery")
+        DocLink(
+            title: "§30 Panics, watchdogs and recovery — Partial. DocKit path `tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery`.",
+            destination: "doc:tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery"
+        )
 
-        DocText(#"""
-        §31 LibTessera on Tarwin — Partial. DocKit path `tarwin/spec-audit/systems/31-libtessera-on-tarwin`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/31-libtessera-on-tarwin")
+        DocLink(
+            title: "§31 LibTessera on Tarwin — Partial. DocKit path `tarwin/spec-audit/systems/31-libtessera-on-tarwin`.",
+            destination: "doc:tarwin/spec-audit/systems/31-libtessera-on-tarwin"
+        )
 
-        DocText(#"""
-        §32 Limits — Partial. DocKit path `tarwin/spec-audit/systems/32-limits`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/32-limits")
+        DocLink(
+            title: "§32 Limits — Partial. DocKit path `tarwin/spec-audit/systems/32-limits`.",
+            destination: "doc:tarwin/spec-audit/systems/32-limits"
+        )
 
-        DocText(#"""
-        §33 Versioning — Mechanism. DocKit path `tarwin/spec-audit/systems/33-versioning`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/33-versioning")
+        DocLink(
+            title: "§33 Versioning — Mechanism. DocKit path `tarwin/spec-audit/systems/33-versioning`.",
+            destination: "doc:tarwin/spec-audit/systems/33-versioning"
+        )
 
-        DocText(#"""
-        §34 Conformance and performance — Gap. DocKit path `tarwin/spec-audit/systems/34-conformance-and-performance`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/34-conformance-and-performance")
+        DocLink(
+            title: "§34 Conformance and performance — Gap. DocKit path `tarwin/spec-audit/systems/34-conformance-and-performance`.",
+            destination: "doc:tarwin/spec-audit/systems/34-conformance-and-performance"
+        )
 
-        DocText(#"""
-        §35 Diagnostics — Partial. DocKit path `tarwin/spec-audit/systems/35-diagnostics`.
-        """#)
-            .docLink("tarwin/spec-audit/systems/35-diagnostics")
+        DocLink(
+            title: "§35 Diagnostics — Partial. DocKit path `tarwin/spec-audit/systems/35-diagnostics`.",
+            destination: "doc:tarwin/spec-audit/systems/35-diagnostics"
+        )
+
+        DocText("Conversion verification").docHeading(1).tocID("conversion-verification")
+
+        DocLink(
+            title: "Tarwin systems specification audit verification. DocKit path `tarwin/spec-audit/systems/conversion-verification`.",
+            destination: "doc:tarwin/spec-audit/systems/conversion-verification"
+        )
 
     }
 }

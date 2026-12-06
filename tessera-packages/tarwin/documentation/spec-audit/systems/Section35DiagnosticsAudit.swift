@@ -11,7 +11,7 @@ enum Section35DiagnosticsAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 35658–35707. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 35658–35707. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "35658-35707")
@@ -19,8 +19,8 @@ enum Section35DiagnosticsAudit {
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 13568 (the change of 13372, OB-089; read, not run): boot
+        DocMarkdown(#"""
+        Folded at 13568 (the change of 13372, OB-089; read, not run): boot
           diagnostics are now constructed where the boot package's semantic evidence
           exists, in `tarwin-trace/observe/Sources/TarwinObserveSites/BootDiagnostics.swift`.
           Boot-set errors 1 and 2 become TARWIN-B0001/B0002 with their security
@@ -32,49 +32,55 @@ enum Section35DiagnosticsAudit {
           but no boot path or logger composition yet emits the reports on a target.
           No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Every code is catalogued with its response
+        DocMarkdown(#"""
+        Every code is catalogued with its response
           (`conformance/Sources/Acceptance/DiagnosticDefinitions.swift`).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Run-time reporting of a code with its subject and detail through the
+        DocMarkdown(#"""
+        Run-time reporting of a code with its subject and detail through the
           kernel log ring, including `TARWIN-D0002`'s cause:
           `tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • `TARWIN-K0001` and `TARWIN-K0003` are produced by `tarwin-kernel-check`
+        DocMarkdown(#"""
+        `TARWIN-K0001` and `TARWIN-K0003` are produced by `tarwin-kernel-check`
           (`kcore/Sources/tarwin-kernel-check/main.swift`, see §8), run on the
           packages §8 lists and not on the linked kernel image. `TARWIN-K0002`: the
           per-architecture stack-depth tools, likewise not run on the linked image.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • `TARWIN-B0001` to `-B0004` are raised and printed by `tarboot` (see §6).
+        DocMarkdown(#"""
+        `TARWIN-B0001` to `-B0004` are raised and printed by `tarboot` (see §6).
           `TARWIN-P` codes: the causes are defined in
           `tarwin-panic/Sources/TarwinPanic/PanicCause.swift`, but the linked
           kernel raises none (it halts; see §30).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
+        DocMarkdown(#"""
+        Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
           paths do not yet call the report.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Reports from the detecting packages' own values, logged through
+        DocMarkdown(#"""
+        Reports from the detecting packages' own values, logged through
           `KernelLog`: `tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift`
           (`DeviceDiagnostic` to `TARWIN-D0001`, `-D0002` with cause and `-D0003`;
           `DispatchResult.terminateBadOrigin` to `TARWIN-S0001`; `PanicCause` to its
-          `TARWIN-P` code; OB-046). Gap: no booted image constructs a
+          `TARWIN-P` code; OB-046). **Gap:** no booted image constructs a
           `KernelLog`, so the trap path, the device restart path and the panic path
           do not call these yet. `TARWIN-S0002`, `-S0003`, `-S0004`, `-S0010` and
           `-H0001` are reported from the security, memory and hypervisor packages'
@@ -83,10 +89,11 @@ enum Section35DiagnosticsAudit {
           (OB-049), with the same gap: the page-in, mapping, entitlement, jetsam
           and hypervisor paths of a booted image do not call them.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Read at 2464, Gap: this holds for every run-time code, not only the
+        DocMarkdown(#"""
+        Read at 2464, **Gap:** this holds for every run-time code, not only the
           `D` ones. `TarwinDiagnosticReport` and `KernelLogProducer.report`
           (`tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift:33`, `:133`)
           are constructed and called only in tests. The outcomes exist where the
@@ -96,6 +103,7 @@ enum Section35DiagnosticsAudit {
           `tarwin-device/Sources/TarwinDevice/DriverRestart.swift:35`), but no
           `TARWIN-S`, `-D` or `-H` code reaches the kernel log from them.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
     }

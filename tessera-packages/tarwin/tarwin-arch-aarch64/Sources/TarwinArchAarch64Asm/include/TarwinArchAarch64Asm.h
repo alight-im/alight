@@ -236,6 +236,7 @@ void tarwin_aarch64_write_dbgwcr(uint64_t index, uint64_t value);
 uint64_t tarwin_aarch64_pmu_read_pmcr(void);
 void tarwin_aarch64_pmu_write_pmcr(uint64_t value);
 uint64_t tarwin_aarch64_pmu_read_pmceid0(void);
+uint64_t tarwin_aarch64_pmu_read_pmceid1(void);
 uint64_t tarwin_aarch64_pmu_read_pmuserenr(void);
 void tarwin_aarch64_pmu_write_pmuserenr(uint64_t value);
 uint64_t tarwin_aarch64_pmu_read_pmevcntr(uint64_t index);
@@ -250,6 +251,36 @@ void tarwin_aarch64_pmu_write_pmintenset(uint64_t bits);
 void tarwin_aarch64_pmu_write_pmintenclr(uint64_t bits);
 uint64_t tarwin_aarch64_pmu_read_pmovsclr(void);
 void tarwin_aarch64_pmu_write_pmovsclr(uint64_t bits);
+
+/* Statistical Profiling Extension registers for Tarwin's EL2&0 host regime.
+ * PMSCR_EL2 is deliberate: E2SPE and E0HSPE are the host kernel/user enables,
+ * while the EL1 enables belong to guest profiling.  The synchronize primitive
+ * is the architectural PSB/DSB/ISB drain sequence. */
+uint64_t tarwin_aarch64_spe_read_pmsidr(void);
+uint64_t tarwin_aarch64_spe_read_pmbidr(void);
+uint64_t tarwin_aarch64_spe_read_pmscr_el2(void);
+void tarwin_aarch64_spe_write_pmscr_el2(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmsicr(void);
+void tarwin_aarch64_spe_write_pmsicr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmsirr(void);
+void tarwin_aarch64_spe_write_pmsirr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmsfcr(void);
+void tarwin_aarch64_spe_write_pmsfcr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmsevfr(void);
+void tarwin_aarch64_spe_write_pmsevfr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmsnevfr(void);
+void tarwin_aarch64_spe_write_pmsnevfr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmsdsfr(void);
+void tarwin_aarch64_spe_write_pmsdsfr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmslatfr(void);
+void tarwin_aarch64_spe_write_pmslatfr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmbptr(void);
+void tarwin_aarch64_spe_write_pmbptr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmblimitr(void);
+void tarwin_aarch64_spe_write_pmblimitr(uint64_t value);
+uint64_t tarwin_aarch64_spe_read_pmbsr(void);
+void tarwin_aarch64_spe_write_pmbsr(uint64_t value);
+void tarwin_aarch64_spe_synchronize(void);
 
 /* Cache maintenance for rare control-memory publication.  The primitive
  * cleans the line containing the kernel virtual address to the point of
