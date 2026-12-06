@@ -67,6 +67,15 @@ public struct PortOperation: Equatable {
   /// The completion kind fixed when the operation was reserved.
   public let kind: UInt32
 
+  /// The nonzero generation-checked serial of this reservation within its
+  /// port. It is stable for exactly this operation and changes when the port
+  /// slot is reused, unlike `attachment`, which a backend may leave zero or
+  /// reuse for its own lookup. A scheduler-facing table that can hold work
+  /// from several ports keys it with the port identity as well; the serial
+  /// itself is unique only within one port. It remains opaque and cannot rearm, cancel
+  /// or finish anything by itself.
+  public var completionKey: UInt64 { serial }
+
   fileprivate init(index: Int, serial: UInt64, attachment: UInt64, source: UInt64, kind: UInt32) {
     self.index = index
     self.serial = serial

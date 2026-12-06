@@ -290,6 +290,16 @@ public struct ServiceTransactionTable: ~Copyable {
     transaction != 0 && transactionIndex(transaction) != nil
   }
 
+  /// Non-consuming exact-match lookup of one live transaction. Unlike
+  /// `contains`, this exposes the provider-owned context and completion
+  /// destination captured at open; it still changes nothing, so transport
+  /// validation and any consuming transition must remain under the same
+  /// outer channel lock.
+  public func lookup(transaction: UInt64) -> PendingServiceCall? {
+    guard transaction != 0, let index = transactionIndex(transaction) else { return nil }
+    return snapshot(index)
+  }
+
   private mutating func remove(_ index: Int) {
     unlinkActive(index)
     removeDeadline(index)

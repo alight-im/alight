@@ -98,20 +98,17 @@ private final class LendingFixture {
   private let workSlots: UnsafeMutableBufferPointer<PortCompletionWorkSlot>
   private let waiterSlots: UnsafeMutableBufferPointer<PortCompletionWaiterSlot>
   private let portSlots: UnsafeMutableBufferPointer<PortCompletionPortSlot>
-  private var storage: [UnsafeMutableRawPointer] = []
 
   init(thread: UInt64, waiterSlots waiters: Int = 4, workSlots works: Int = 4, portSlots ports: Int = 2) {
     machine = LendingMachine(thread: thread)
-    func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
-      let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
-      storage.append(UnsafeMutableRawPointer(buffer.baseAddress!))
-      return buffer
-    }
-    workSlots = slab(PortCompletionWorkSlot.self, works)
+    let workBuffer = UnsafeMutableBufferPointer<PortCompletionWorkSlot>.allocate(capacity: works)
+    workSlots = workBuffer
     workSlots.initialize(repeating: PortCompletionWorkSlot())
-    waiterSlots = slab(PortCompletionWaiterSlot.self, waiters)
+    let waiterBuffer = UnsafeMutableBufferPointer<PortCompletionWaiterSlot>.allocate(capacity: waiters)
+    waiterSlots = waiterBuffer
     waiterSlots.initialize(repeating: PortCompletionWaiterSlot())
-    portSlots = slab(PortCompletionPortSlot.self, ports)
+    let portBuffer = UnsafeMutableBufferPointer<PortCompletionPortSlot>.allocate(capacity: ports)
+    portSlots = portBuffer
     portSlots.initialize(repeating: PortCompletionPortSlot())
     waits = .allocate(capacity: 1)
     waits.initialize(
@@ -225,14 +222,17 @@ final class PortCompletionLendingTests: XCTestCase {
       return XCTFail("enrollment failed")
     }
 
-    XCTAssertEqual(f.waits.pointee.worker(for: waiter), server)
-    XCTAssertEqual(f.lending.endWork(source: service, operation: 1), .done)
+    // A newly recorded bare operation takes the lender from the crowded one,
+    // so both owners make progress instead of the older operation collecting
+    // every waiter that arrives.
     XCTAssertEqual(f.waits.pointee.worker(for: waiter), secondServer)
-    XCTAssertEqual(f.machine.effective(secondServer), SchedClass.interactive)
+    XCTAssertEqual(f.lending.endWork(port: f.port, source: service, operation: 2), .done)
+    XCTAssertEqual(f.waits.pointee.worker(for: waiter), server)
+    XCTAssertEqual(f.machine.effective(server), SchedClass.interactive)
 
-    XCTAssertEqual(f.lending.releaseOwner(secondServer), 1)
-    XCTAssertEqual(f.machine.effective(secondServer), SchedClass.background)
-    XCTAssertEqual(f.waits.pointee.owner(source: service, operation: 2), nil)
+    XCTAssertEqual(f.lending.releaseOwner(server), 1)
+    XCTAssertEqual(f.machine.effective(server), SchedClass.background)
+    XCTAssertEqual(f.waits.pointee.owner(port: f.port, source: service, operation: 1), nil)
     _ = f.lending.parkWaiter(ticket)
   }
 }

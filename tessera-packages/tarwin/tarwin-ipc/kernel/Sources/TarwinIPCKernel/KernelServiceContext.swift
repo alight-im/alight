@@ -23,9 +23,12 @@ public enum ServiceResume: Equatable {
   case cancelled
 }
 
-/// What the synchronous calls need from the kernel beyond `CallMachine`: the
-/// scheduler state of the CPU the call runs on, the scheduler's propagation
-/// graph and the service notification between CPUs (Tarwin §16.4, §12.5).
+/// What the synchronous calls need from the kernel beyond `CallMachine`: a
+/// direct-switch handle for the calling CPU's scheduler state, the
+/// scheduler's propagation graph and the service notification between CPUs
+/// (Tarwin §16.4, §12.5). `CPU` is the handle type handed to `onCPU`; it may
+/// copyably name pinned noncopyable processor state, as the production
+/// scheduler's direct CPU does.
 ///
 /// The kernel that supplies this also owns the paths no system call drives,
 /// each a call of `KernelServiceSpace` on the CPU concerned with preemption
@@ -33,8 +36,8 @@ public enum ServiceResume: Equatable {
 /// timer armed for `nextDeadline(on:)`, `withdraw(thread:)` for a parked
 /// receiver whose deadline passed or which is told to stop, and
 /// `threadExited` when a thread ends.
-public protocol ServiceCallMachine: CallMachine {
-  associatedtype CPU: DirectSwitchCPU & ~Copyable
+public protocol ServiceCallMachine: CallMachine, PortCompletionLendingMachine {
+  associatedtype CPU: DirectSwitchCPU
 
   /// The calling thread, as the scheduler names it.
   @_semantics("tarwin.context.any") var thread: UInt64 { get }
@@ -900,15 +903,39 @@ extension KernelServiceContext: ServiceReceiveContext {
                   routing, &pair, objects, machine, routed,
                   retire: { unsafe lifecycle.retire($0) })
               }
-              return machine.withPropagation { graph, baseClass, apply in
-                unsafe services.pointee.receive(
+              let result = machine.withPropagation { graph, baseClass, apply in
+                let received = unsafe services.pointee.receive(
                   endpoint: header, pair: &pair, server: machine.thread, bytes: bytes,
                   names: names, size: &state.pointee.size, table: &table,
                   areaBytes: areaBytes, areaNames: areaNames, areaTransit: areaTransit,
                   transfers: &serviceTransfers, cpu: &cpu, on: index,
                   now: machine.monotonic(), graph: &graph, baseClass: baseClass, apply: apply,
                   notify: { unsafe publishChannelSignals(objects, machine, $0) })
+                // IP-051: the moment an asynchronous request is dequeued its
+                // serving thread is known. Record that thread as the producer
+                // before the reply route below can end the same transaction.
+                // This uses the propagation lock already held for receive;
+                // re-entering the machine boundary here would deadlock it.
+                if case .received(let transaction, _, _) = received,
+                  let routing,
+                  let waits = unsafe routing.completionWaits,
+                  let serverEnd = unsafe pair.end(of: header)
+                {
+                  let callerEnd: ChannelEnd = serverEnd == .a ? .b : .a
+                  let callerHeader = unsafe pair.header(of: callerEnd)
+                  if let callerIndex = unsafe channels.pointee.end(of: callerHeader),
+                    let work = unsafe routing.calls.pointee.completionWork(
+                      end: callerIndex, transaction: transaction)
+                  {
+                    _ = unsafe waits.pointee.beginWork(
+                      port: work.port, source: work.source, operation: work.transaction,
+                      owner: machine.thread, graph: &graph,
+                      baseClass: baseClass, apply: apply)
+                  }
+                }
+                return received
               }
+              return result
             }
             switch received {
             case .received(let transaction, let bytes, let handles):

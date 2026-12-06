@@ -18,7 +18,7 @@ public protocol PortCompletionLendingMachine {
   /// Run `body` on the scheduler's propagation graph under its lock. Called
   /// under a port lock on the enrollment path, so the implementation takes
   /// only the scheduler's propagation lock and never a port or object lock.
-  @_semantics("tarwin.context.any") mutating func withPropagation<R>(
+  @_semantics("tarwin.context.any") func withPropagation<R>(
     _ body: (inout WaitPropagation, (UInt64) -> UInt8?, (UInt64, UInt8) -> Bool) -> R
   ) -> R
 }
@@ -207,19 +207,20 @@ public struct PortCompletionLending<
     beginWork(port: port, source: source, operation: operation, owner: machine.thread)
   }
 
-  /// Record that `(source, operation)` completed, was cancelled or failed.
-  /// Ending unknown work is a no-op as in the underlying table, so duplicate
-  /// terminal paths do not lend twice or release another operation's owner.
+  /// Record that `(port, source, operation)` completed, was cancelled or
+  /// failed. Ending unknown work is a no-op as in the underlying table, so
+  /// duplicate terminal paths do not lend twice or release another
+  /// operation's owner.
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func endWork(
-    source: UInt64, operation: UInt64
+    port: UInt64, source: UInt64, operation: UInt64
   ) -> PortCompletionWaitResult {
     var machine = self.machine
     let waits = unsafe self.waits
     let result = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.endWork(
-        source: source, operation: operation,
+        port: port, source: source, operation: operation,
         graph: &graph, baseClass: baseClass, apply: apply)
     }
     self.machine = machine

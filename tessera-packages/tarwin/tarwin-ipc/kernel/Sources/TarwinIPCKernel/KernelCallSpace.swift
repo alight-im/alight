@@ -313,6 +313,17 @@ public struct KernelCallSpace: ~Copyable, @unchecked Sendable {
     return table != -1 && tables[table].wouldMatchResponse(transaction: transaction)
   }
 
+  /// Non-consuming completion-work identity of `transaction` on `end`, nil
+  /// when no activated asynchronous call has it. The caller holds the end's
+  /// pair lock across lookup and use; the result is how a server dequeue and
+  /// the terminal completion paths agree on one scheduler-donation key.
+  @_semantics("tarwin.context.any")
+  public func completionWork(end: Int, transaction: UInt64) -> ChannelCallCompletionWork? {
+    let table = bound[end]
+    guard table != -1 else { return nil }
+    return tables[table].completionWork(for: transaction)
+  }
+
   /// Take the call a reply with `transaction` answers out of `end`. A call
   /// whose deadline has passed is taken as expired: the deadline won.
   @_semantics("tarwin.context.any")

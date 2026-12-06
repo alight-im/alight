@@ -208,16 +208,47 @@ long_entry:
 .endm
 
 svm_probe:
-    mov $0xc0000080, %ecx
+    /* Match production activation's cold-start proof and order: no earlier
+       host-state owner, then publish and prove VM_HSAVE_PA before EFER.SVME
+       makes VMRUN available. */
+    mov $0xc0010117, %ecx         /* VM_HSAVE_PA */
     rdmsr
-    or $0x1000, %eax              /* EFER.SVME */
-    wrmsr
-    lea svm_host_save(%rip), %rax
-    mov %rax, %rdx
+    or %rdx, %rax
+    jz 1f
+    FAIL 0x2b
+1:  mov $0xc0000080, %ecx         /* IA32_EFER */
+    rdmsr
+    test $0x1000, %eax
+    jz 1f
+    FAIL 0x2d
+1:  lea svm_host_save(%rip), %r8
+    mov %r8, %rax
+    mov %r8, %rdx
     shr $32, %rdx
     mov $0xc0010117, %ecx         /* VM_HSAVE_PA */
     wrmsr
-    mov $HOST_KERNEL_GS_BASE, %rax
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    cmp %r8, %rax
+    je 1f
+    FAIL 0x27
+1:  mov $0xc0000080, %ecx         /* IA32_EFER */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or $0x1000, %rax              /* EFER.SVME */
+    mov %rax, %r9                 /* exact image the write must publish */
+    mov %rax, %rdx
+    shr $32, %rdx
+    wrmsr
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    cmp %r9, %rax
+    je 1f
+    FAIL 0x29
+1:  mov $HOST_KERNEL_GS_BASE, %rax
     mov %rax, %rdx
     shr $32, %rdx
     mov $MSR_KERNEL_GS_BASE, %ecx
@@ -430,16 +461,17 @@ vmx_probe:
     FAIL 0x40
 1:  mov $0x480, %ecx              /* IA32_VMX_BASIC */
     rdmsr
+    and $0x7fffffff, %eax         /* ordinary regions use the 31-bit revision identifier */
     mov %eax, vmxon_region(%rip)
     mov %eax, vmcs_region(%rip)
     xor %r12d, %r12d
     test $0x800000, %edx          /* bit 55: the TRUE capability MSRs exist */
     jz 1f
     mov $0xc, %r12d               /* 0x48d-0x490 instead of 0x481-0x484 */
-1:  lea vmxon_region(%rip), %rax
-    mov %rax, region_pointer(%rip)
-    vmxon region_pointer(%rip)
-    jnbe 1f
+1:  lea vmxon_region(%rip), %rdi
+    call tarwin_x64_vmxon
+    test %rax, %rax
+    jz 1f
     FAIL 0x41
 1:  lea vmcs_region(%rip), %rax
     mov %rax, region_pointer(%rip)
@@ -585,8 +617,11 @@ vmx_probe:
     je 1f
     FAIL 0x84
 1:  CHECK_SENTINELS 0x85
-    vmxoff
-    lea vmx_pass_message(%rip), %rdi
+    call tarwin_x64_vmxoff
+    test %rax, %rax
+    jz 1f
+    FAIL 0x86
+1:  lea vmx_pass_message(%rip), %rdi
     jmp pass
 
 .balign 16

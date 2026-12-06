@@ -77,6 +77,8 @@ for symbol in \
   tarwin_x64_populate_user_copy_faults \
   tarwin_x64_svm_run \
   tarwin_x64_vmx_run \
+  tarwin_x64_vmxon \
+  tarwin_x64_vmxoff \
   tarwin_x64_invlpg \
   tarwin_x64_invpcid \
   tarwin_x64_invpcid_all \

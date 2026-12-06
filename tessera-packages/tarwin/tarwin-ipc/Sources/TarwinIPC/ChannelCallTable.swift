@@ -61,6 +61,23 @@ public struct PendingChannelCall: Equatable {
   }
 }
 
+/// The stable completion-work identity of one activated asynchronous call.
+/// `source` is the channel end KOID stored in the port operation and
+/// `transaction` the service-wire transaction; together they are the exact
+/// key a scheduler-donation table can use without depending on the port's
+/// private slot token. `port` is the completion port reserved for the call.
+public struct ChannelCallCompletionWork: Equatable {
+  public let port: UInt64
+  public let source: UInt64
+  public let transaction: UInt64
+
+  public init(port: UInt64, source: UInt64, transaction: UInt64) {
+    self.port = port
+    self.source = source
+    self.transaction = transaction
+  }
+}
+
 /// Reservation state returned before a request becomes visible. `attachment`
 /// is the opaque token the provider passes as the completion operation's
 /// attachment; generation bits make attachments left behind by a reused slot
@@ -307,6 +324,23 @@ public struct ChannelCallTable: ~Copyable {
   /// tried to answer.
   public func wouldMatchResponse(transaction: UInt64) -> Bool {
     transactions.contains(transaction: transaction)
+  }
+
+  /// Non-consuming lookup of the completion-work identity of an activated
+  /// transaction. Nil means the transaction is absent, still only reserved,
+  /// or internally inconsistent; in the last case the table refuses to mint
+  /// a second identity rather than guessing from partial slot state. The
+  /// caller holds the endpoint's channel lock across lookup and use.
+  public func completionWork(for transaction: UInt64) -> ChannelCallCompletionWork? {
+    guard let service = transactions.lookup(transaction: transaction) else { return nil }
+    let token = decode(service.context)
+    guard token.generation != 0, token.index >= 0, token.index < slots.count,
+      slots[token.index].occupied, slots[token.index].attached,
+      slots[token.index].generation == token.generation,
+      let operation = slots[token.index].operation
+    else { return nil }
+    return ChannelCallCompletionWork(
+      port: service.port, source: operation.source, transaction: transaction)
   }
 
   /// Consume the response's transaction if it names a live call. Expiry wins

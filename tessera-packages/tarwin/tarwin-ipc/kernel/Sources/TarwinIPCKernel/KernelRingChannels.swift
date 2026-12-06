@@ -255,6 +255,44 @@ public struct KernelRingPortContext<
     self.transfers = transfers
   }
 
+  /// Record the thread carrying out parked ring work as its producer. A nil
+  /// table or a machine without the propagation boundary is the explicitly
+  /// uncomposed case; exhaustion is bounded by sizing the table for the
+  /// kernel's operation slots, as IP-051 requires.
+  // Invariant: `ports.completionWaits` is pinned initialized storage. The
+  // caller holds no lock; the machine boundary takes only propagation locks.
+  @_semantics("tarwin.context.any")
+  private func beginCompletionWork(_ operation: PortOperation, port koid: UInt64) {
+    guard let waits = unsafe ports.completionWaits,
+      let boundary = ports.calls.machine as? any PortCompletionLendingMachine
+    else { return }
+    let owner = boundary.thread
+    guard owner != 0 else { return }
+    _ = boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.beginWork(
+        port: koid, source: operation.source,
+        operation: operation.completionKey, owner: owner,
+        graph: &graph, baseClass: baseClass, apply: apply)
+    }
+  }
+
+  /// End parked ring work whether it completed, failed or was cancelled.
+  /// `.absent` covers operations whose lending table was not composed or
+  /// whose work was never begun because cancellation won first.
+  // Invariant: As for `beginCompletionWork`.
+  @_semantics("tarwin.context.any")
+  private func endCompletionWork(_ operation: PortOperation, port koid: UInt64) {
+    guard let waits = unsafe ports.completionWaits,
+      let boundary = ports.calls.machine as? any PortCompletionLendingMachine
+    else { return }
+    _ = boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.endWork(
+        port: koid, source: operation.source,
+        operation: operation.completionKey,
+        graph: &graph, baseClass: baseClass, apply: apply)
+    }
+  }
+
   /// Carry out the channel operations parked on the port, unless another
   /// thread is doing so. The caller holds no lock; this may sleep.
   // Invariant: The port space is the pinned storage the port context was
@@ -291,10 +329,12 @@ public struct KernelRingPortContext<
       if work.cancelled {
         cancelled(work.operation, port: koid)
       } else if work.operands.2 & readFlag != 0 {
+        beginCompletionWork(work.operation, port: koid)
         read(
           work.operation, port: koid, address: work.operands.0, length: bytes,
           handlesAddress: work.operands.1, count: handles)
       } else {
+        beginCompletionWork(work.operation, port: koid)
         write(
           work.operation, port: koid, address: work.operands.0, length: bytes,
           handlesAddress: work.operands.1, count: handles)
@@ -327,6 +367,7 @@ public struct KernelRingPortContext<
       }
       for _ in 0..<woken { notes.wakeOne(port: koid) }
     }
+    endCompletionWork(operation, port: koid)
   }
 
   /// Finish an operation that was cancelled before its work was taken.
@@ -344,6 +385,7 @@ public struct KernelRingPortContext<
       }
       for _ in 0..<woken { notes.wakeOne(port: koid) }
     }
+    endCompletionWork(operation, port: koid)
   }
 
   // Invariant: The buffers the memory owner hands to its body are pinned

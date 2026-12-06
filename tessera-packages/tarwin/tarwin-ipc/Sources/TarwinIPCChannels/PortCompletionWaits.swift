@@ -156,8 +156,11 @@ public struct PortCompletionWaits: ~Copyable {
 
   private static func mixed(_ key: UInt64) -> UInt64 { mixedIdentifier(key) }
 
-  private func keyBucket(_ source: UInt64, _ operation: UInt64) -> Int {
-    reducedBucket(Self.mixed(source ^ (operation &* 0x9e37_79b9_7f4a_7c15)), slots: works.count)
+  private func keyBucket(_ port: UInt64, _ source: UInt64, _ operation: UInt64) -> Int {
+    reducedBucket(
+      Self.mixed(
+        port ^ (source &* 0x9e37_79b9_7f4a_7c15) ^ (operation &* 0xbf58_476d_1ce4_e5b9)),
+      slots: works.count)
   }
 
   private func ownerBucket(_ owner: UInt64) -> Int {
@@ -172,10 +175,12 @@ public struct PortCompletionWaits: ~Copyable {
     reducedBucket(Self.mixed(port), slots: ports.count)
   }
 
-  private func workIndex(_ source: UInt64, _ operation: UInt64) -> Int? {
-    var index = works[keyBucket(source, operation)].keyHead
+  private func workIndex(port: UInt64, source: UInt64, operation: UInt64) -> Int? {
+    var index = works[keyBucket(port, source, operation)].keyHead
     while index >= 0 {
-      if works[index].source == source, works[index].operation == operation { return index }
+      if ports[works[index].port].port == port, works[index].source == source,
+        works[index].operation == operation
+      { return index }
       index = works[index].keyNext
     }
     return nil
@@ -395,7 +400,9 @@ public struct PortCompletionWaits: ~Copyable {
     baseClass: (UInt64) -> UInt8?, apply: (UInt64, UInt8) -> Bool
   ) -> PortCompletionWaitResult {
     guard port != 0, source != 0, operation != 0, owner != 0 else { return .invalid }
-    guard workIndex(source, operation) == nil else { return .duplicate }
+    guard workIndex(port: port, source: source, operation: operation) == nil else {
+      return .duplicate
+    }
     let free = freeWork
     guard free >= 0, let record = portRecord(port) else { return .noSpace }
     freeWork = works[free].nextFree
@@ -408,7 +415,7 @@ public struct PortCompletionWaits: ~Copyable {
     works[free].lenderHead = -1
     works[free].shareList = .single
 
-    let key = keyBucket(source, operation)
+    let key = keyBucket(port, source, operation)
     works[free].keyPrev = -1
     works[free].keyNext = works[key].keyHead
     if works[free].keyNext >= 0 { works[works[free].keyNext].keyPrev = free }
@@ -483,7 +490,10 @@ public struct PortCompletionWaits: ~Copyable {
     if keyPrev >= 0 {
       works[keyPrev].keyNext = keyNext
     } else {
-      works[keyBucket(works[work].source, works[work].operation)].keyHead = keyNext
+      works[
+        keyBucket(
+          ports[works[work].port].port, works[work].source, works[work].operation)
+      ].keyHead = keyNext
     }
     if keyNext >= 0 { works[keyNext].keyPrev = keyPrev }
     let ownerPrev = works[work].ownerPrev
@@ -539,13 +549,16 @@ public struct PortCompletionWaits: ~Copyable {
   }
 
   /// The operation's completion was posted, or it was cancelled or failed.
-  /// Its lenders move to the port's other operations, or lend nothing when
-  /// there are none.
+  /// `(port, source, operation)` is matched exactly: equal serials issued by
+  /// different completion ports never end one another. Its lenders move to
+  /// the port's other operations, or lend nothing when there are none.
   public mutating func endWork(
-    source: UInt64, operation: UInt64, graph: inout WaitPropagation,
+    port: UInt64, source: UInt64, operation: UInt64, graph: inout WaitPropagation,
     baseClass: (UInt64) -> UInt8?, apply: (UInt64, UInt8) -> Bool
   ) -> PortCompletionWaitResult {
-    guard let work = workIndex(source, operation) else { return .absent }
+    guard let work = workIndex(port: port, source: source, operation: operation) else {
+      return .absent
+    }
     return removeWork(work, graph: &graph, baseClass: baseClass, apply: apply)
       ? .done : .inconsistent
   }
@@ -670,12 +683,12 @@ public struct PortCompletionWaits: ~Copyable {
 
   /// How many blocked threads are paired with an operation, or nil when the
   /// operation is not recorded.
-  public func lenders(source: UInt64, operation: UInt64) -> Int? {
-    workIndex(source, operation).map { works[$0].lenders }
+  public func lenders(port: UInt64, source: UInt64, operation: UInt64) -> Int? {
+    workIndex(port: port, source: source, operation: operation).map { works[$0].lenders }
   }
 
   /// The thread recorded as working on an operation.
-  public func owner(source: UInt64, operation: UInt64) -> UInt64? {
-    workIndex(source, operation).map { works[$0].owner }
+  public func owner(port: UInt64, source: UInt64, operation: UInt64) -> UInt64? {
+    workIndex(port: port, source: source, operation: operation).map { works[$0].owner }
   }
 }

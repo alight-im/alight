@@ -1,7 +1,9 @@
 #!/bin/sh
 # Execute the real x64 guest-entry routines on a processor that has the
 # extension: SVM on QEMU's emulated AMD CPU, and VMX through KVM when this
-# machine is an Intel host that offers nested virtualization.
+# machine is an Intel host that offers nested virtualization. The VMX run
+# enters and leaves root operation through the same VMXON/VMXOFF objects the
+# architecture exposes to the kernel.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

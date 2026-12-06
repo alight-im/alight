@@ -13,6 +13,9 @@ final class CompletionPortTests: XCTestCase {
       let timer = port.reserve(object: 80, key: 1, kind: 2)!
       XCTAssertEqual([signal.source, timer.source], [70, 80])
       XCTAssertNotEqual(signal.kind, timer.kind)
+      XCTAssertNotEqual(signal.completionKey, 0)
+      XCTAssertNotEqual(timer.completionKey, 0)
+      XCTAssertNotEqual(signal.completionKey, timer.completionKey)
       var scheduled: [PortOperation] = []
       XCTAssertEqual(port.cancelWithSource(key: 1) { _, op in scheduled.append(op) }, 2)
       XCTAssertEqual(Set(scheduled.map(\.source)), [70, 80])
