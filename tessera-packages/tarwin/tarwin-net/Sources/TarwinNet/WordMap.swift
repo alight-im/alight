@@ -167,6 +167,14 @@ public struct WordMap {
     return true
   }
 
+  /// Visit every occupied position exactly once. Positions are probe-table
+  /// slots, not insertion or key order; callers that need a semantic order
+  /// must keep it separately. The closure runs synchronously and must not
+  /// mutate the map it is visiting.
+  public func forEachPosition(_ body: (Int) -> Void) {
+    for slot in 0..<slotCount where words[record(slot)] != 0 { body(slot) }
+  }
+
   /// Move every key and its values into `other`, which must be empty, hold
   /// at least `count` keys and have the same value width. False, changing
   /// nothing, otherwise. This map is empty afterwards.

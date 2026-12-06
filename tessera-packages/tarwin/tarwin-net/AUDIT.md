@@ -187,6 +187,19 @@ conditions are implemented and regression-tested.
     the worker wake deadline. The ≤ 8 µs round-trip target remains
     unmeasured on reference hardware.
 
+RFC 6724 mechanism evidence: `IPv6AddressPolicyTable` is fixed-memory
+composable policy configuration, with exact-prefix replacement, removal,
+move and longest-prefix lookup. The source selector consumes it as an
+override/fallback layer and the new destination selector orders usable
+destination/source pairs through rules 2–10, including scoped comparison,
+mobility reversal, custom precedence/labels, native-transition evidence,
+mapped IPv4 participation and stable ties. Wire-order conformance tests and
+dual-stack default-policy examples live in
+`ipv6/Tests/TarwinNetIPv6Tests/IPv6AddressSelectionTests.swift`. Applying a
+custom policy table across a production multi-interface network service
+remains composition integration; per-interface workers still perform the
+smaller source-inventory choice documented in `NetWorker`.
+
 ## §21.2 Endpoints — zero copy
 
 11. **Zero-copy transmit.** Spec: "Sends of large buffers pin pages and
@@ -786,11 +799,50 @@ membership source selection traverse the fixed list in assignment order.
 Behavioral coverage proves over-limit replacement leaves the old inventory
 intact and that registration limits reach worker composition.
 
+NET-135 converts the worker's endpoint-object binding table. One
+`EndpointBindingStore` owns the measured words of an
+`EndpointBindingTable`; endpoint admission checks the configured endpoint
+limit before attribution or metadata side effects, rebinding an existing
+object never allocates new table memory, destruction uses backward-shift
+exact-key removal, endpoint-record publication visits fixed table slots,
+and hosted composition no longer grows a Swift dictionary for object
+bindings. Exact shape, oracle churn, deletion iteration, move and worker
+admission coverage live in `tests/TarwinNetTests/EndpointTable.swift`; the
+underlying exact-key scale guarantee remains covered by
+`WordMapBenchmarkTests`.
+
+NET-136 converts the worker's reverse endpoint attribution. Readiness and
+delivery events arrive from the pump as connection, session or listener
+identifiers but are owned by endpoint objects; those three indexes are now
+`EndpointReverseTable` exact-key tables over one fixed word allocation in
+`EndpointReverseStore`. Connection and session indexes admit at most one
+association per endpoint object; the listener index admits two because one
+dual-stack listener endpoint owns a primary IPv6 listener and its IPv4
+shadow. Rebinding removes old transport identities before publishing new
+ones, destruction uses exact-key removal, and a full index is impossible in
+correct geometry because admission is bounded by the same endpoint limit.
+Exact replacement, capacity atomicity, oracle churn, deletion independence
+and capacity-edge behavior are covered in
+`tests/TarwinNetTests/EndpointTable.swift`; the underlying fixed-probe cost
+guarantee remains `WordMapBenchmarkTests`.
+
+NET-137 converts endpoint creation metadata. Family, protocol, the
+creation-time dual-stack bit and the pre-bind IpV6Only override are one
+`EndpointMetadataTable` record per endpoint object in fixed owner memory,
+rather than one dictionary for metadata and another for overrides. Creation
+still publishes metadata only after endpoint admission succeeds, explicit
+pre-bind mutation preserves the absent/false distinction, destruction
+removes the record with the binding, and readback decodes the same fixed
+record. Exact round-trip, override mutation, capacity atomicity and removal
+coverage live in `tests/TarwinNetTests/EndpointTable.swift`.
+
 Not converted: the rest of the pump and the worker remain classes holding
-dictionaries and arrays of connections, sessions, mailboxes, endpoint
-objects and queued operations, and the other unconverted files of
-`Sources/TarwinNet` remain hosted. Pipe memory geometry, pipe protocol
-mechanics, active Fast Open cookie-cache geometry, loopback reinjection
-memory and interface-address inventory no longer belong to that remainder.
-The remaining conversion is therefore the rest of the pump/worker owner
-graph and retirement or externalization of hosted compatibility adapters.
+dictionaries and arrays of connections, sessions, mailboxes, listener
+alternate/canonical maps, endpoint option state and queued operations, and
+the other unconverted files of `Sources/TarwinNet` remain hosted. Pipe
+memory geometry, pipe protocol mechanics, active Fast Open cookie-cache
+geometry, loopback reinjection memory, interface-address inventory, endpoint
+object bindings, reverse endpoint attribution and endpoint creation metadata
+no longer belong to that remainder. The remaining conversion is therefore
+the rest of the pump/worker owner graph and retirement or externalization of
+hosted compatibility adapters.

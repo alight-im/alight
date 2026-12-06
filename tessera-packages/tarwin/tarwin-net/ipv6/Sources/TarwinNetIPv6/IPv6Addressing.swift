@@ -265,7 +265,8 @@ public enum IPv6SourceSelection {
   public static func better(
     candidate: IPv6SourceCandidate, than current: IPv6SourceCandidate,
     destination: NetAddress, outgoingInterface: UInt32? = nil,
-    preferTemporary: Bool = true, preferHome: Bool = true
+    preferTemporary: Bool = true, preferHome: Bool = true,
+    policy table: IPv6AddressPolicyTable? = nil
   ) -> Bool {
     // Rule 1: prefer the same address.
     if (candidate.address == destination) != (current.address == destination) {
@@ -314,9 +315,9 @@ public enum IPv6SourceSelection {
 
     // Rule 6: prefer matching policy labels. The default table is the
     // normative fallback; richer composition tables layer over it.
-    let destinationLabel = IPv6DefaultAddressPolicy.facts(for: destination).label
-    let candidateLabel = IPv6DefaultAddressPolicy.facts(for: candidate.address).label
-    let currentLabel = IPv6DefaultAddressPolicy.facts(for: current.address).label
+    let destinationLabel = IPv6DefaultAddressPolicy.facts(for: destination, policy: table).label
+    let candidateLabel = IPv6DefaultAddressPolicy.facts(for: candidate.address, policy: table).label
+    let currentLabel = IPv6DefaultAddressPolicy.facts(for: current.address, policy: table).label
     if (candidateLabel == destinationLabel) != (currentLabel == destinationLabel) {
       return candidateLabel == destinationLabel
     }
@@ -340,7 +341,8 @@ public enum IPv6SourceSelection {
   /// set is empty.
   public static func choose<C: Collection>(
     destination: NetAddress, outgoingInterface: UInt32? = nil,
-    preferTemporary: Bool = true, preferHome: Bool = true, candidates: C
+    preferTemporary: Bool = true, preferHome: Bool = true, candidates: C,
+    policy table: IPv6AddressPolicyTable? = nil
   ) -> IPv6SourceCandidate? where C.Element == IPv6SourceCandidate {
     guard destination.isV6, !destination.isUnspecified else { return nil }
     var best: IPv6SourceCandidate?
@@ -349,7 +351,7 @@ public enum IPv6SourceSelection {
         if better(
           candidate: candidate, than: current, destination: destination,
           outgoingInterface: outgoingInterface, preferTemporary: preferTemporary,
-          preferHome: preferHome)
+          preferHome: preferHome, policy: table)
         { best = candidate }
       } else {
         best = candidate

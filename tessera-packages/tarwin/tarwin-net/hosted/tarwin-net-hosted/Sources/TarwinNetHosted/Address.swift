@@ -147,6 +147,17 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
       && bytes[11] == 0xff
   }
 
+  /// The IPv4-mapped IPv6 spelling of an IPv4 address; nil for IPv6. This
+  /// is endpoint-surface spelling only: the wire transport remains IPv4 and
+  /// the mapped form never carries a zone.
+  public var ipv4Mapped: NetAddress? {
+    guard family == .v4 else { return nil }
+    return NetAddress([
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0xff, 0xff, bytes[0], bytes[1], bytes[2], bytes[3],
+    ], port: port)
+  }
+
   /// Unscoped IPv4-mapped IPv6 addresses are judged as the IPv4 address
   /// they carry. A mapped address with a zone stays IPv6: dropping the
   /// scope would make two different peers compare equal.
