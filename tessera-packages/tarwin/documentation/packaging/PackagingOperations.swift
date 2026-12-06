@@ -44,7 +44,7 @@ enum PackagingOperationsGuide {
         """#)
 
         DocText(#"""
-        For a train package or macOS transport the subject is the artifact's whole byte object. Train-package evidence uses the size and digest the archive validation pass itself proved rather than reopening the mutable input afterward. ZIP64 validation likewise hashes the exact local-record, object, central-directory and end-record sequence it checks and extracts, while UDIF validation hashes the ordered media, XML and trailer bytes whose checksums and structure it checks. Transport evidence therefore comes from validation reports that carry the artifact digest, never from a second open of a mutable path. For a release layout the subject is the canonical TRL1 inventory and for a bundle the canonical TRB1 inventory, so the record stays small while remaining tied to the object digests validation established. Evidence output is atomic and never overwrites an existing audit record.
+        For a train package, macOS transport or recovery image the subject is the artifact's whole byte object. Train-package evidence uses the size and digest the archive validation pass itself proved rather than reopening the mutable input afterward. ZIP64 validation likewise hashes the exact local-record, object, central-directory and end-record sequence it checks and extracts, while UDIF validation hashes the ordered media, XML and trailer bytes whose checksums and structure it checks. Recovery volume and disk-image validation reproduce the deterministic artifact authenticated inputs imply and hash the presented image during that exact comparison pass. Carried and bootable recovery-media validation similarly hash a canonical framed path, size and byte transcript during the same streaming comparison that proves every media byte equal to its authenticated input; ignored macOS metadata never enters that transcript. Evidence therefore comes from validation reports that carry the artifact or transcript digest, never from a second open of a mutable path. For a release layout the subject is the canonical TRL1 inventory and for a bundle the canonical TRB1 inventory. An exact local mirror payload has no inventory object, so its subject is the canonical extracted-tree digest whose framed path, size and byte transcript extraction established while writing the authenticated objects and validation carried across byte-for-byte comparison; its byte count is the aggregate compared object bytes. The record stays small while remaining tied to the object digests validation established. Evidence output is atomic and never overwrites an existing audit record.
         """#)
 
         DocCode(#"""
@@ -91,7 +91,7 @@ enum PackagingOperationsGuide {
         """#)
 
         DocText(#"""
-        Recovery media use `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the carried-media layout, `stageBootableRecoveryMedia` and `validateBootableRecoveryMedia` for authenticated bootable recovery media, `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage` for the reproducible raw FAT recovery artifact, and `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage` for the GPT-partitioned physical recovery artifact.
+        Recovery media use `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the carried-media layout, `stageBootableRecoveryMedia` and `validateBootableRecoveryMedia` for authenticated bootable recovery media, `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage` for the exact reproducible raw FAT recovery artifact, and `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage` for the exact reproducible GPT-partitioned physical recovery artifact. The `validateTrainRecoveryMediaArtifact`, `validateBootableRecoveryMediaArtifact` and `validateBootableRecovery*ImageArtifact` forms return the complete tree transcript or image size and digest established by exact comparison for validation evidence.
         """#)
 
         DocText(#"""
@@ -99,7 +99,7 @@ enum PackagingOperationsGuide {
         """#)
 
         DocText(#"""
-        Validation audit uses the `make*ValidationEvidence` constructors for packages, layouts, macOS transports and bundles; `emitTrainValidationEvidence` for atomic no-overwrite output; `verifyTrainValidationEvidence` and `checkTrainValidationEvidence` for retained-record parsing and exact reproduction; and the `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the canonical TVV1 record.
+        Validation audit uses the `make*ValidationEvidence` constructors for packages, layouts, macOS transports, bundles, carried and bootable recovery media, recovery volume/disk images and exact mirror object payloads; `emitTrainValidationEvidence` for atomic no-overwrite output; `verifyTrainValidationEvidence` and `checkTrainValidationEvidence` for retained-record parsing and exact reproduction; and the `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the canonical TVV1 record.
         """#)
 
         DocText("Command surfaces").docHeading(1).tocID("command-surfaces")

@@ -49,11 +49,20 @@ public struct TrainMirrorLayoutReport: Equatable {
   public var objects: Int
   /// Bytes staged or byte-compared, every object once.
   public var bytes: UInt64
+  /// Canonical digest of the exact object tree, established while extraction
+  /// wrote the objects and carried across the byte-for-byte comparison or
+  /// staging boundary. The digest transcript frames every object's path and
+  /// size before its bytes in canonical archive order.
+  public var treeDigest: Digest256
 
-  public init(train: TrainPublicationReport, objects: Int, bytes: UInt64) {
+  public init(
+    train: TrainPublicationReport, objects: Int, bytes: UInt64,
+    treeDigest: Digest256 = .zero
+  ) {
     self.train = train
     self.objects = objects
     self.bytes = bytes
+    self.treeDigest = treeDigest
   }
 }
 
@@ -230,7 +239,8 @@ private func stageTrainMirrorLayout(
   moved = true
   let bytes = contents.entries.reduce(UInt64(0)) { $0 + $1.size }
   return TrainMirrorLayoutReport(
-    train: report, objects: contents.entries.count, bytes: bytes)
+    train: report, objects: contents.entries.count, bytes: bytes,
+    treeDigest: contents.extractedTreeDigest)
 }
 
 /// Stage the exact document tree release automation uploads for one train.
@@ -269,10 +279,13 @@ public func validateTrainMirrorLayout(
   package: String, mirror: String, options: TrainPublicationValidationOptions
 ) throws -> TrainMirrorLayoutReport {
   try validatedOptions(options)
-  return try withValidatedTrainPackage(path: package, options: options) { extraction, report in
+  return try withValidatedTrainPackageArtifact(
+    path: package, options: options
+  ) { extraction, report, contents in
     let compared = try compareMirrorLayout(extraction: extraction, mirror: mirror)
     return TrainMirrorLayoutReport(
-      train: report, objects: compared.objects, bytes: compared.bytes)
+      train: report, objects: compared.objects, bytes: compared.bytes,
+      treeDigest: contents.extractedTreeDigest)
   }
 }
 
@@ -282,11 +295,16 @@ func validateTrainMirrorLayout(
   package: String, mirror: String, authority: TrainPackageAuthority,
   securityFloor: UInt64 = 0
 ) throws -> TrainMirrorLayoutReport {
-  try withValidatedTrainPackage(
-    path: package, authority: authority, securityFloor: securityFloor
-  ) { extraction, report in
+  try withValidatedExtractedArchive(
+    path: package,
+    validate: { extraction in
+      try validateTrainPublication(
+        directory: extraction, authority: authority, securityFloor: securityFloor)
+    }
+  ) { extraction, report, contents in
     let compared = try compareMirrorLayout(extraction: extraction, mirror: mirror)
     return TrainMirrorLayoutReport(
-      train: report, objects: compared.objects, bytes: compared.bytes)
+      train: report, objects: compared.objects, bytes: compared.bytes,
+      treeDigest: contents.extractedTreeDigest)
   }
 }

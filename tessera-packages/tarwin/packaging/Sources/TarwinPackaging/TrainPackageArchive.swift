@@ -120,11 +120,17 @@ public struct TrainPackageContents: Equatable {
   /// alone leaves this zero; verification, extraction and packing establish it.
   public var wholePackageDigest: Digest256
   public var packageBytes: UInt64
+  /// Canonical digest of the publication tree as extraction wrote it: every
+  /// entry in archive order, framed by path and declared size, followed by
+  /// the bytes written for that entry. Parsing or verifying the archive does
+  /// not write a tree and leaves this zero; extraction establishes it in the
+  /// same pass that writes and rehashes every object.
+  public var extractedTreeDigest: Digest256
 
   public init(
     train: TarwinTrainVersion, securityVersion: UInt64, systemRoot: Digest256,
     entries: [TrainPackageEntry], packageDigest: Digest256, packageBytes: UInt64,
-    wholePackageDigest: Digest256 = .zero
+    wholePackageDigest: Digest256 = .zero, extractedTreeDigest: Digest256 = .zero
   ) {
     self.train = train
     self.securityVersion = securityVersion
@@ -133,6 +139,7 @@ public struct TrainPackageContents: Equatable {
     self.packageDigest = packageDigest
     self.wholePackageDigest = wholePackageDigest
     self.packageBytes = packageBytes
+    self.extractedTreeDigest = extractedTreeDigest
   }
 }
 
@@ -679,6 +686,25 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
   return contents
 }
 
+private func updateTreeDigestWord(_ hash: inout SHA256, _ value: UInt64) {
+  var frame = [UInt8](repeating: 0, count: 8)
+  for index in 0..<8 { frame[index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+  frame.withUnsafeBytes { hash.update($0) }
+}
+
+private func updateTreeDigestBytes(_ hash: inout SHA256, _ bytes: [UInt8]) {
+  bytes.withUnsafeBytes { hash.update($0) }
+}
+
+private func updateTreeDigestEntryHeader(
+  _ hash: inout SHA256, path: String, size: UInt64
+) {
+  let pathBytes = Array(path.utf8)
+  updateTreeDigestWord(&hash, UInt64(pathBytes.count))
+  updateTreeDigestBytes(&hash, pathBytes)
+  updateTreeDigestWord(&hash, size)
+}
+
 /// Verify an archive and extract its objects into a directory, reproducing
 /// the original publication tree byte for byte. The directory must not
 /// exist: extraction never merges into or overwrites existing content. The
@@ -697,7 +723,7 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
 func extractTrainPackage(
   path: String, directory: String, durable: Bool
 ) throws -> TrainPackageContents {
-  let contents = try verifyTrainPackage(path: path)
+  var contents = try verifyTrainPackage(path: path)
   let root = URL(fileURLWithPath: directory, isDirectory: true)
   guard !FileManager.default.fileExists(atPath: root.path) else {
     throw TrainPackageArchiveError.extractionConflict(directory)
@@ -714,7 +740,15 @@ func extractTrainPackage(
   }
   defer { try? source.close() }
   let dataStart = UInt64(trainPackageHeaderBytes + contents.entries.count * trainPackageRecordBytes)
+  var treeHash = SHA256()
+  // Domain-separate the logical publication-tree transcript from every whole
+  // archive digest. Entry order is already canonical archive order, and each
+  // object's declared size is framed before its bytes, so concatenated object
+  // data cannot shift a record boundary without changing the digest input.
+  updateTreeDigestBytes(&treeHash, Array("TPK1-extracted-tree\0".utf8))
+  updateTreeDigestWord(&treeHash, UInt64(contents.entries.count))
   for entry in contents.entries {
+    updateTreeDigestEntryHeader(&treeHash, path: entry.path, size: entry.size)
     let target = objectFileURL(stagingRoot, entry.path)
     do {
       try FileManager.default.createDirectory(
@@ -736,7 +770,10 @@ func extractTrainPackage(
         guard UInt64(piece.count) == amount else {
           throw TrainPackageArchiveError.malformedArchive("short object " + entry.path)
         }
-        piece.withUnsafeBytes { extractedHash.update($0) }
+        piece.withUnsafeBytes {
+          extractedHash.update($0)
+          treeHash.update($0)
+        }
         try output.write(contentsOf: piece)
         remaining -= amount
       }
@@ -766,5 +803,6 @@ func extractTrainPackage(
     catch { throw TrainPackageArchiveError.unwritable(directory) }
   }
   moved = true
+  contents.extractedTreeDigest = treeHash.finish()
   return contents
 }

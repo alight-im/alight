@@ -10,6 +10,7 @@ let package = Package(
   products: [.library(name: "TarwinIPCKernel", targets: ["TarwinIPCKernel"])],
   dependencies: [
     .package(name: "TarwinIPC", path: ".."),
+    .package(name: "TarwinIPCServices", path: "../services"),
     .package(name: "TarwinSyscall", path: "../../tarwin-syscall"),
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
     .package(name: "TarwinChannelCalls", path: "../../tarwin-syscall/channel-calls"),
@@ -42,6 +43,7 @@ let package = Package(
       dependencies: [
         "TarwinIPCKernel",
         .product(name: "TarwinIPCRoundTrip", package: "TarwinIPC"),
+        .product(name: "TarwinIPCServices", package: "TarwinIPCServices"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinSchedKernel", package: "TarwinSchedKernel"),

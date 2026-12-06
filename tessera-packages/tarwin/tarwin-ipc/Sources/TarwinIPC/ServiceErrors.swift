@@ -15,6 +15,21 @@ public struct ServiceWireError: Equatable {
     self.flags = flags
     self.detail = detail
   }
+
+  /// Whether these fields form one exact structured Error on the wire:
+  /// a known nonzero code owned by its subsystem, the detail shape that
+  /// code defines and exactly the flags the code implies. DeviceKit's
+  /// reserved errors are exact when they are owned by DeviceKit, because
+  /// that subsystem owns their detail and backend-flag meanings.
+  ///
+  /// Producers use this before publishing an error reply. A service loop
+  /// must never put a malformed generated error on the wire merely because
+  /// the 16-byte body physically fits: exactness is part of the contract
+  /// the client and the kernel's completion mapping rely on.
+  public var isWireExact: Bool {
+    let packed = UInt64(code) | UInt64(subsystem) << 32 | UInt64(flags) << 48
+    return errorWireExactnessIssue(packed: packed, detail: detail) == nil
+  }
 }
 
 @inline(__always)

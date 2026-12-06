@@ -147,3 +147,10 @@ DeviceRoot.createSlot
 DeviceRoot.change
 DeviceRoot.snapshotNode
 DeviceRoot.changeEvent
+
+# §11.4: exception-lane attachment and exact exchange answers, authorized by
+# the Debug resource (decision EX-223)
+@0x10b00
+Debug.answerException
+Debug.bindException
+Debug.unbindException

@@ -62,6 +62,186 @@ private func fileSHA256(_ url: URL) throws -> Digest256 {
   return hash.finish()
 }
 
+private let testUDIFTrailerBytes = 512
+private let testUDIFChecksumFieldBytes = 136
+
+private let testUDIFCRC32Table: [UInt32] = (0..<256).map { seed in
+  var crc = UInt32(seed)
+  for _ in 0..<8 {
+    crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xedb8_8320 : crc >> 1
+  }
+  return crc
+}
+
+private func testCRC32(_ bytes: UnsafeRawBufferPointer, state initial: UInt32 = 0xffff_ffff) -> UInt32 {
+  var state = initial
+  for byte in bytes {
+    state = testUDIFCRC32Table[Int((state ^ UInt32(byte)) & 0xff)] ^ (state >> 8)
+  }
+  return state
+}
+
+private func testCRC32Finish(_ state: UInt32) -> UInt32 { ~state }
+
+private func testCRC32(_ bytes: [UInt8]) -> UInt32 {
+  testCRC32Finish(bytes.withUnsafeBytes { testCRC32($0) })
+}
+
+private func putTestBigWord(_ bytes: inout [UInt8], at offset: Int, value: UInt64, count: Int) {
+  for index in 0..<count {
+    bytes[offset + index] = UInt8((value >> UInt64((count - index - 1) * 8)) & 0xff)
+  }
+}
+
+private func testBigWord(_ bytes: [UInt8], at offset: Int, count: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<count { value = (value << 8) | UInt64(bytes[offset + index]) }
+  return value
+}
+
+private func testUDIFChecksumBytes(_ crc: UInt32) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: testUDIFChecksumFieldBytes)
+  putTestBigWord(&bytes, at: 0, value: 2, count: 4)
+  putTestBigWord(&bytes, at: 4, value: 32, count: 4)
+  putTestBigWord(&bytes, at: 8, value: UInt64(crc), count: 4)
+  return bytes
+}
+
+private func testUDIFBlockTable(sectorCount: UInt64, mediaBytes: UInt64, crc: UInt32) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: 284)
+  bytes[0] = 0x6d
+  bytes[1] = 0x69
+  bytes[2] = 0x73
+  bytes[3] = 0x68
+  putTestBigWord(&bytes, at: 4, value: 1, count: 4)
+  putTestBigWord(&bytes, at: 16, value: sectorCount, count: 8)
+  bytes.replaceSubrange(64..<200, with: testUDIFChecksumBytes(crc))
+  putTestBigWord(&bytes, at: 200, value: 2, count: 4)
+  putTestBigWord(&bytes, at: 204, value: 1, count: 4)
+  putTestBigWord(&bytes, at: 208, value: 13, count: 4)
+  putTestBigWord(&bytes, at: 220, value: sectorCount, count: 8)
+  putTestBigWord(&bytes, at: 236, value: mediaBytes, count: 8)
+  putTestBigWord(&bytes, at: 244, value: 0xffff_ffff, count: 4)
+  putTestBigWord(&bytes, at: 252, value: sectorCount, count: 8)
+  putTestBigWord(&bytes, at: 268, value: mediaBytes, count: 8)
+  return bytes
+}
+
+private func testUDIFXML(sectorCount: UInt64, mediaBytes: UInt64, crc: UInt32) -> [UInt8] {
+  let table = testUDIFBlockTable(sectorCount: sectorCount, mediaBytes: mediaBytes, crc: crc)
+  let unwrapped = Data(table).base64EncodedString()
+  var encodedLines: [String] = []
+  var encodedPosition = unwrapped.startIndex
+  while encodedPosition < unwrapped.endIndex {
+    let end = unwrapped.index(encodedPosition, offsetBy: 68, limitedBy: unwrapped.endIndex)
+      ?? unwrapped.endIndex
+    encodedLines.append(String(unwrapped[encodedPosition..<end]))
+    encodedPosition = end
+  }
+  let encoded = encodedLines.joined(separator: "\n\t\t\t\t")
+  let name = "Master Boot Record (MBR : 0)"
+  let text = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+    \t<key>resource-fork</key>
+    \t<dict>
+    \t\t<key>blkx</key>
+    \t\t<array>
+    \t\t\t<dict>
+    \t\t\t\t<key>Attributes</key>
+    \t\t\t\t<string>0x0050</string>
+    \t\t\t\t<key>CFName</key>
+    \t\t\t\t<string>\(name)</string>
+    \t\t\t\t<key>Data</key>
+    \t\t\t\t<data>
+    \t\t\t\t\(encoded)
+    \t\t\t\t</data>
+    \t\t\t\t<key>ID</key>
+    \t\t\t\t<string>-1</string>
+    \t\t\t\t<key>Name</key>
+    \t\t\t\t<string>\(name)</string>
+    \t\t\t</dict>
+    \t\t</array>
+    \t\t<key>plst</key>
+    \t\t<array/>
+    \t</dict>
+    </dict>
+    </plist>
+    """
+  return Array(text.utf8)
+}
+
+private func testUDIFTrailer(
+  mediaBytes: UInt64, sectorCount: UInt64, xmlLength: UInt64,
+  dataCRC: UInt32, masterCRC: UInt32
+) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: testUDIFTrailerBytes)
+  bytes[0] = 0x6b
+  bytes[1] = 0x6f
+  bytes[2] = 0x6c
+  bytes[3] = 0x79
+  putTestBigWord(&bytes, at: 4, value: 4, count: 4)
+  putTestBigWord(&bytes, at: 8, value: UInt64(testUDIFTrailerBytes), count: 4)
+  putTestBigWord(&bytes, at: 12, value: 1, count: 4)
+  putTestBigWord(&bytes, at: 32, value: mediaBytes, count: 8)
+  bytes.replaceSubrange(80..<216, with: testUDIFChecksumBytes(dataCRC))
+  putTestBigWord(&bytes, at: 216, value: mediaBytes, count: 8)
+  putTestBigWord(&bytes, at: 224, value: xmlLength, count: 8)
+  bytes.replaceSubrange(352..<488, with: testUDIFChecksumBytes(masterCRC))
+  putTestBigWord(&bytes, at: 488, value: 1, count: 4)
+  putTestBigWord(&bytes, at: 492, value: sectorCount, count: 8)
+  return bytes
+}
+
+/// Put one foreign byte into parser-invisible FAT boot-sector slack, then
+/// reseal the UDIF container around it. Semantic validation can still extract
+/// the same authenticated release from the result, so rejection is evidence
+/// that validation enforces exact artifact reproduction rather than accepting
+/// a merely equivalent filesystem spelling.
+private func writeForeignBootSlackByteWithValidUDIFChecksums(image: URL) throws {
+  let partitionOffset = UInt64(2048 * 512)
+  let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: image.path))
+  defer { try? handle.close() }
+  try handle.seek(toOffset: 0)
+  let mbr = try XCTUnwrap(try handle.read(upToCount: 512))
+  XCTAssertEqual(mbr.count, 512)
+  let countBytes = [UInt8](mbr[458..<462])
+  let partitionSectors = UInt64(countBytes[0]) | UInt64(countBytes[1]) << 8
+    | UInt64(countBytes[2]) << 16 | UInt64(countBytes[3]) << 24
+  let sectorCount = 2048 + partitionSectors
+  let mediaBytes = sectorCount * 512
+  let slackOffset = partitionOffset + 100
+
+  try handle.seek(toOffset: slackOffset)
+  let byte = try XCTUnwrap(try handle.read(upToCount: 1))
+  try handle.seek(toOffset: slackOffset)
+  try handle.write(contentsOf: Data([byte[0] ^ 1]))
+
+  var crcState: UInt32 = 0xffff_ffff
+  var position: UInt64 = 0
+  while position < mediaBytes {
+    let amount = min(UInt64(1024 * 1024), mediaBytes - position)
+    try handle.seek(toOffset: position)
+    let piece = try XCTUnwrap(try handle.read(upToCount: Int(amount)))
+    XCTAssertEqual(UInt64(piece.count), amount)
+    crcState = piece.withUnsafeBytes { testCRC32($0, state: crcState) }
+    position += amount
+  }
+  let mediaCRC = testCRC32Finish(crcState)
+  let xml = testUDIFXML(sectorCount: sectorCount, mediaBytes: mediaBytes, crc: mediaCRC)
+  var masterInput = [UInt8](repeating: 0, count: 4)
+  putTestBigWord(&masterInput, at: 0, value: UInt64(mediaCRC), count: 4)
+  let trailer = testUDIFTrailer(
+    mediaBytes: mediaBytes, sectorCount: sectorCount, xmlLength: UInt64(xml.count),
+    dataCRC: mediaCRC, masterCRC: testCRC32(masterInput))
+  try handle.seek(toOffset: mediaBytes)
+  try handle.write(contentsOf: Data(xml))
+  try handle.write(contentsOf: Data(trailer))
+  try handle.synchronize()
+}
+
 private func validationEvidencePolicy() -> TrainPublicationValidationOptions {
   TrainPublicationValidationOptions(
     trustedRoots: [
@@ -551,6 +731,67 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
   }
 
+  func testCarriedMediaArtifactEvidenceBindsTheExactComparedTree() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    _ = try stageTrainRecoveryMedia(
+      package: fixture.archive, output: output.path, authority: fixture.authority)
+
+    let report = try validateTrainRecoveryMediaArtifact(
+      package: fixture.archive, media: output.path, authority: fixture.authority)
+    XCTAssertEqual(report.train.systemRoot, fixture.targetRoot)
+    XCTAssertGreaterThan(report.mediaBytes, 0)
+
+    let evidence = try makeTrainRecoveryMediaValidationEvidence(
+      report: report, options: validationEvidencePolicy())
+    XCTAssertEqual(evidence.operation, .carriedRecoveryMedia)
+    XCTAssertEqual(evidence.subject.bytes, report.mediaBytes)
+    XCTAssertEqual(evidence.subject.digest, report.mediaDigest)
+
+    let train = output.appendingPathComponent("EFI/TARWIN/TRAIN", isDirectory: true)
+    try Data([1, 2, 3]).write(to: train.appendingPathComponent(".DS_Store"))
+    let withMetadata = try validateTrainRecoveryMediaArtifact(
+      package: fixture.archive, media: output.path, authority: fixture.authority)
+    XCTAssertEqual(withMetadata.mediaBytes, report.mediaBytes)
+    XCTAssertEqual(withMetadata.mediaDigest, report.mediaDigest)
+  }
+
+  func testBootableMediaArtifactEvidenceBindsRecoveryAndTrainObjects() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let report = try validateBootableRecoveryMediaArtifact(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, media: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(report.media.bootSet.kernelDigest, input.kernel)
+    XCTAssertGreaterThan(report.mediaBytes, 0)
+
+    let evidence = try makeBootableRecoveryMediaValidationEvidence(
+      report: report, options: validationEvidencePolicy())
+    XCTAssertEqual(evidence.operation, .bootableRecoveryMedia)
+    XCTAssertEqual(evidence.subject.bytes, report.mediaBytes)
+    XCTAssertEqual(evidence.subject.digest, report.mediaDigest)
+
+    let carried = try validateTrainRecoveryMediaArtifact(
+      package: fixture.archive, media: output.path, authority: fixture.authority)
+    let carriedEvidence = try makeTrainRecoveryMediaValidationEvidence(
+      report: carried, options: validationEvidencePolicy())
+    XCTAssertNotEqual(carriedEvidence.outcomeDigest, evidence.outcomeDigest)
+    XCTAssertNotEqual(carriedEvidence.subject.digest, evidence.subject.digest)
+  }
+
   func testATamperedRecoveryBootSetObjectIsRejected() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -683,6 +924,32 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
   }
 
+  func testVolumeImageArtifactValidationBindsTheComparedBytes() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let report = try validateBootableRecoveryVolumeImageArtifact(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, image: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    let size = try XCTUnwrap(
+      FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)
+    XCTAssertEqual(report.imageBytes, size.uint64Value)
+    XCTAssertEqual(report.imageDigest, try fileSHA256(output))
+  }
+
   func testBootableVolumeImageBytesAreReproducible() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -707,6 +974,44 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(
       FileManager.default.contents(atPath: first.path),
       FileManager.default.contents(atPath: second.path))
+  }
+
+  func testNoncanonicalVolumeImageSlackBytesAreRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let recoveryBootSet = (
+      archive: [UInt8](try Data(contentsOf: URL(fileURLWithPath: input.archive))),
+      signature: [UInt8](try Data(contentsOf: URL(fileURLWithPath: input.signature)))
+    )
+    let sizes = try recoveryVolumeObjectSizes(
+      publication: fixture.publication, recoveryBootSet: recoveryBootSet)
+    let geometry = try XCTUnwrap(recoveryVolumeImageGeometry(fileSizes: sizes.fileSizes))
+    let slack = UInt64(geometry.dataStartSector * 512)
+      + UInt64((geometry.clusters - 1) * geometry.clusterBytes)
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    XCTAssertTrue(medium.write(at: slack, bytes: [1]))
+    XCTAssertTrue(medium.flush())
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryVolumeImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    )
   }
 
   func testATamperedVolumeImageObjectIsRejected() throws {
@@ -901,6 +1206,32 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
   }
 
+  func testDiskImageArtifactValidationBindsTheComparedBytes() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let report = try validateBootableRecoveryDiskImageArtifact(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, image: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    let size = try XCTUnwrap(
+      FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)
+    XCTAssertEqual(report.imageBytes, size.uint64Value)
+    XCTAssertEqual(report.imageDigest, try fileSHA256(output))
+  }
+
   func testBootableDiskImageBytesAreReproducible() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -925,6 +1256,45 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(
       FileManager.default.contents(atPath: first.path),
       FileManager.default.contents(atPath: second.path))
+  }
+
+  func testNoncanonicalDiskVolumeSlackBytesAreRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let recoveryBootSet = (
+      archive: [UInt8](try Data(contentsOf: URL(fileURLWithPath: input.archive))),
+      signature: [UInt8](try Data(contentsOf: URL(fileURLWithPath: input.signature)))
+    )
+    let sizes = try recoveryVolumeObjectSizes(
+      publication: fixture.publication, recoveryBootSet: recoveryBootSet)
+    let geometry = try XCTUnwrap(recoveryVolumeImageGeometry(fileSizes: sizes.fileSizes))
+    let layout = try XCTUnwrap(RecoveryDiskImageLayout(volumeGeometry: geometry))
+    let slack = layout.partitionByteOffset + UInt64(geometry.dataStartSector * 512)
+      + UInt64((geometry.clusters - 1) * geometry.clusterBytes)
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    XCTAssertTrue(medium.write(at: slack, bytes: [1]))
+    XCTAssertTrue(medium.flush())
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryDiskImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    )
   }
 
   func testATamperedDiskGPTIsRejected() throws {
@@ -1804,6 +2174,27 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(
       FileManager.default.contents(atPath: first.path),
       FileManager.default.contents(atPath: second.path))
+  }
+
+  func testAMerelyEquivalentMacOSDiskImageFATSpellingIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let image = release.deletingLastPathComponent().appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+
+    try writeForeignBootSlackByteWithValidUDIFChecksums(image: image)
+    XCTAssertThrowsError(
+      try validateMacOSDiskImageFixture(fixture: fixture, input: input, image: image)
+    ) { error in
+      guard case MacOSReleaseDiskImageError.malformedImage = error else {
+        return XCTFail("expected malformedImage, got \(error)")
+      }
+    }
   }
 
   func testMacOSDiskImageOutputConflictDoesNotReplaceExistingBytes() throws {

@@ -53,7 +53,7 @@ func checkArchiveHeader(
 /// the signed manifests produce. The authenticated extraction stays alive
 /// for `body`, so operations over the artifact consume exactly the bytes the
 /// archive carried rather than trusting a second copy.
-private func withValidatedExtractedArchive<R>(
+func withValidatedExtractedArchive<R>(
   path: String,
   validate: (URL) throws -> TrainPublicationReport,
   body: (URL, TrainPublicationReport, TrainPackageContents) throws -> R

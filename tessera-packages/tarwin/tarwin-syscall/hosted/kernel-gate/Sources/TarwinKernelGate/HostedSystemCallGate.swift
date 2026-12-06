@@ -21,6 +21,10 @@ public enum HostedSystemCallGateError: Error, Equatable {
 
 private struct ProcessGateRegistration {
   let process: TarwindProcessID
+  /// Single-use registration generation. Exit and post-start validation edges
+  /// carry it so a stale edge cannot remove a later registration that reused
+  /// the same process or PID after the first one was withdrawn.
+  let token: UInt64
   let dispatch: KernelGateDispatch
   let gatePort: mach_port_t
   let pid: pid_t
@@ -96,6 +100,7 @@ private final class GateServerCore: @unchecked Sendable {
     var processesByPort: [mach_port_t: TarwindProcessID] = [:]
     var processesByPID: [pid_t: TarwindProcessID] = [:]
     var waitingProcesses: Set<TarwindProcessID> = []
+    var nextRegistrationToken: UInt64 = 0
   }
 
   private let ports: GatePortSet
@@ -187,7 +192,8 @@ private final class GateServerCore: @unchecked Sendable {
       call.reply.cancel()
       return
     }
-    if registration.dispatch.dispatch(call) == .blocked {
+    let disposition = registration.dispatch.dispatch(call)
+    if disposition == .blocked {
       let becameWaiting = state.withLock { state -> Bool in
         guard let current = state.registrations[registration.process],
           current.dispatch === registration.dispatch else { return false }
@@ -196,6 +202,13 @@ private final class GateServerCore: @unchecked Sendable {
         return wasIdle
       }
       if becameWaiting { completionWake.signal() }
+    } else if disposition == .replied, hasWaitingCalls {
+      // A reply may itself be the event, signal or channel completion that
+      // releases a continuation owned by another call. Poll that completion
+      // edge immediately rather than hiding it behind the fallback tick; the
+      // one-millisecond pump remains only for timer-driven completions whose
+      // hosted kernel has no event edge yet.
+      pumpReady()
     }
   }
 
@@ -264,9 +277,13 @@ private final class GateServerCore: @unchecked Sendable {
         failure = .duplicateTask
         return
       }
+      state.nextRegistrationToken &+= 1
+      let token = state.nextRegistrationToken
       let registration = ProcessGateRegistration(
-        process: process, dispatch: dispatch, gatePort: gateReceive, pid: pid,
-        exitWatch: ProcessExitWatch(pid: pid, queue: exitQueue, handler: onExit))
+        process: process, token: token, dispatch: dispatch, gatePort: gateReceive, pid: pid,
+        exitWatch: ProcessExitWatch(pid: pid, queue: exitQueue) { [self] in
+          processExited(process: process, token: token, notify: onExit)
+        })
       state.registrations[process] = registration
       state.processesByPort[gateReceive] = process
       state.processesByPID[pid] = process
@@ -275,8 +292,46 @@ private final class GateServerCore: @unchecked Sendable {
       _ = ports.remove(gateReceive)
       throw failure
     }
-    state.withLock { $0.registrations[process]?.exitWatch.start() }
+    let token = state.withLock { state -> UInt64? in
+      guard let registration = state.registrations[process] else { return nil }
+      registration.exitWatch.start()
+      return registration.token
+    }
+    if let token {
+      // Starting a kqueue process watch is not itself proof about an exit
+      // that happened in the registration window. Re-check liveness after
+      // the watch is active, and carry the registration token so this stale
+      // edge can never remove a replacement registration.
+      exitQueue.async { [self] in
+        guard kill(pid, 0) != 0, errno == ESRCH else { return }
+        processExited(process: process, token: token, notify: onExit)
+      }
+    }
     wakePort.wake()
+  }
+
+  /// Remove exactly the registration generation an exit edge belongs to.
+  /// The removal and token comparison are one serialized step; only the
+  /// winning edge runs the caller's post-removal notification. A late exit
+  /// edge of an older generation cannot withdraw a live replacement merely
+  /// because the process identity or PID was reused.
+  private func processExited(
+    process: TarwindProcessID, token: UInt64, notify: @Sendable () -> Void
+  ) {
+    let removed = state.withLock { state -> ProcessGateRegistration? in
+      guard let registration = state.registrations[process], registration.token == token
+      else { return nil }
+      state.registrations.removeValue(forKey: process)
+      state.processesByPort.removeValue(forKey: registration.gatePort)
+      state.processesByPID.removeValue(forKey: registration.pid)
+      state.waitingProcesses.remove(process)
+      return registration
+    }
+    guard let removed else { return }
+    _ = ports.remove(removed.gatePort)
+    removed.dispatch.close()
+    wakePort.wake()
+    notify()
   }
 
   @discardableResult
@@ -416,7 +471,7 @@ public final class HostedSystemCallGate: @unchecked Sendable {
       gate: kernel.gate, process: process, port: gateReceive, pid: pid)
     try server.register(
       process: process, gateReceive: gateReceive, pid: pid, dispatch: dispatch,
-      onExit: { [weak self] in self?.removeProcess(process) })
+      onExit: { [weak self] in self?.processDidExit(process) })
   }
 
   /// Attach a spawned task to the kernel and its system-call gate as one
@@ -448,6 +503,13 @@ public final class HostedSystemCallGate: @unchecked Sendable {
       throw error
     }
     return task
+  }
+
+  /// The post-removal half of an exit edge won inside the gate server. Trap
+  /// enrollment is withdrawn exactly once for the registration generation the
+  /// exit edge owned; a stale edge can no longer remove a replacement first.
+  private func processDidExit(_ process: TarwindProcessID) {
+    launchHooks.removeProcess(process)
   }
 
   /// Withdraw one process's gate dispatch and trap enrollment. The kernel owns

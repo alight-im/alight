@@ -66,13 +66,23 @@ enum IPCServices {
         """#)
 
         DocText(#"""
-        Header validation is a security boundary rather than a convenience. A message too short to contain a header, a zero transaction, or a message already carrying RESPONSE, ERROR or EVENT is never dispatched as a method and is never trusted for a response identity. Handles it carried have nevertheless moved into the server, so the loop closes them through the transport instead of leaking capabilities in the service's table. Generated RIDL servers implement `ServiceLoopHandler` and own method decoding, request-handle ownership and response-handle production; the loop adds no allocation, ordinal table or second encoding layer to that generated dispatch.
+        Header validation is a security boundary rather than a convenience. A message too short to contain a header, a zero transaction, or a message already carrying RESPONSE, ERROR or EVENT is never dispatched as a method and is never trusted for a response identity. Handles it carried have nevertheless moved into the server, so the loop closes them through the transport instead of leaking capabilities in the service's table. Generated RIDL servers implement `ServiceLoopHandler` and own method decoding, request-handle ownership and response-handle production; the loop adds no allocation, ordinal table or second encoding layer to that generated dispatch. Handler output is likewise evidence rather than authority: impossible byte or handle counts and malformed structured errors are replaced by the exact Unsupported error rather than published as ambiguous wire data.
+        """#)
+
+        DocText("Publishing events").docHeading(1).tocID("events")
+
+        DocText(#"""
+        Events are the opposite edge of the same wire contract: a service publishes them as one-way channel messages rather than answers to a transaction. `ServiceEventWriter` owns the shared event header — zero transaction, the service method or event ordinal, EVENT set with RESPONSE and ERROR clear, and the interface version — while generated encoders implement only `ServiceEventBodyEncoder` for the body and handles. This keeps every service on one interpretation of the event identity instead of letting each generated encoder spell the routing bits independently.
+        """#)
+
+        DocText(#"""
+        The writer is fixed-storage like the loop: caller-pinned message and handle buffers, no allocation, and no hidden history. Counts returned by a body encoder are evidence rather than authority. A negative or out-of-capacity count is refused before the channel is entered, so malformed generated code cannot publish a truncated or overlong event; once counts are valid the ordinary channel-write ownership rules take over exactly. `malformedBody` and `transportFailed` therefore distinguish defects before ownership transfer from real transport refusals after it.
         """#)
 
         DocText("Validation").docHeading(1).tocID("validation")
 
         DocText(#"""
-        The boot chain, death attribution, wiring validation, startup-object and startup-write suites pin the machinery's behavior, including the exact rollback of each failure edge in `EarlyBootTests`. `ServiceLoopTests` pins fused and fallback reply ordering, malformed-input containment, structured error encoding and reply-failure accounting. `BootServiceBenchmarkTests` measures registry operations at small and large scale, and the name and table parity suites prove the composition-facing names and the wire names cannot drift apart. `services/check-embedded.sh` compiles the package as freestanding Embedded Swift with allocation disabled for the three targets:
+        The boot chain, death attribution, wiring validation, startup-object and startup-write suites pin the machinery's behavior, including the exact rollback of each failure edge in `EarlyBootTests`. `ServiceLoopTests` pins fused and fallback reply ordering, malformed-input containment, structured error encoding and reply-failure accounting. `ServiceEventTests` pins event wire identity, exact body/handle publication and pre-transport malformed-count containment, while `ServiceLoopBenchmarkTests` and `ServiceEventBenchmarkTests` measure serving and publication at small and large scale. `ServiceLoopKernelTests` then runs the same production loop over `KernelServiceContext` and the production scheduler edge, proving that the first receive and every later fused reply preserve direct switching rather than degenerating into queued channel traffic. `BootServiceBenchmarkTests` measures registry operations at small and large scale, and the name and table parity suites prove the composition-facing names and the wire names cannot drift apart. `services/check-embedded.sh` compiles the package as freestanding Embedded Swift with allocation disabled for the three targets:
         """#)
 
         DocCode(#"""

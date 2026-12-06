@@ -132,6 +132,32 @@ struct ServiceThread {
     return (Message(status: 0, transaction: result.first, bytes: bytes, names: handles), 0)
   }
 
+  /// Channel.write through the same composed kernel context. This is the
+  /// one-way transport service events use; it is kept beside the synchronous
+  /// service calls so kernel-integration tests do not duplicate the syscall
+  /// routing.
+  mutating func write(
+    _ channel: UInt64, _ bytes: [UInt8], handles names: [UInt64] = []
+  ) -> UInt64 {
+    put(bytes, names)
+    return calls.call(
+      TarwinCall.channelWrite,
+      [channel, address, UInt64(bytes.count), address + 1024, UInt64(names.count)]
+    ).status
+  }
+
+  /// Channel.read through the same composed kernel context.
+  mutating func take(
+    _ channel: UInt64, capacity: UInt64 = 1024, handleCapacity: UInt64 = 8
+  ) -> Message {
+    let result = calls.call(
+      TarwinCall.channelRead,
+      [channel, address + 2048, capacity, address + 3072, handleCapacity])
+    guard result.status == 0 else { return Message(status: result.status) }
+    let message = got(result.first, result.second)
+    return Message(status: 0, bytes: message.bytes, names: message.names)
+  }
+
   mutating func close(_ name: UInt64) -> UInt64 {
     handles.call(TarwinCall.handleClose, [name]).status
   }

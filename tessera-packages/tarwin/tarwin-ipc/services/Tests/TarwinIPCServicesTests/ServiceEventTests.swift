@@ -1,0 +1,145 @@
+import TarwinIPCServices
+import XCTest
+
+/// Behavioral tests of service-event publication. The wire assertions are
+/// contract behavior: an event must be distinguishable from a reply by its
+/// zero transaction and EVENT-only routing bits, and malformed generated
+/// counts must never become channel traffic.
+final class ServiceEventTests: XCTestCase {
+
+  private final class RecordingChannel: ServiceEventChannel {
+    var written: [([UInt8], [UInt64])] = []
+    var accept = true
+
+    func writeEvent(
+      _ message: UnsafeRawBufferPointer,
+      handles: UnsafeBufferPointer<UInt64>
+    ) -> Bool {
+      written.append((Array(message), Array(handles)))
+      return accept
+    }
+  }
+
+  private struct CopyBody: ServiceEventBodyEncoder {
+    var bytes: [UInt8]
+    var handleCount: Int
+    var declaredBytes: Int?
+    var declaredHandles: Int?
+    var returnNil = false
+
+    mutating func encodeEventBody(
+      into body: UnsafeMutableRawBufferPointer,
+      handles: UnsafeMutableBufferPointer<UInt64>
+    ) -> (bytes: Int, handles: Int)? {
+      for index in bytes.indices where index < body.count { body[index] = bytes[index] }
+      for index in 0..<min(handleCount, handles.count) { handles[index] = UInt64(0x900 + index) }
+      if returnNil { return nil }
+      return (declaredBytes ?? bytes.count, declaredHandles ?? handleCount)
+    }
+  }
+
+  private func buffers(byteCount: Int = 128, handleCount: Int = 4) -> (
+    UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>
+  ) {
+    let message = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 8)
+    message.initializeMemory(as: UInt8.self, repeating: 0)
+    let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: handleCount)
+    handles.initialize(repeating: 0)
+    return (message, handles)
+  }
+
+  func testPublishedEventHasEventIdentityAndExactBodyAndHandles() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    var encoder = CopyBody(bytes: [7, 8, 9], handleCount: 2)
+
+    let outcome = ServiceEventWriter.write(
+      channel: &channel, ordinal: 0x1122_3344_5566_7788, version: 0x0102_0304,
+      encoder: &encoder, message: message, handles: handles)
+
+    XCTAssertEqual(outcome, .written)
+    XCTAssertEqual(channel.written.count, 1)
+    guard let event = channel.written.first else { return }
+    XCTAssertEqual(event.0.count, 27)
+    XCTAssertEqual(Array(event.0[0..<8]), [UInt8](repeating: 0, count: 8))
+    XCTAssertEqual(
+      Array(event.0[8..<16]), [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+    XCTAssertEqual(Array(event.0[16..<20]), [4, 0, 0, 0])
+    XCTAssertEqual(Array(event.0[20..<24]), [4, 3, 2, 1])
+    XCTAssertEqual(Array(event.0[24..<27]), [7, 8, 9])
+    XCTAssertEqual(event.1, [0x900, 0x901])
+  }
+
+  func testNilBodyEncodingNeverReachesTheTransport() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    var encoder = CopyBody(bytes: [1], handleCount: 1, returnNil: true)
+
+    XCTAssertEqual(
+      ServiceEventWriter.write(
+        channel: &channel, ordinal: 1, version: 1, encoder: &encoder,
+        message: message, handles: handles),
+      .malformedBody)
+    XCTAssertTrue(channel.written.isEmpty)
+  }
+
+  func testOutOfCapacityBodyCountNeverReachesTheTransport() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    var encoder = CopyBody(bytes: [1], handleCount: 0, declaredBytes: 999)
+
+    XCTAssertEqual(
+      ServiceEventWriter.write(
+        channel: &channel, ordinal: 1, version: 1, encoder: &encoder,
+        message: message, handles: handles),
+      .malformedBody)
+    XCTAssertTrue(channel.written.isEmpty)
+  }
+
+  func testOutOfCapacityHandleCountNeverReachesTheTransport() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    var encoder = CopyBody(bytes: [1], handleCount: 0, declaredHandles: 99)
+
+    XCTAssertEqual(
+      ServiceEventWriter.write(
+        channel: &channel, ordinal: 1, version: 1, encoder: &encoder,
+        message: message, handles: handles),
+      .malformedBody)
+    XCTAssertTrue(channel.written.isEmpty)
+  }
+
+  func testWellFormedEventReportsTransportRefusalExactly() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    channel.accept = false
+    var encoder = CopyBody(bytes: [1], handleCount: 1)
+
+    XCTAssertEqual(
+      ServiceEventWriter.write(
+        channel: &channel, ordinal: 1, version: 1, encoder: &encoder,
+        message: message, handles: handles),
+      .transportFailed)
+    XCTAssertEqual(channel.written.count, 1)
+  }
+}

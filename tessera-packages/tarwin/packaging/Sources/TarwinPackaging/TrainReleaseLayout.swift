@@ -453,37 +453,6 @@ private func checkReleaseObjectDigests(
   }
 }
 
-private func readExactReleaseChunk(_ handle: FileHandle, count: Int) throws -> Data {
-  var result = Data()
-  while result.count < count {
-    guard let piece = try handle.read(upToCount: count - result.count), !piece.isEmpty else { break }
-    result.append(piece)
-  }
-  return result
-}
-
-/// Compare two artifacts in one streaming pass over each. Reproduction checks
-/// are byte checks, not merely equal sizes or digests of separately reread
-/// objects.
-private func exactReleaseFileBytes(_ first: URL, _ second: URL) -> Bool {
-  guard regularReleaseFile(first), regularReleaseFile(second),
-    let left = try? FileHandle(forReadingFrom: first),
-    let right = try? FileHandle(forReadingFrom: second)
-  else { return false }
-  defer {
-    try? left.close()
-    try? right.close()
-  }
-  while true {
-    guard let leftPiece = try? readExactReleaseChunk(left, count: 1024 * 1024),
-      let rightPiece = try? readExactReleaseChunk(right, count: 1024 * 1024),
-      leftPiece.count == rightPiece.count
-    else { return false }
-    if leftPiece.isEmpty { return true }
-    if leftPiece != rightPiece { return false }
-  }
-}
-
 private enum ReleaseExactArtifactLaneResult {
   case package(TrainReleaseMetadata)
   case recoveryImages
@@ -521,7 +490,7 @@ private func checkExactReleaseArtifacts(
       _ = try packTrainPublication(
         directory: extraction.path, output: reproducedPackage.path,
         formatVersion: packageFormat)
-      guard exactReleaseFileBytes(reproducedPackage, package) else {
+      guard exactPackagingFileBytes(reproducedPackage, package) else {
         throw TrainReleaseLayoutError.artifactMismatch(trainReleasePackageObjectName)
       }
 
@@ -529,7 +498,7 @@ private func checkExactReleaseArtifacts(
       let reproducedMetadata = work.appendingPathComponent(trainReleaseMetadataObjectName)
       let metadata = try emitTrainReleaseMetadata(
         package: reproducedPackage.path, output: reproducedMetadata.path)
-      guard exactReleaseFileBytes(reproducedMetadata, metadataURL) else {
+      guard exactPackagingFileBytes(reproducedMetadata, metadataURL) else {
         throw TrainReleaseLayoutError.artifactMismatch(trainReleaseMetadataObjectName)
       }
       return .package(metadata)
@@ -556,10 +525,10 @@ private func checkExactReleaseArtifacts(
       from: extraction, volumeOutput: reproducedImage.path,
       diskOutput: reproducedDiskImage.path,
       recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
-    guard exactReleaseFileBytes(
+    guard exactPackagingFileBytes(
       reproducedImage, releaseObjectURL(root, trainReleaseRecoveryImageObjectName))
     else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryImageObjectName) }
-    guard exactReleaseFileBytes(
+    guard exactPackagingFileBytes(
       reproducedDiskImage, releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName))
     else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryDiskImageObjectName) }
     return .recoveryImages

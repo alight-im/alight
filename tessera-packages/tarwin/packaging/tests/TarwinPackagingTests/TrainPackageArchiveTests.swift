@@ -104,8 +104,16 @@ final class TrainPackageArchiveTests: XCTestCase {
     let extracted = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString).path
     defer { try? FileManager.default.removeItem(atPath: extracted) }
-    try extractTrainPackage(path: archive, directory: extracted)
+    let extractedContents = try extractTrainPackage(path: archive, directory: extracted)
     XCTAssertEqual(try treeBytes(root), try treeBytes(URL(fileURLWithPath: extracted)))
+    XCTAssertEqual(verified.extractedTreeDigest, .zero)
+    XCTAssertNotEqual(extractedContents.extractedTreeDigest, .zero)
+
+    let extractedAgain = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: extractedAgain) }
+    let secondExtraction = try extractTrainPackage(path: archive, directory: extractedAgain)
+    XCTAssertEqual(secondExtraction.extractedTreeDigest, extractedContents.extractedTreeDigest)
   }
 
   func testPackingIsReproducibleAcrossRunsAndDirectories() throws {

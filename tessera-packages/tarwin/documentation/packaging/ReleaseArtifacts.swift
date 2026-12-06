@@ -108,7 +108,7 @@ enum ReleaseArtifactsGuide {
         """#)
 
         DocText(#"""
-        `macosimagecheck` fails closed on any noncanonical byte spelling: malformed or nonexact UDIF XML, trailer or checksums, nonzero pre-partition padding, foreign MBR partitions, malformed FAT structure, missing, duplicate or foreign root entries, or unexpected filesystem state. It extracts the exact root namespace into a private temporary directory and validates it exactly as `releasecheck` validates a release layout, then requires that the release inventory imply the same deterministic FAT geometry, partition table and disk length. Finder metadata or any other write cannot therefore be accepted as a Tarwin release image.
+        `macosimagecheck` fails closed on any noncanonical byte spelling: malformed or nonexact UDIF XML, trailer or checksums, nonzero pre-partition padding, foreign MBR partitions, malformed FAT structure, missing, duplicate or foreign root entries, or unexpected filesystem state. It extracts the exact root namespace into a private temporary directory and validates it exactly as `releasecheck` validates a release layout, requires that the release inventory imply the same deterministic FAT geometry, partition table and disk length, and then reproduces the deterministic UDIF artifact that authenticated layout implies. The presented image must equal that reproduction byte for byte. Finder metadata, foreign filesystem slack, allocation-order variation or any other write cannot therefore be accepted as a Tarwin release image. The comparison pass also establishes the whole-artifact size and digest validation evidence binds.
         """#)
 
         DocText("Materializing macOS transports").docHeading(1).tocID("materializing-transports")
@@ -131,7 +131,7 @@ enum ReleaseArtifactsGuide {
         """#, language: "sh")
 
         DocText(#"""
-        Archive materialization enforces the same canonical ZIP64 spelling and entry CRCs as `macosarchivecheck` while writing the private tree. Disk-image materialization enforces the same canonical UDIF, MBR, FAT, object-namespace and inventory-implied geometry checks as `macosimagecheck`. In both cases the output path must not already exist; malformed, tampered or unauthentic input leaves no operator-visible release directory and removes its private staging tree. Because the result is the authenticated layout itself, it can be checked again with `releasecheck`, packed into either transport byte-for-byte by the canonical staging operations, or used directly by installation automation without trusting the transport channel or host unpacker.
+        Archive materialization enforces the same canonical ZIP64 spelling and entry CRCs as `macosarchivecheck` while writing the private tree. Disk-image materialization enforces the same canonical UDIF, MBR, FAT, object-namespace, inventory-implied geometry and exact artifact-reproduction checks as `macosimagecheck`. In both cases the output path must not already exist; malformed, tampered or unauthentic input leaves no operator-visible release directory and removes its private staging tree. Because the result is the authenticated layout itself, it can be checked again with `releasecheck`, packed into either transport byte-for-byte by the canonical staging operations, or used directly by installation automation without trusting the transport channel or host unpacker.
         """#)
 
         DocText("Release bundles").docHeading(1).tocID("release-bundles")

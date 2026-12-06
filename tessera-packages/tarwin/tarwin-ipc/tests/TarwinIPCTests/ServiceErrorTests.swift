@@ -26,6 +26,14 @@ private func errorBody(
 }
 
 final class ServiceErrorTests: XCTestCase {
+  func testWireExactnessIsBehaviorOfTheStructuredErrorContract() {
+    XCTAssertTrue(ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0).isWireExact)
+    XCTAssertTrue(ServiceWireError(code: 24, subsystem: 2, flags: 4, detail: 0).isWireExact)
+    XCTAssertFalse(ServiceWireError(code: 24, subsystem: 2, flags: 0, detail: 0).isWireExact)
+    XCTAssertFalse(ServiceWireError(code: 24, subsystem: 2, flags: 4, detail: 1).isWireExact)
+    XCTAssertFalse(ServiceWireError(code: 0, subsystem: 2, flags: 0, detail: 0).isWireExact)
+  }
+
   func testWellFormedErrorReplyDecodesLittleEndianFieldsExactly() {
     serviceMessage(body: errorBody()).withUnsafeBytes { bytes in
       XCTAssertEqual(
