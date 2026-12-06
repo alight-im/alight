@@ -36,6 +36,10 @@ enum EnergyClocksGuide {
         Regulator supplies use a different devicetree shape and are decoded differently. Every `<supply>-supply` property of an enabled consumer is one single-phandle link; the prefix is the exact supply position, not a semantic request the kernel may reinterpret. `deviceTreeRegulators` accepts a target as regulator evidence even when the rail node has no optional regulator properties, because simple fixed rails can be identified by being referenced, while unrelated phandle nodes stay outside the regulator namespace. A regulator's own `vin-supply` is part of the same graph, so dependency projection orders a rail behind the rail feeding it as well as a device behind its supply.
         """#)
 
+        DocText(#"""
+        Supply ordering is only half of regulator evidence. `deviceTreeRegulatorConstraints` validates the operating envelope a rail exposes: voltage and current ranges, offset, input-current limit, uncaptured load, power budget, maximum voltage step, active discharge, ramp and settling times, mode permissions and boot/protection flags. These are facts rather than policy. A regulator driver or board composition still decides whether a requested voltage transition is legal for the physical controller, while malformed ranges or repeated facts make the whole firmware table untrusted. Coupling, protection-limit and suspend-state properties remain unmodelled evidence until they receive exact graph and state surfaces.
+        """#)
+
         DocText("Firmware interfaces").docHeading(1).tocID("firmware")
 
         DocText(#"""

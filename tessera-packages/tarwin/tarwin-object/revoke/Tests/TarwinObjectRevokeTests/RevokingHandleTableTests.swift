@@ -20,7 +20,7 @@ private final class RecordingLifecycle: ObjectRevocationLifecycle {
   enum Event: Equatable {
     case retired
     case closed(process: UInt64, name: UInt64, processExit: Bool)
-    case downgraded(process: UInt64, name: UInt64, rights: UInt64)
+    case downgraded(process: UInt64, name: UInt64, replacement: UInt64, rights: UInt64)
     case transferred(process: UInt64, name: UInt64)
     case lastHandle(koid: UInt64, kind: UInt32)
   }
@@ -35,8 +35,8 @@ private final class RecordingLifecycle: ObjectRevocationLifecycle {
     events.append(.closed(process: process, name: name, processExit: processExit))
   }
 
-  func handleDowngraded(process: UInt64, name: UInt64, revokedRights: UInt64) {
-    events.append(.downgraded(process: process, name: name, rights: revokedRights))
+  func handleDowngraded(process: UInt64, name: UInt64, replacement: UInt64, revokedRights: UInt64) {
+    events.append(.downgraded(process: process, name: name, replacement: replacement, rights: revokedRights))
   }
 
   func handleTransferred(process: UInt64, name: UInt64) {
@@ -102,7 +102,7 @@ final class RevokingHandleTableTests: XCTestCase {
     XCTAssertNotEqual(original, replacement)
     XCTAssertEqual(lifecycle.events, [
       .downgraded(
-        process: 78, name: original,
+        process: 78, name: original, replacement: replacement,
         rights: TarwinRights.duplicate | TarwinRights.write),
     ])
     if case .invalidHandle = table.reader.pinWithinEpoch(original, kind: 0, need: 0) {

@@ -419,13 +419,19 @@ public struct DeviceKitHardwareRemovalCoordinator: Equatable, Sendable {
 
   /// Commit every scripted node to removal, then issue the first serialized
   /// call of each independent subtree. Calling this again is an inventory of
-  /// the same outstanding calls, never duplicated work; the runtime
-  /// commitments are idempotent as well.
+  /// the same outstanding calls, never duplicated work; the runtime and
+  /// driver-update commitments are idempotent as well. The update center is
+  /// retired in the same serialized commitment so no idle timer or update
+  /// replacement can outlive the first removal invocation.
   @discardableResult
-  public mutating func start(runtime: inout DeviceKitManagerRuntime)
-    -> [HardwareRemovalBatchCall]
-  {
-    for node in nodes { runtime.nodeRemovalBegan(node) }
+  public mutating func start(
+    runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter
+  ) -> [HardwareRemovalBatchCall] {
+    for node in nodes {
+      runtime.nodeRemovalBegan(node)
+      updates.nodeRemovalBegan(node)
+    }
     return batch.start()
   }
 
@@ -441,29 +447,32 @@ public struct DeviceKitHardwareRemovalCoordinator: Equatable, Sendable {
   /// effects. A stale or foreign answer changes neither side.
   public mutating func complete(
     _ call: HardwareRemovalBatchCall, result: Result<Void, DriverError>,
-    runtime: inout DeviceKitManagerRuntime, at now: UInt64
+    runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter, at now: UInt64
   ) -> DeviceKitRemovalCompletion {
     let advance = batch.complete(call, result: result)
     var lifecycle = ManagerDecision()
     if case .finished = advance {
-      lifecycle = finishLifecycle(runtime: &runtime, at: now)
+      lifecycle = finishLifecycle(runtime: &runtime, updates: &updates, at: now)
     }
     return DeviceKitRemovalCompletion(batch: advance, lifecycle: lifecycle)
   }
 
-  /// Retire the plan's nodes from supervision after the batch barrier. This
-  /// is idempotent and separate so an already-finished empty batch can be
-  /// finalized through the same path; normal execution reaches it from
-  /// `complete` exactly once.
+  /// Retire the plan's nodes from supervision and terminal driver-update
+  /// ownership after the batch barrier. This is idempotent and separate so an
+  /// already-finished empty batch can be finalized through the same path;
+  /// normal execution reaches it from `complete` exactly once.
   @discardableResult
   public mutating func finishLifecycle(
-    runtime: inout DeviceKitManagerRuntime, at now: UInt64
+    runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter, at now: UInt64
   ) -> ManagerDecision {
     guard batch.finished, !lifecycleFinished else { return .empty }
     lifecycleFinished = true
     var merged = ManagerDecision()
     for node in nodes {
       let decision = runtime.nodeRemoved(node, at: now)
+      updates.nodeRemoved(node)
       merged.nodeActions.append(contentsOf: decision.nodeActions)
       merged.pings.append(contentsOf: decision.pings)
       merged.restartTimers.append(contentsOf: decision.restartTimers)

@@ -21,12 +21,15 @@ public protocol ObjectRevocationLifecycle {
   @_semantics("tarwin.context.any")
   mutating func handleClosed(process: UInt64, name: UInt64, processExit: Bool)
 
-  /// `name` was atomically replaced by a narrower handle. Cancel only the
-  /// in-flight operations whose admission dependency intersects
-  /// `revokedRights`; other already admitted operations retain the authority
-  /// they were proved to need.
+  /// `name` was atomically replaced by `replacement`, a narrower handle to
+  /// the same capability. Cancel only the in-flight operations whose
+  /// admission dependency intersects `revokedRights`; other already admitted
+  /// operations retain the authority they were proved to need and migrate
+  /// their exact revocation ownership to the replacement so its later close
+  /// cancels precisely that inherited work.
   @_semantics("tarwin.context.any")
-  mutating func handleDowngraded(process: UInt64, name: UInt64, revokedRights: UInt64)
+  mutating func handleDowngraded(
+    process: UInt64, name: UInt64, replacement: UInt64, revokedRights: UInt64)
 
   /// `name` moved out of this process. This is withdrawal for future
   /// admissions, not close revocation of already admitted operations.
@@ -112,13 +115,13 @@ public struct RevokingHandleTable: ~Copyable {
       in: table.reader, name: name,
       retire: { unsafe lifecycle.retireObject($0) })
     let result = table.derive(name, rights: rights, duplicate: false)
-    if case .installed = result {
+    if case .installed(let replacement) = result {
       var revokedRights = ObjectRightsAlgebra.potentiallyRevokedByReplacement(newRights: rights)
       if let oldRights {
         revokedRights = ObjectRightsAlgebra.revokedRights(before: oldRights, after: rights)
       }
       lifecycle.handleDowngraded(
-        process: process, name: name, revokedRights: revokedRights)
+        process: process, name: name, replacement: replacement, revokedRights: revokedRights)
     }
     return result
   }

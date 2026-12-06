@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 264 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 328 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -726,6 +726,14 @@ enum TarwinDocumentationIndex {
         Hosted firmware validation (`tarwin/arch-hosted/device-firmware`) — `tarwin-arch-hosted/HostedFirmwareValidation.swift`.
         """#)
 
+        DocText(#"""
+        Hosted serial-console validation (`tarwin/arch-hosted/serial-console`) — `tarwin-arch-hosted/HostedBootConsoleValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted panic validation (`tarwin/arch-hosted/panic`) — `tarwin-arch-hosted/HostedPanicValidation.swift`.
+        """#)
+
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
 
         DocText(#"""
@@ -782,6 +790,10 @@ enum TarwinDocumentationIndex {
         x64 virtualization activation (`tarwin/arch-x64/virtualization-activation`) — `tarwin-arch-x64/X64VirtualizationActivationGuide.swift`.
         """#)
 
+        DocText(#"""
+        x64 memory types and PAT publication (`tarwin/arch-x64/memory-types`) — `tarwin-arch-x64/X64MemoryTypeGuide.swift`.
+        """#)
+
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
         DocText(#"""
@@ -832,6 +844,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin aarch64 virtual CPU run path (`tarwin/hv/arm-run-path`) — `tarwin-hv/ArmRunPath.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin rv64 virtual CPU run path (`tarwin/hv/rv-run-path`) — `tarwin-hv/RVRunPath.swift`.
         """#)
 
         DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
@@ -1086,6 +1102,10 @@ enum TarwinDocumentationIndex {
         Tarwin launch and diagnostics (`tarwin/syscall/launch-diagnostics`) — `tarwin-syscall/LaunchDiagnosticsGuide.swift`.
         """#)
 
+        DocText(#"""
+        Tarwin streams and work intervals (`tarwin/syscall/streams-work-intervals`) — `tarwin-syscall/StreamWorkIntervalGuide.swift`.
+        """#)
+
         DocText("Tasks and threads").docHeading(2).tocID("catalogue-tarwin-task")
 
         DocText(#"""
@@ -1106,6 +1126,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Exception backtrace capture (`tarwin/task/exception-backtrace-capture`) — `tarwin-task/ExceptionBacktraceCapture.swift`.
+        """#)
+
+        DocText(#"""
+        Exception delivery lifecycle (`tarwin/task/exception-delivery-lifecycle`) — `tarwin-task/ExceptionDeliveryLifecycle.swift`.
         """#)
 
         DocText(#"""
@@ -1222,10 +1246,244 @@ enum TarwinDocumentationIndex {
         TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.
         """#)
 
+        DocText("Package-owned operator contracts").docHeading(2).tocID("catalogue-package-owned-operator-contracts")
+
+        DocText(#"""
+        ACPI embedded controller (`tarwin/drivers/acpi-ec/operator-contract`) — `package-owned/TarwinDriversAcpiEcOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        ACPI power devices (`tarwin/drivers/acpi-power/operator-contract`) — `package-owned/TarwinDriversAcpiPowerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        ACPI thermal zones and fans (`tarwin/drivers/acpi-thermal/operator-contract`) — `package-owned/TarwinDriversAcpiThermalOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Adreno 740 GPU provider (`tarwin/drivers/adreno-gpu/operator-contract`) — `package-owned/TarwinDriversAdrenoGpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        GPIO (`tarwin/drivers/gpio/operator-contract`) — `package-owned/TarwinDriversGpioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        HID sensors (`tarwin/drivers/hid-sensors/operator-contract`) — `package-owned/TarwinDriversHidSensorsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        DesignWareI2C (`tarwin/drivers/i2c-designware/operator-contract`) — `package-owned/TarwinDriversI2cDesignwareOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        I2CHID (`tarwin/drivers/i2c-hid/operator-contract`) — `package-owned/TarwinDriversI2cHidOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        HID input driver (`tarwin/drivers/input/operator-contract`) — `package-owned/TarwinDriversInputOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        mac-audio (`tarwin/drivers/mac-audio/operator-contract`) — `package-owned/TarwinDriversMacAudioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        macOS MosaicDisplay output (`tarwin/drivers/mac-display/operator-contract`) — `package-owned/TarwinDriversMacDisplayOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        mac-hid / HostedDeviceWire (`tarwin/drivers/mac-hid/operator-contract`) — `package-owned/TarwinDriversMacHidOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        mac-power (`tarwin/drivers/mac-power/operator-contract`) — `package-owned/TarwinDriversMacPowerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted Metal GPU (`tarwin/drivers/metal-gpu/operator-contract`) — `package-owned/TarwinDriversMetalGpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        NVMe block driver (`tarwin/drivers/nvme/operator-contract`) — `package-owned/TarwinDriversNvmeOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Pin control (`tarwin/drivers/pinctrl/operator-contract`) — `package-owned/TarwinDriversPinctrlOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Platform devices (`tarwin/drivers/platform/operator-contract`) — `package-owned/TarwinDriversPlatformOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        PS2Input (`tarwin/drivers/ps2/operator-contract`) — `package-owned/TarwinDriversPs2OperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Real-time clock drivers (`tarwin/drivers/rtc/operator-contract`) — `package-owned/TarwinDriversRtcOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        SCMI (`tarwin/drivers/scmi/operator-contract`) — `package-owned/TarwinDriversScmiOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tvgpu guest driver (`tarwin/drivers/tvgpu/operator-contract`) — `package-owned/TarwinDriversTvgpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UFS block driver (`tarwin/drivers/ufs/operator-contract`) — `package-owned/TarwinDriversUfsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        usb-audio (`tarwin/drivers/usb-audio/operator-contract`) — `package-owned/TarwinDriversUsbAudioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UsbBluetooth (`tarwin/drivers/usb-bluetooth/operator-contract`) — `package-owned/TarwinDriversUsbBluetoothOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UsbCcid (`tarwin/drivers/usb-ccid/operator-contract`) — `package-owned/TarwinDriversUsbCcidOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UsbDfu (`tarwin/drivers/usb-dfu/operator-contract`) — `package-owned/TarwinDriversUsbDfuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UsbNetwork (`tarwin/drivers/usb-net/operator-contract`) — `package-owned/TarwinDriversUsbNetOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UsbPrinter (`tarwin/drivers/usb-printer/operator-contract`) — `package-owned/TarwinDriversUsbPrinterOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        UsbSerial (`tarwin/drivers/usb-serial/operator-contract`) — `package-owned/TarwinDriversUsbSerialOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        USB mass storage (`tarwin/drivers/usb-storage/operator-contract`) — `package-owned/TarwinDriversUsbStorageOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        USB Type-C (`tarwin/drivers/usb-typec/operator-contract`) — `package-owned/TarwinDriversUsbTypecOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        usb-video (`tarwin/drivers/usb-video/operator-contract`) — `package-owned/TarwinDriversUsbVideoOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        USB host: xHCI and the USB core (`tarwin/drivers/usb/operator-contract`) — `package-owned/TarwinDriversUsbOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        USB4 and Thunderbolt routers (`tarwin/drivers/usb4/operator-contract`) — `package-owned/TarwinDriversUsb4OperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        virtio guest driver (`tarwin/drivers/virtio/operator-contract`) — `package-owned/TarwinDriversVirtioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera on Tarwin (`tarwin/libtessera/operator-contract`) — `package-owned/TarwinLibtesseraOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted layer zero (`tarwin/arch-hosted/operator-contract`) — `package-owned/TarwinArchHostedOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-block (`tarwin/block/operator-contract`) — `package-owned/TarwinBlockOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-block/kernel-ports — TarwinBlockKernel (`tarwin/block/kernel-ports/operator-contract`) — `package-owned/TarwinBlockKernelPortsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-block/qos — TarwinBlockQos (`tarwin/block/qos/operator-contract`) — `package-owned/TarwinBlockQosOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-block/qos/kernel — TarwinBlockQosKernel (`tarwin/block/qos/kernel/operator-contract`) — `package-owned/TarwinBlockQosKernelOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-block/qos/lifecycle-consumer — TarwinBlockQosLifecycle (`tarwin/block/qos/lifecycle-consumer/operator-contract`) — `package-owned/TarwinBlockQosLifecycleConsumerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin device mechanisms (26.11.1) (`tarwin/device/operator-contract`) — `package-owned/TarwinDeviceOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-device/device-memory (`tarwin/device/device-memory/operator-contract`) — `package-owned/TarwinDeviceDeviceMemoryOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-device/restart-paths (`tarwin/device/restart-paths/operator-contract`) — `package-owned/TarwinDeviceRestartPathsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        TarwinDeviceRestart (`tarwin/device/restart/operator-contract`) — `package-owned/TarwinDeviceRestartOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-gpu (`tarwin/gpu/operator-contract`) — `package-owned/TarwinGpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        kmetal-driver (`tarwin/gpu/kmetal-driver/operator-contract`) — `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-ipc (`tarwin/ipc/operator-contract`) — `package-owned/TarwinIpcOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-ipc/ring-memory (`tarwin/ipc/ring-memory/operator-contract`) — `package-owned/TarwinIpcRingMemoryOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Stage-0 QEMU verification (`tarwin/loader/w0/operator-contract`) — `package-owned/TarwinLoaderW0OperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-net (`tarwin/net/operator-contract`) — `package-owned/TarwinNetOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-power (`tarwin/power/operator-contract`) — `package-owned/TarwinPowerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin random (`tarwin/security/random/operator-contract`) — `package-owned/TarwinSecurityRandomOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted task command protocol, version 3 (`tarwin/task/operator-contract`) — `package-owned/TarwinTaskOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        trfs (`tarwin/trfs/operator-contract`) — `package-owned/TarwinTrfsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS external-reference tests (`tarwin/trfs/external-reference/operator-contract`) — `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS journal (`tarwin/trfs/journal/operator-contract`) — `package-owned/TarwinTrfsJournalOperatorContract.swift`.
+        """#)
+
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all thirty-nine pairs in that map satisfy it.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all ninety-seven pairs in that map satisfy it.
         """#)
 
         DocText(#"""
@@ -1331,6 +1589,72 @@ enum TarwinDocumentationIndex {
         Conversion note for these six operator contracts: the first markdown heading is represented exactly by each page title, lower-level markdown headings outside fenced code become typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including file inventory tables, command blocks, validation equipment requirements, embedded-compile boundaries, evidence exclusions and QEMU probe limitations.
         """#)
 
+        DocText("Remaining package-owned operator README conversions").docHeading(2).tocID("conversion-package-owned-operator-readmes")
+
+        DocText(#"""
+        `drivers/acpi-ec/README.md` — converted to `package-owned/TarwinDriversAcpiEcOperatorContract.swift` as page `tarwin/drivers/acpi-ec/operator-contract`.
+        `drivers/acpi-power/README.md` — converted to `package-owned/TarwinDriversAcpiPowerOperatorContract.swift` as page `tarwin/drivers/acpi-power/operator-contract`.
+        `drivers/acpi-thermal/README.md` — converted to `package-owned/TarwinDriversAcpiThermalOperatorContract.swift` as page `tarwin/drivers/acpi-thermal/operator-contract`.
+        `drivers/adreno-gpu/README.md` — converted to `package-owned/TarwinDriversAdrenoGpuOperatorContract.swift` as page `tarwin/drivers/adreno-gpu/operator-contract`.
+        `drivers/gpio/README.md` — converted to `package-owned/TarwinDriversGpioOperatorContract.swift` as page `tarwin/drivers/gpio/operator-contract`.
+        `drivers/hid-sensors/README.md` — converted to `package-owned/TarwinDriversHidSensorsOperatorContract.swift` as page `tarwin/drivers/hid-sensors/operator-contract`.
+        `drivers/i2c-designware/README.md` — converted to `package-owned/TarwinDriversI2cDesignwareOperatorContract.swift` as page `tarwin/drivers/i2c-designware/operator-contract`.
+        `drivers/i2c-hid/README.md` — converted to `package-owned/TarwinDriversI2cHidOperatorContract.swift` as page `tarwin/drivers/i2c-hid/operator-contract`.
+        `drivers/input/README.md` — converted to `package-owned/TarwinDriversInputOperatorContract.swift` as page `tarwin/drivers/input/operator-contract`.
+        `drivers/mac-audio/README.md` — converted to `package-owned/TarwinDriversMacAudioOperatorContract.swift` as page `tarwin/drivers/mac-audio/operator-contract`.
+        `drivers/mac-display/README.md` — converted to `package-owned/TarwinDriversMacDisplayOperatorContract.swift` as page `tarwin/drivers/mac-display/operator-contract`.
+        `drivers/mac-hid/README.md` — converted to `package-owned/TarwinDriversMacHidOperatorContract.swift` as page `tarwin/drivers/mac-hid/operator-contract`.
+        `drivers/mac-power/README.md` — converted to `package-owned/TarwinDriversMacPowerOperatorContract.swift` as page `tarwin/drivers/mac-power/operator-contract`.
+        `drivers/metal-gpu/README.md` — converted to `package-owned/TarwinDriversMetalGpuOperatorContract.swift` as page `tarwin/drivers/metal-gpu/operator-contract`.
+        `drivers/nvme/README.md` — converted to `package-owned/TarwinDriversNvmeOperatorContract.swift` as page `tarwin/drivers/nvme/operator-contract`.
+        `drivers/pinctrl/README.md` — converted to `package-owned/TarwinDriversPinctrlOperatorContract.swift` as page `tarwin/drivers/pinctrl/operator-contract`.
+        `drivers/platform/README.md` — converted to `package-owned/TarwinDriversPlatformOperatorContract.swift` as page `tarwin/drivers/platform/operator-contract`.
+        `drivers/ps2/README.md` — converted to `package-owned/TarwinDriversPs2OperatorContract.swift` as page `tarwin/drivers/ps2/operator-contract`.
+        `drivers/rtc/README.md` — converted to `package-owned/TarwinDriversRtcOperatorContract.swift` as page `tarwin/drivers/rtc/operator-contract`.
+        `drivers/scmi/README.md` — converted to `package-owned/TarwinDriversScmiOperatorContract.swift` as page `tarwin/drivers/scmi/operator-contract`.
+        `drivers/tvgpu/README.md` — converted to `package-owned/TarwinDriversTvgpuOperatorContract.swift` as page `tarwin/drivers/tvgpu/operator-contract`.
+        `drivers/ufs/README.md` — converted to `package-owned/TarwinDriversUfsOperatorContract.swift` as page `tarwin/drivers/ufs/operator-contract`.
+        `drivers/usb-audio/README.md` — converted to `package-owned/TarwinDriversUsbAudioOperatorContract.swift` as page `tarwin/drivers/usb-audio/operator-contract`.
+        `drivers/usb-bluetooth/README.md` — converted to `package-owned/TarwinDriversUsbBluetoothOperatorContract.swift` as page `tarwin/drivers/usb-bluetooth/operator-contract`.
+        `drivers/usb-ccid/README.md` — converted to `package-owned/TarwinDriversUsbCcidOperatorContract.swift` as page `tarwin/drivers/usb-ccid/operator-contract`.
+        `drivers/usb-dfu/README.md` — converted to `package-owned/TarwinDriversUsbDfuOperatorContract.swift` as page `tarwin/drivers/usb-dfu/operator-contract`.
+        `drivers/usb-net/README.md` — converted to `package-owned/TarwinDriversUsbNetOperatorContract.swift` as page `tarwin/drivers/usb-net/operator-contract`.
+        `drivers/usb-printer/README.md` — converted to `package-owned/TarwinDriversUsbPrinterOperatorContract.swift` as page `tarwin/drivers/usb-printer/operator-contract`.
+        `drivers/usb-serial/README.md` — converted to `package-owned/TarwinDriversUsbSerialOperatorContract.swift` as page `tarwin/drivers/usb-serial/operator-contract`.
+        `drivers/usb-storage/README.md` — converted to `package-owned/TarwinDriversUsbStorageOperatorContract.swift` as page `tarwin/drivers/usb-storage/operator-contract`.
+        `drivers/usb-typec/README.md` — converted to `package-owned/TarwinDriversUsbTypecOperatorContract.swift` as page `tarwin/drivers/usb-typec/operator-contract`.
+        `drivers/usb-video/README.md` — converted to `package-owned/TarwinDriversUsbVideoOperatorContract.swift` as page `tarwin/drivers/usb-video/operator-contract`.
+        `drivers/usb/README.md` — converted to `package-owned/TarwinDriversUsbOperatorContract.swift` as page `tarwin/drivers/usb/operator-contract`.
+        `drivers/usb4/README.md` — converted to `package-owned/TarwinDriversUsb4OperatorContract.swift` as page `tarwin/drivers/usb4/operator-contract`.
+        `drivers/virtio/README.md` — converted to `package-owned/TarwinDriversVirtioOperatorContract.swift` as page `tarwin/drivers/virtio/operator-contract`.
+        `libtessera/README.md` — converted to `package-owned/TarwinLibtesseraOperatorContract.swift` as page `tarwin/libtessera/operator-contract`.
+        `tarwin-arch-hosted/README.md` — converted to `package-owned/TarwinArchHostedOperatorContract.swift` as page `tarwin/arch-hosted/operator-contract`.
+        `tarwin-block/README.md` — converted to `package-owned/TarwinBlockOperatorContract.swift` as page `tarwin/block/operator-contract`.
+        `tarwin-block/kernel-ports/README.md` — converted to `package-owned/TarwinBlockKernelPortsOperatorContract.swift` as page `tarwin/block/kernel-ports/operator-contract`.
+        `tarwin-block/qos/README.md` — converted to `package-owned/TarwinBlockQosOperatorContract.swift` as page `tarwin/block/qos/operator-contract`.
+        `tarwin-block/qos/kernel/README.md` — converted to `package-owned/TarwinBlockQosKernelOperatorContract.swift` as page `tarwin/block/qos/kernel/operator-contract`.
+        `tarwin-block/qos/lifecycle-consumer/README.md` — converted to `package-owned/TarwinBlockQosLifecycleConsumerOperatorContract.swift` as page `tarwin/block/qos/lifecycle-consumer/operator-contract`.
+        `tarwin-device/README.md` — converted to `package-owned/TarwinDeviceOperatorContract.swift` as page `tarwin/device/operator-contract`.
+        `tarwin-device/device-memory/README.md` — converted to `package-owned/TarwinDeviceDeviceMemoryOperatorContract.swift` as page `tarwin/device/device-memory/operator-contract`.
+        `tarwin-device/restart-paths/README.md` — converted to `package-owned/TarwinDeviceRestartPathsOperatorContract.swift` as page `tarwin/device/restart-paths/operator-contract`.
+        `tarwin-device/restart/README.md` — converted to `package-owned/TarwinDeviceRestartOperatorContract.swift` as page `tarwin/device/restart/operator-contract`.
+        `tarwin-gpu/README.md` — converted to `package-owned/TarwinGpuOperatorContract.swift` as page `tarwin/gpu/operator-contract`.
+        `tarwin-gpu/kmetal-driver/README.md` — converted to `package-owned/TarwinGpuKmetalDriverOperatorContract.swift` as page `tarwin/gpu/kmetal-driver/operator-contract`.
+        `tarwin-ipc/README.md` — converted to `package-owned/TarwinIpcOperatorContract.swift` as page `tarwin/ipc/operator-contract`.
+        `tarwin-ipc/ring-memory/README.md` — converted to `package-owned/TarwinIpcRingMemoryOperatorContract.swift` as page `tarwin/ipc/ring-memory/operator-contract`.
+        `tarwin-loader/w0/README.md` — converted to `package-owned/TarwinLoaderW0OperatorContract.swift` as page `tarwin/loader/w0/operator-contract`.
+        `tarwin-net/README.md` — converted to `package-owned/TarwinNetOperatorContract.swift` as page `tarwin/net/operator-contract`.
+        `tarwin-power/README.md` — converted to `package-owned/TarwinPowerOperatorContract.swift` as page `tarwin/power/operator-contract`.
+        `tarwin-security/random/README.md` — converted to `package-owned/TarwinSecurityRandomOperatorContract.swift` as page `tarwin/security/random/operator-contract`.
+        `tarwin-task/README.md` — converted to `package-owned/TarwinTaskOperatorContract.swift` as page `tarwin/task/operator-contract`.
+        `trfs/README.md` — converted to `package-owned/TarwinTrfsOperatorContract.swift` as page `tarwin/trfs/operator-contract`.
+        `trfs/external-reference/README.md` — converted to `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift` as page `tarwin/trfs/external-reference/operator-contract`.
+        `trfs/journal/README.md` — converted to `package-owned/TarwinTrfsJournalOperatorContract.swift` as page `tarwin/trfs/journal/operator-contract`.
+
+
+        Conversion note for this operator-contract group: first markdown headings are represented exactly by page titles, lower-level headings outside fenced code are typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes. File inventories, architecture boundaries, validation commands, performance caveats, host-equipment requirements and unimplemented-surface statements therefore remain source text rather than summaries.
+        """#)
+
         DocText(#"""
         `docs/coverage.md` — converted into the `coverage` shard. `CoverageLedger.swift` carries the opening ledger, `EvidenceAndOpenGates.swift` the closing evidence caveats and open gates, and the sequence shards carry the intermediate requirement-by-requirement rows contiguously through the source file; tables and source links remain flattened under the current DocKit core surface.
         """#)
@@ -1351,84 +1675,26 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         - `TARWIN-CHANGES.md`
-        - `drivers/acpi-ec/README.md`
-        - `drivers/acpi-power/README.md`
-        - `drivers/acpi-thermal/README.md`
-        - `drivers/adreno-gpu/README.md`
-        - `drivers/gpio/README.md`
-        - `drivers/hid-sensors/README.md`
-        - `drivers/i2c-designware/README.md`
-        - `drivers/i2c-hid/README.md`
-        - `drivers/input/README.md`
-        - `drivers/mac-audio/README.md`
-        - `drivers/mac-display/README.md`
-        - `drivers/mac-hid/README.md`
-        - `drivers/mac-power/README.md`
-        - `drivers/metal-gpu/README.md`
-        - `drivers/nvme/README.md`
-        - `drivers/pinctrl/README.md`
-        - `drivers/platform/README.md`
-        - `drivers/ps2/README.md`
-        - `drivers/rtc/README.md`
-        - `drivers/scmi/README.md`
-        - `drivers/tvgpu/README.md`
-        - `drivers/ufs/README.md`
-        - `drivers/usb-audio/README.md`
-        - `drivers/usb-bluetooth/README.md`
-        - `drivers/usb-ccid/README.md`
-        - `drivers/usb-dfu/README.md`
-        - `drivers/usb-net/README.md`
-        - `drivers/usb-printer/README.md`
-        - `drivers/usb-serial/README.md`
-        - `drivers/usb-storage/README.md`
-        - `drivers/usb-typec/README.md`
-        - `drivers/usb-video/README.md`
-        - `drivers/usb/README.md`
-        - `drivers/usb4/README.md`
-        - `drivers/virtio/README.md`
-        - `libtessera/README.md`
-        - `tarwin-arch-hosted/README.md`
-        - `tarwin-block/README.md`
-        - `tarwin-block/kernel-ports/README.md`
-        - `tarwin-block/qos/README.md`
-        - `tarwin-block/qos/kernel/README.md`
-        - `tarwin-block/qos/lifecycle-consumer/README.md`
         - `tarwin-boot/decisions.md`
-        - `tarwin-device/README.md`
-        - `tarwin-device/device-memory/README.md`
-        - `tarwin-device/restart-paths/README.md`
-        - `tarwin-device/restart/README.md`
         - `tarwin-gpu/MosaicDisplay.md`
-        - `tarwin-gpu/README.md`
-        - `tarwin-gpu/kmetal-driver/README.md`
-        - `tarwin-ipc/README.md`
-        - `tarwin-ipc/ring-memory/README.md`
         - `tarwin-loader/IMAGE-WIRE.md`
         - `tarwin-loader/INTEGRITY.md`
         - `tarwin-loader/SIGN-FIXTURE.md`
-        - `tarwin-loader/w0/README.md`
         - `tarwin-net/AUDIT.md`
         - `tarwin-net/COMPOSITION.md`
-        - `tarwin-net/README.md`
         - `tarwin-net/WORKER.md`
         - `tarwin-object/decisions.md`
         - `tarwin-panic/decisions.md`
-        - `tarwin-power/README.md`
         - `tarwin-power/decisions.md`
         - `tarwin-probe/decisions.md`
         - `tarwin-security/decisions.md`
-        - `tarwin-security/random/README.md`
         - `tarwin-sync/decisions.md`
         - `tarwin-syscall/decisions.md`
-        - `tarwin-task/README.md`
         - `tarwin-task/decisions.md`
         - `tarwin-time/decisions.md`
         - `tarwin-trace/decisions.md`
         - `tarwin-update/decisions.md`
-        - `trfs/README.md`
         - `trfs/TRFS.md`
-        - `trfs/external-reference/README.md`
-        - `trfs/journal/README.md`
         - `tvmm/ANDROID.md`
         """#)
     }

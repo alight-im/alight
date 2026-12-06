@@ -73,7 +73,11 @@ enum BootOptionsHandoffGuide {
         DocText("Consumer parity").docHeading(1).tocID("consumer-parity")
 
         DocText(#"""
-        The kernel-side reader first uses the byte-level handoff reader from TarwinBoot, then applies exact image geometry and ownership depth. TarwinBoot's ownership admission and the kernel-side validator therefore must agree on readable firmware backing for the same wire bytes. Tests exercise that agreement directly for accepted readable backing and for EFI read-protected backing, rather than comparing source text or duplicating a list of numeric facts.
+        The kernel-side reader first uses TarwinBoot's checked `admitHandoff`, then applies exact image geometry and ownership depth. `admitKernelHandoff` preserves the two evidence planes separately: `.wire` is the fixed-block, train-window, memory-map or shallow ownership cause TarwinBoot proved, while `.kernel` is the exact measured-image, entropy, command-option or deep ownership cause the boot-options validator proved. `readKernelHandoff` remains only the compatibility form for a composition already committed to collapsing every wire-level structural refusal into the terminal bad-boot path.
+        """#)
+
+        DocText(#"""
+        TarwinBoot's ownership admission and the kernel-side validator must agree on readable firmware backing for the same wire bytes. Tests exercise that agreement directly for accepted readable backing and for EFI read-protected backing, and exercise exact checked failure evidence for reserved-byte damage, producer-train refusal, uncovered boot-set ownership and kernel-only command-option depth rather than comparing source text or duplicating a list of numeric facts.
         """#)
     }
 }

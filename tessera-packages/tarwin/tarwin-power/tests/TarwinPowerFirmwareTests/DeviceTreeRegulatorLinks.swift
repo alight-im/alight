@@ -120,6 +120,15 @@ final class DeviceTreeRegulatorLinkTests: XCTestCase {
     XCTAssertTrue(decoded.providers.count == 1 && decoded.providers[0].handle == 4)
   }
 
+  func testASuspendStateChildIsNotEvidenceForAnotherRegulatorProvider() throws {
+    var rail = regulator("rail", handle: 4)
+    rail.children.append(
+      TreeNode("regulator-state-mem", [("regulator-on-in-suspend", .empty)]))
+    let tree = TreeNode("", [], [rail])
+    let decoded = try decodeRegulators(tree).get()
+    XCTAssertTrue(decoded.providers.count == 1 && decoded.providers[0].handle == 4)
+  }
+
   func testDisabledConsumersProduceNoLinksAndDoNotValidateTheirTargets() throws {
     let tree = TreeNode(
       "", [],

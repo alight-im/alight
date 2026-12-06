@@ -37,6 +37,31 @@ private func readWire(
   }
 }
 
+private func admitWire(
+  _ info: BootInfo, _ regions: [PhysicalRegion]
+) -> Result<KernelHandoff, KernelHandoffAdmissionFailure> {
+  let (block, map) = wireHandoff(info, regions)
+  let history = [TarwinTrainVersion.current]
+  return block.withUnsafeBytes { blockBytes in
+    map.withUnsafeBytes { mapBytes in
+      history.withUnsafeBufferPointer { trains in
+        unsafe admitKernelHandoff(
+          block: blockBytes, at: testBlockAddress,
+          map: mapBytes, at: 0x2_1000,
+          geometry: testGeometry(),
+          currentTrain: .current, trainHistory: trains)
+      }
+    }
+  }
+}
+
+private func admitWireFailure(
+  _ result: Result<KernelHandoff, KernelHandoffAdmissionFailure>
+) -> KernelHandoffAdmissionFailure? {
+  if case .failure(let failure) = result { return failure }
+  return nil
+}
+
 @Suite struct KernelHandoffReaderTests {
   @Test func aWireHandoffReadsThroughByteAndDepthValidation() {
     switch readWire(handoffInfo(), handoffRegions()) {
@@ -121,5 +146,43 @@ private func readWire(
     regions = handoffRegions()
     regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 3, attributes: 0))
     #expect(outcomes(info, regions) == (kernel: true, boot: true))
+  }
+
+  @Test func checkedAdmissionPreservesExactWireFailureEvidence() {
+    var (block, map) = wireHandoff(handoffInfo(), handoffRegions())
+    // Offset 216 begins the reserved tail of revision 1. The checked API
+    // reports the byte rather than collapsing the decode into a nil handoff.
+    block[216] = 1
+    let history = [TarwinTrainVersion.current]
+    let malformed = block.withUnsafeBytes { blockBytes in
+      map.withUnsafeBytes { mapBytes in
+        history.withUnsafeBufferPointer { trains in
+          unsafe admitKernelHandoff(
+            block: blockBytes, at: testBlockAddress,
+            map: mapBytes, at: 0x2_1000,
+            geometry: testGeometry(),
+            currentTrain: .current, trainHistory: trains)
+        }
+      }
+    }
+    #expect(admitWireFailure(malformed) == .wire(.malformedBootInformation(byteOffset: 216)))
+
+    var foreignTrain = handoffInfo()
+    foreignTrain.year = 25
+    foreignTrain.month = 1
+    foreignTrain.week = 1
+    #expect(admitWireFailure(admitWire(foreignTrain, handoffRegions())) == .wire(.producerTrainOutsideWindow))
+
+    var regions = handoffRegions()
+    regions.removeAll { $0.kind == KernelHandoffMemoryKind.bootSet.rawValue }
+    #expect(admitWireFailure(admitWire(handoffInfo(), regions)) == .wire(.uncoveredBootSet))
+  }
+
+  @Test func checkedAdmissionKeepsKernelDepthFailureEvidenceDistinct() {
+    var info = handoffInfo()
+    info.options = UInt64(1) << kernelCommandOptionAssignedCount
+    #expect(
+      admitWireFailure(admitWire(info, handoffRegions()))
+        == .kernel(.unassignedCommandOption))
   }
 }

@@ -1,0 +1,409 @@
+import Foundation
+import KCore
+import Testing
+
+private func allocateAtomicSummaryBitsetWords(
+  bitCount: Int
+) -> (
+  leafStorage: UnsafeMutableRawBufferPointer,
+  leafWords: UnsafeMutableBufferPointer<KernelAtomicUInt64>,
+  summaryStorage: UnsafeMutableRawBufferPointer,
+  summaryWords: UnsafeMutableBufferPointer<KernelAtomicUInt64>
+)? {
+  let leafCount = KernelAtomicSummaryBitset.wordCount(forBitCount: bitCount)
+  let leafStorage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: leafCount * MemoryLayout<UInt64>.size,
+    alignment: MemoryLayout<UInt64>.alignment)
+  guard let leafWords = KernelAtomicSummaryBitset.initializeWords(
+    leafStorage, bitCount: bitCount)
+  else {
+    leafStorage.deallocate()
+    return nil
+  }
+
+  let summaryCount = KernelAtomicSummaryBitset.summaryWordCount(
+    forLeafWordCount: leafCount)
+  let summaryStorage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: summaryCount * MemoryLayout<UInt64>.size,
+    alignment: MemoryLayout<UInt64>.alignment)
+  guard let summaryWords = KernelAtomicSummaryBitset.initializeSummaryWords(
+    summaryStorage, leafWordCount: leafCount)
+  else {
+    KernelAtomicSummaryBitset.deinitializeWords(leafWords)
+    leafStorage.deallocate()
+    summaryStorage.deallocate()
+    return nil
+  }
+  return (leafStorage, leafWords, summaryStorage, summaryWords)
+}
+
+private func deallocateAtomicSummaryBitsetWords(
+  _ allocation: (
+    leafStorage: UnsafeMutableRawBufferPointer,
+    leafWords: UnsafeMutableBufferPointer<KernelAtomicUInt64>,
+    summaryStorage: UnsafeMutableRawBufferPointer,
+    summaryWords: UnsafeMutableBufferPointer<KernelAtomicUInt64>
+  )
+) {
+  KernelAtomicSummaryBitset.deinitializeWords(allocation.leafWords)
+  KernelAtomicSummaryBitset.deinitializeSummaryWords(allocation.summaryWords)
+  allocation.leafStorage.deallocate()
+  allocation.summaryStorage.deallocate()
+}
+
+@Test func atomicSummaryBitsetStorageFormationValidatesShapeAndCapacity() {
+  let bitCount = 300_000
+  let leafCount = KernelAtomicSummaryBitset.wordCount(forBitCount: bitCount)
+  let summaryCount = KernelAtomicSummaryBitset.summaryWordCount(forLeafWordCount: leafCount)
+  #expect(leafCount == (bitCount + 63) / 64)
+  #expect(summaryCount > 2)
+
+  let tooSmall = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 8)
+  #expect(KernelAtomicSummaryBitset.initializeWords(tooSmall, bitCount: bitCount) == nil)
+  #expect(
+    KernelAtomicSummaryBitset.initializeSummaryWords(tooSmall, leafWordCount: leafCount) == nil)
+  tooSmall.deallocate()
+
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+  guard let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset view was not initialized")
+    return
+  }
+  var invalidFormsRefused = true
+  if let _ = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: 0)
+  {
+    invalidFormsRefused = false
+  }
+  if let _ = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords,
+    bitCount: bitCount + 64)
+  {
+    invalidFormsRefused = false
+  }
+  #expect(bits.capacity == bitCount && invalidFormsRefused)
+}
+
+@Test func atomicSummaryBitsetOrderingSurfacePreservesBitSemantics() {
+  let bitCount = 1_300
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var exact = true
+  exact = exact && bits.testAndSetRelaxed(0) == false
+  exact = exact && bits.testAndSetAcquire(1) == false
+  exact = exact && bits.testAndSetRelease(64) == false
+  exact = exact && bits.testAndSetAcqRel(65) == false
+  exact = exact && bits.testAndSetSeqCst(129) == false
+  exact = exact && bits.containsRelaxed(0)
+  exact = exact && bits.containsAcquire(64)
+  exact = exact && bits.containsSeqCst(129)
+  exact = exact && bits.firstSetRelaxed() == 0
+  exact = exact && bits.firstSetAcquire() == 0
+  exact = exact && bits.firstSetSeqCst() == 0
+  exact = exact && bits.firstClearRelaxed() == 2
+  exact = exact && bits.firstClearAcquire() == 2
+  exact = exact && bits.firstClearSeqCst() == 2
+
+  exact = exact && bits.testAndClearRelaxed(0) == true
+  exact = exact && bits.testAndClearAcquire(1) == true
+  exact = exact && bits.testAndClearRelease(64) == true
+  exact = exact && bits.testAndClearAcqRel(65) == true
+  exact = exact && bits.testAndClearSeqCst(129) == true
+  exact = exact && bits.firstSetRelaxed() == nil
+  exact = exact && bits.firstClearAcquire() == 0
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetSelectsExactlyAcrossMultipleTreeLevels() {
+  let bitCount = 300_000
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var exact = bits.firstSetSeqCst() == nil
+  exact = exact && bits.firstClearSeqCst() == 0
+
+  let highBit = bitCount - 1
+  exact = exact && bits.testAndSetSeqCst(highBit) == false
+  exact = exact && bits.firstSetSeqCst() == highBit
+  exact = exact && bits.firstClearSeqCst() == 0
+  exact = exact && bits.testAndSetSeqCst(4096) == false
+  exact = exact && bits.firstSetSeqCst() == 4096
+
+  // Fill the first leaf word. Its clear-present lane must become empty even
+  // though neighbouring leaf words keep the rest of the tree nonempty.
+  for bit in 0..<64 {
+    exact = exact && bits.testAndSetSeqCst(bit) == false
+  }
+  exact = exact && bits.firstClearSeqCst() == 64
+  exact = exact && bits.testAndClearSeqCst(5) == true
+  exact = exact && bits.firstClearSeqCst() == 5
+  exact = exact && bits.testAndClearSeqCst(highBit) == true
+  exact = exact && bits.firstSetSeqCst() == 0
+  exact = exact && bits.testAndSetSeqCst(bitCount) == nil
+  exact = exact && bits.testAndClearSeqCst(-1) == nil
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetRebuildsSummaryFromPinnedLeafState() {
+  let bitCount = 9_000
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  guard let leafBase = allocation.leafWords.baseAddress else {
+    Issue.record("atomic summary bitset leaf storage had no base")
+    return
+  }
+  _ = leafBase.pointee.bitwiseOrSeqCst(UInt64(1) << 3)
+  let highWord = (bitCount - 1) / 64
+  _ = leafBase.advanced(by: highWord).pointee.bitwiseOrSeqCst(
+    UInt64(1) << UInt64((bitCount - 1) & 63))
+
+  guard let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset view was not initialized")
+    return
+  }
+  bits.rebuildSummaryDuringInitialization()
+  #expect(bits.firstSetSeqCst() == 3)
+  #expect(bits.firstClearSeqCst() == 0)
+}
+
+@Test func atomicSummaryBitsetSequentialChurnMatchesAReferenceBitmap() {
+  let bitCount = 70_000
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var model = [Bool](repeating: false, count: bitCount)
+  var exact = true
+  for step in 0..<1_500 {
+    let bit = (step * 4_097 + step / 7) % bitCount
+    if step % 5 == 4 {
+      exact = exact && bits.testAndClearSeqCst(bit) == model[bit]
+      model[bit] = false
+    } else {
+      exact = exact && bits.testAndSetSeqCst(bit) == model[bit]
+      model[bit] = true
+    }
+    if step % 97 == 0 {
+      let sample = (step * 211 + 17) % bitCount
+      exact = exact && bits.containsSeqCst(sample) == model[sample]
+    }
+  }
+
+  var firstModelSet: Int?
+  var firstModelClear: Int?
+  for bit in 0..<bitCount {
+    if model[bit], firstModelSet == nil { firstModelSet = bit }
+    if !model[bit], firstModelClear == nil { firstModelClear = bit }
+  }
+  exact = exact && bits.firstSetSeqCst() == firstModelSet
+  exact = exact && bits.firstClearSeqCst() == firstModelClear
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetConcurrentChurnLeavesExactQuiescentTrees() {
+  let bitCount = 4_096
+  let threadCount = 4
+  let iterations = 400
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  nonisolated(unsafe) let leafWords = allocation.leafWords
+  nonisolated(unsafe) let summaryWords = allocation.summaryWords
+  let group = DispatchGroup()
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      defer { group.leave() }
+      guard let bits = KernelAtomicSummaryBitset(
+        words: leafWords, summary: summaryWords, bitCount: bitCount)
+      else { return }
+      for step in 0..<iterations {
+        let bit = (step * 17 + thread * 5) % bitCount
+        if ((step + thread) & 1) == 0 {
+          if thread < 2 { _ = bits.testAndSetAcqRel(bit) } else { _ = bits.testAndSetSeqCst(bit) }
+        } else {
+          if thread < 2 { _ = bits.testAndClearAcqRel(bit) } else { _ = bits.testAndClearSeqCst(bit) }
+        }
+      }
+    }
+  }
+  group.wait()
+
+  guard let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset view was not initialized")
+    return
+  }
+  var firstModelSet: Int?
+  var firstModelClear: Int?
+  for bit in 0..<bitCount {
+    let set = bits.containsSeqCst(bit)
+    if set, firstModelSet == nil { firstModelSet = bit }
+    if !set, firstModelClear == nil { firstModelClear = bit }
+  }
+  #expect(bits.firstSetSeqCst() == firstModelSet)
+  #expect(bits.firstClearSeqCst() == firstModelClear)
+}
+
+@Test func atomicSummaryBitsetClaimsAreUniqueAcrossContendingProcessors() {
+  let bitCount = 1_025
+  let threadCount = 4
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  let claimCounts = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  claimCounts.initialize(repeating: 0, count: threadCount)
+  defer { claimCounts.deallocate() }
+  nonisolated(unsafe) let leafWords = allocation.leafWords
+  nonisolated(unsafe) let summaryWords = allocation.summaryWords
+  nonisolated(unsafe) let counts = claimCounts
+  let group = DispatchGroup()
+
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      guard let bits = KernelAtomicSummaryBitset(
+        words: leafWords, summary: summaryWords, bitCount: bitCount)
+      else {
+        counts[thread] = -1
+        group.leave()
+        return
+      }
+      var claimed = 0
+      if (thread & 1) == 0 {
+        while bits.claimFirstClearAcqRel() != nil { claimed += 1 }
+      } else {
+        while bits.claimFirstClearSeqCst() != nil { claimed += 1 }
+      }
+      counts[thread] = claimed
+      group.leave()
+    }
+  }
+  group.wait()
+
+  var total = 0
+  for thread in 0..<threadCount { total += claimCounts[thread] }
+  var quiescentExact = false
+  if let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  {
+    quiescentExact = bits.firstClearSeqCst() == nil
+  }
+  // Successful clear-to-set transitions are serialized in the authoritative
+  // leaf words. If two processors receive the same bit the total exceeds the
+  // capacity; if a transition is lost the bitmap never reaches exhaustion.
+  // Once every claimant has returned, the repaired clear tree must agree.
+  #expect(total == bitCount && quiescentExact)
+}
+
+/// Benchmark: sparse first-set selection uses the tree rather than scanning
+/// leaf words. The large bitmap is thousands of times wider while the lookup
+/// descends only a few additional constant-size levels.
+@Test func atomicSummaryBitsetSelectionDoesNotGrowWithCapacity() {
+  let clock = ContinuousClock()
+  let probes = 50_000
+  func measure(bitCount: Int) -> Duration {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset benchmark storage was refused")
+      return .zero
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+    let selected = bitCount - 1
+    #expect(bits.testAndSetSeqCst(selected) == false)
+    var best: Duration?
+    for _ in 0..<5 {
+      var hits = 0
+      let elapsed = clock.measure {
+        for _ in 0..<probes {
+          if bits.firstSetSeqCst() == selected { hits += 1 }
+        }
+      }
+      #expect(hits == probes)
+      best = best.map { min($0, elapsed) } ?? elapsed
+    }
+    return best ?? .zero
+  }
+
+  let small = measure(bitCount: 64)
+  let large = measure(bitCount: 1 << 22)
+  print(
+    "atomic summary bitset: \(probes) sparse selections in \(small) at 64 bits, \(large) at 4194304 bits")
+  #expect(large < small * 30 + .milliseconds(15))
+}
+
+/// Benchmark: repeated mutation repairs a bounded path of summary counters.
+/// It must not scan the width of the bitmap.
+@Test func atomicSummaryBitsetMutationDoesNotGrowWithCapacity() {
+  let clock = ContinuousClock()
+  let probes = 20_000
+  func measure(bitCount: Int) -> Duration {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset benchmark storage was refused")
+      return .zero
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+    let selected = bitCount - 1
+    var best: Duration?
+    for _ in 0..<5 {
+      var exact = true
+      let elapsed = clock.measure {
+        for _ in 0..<probes {
+          exact = bits.testAndSetSeqCst(selected) != nil && exact
+          exact = bits.testAndClearSeqCst(selected) != nil && exact
+        }
+      }
+      #expect(exact)
+      best = best.map { min($0, elapsed) } ?? elapsed
+    }
+    return best ?? .zero
+  }
+
+  let small = measure(bitCount: 64)
+  let large = measure(bitCount: 1 << 22)
+  print(
+    "atomic summary bitset: \(probes) set/clear pairs in \(small) at 64 bits, \(large) at 4194304 bits")
+  #expect(large < small * 30 + .milliseconds(15))
+}

@@ -628,26 +628,45 @@ extension KernelLaunchContext {
       unsafe parent = unsafe tasks.pointee.process(of: header)
     }
     var installed: (process: UInt64, channel: UInt64)? = nil
+    // Whether an installation attempt moved the grants out of their launch
+    // cells. The distinction matters on a failure: unattempted cells still
+    // hold grants and are dropped as such, while a partial attempt owns and
+    // rolls back every grant it moved. A parent must never retain one of the
+    // two handles when the answer carries neither.
+    var movedOut = false
     if let parent = unsafe parent {
-      let placed = unsafe parent.pointee.withLiveTable(space: space, machine: machine) {
-        table, lifecycle -> (process: UInt64, channel: UInt64)? in
-        guard table.freeCount >= 2 else { return nil }
-        var placed: (process: UInt64, channel: UInt64) = (0, 0)
+      let placement = unsafe parent.pointee.withLiveTable(space: space, machine: machine) {
+        table, lifecycle -> (attempted: Bool, placed: (process: UInt64, channel: UInt64)?) in
+        guard table.freeCount >= 2 else { return (false, nil) }
+        let processName: UInt64
         switch unsafe table.installMoved((grants.baseAddress! + base).move().narrowed(to: rights)) {
-        case .installed(let name): placed.process = name
-        case .limit(let grant): _ = unsafe grant.drop { unsafe lifecycle.retire($0) }
+        case .installed(let name): processName = name
+        case .limit(let grant):
+          _ = unsafe grant.drop { unsafe lifecycle.retire($0) }
+          return (true, nil)
         }
         switch unsafe table.installMoved((grants.baseAddress! + base + 1).move()) {
-        case .installed(let name): placed.channel = name
-        case .limit(let grant): _ = unsafe grant.drop { unsafe lifecycle.retire($0) }
+        case .installed(let channelName):
+          return (true, (processName, channelName))
+        case .limit(let grant):
+          _ = unsafe grant.drop { unsafe lifecycle.retire($0) }
+          let closed = unsafe table.closeDetailed(
+            processName, invalidate: { lifecycle.invalidate($0) },
+            retire: { unsafe lifecycle.retire($0) })
+          if closed.lastHandle { lifecycle.lastHandleClosed(koid: closed.koid, kind: closed.kind) }
+          return (true, nil)
         }
-        return placed
       }
-      if let placed, let placed { installed = placed }
+      if let placement {
+        movedOut = placement.attempted
+        installed = placement.placed
+      }
     }
     guard let installed, let parent = unsafe parent else {
       // The parent ended or its table is full: nobody is left to hold them.
-      dropCells(base, 2)
+      // Grants that never reached an installation attempt are still in the
+      // record's cells; grants that did were consumed or rolled back there.
+      if !movedOut { dropCells(base, 2) }
       _ = answer(record, error: tooManyHandles)
       finish(record)
       return CallResult()

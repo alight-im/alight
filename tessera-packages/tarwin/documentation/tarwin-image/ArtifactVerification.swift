@@ -34,6 +34,10 @@ enum ArtifactVerificationGuide {
         For a kernel image this includes the native kernel-image authentication contract: exact loaded-extent census, certificate-chain and signature validation, build identity, image role, train and TIR version facts, target and scalable-vector constraints. The boot kernel member boundary independently requires the exact kernel role and kernel-profile section inventory before hybrid authentication, so a correctly signed driver at the kernel path is malformed kernel evidence rather than a near miss. Non-kernel members use the native non-kernel authentication contract appropriate to their role. Verification does not flatten these into a generic “signed file” result because boot evidence is role-specific.
         """#)
 
+        DocText(#"""
+        `admitNativeImageForExecution` is the next validation boundary after cryptographic authentication. It keeps artifact structure, role and finalization exact, then invokes the loader's production admission once against independent evidence: current train, canonical train revocations and trusted time, architecture-baseline support, canonical trusted CPU features, process scalable-vector scale, authorized entitlement policy, and installation-kind/device-key/developer-mode context. A `.refused` result preserves the loader's exact cause, including delivery-unit expiry, other-train construction, unsupported CPU features, vector-scale mismatch, signature refusal and unauthorized entitlements. An `.admitted` result carries the signed entitlement mask the loader derives; it deliberately does not turn a signer-class label into execution authority.
+        """#)
+
         DocText("Boot-set verification").docHeading(1).tocID("boot-set-verification")
 
         DocText(#"""

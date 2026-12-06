@@ -135,6 +135,45 @@ final class RevocationPerformanceTests: XCTestCase {
     }
   }
 
+  /// Replacement migration follows the exact old-handle collision chain and
+  /// relinks only surviving operations. Thousands of unrelated live operations
+  /// stay installed while one replacement-generation survivor migrates and is
+  /// then closed per iteration.
+  func testReplacementMigrationBenchmarkAtScale() {
+    let capacity = 4096
+    withPerformanceRevocationSet(capacity: capacity, buckets: 256) { set in
+      for i in 0..<(capacity - 1) {
+        guard case .armed = set.begin(
+          operation: UInt64(i), handleOwner: 70, handle: UInt64(i) + 1,
+          key: 0, argument: 0, portToken: 99,
+          requiredRights: TarwinRights.write,
+          admissionValid: { true })
+        else { return XCTFail("benchmark setup filled early") }
+      }
+
+      var closed: UInt64 = 0
+      measureKernelOperations {
+        for iteration in 0..<512 {
+          let handle = (UInt64(1) << 60) + UInt64(iteration)
+          let replacement = (UInt64(1) << 59) + UInt64(iteration)
+          guard case .armed = set.begin(
+            operation: UInt64(iteration), handleOwner: 77, handle: handle,
+            key: 0, argument: 0, portToken: 99,
+            requiredRights: TarwinRights.read,
+            admissionValid: { true })
+          else { return XCTFail("benchmark admission failed") }
+          XCTAssertEqual(set.migrateHandle(owner: 77, handle: handle, replacement: replacement), 1)
+          set.closeHandle(owner: 77, handle: replacement) { completion in
+            XCTAssertEqual(completion.end, .handleClosed)
+            closed &+= 1
+          }
+        }
+      }
+      XCTAssertEqual(closed % 512, 0)
+      XCTAssertEqual(set.armedCount(), capacity - 1)
+    }
+  }
+
   /// Destruction is exactly live-population linear because every live
   /// operation needs one terminal completion; it is never capacity quadratic.
   func testDestructionDrainBenchmarkAtScale() {

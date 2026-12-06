@@ -147,20 +147,27 @@ public struct DeviceKitHotplugCompletion: Equatable, Sendable {
 /// The transaction owns the exact ordering that the independent pieces cannot
 /// express by themselves:
 ///
-/// 1. every scripted node is committed to removal before driver calls;
+/// 1. every scripted node is committed to removal in manager supervision and
+///    the driver-update center before driver calls;
 /// 2. independent subtree scripts run concurrently but each subtree serially;
-/// 3. only the batch-wide barrier retires manager supervision;
+/// 3. only the batch-wide barrier retires manager supervision and terminal
+///    update ownership;
 /// 4. only then does the DeviceRoot mirror mutate the registry;
 /// 5. committed additions receive their stable-identity policy before their
 ///    first match; and
-/// 6. addition discovery emits one parent-first lifecycle batch.
+/// 6. addition discovery emits one parent-first lifecycle batch after the
+///    same serialized publication admits each live addition to update
+///    ownership.
 ///
 /// The shell still owns transport, process execution, DeviceRoot record I/O
-/// and the registry serialization around each call. It must supply the current
-/// driver catalog and policy snapshot when a barrier or an immediate empty
-/// removal batch is published. A partial registry commit remains explicitly
-/// retryable through `publish`; completed transactions are terminal and repeat
-/// publication is inert.
+/// and the registry serialization around each call. `runtime` and `updates`
+/// are deliberately separate in the signatures because both are shell-owned
+/// state; passing them through one boundary keeps their causal serialization
+/// visible instead of hiding update ownership behind the lifecycle runtime.
+/// It must supply the current driver catalog and policy snapshot whenever a
+/// barrier or an immediate empty removal batch is published. A partial
+/// registry commit remains explicitly retryable through `publish`; completed
+/// transactions are terminal and repeat publication is inert.
 public struct DeviceKitHotplugReconciliation: Equatable {
   public let plan: HardwareReconciliationPlan
   public private(set) var removal: DeviceKitHardwareRemovalCoordinator
@@ -199,15 +206,16 @@ public struct DeviceKitHotplugReconciliation: Equatable {
   @discardableResult
   public mutating func start(
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     mirror: inout DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     discovery input: DeviceKitHotplugDiscoveryInput,
     at now: UInt64
   ) -> DeviceKitHotplugStart {
-    let calls = removal.start(runtime: &runtime)
+    let calls = removal.start(runtime: &runtime, updates: &updates)
     guard removal.finished else { return DeviceKitHotplugStart(calls: calls) }
     let publication = publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input, at: now)
     return DeviceKitHotplugStart(
       calls: calls, publication: publication, lifecycle: publication.lifecycle)
@@ -227,18 +235,19 @@ public struct DeviceKitHotplugReconciliation: Equatable {
   public mutating func complete(
     _ call: HardwareRemovalBatchCall, result: Result<Void, DriverError>,
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     mirror: inout DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     discovery input: DeviceKitHotplugDiscoveryInput,
     at now: UInt64
   ) -> DeviceKitHotplugCompletion {
     let removalCompletion = removal.complete(
-      call, result: result, runtime: &runtime, at: now)
+      call, result: result, runtime: &runtime, updates: &updates, at: now)
     var lifecycle = removalCompletion.lifecycle
     var publication: DeviceKitHotplugPublication?
     if case .finished = removalCompletion.batch {
       let published = publish(
-        mirror: &mirror, registry: &registry, runtime: &runtime,
+        mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
         discovery: input, at: now)
       Self.merge(published.lifecycle, into: &lifecycle)
       publication = published
@@ -257,6 +266,7 @@ public struct DeviceKitHotplugReconciliation: Equatable {
     mirror: inout DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     discovery input: DeviceKitHotplugDiscoveryInput,
     at now: UInt64
   ) -> DeviceKitHotplugPublication {
@@ -271,7 +281,7 @@ public struct DeviceKitHotplugReconciliation: Equatable {
     // fails closed. Retire lifecycle supervision now; returning those effects
     // in every rejection path prevents a policy or registry failure from
     // losing mandatory process-stop actions.
-    var lifecycle = removal.finishLifecycle(runtime: &runtime, at: now)
+    var lifecycle = removal.finishLifecycle(runtime: &runtime, updates: &updates, at: now)
 
     // Physical removal is not addition policy: once the removal barrier has
     // completed, the gone hardware must leave the registry even when the
@@ -322,7 +332,7 @@ public struct DeviceKitHotplugReconciliation: Equatable {
 
     let additions = DeviceKitHardwareAdditionDiscovery.discover(
       plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
-      installedCandidates: input.installedCandidates,
+      updates: &updates, installedCandidates: input.installedCandidates,
       driverAPIWindowEnd: input.driverAPIWindowEnd, at: now)
     Self.merge(additions.lifecycle, into: &lifecycle)
 

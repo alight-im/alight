@@ -438,7 +438,10 @@ final class LaunchTests: XCTestCase {
       0)
     XCTAssertEqual(host.take()?.error, 33)
     XCTAssertEqual(parent.handleCount(), 3)
+    XCTAssertNil(launcher.held(process.name))
+    XCTAssertNil(launcher.held(channel.name))
     XCTAssertTrue(host.destroyed.contains(process.koid))
+    XCTAssertTrue(host.destroyed.contains(channel.koid))
   }
 
   func testARestartedLauncherFailsWhatTheOldOneTook() {

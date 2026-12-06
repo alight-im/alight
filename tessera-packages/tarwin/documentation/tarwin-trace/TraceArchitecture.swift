@@ -19,6 +19,10 @@ enum TraceArchitecture {
     Kernel log entries are fixed 288-byte records in one self-describing ring shared with the logger service. Per-CPU kernel trace entries are fixed 32-byte records in self-describing page-aligned rings. User trace entries are fixed 256-byte records in canonical TUTR per-thread rings. In every ring the producer side and service side are separate types: the shared tail is untrusted input to the producer, the shared head is untrusted input to the consumer, and counted loss is evidence rather than a hidden statistic.
     """#)
 
+    DocText(#"""
+    Performance evidence has the same object-owned shape. A sampling `PerformanceSession` creation returns both the session handle and a read/mappable `TPSR` Memory handle. The session object owns the kernel producer and Memory reference; counter hardware owns only a token, reverse-associated with the object before adoption and withdrawn at stop or destruction. Architecture overflow code therefore never scans sessions or manufactures a side channel: it resolves the token, validates the session and writes canonical sample bytes into the owner-visible ring.
+    """#)
+
     DocText("Evidence and backpressure").docHeading(1).tocID("evidence-and-backpressure")
 
     DocText(#"""

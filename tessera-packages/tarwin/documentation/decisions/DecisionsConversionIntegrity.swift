@@ -114,5 +114,9 @@ enum DecisionsConversionIntegrity {
         DocText(#"""
         The repeatable strict render gate above was run in this revision on a workspace based on main sequence 20548, after shard navigation, conversion-integrity cross-links and count-free additive navigation were in place. The 3,152 Swift files in this tree produced 3,152 documentation units, 22,191 flat nodes and 9,506 projected sections. Every unit identifier and every unit title was unique; extraction, link resolution and catalog validation emitted zero diagnostics, strict mode completed with zero warnings and all four compiler artifacts were written. This whole-tree result supersedes the earlier pre-navigation extraction check of 3,103 files, while the source-parse and destination audits recorded above remain part of the conversion evidence.
         """#)
+
+        DocText(#"""
+        Freshness audit at main sequence 20748: both markdown source digests were unchanged from the values above, all 3,098 whole-line filename digests matched their source rows and the two irregular line-2896 digests remained the necessary split-row exceptions. The compiled catalog had 3,152 unique page identifiers, titles and paths, and all 3,160 explicit `doc:` links resolved. Re-running the strict gate on the final tree produced 3,152 documentation units, 22,192 flat nodes and 9,506 projected sections with zero diagnostics, zero warnings and all four compiler artifacts written.
+        """#)
     }
 }

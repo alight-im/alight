@@ -197,10 +197,12 @@ enum TarwinCoverageLedger {
         """#)
 
         DocMarkdown(#"""
-        `tarwin/coverage/conversion-integrity` records the transformation contract, exactness invariants and source-line provenance for auditing this conversion when later evidence lands. `tarwin/coverage/source-fidelity-audit` records the audited source digest, replay dimensions and relative-link resolution inventory.
+        `tarwin/coverage/conversion-integrity` records the transformation contract, exactness invariants and source-line provenance for auditing this conversion when later evidence lands. `tarwin/coverage/source-fidelity-audit` records the audited source digest, replay dimensions, line-coverage reconciliation, per-page replay shape and relative-link resolution inventory.
         """#)
 
-        DocLink(title: "`tarwin/coverage/source-fidelity-audit` — exact source snapshot, replay dimensions and link-resolution inventory.", destination: "tarwin/coverage/source-fidelity-audit")
+        DocLink(title: "`tarwin/coverage/conversion-integrity` — transformation contract, exactness invariants and source-line provenance.", destination: "tarwin/coverage/conversion-integrity")
+
+        DocLink(title: "`tarwin/coverage/source-fidelity-audit` — exact source snapshot, replay dimensions, line-coverage reconciliation, per-page replay shape and link-resolution inventory.", destination: "tarwin/coverage/source-fidelity-audit")
 
         DocLink(title: "`tarwin/coverage/sequences-19105-19160` — Landed evidence supplement: sequences 19105–19160.", destination: "tarwin/coverage/sequences-19105-19160")
 
@@ -275,7 +277,11 @@ enum TarwinCoverageLedger {
         DocMarkdown("Evidence classes, open gates and repetition").docHeading(1).tocID("open-gates-page")
 
         DocMarkdown(#"""
-        `tarwin/coverage/evidence-open-gates` carries the source ledger's closing sections exactly: I/O evidence and open gates, how to repeat host tests, and required composition inputs.
+        `tarwin/coverage/evidence-open-gates` carries the source ledger's closing sections exactly: I/O evidence and open gates, how to repeat host tests, and required composition inputs. `tarwin/coverage/evidence-classes` is additive navigation over the terminal classification sentences in the supplement pages; it adds no evidence and never weakens an open gate.
         """#)
+
+        DocLink(title: "`tarwin/coverage/evidence-open-gates` — closing I/O evidence, open gates, host-test repetition and composition inputs.", destination: "tarwin/coverage/evidence-open-gates")
+
+        DocLink(title: "`tarwin/coverage/evidence-classes` — verbatim evidence-class navigation by open gate.", destination: "tarwin/coverage/evidence-classes")
     }
 }

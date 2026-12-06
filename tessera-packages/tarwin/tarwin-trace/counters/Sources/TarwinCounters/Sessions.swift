@@ -40,6 +40,9 @@ public struct CounterSessions: @unchecked Sendable {
   static let headerBytes: UInt64 = 64
   static let recordBytes: UInt64 = 64
   static let stopping: UInt64 = 1
+  // A record whose token exists but whose key no CPU may adopt yet. Every
+  // real key has scope bits set far above this value.
+  static let starting: UInt64 = 2
 
   /// Bytes a table of `capacity` sessions occupies: a power of two from 8
   /// to 65,536.
@@ -125,8 +128,27 @@ public struct CounterSessions: @unchecked Sendable {
   }
 
   /// Start a session: a nonzero token, or zero when the selection is not
-  /// allowed in the scope or the target's group is full.
+  /// allowed in the scope or the target's group is full. The session is
+  /// visible to context-switch adoption before this function returns.
   public func open(
+    _ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection
+  ) -> UInt64 {
+    let token = openUnpublished(scope, target: target, selection)
+    guard token != 0 else { return 0 }
+    guard publish(token, scope: scope, target: target) else {
+      _ = discardUnpublished(token)
+      return 0
+    }
+    return token
+  }
+
+  /// Start a session in the table without making it visible to any CPU's
+  /// adoption scan. The caller completes its own reverse association and
+  /// then calls `publish` before any counter may count the token; this is
+  /// the only ordering that closes the cross-CPU adoption race. The token
+  /// is local evidence until publication: `close` does not treat it as a
+  /// started session and `discardUnpublished` rolls it back.
+  public func openUnpublished(
     _ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection
   ) -> UInt64 {
     guard selection.allowed(in: scope), let key = CounterSessions.key(scope, target) else {
@@ -137,7 +159,7 @@ public struct CounterSessions: @unchecked Sendable {
     while offset < CounterSessions.groupKeys {
       let index = first + offset
       let (claimed, _) = self.key(index).pointee.compareExchange(
-        expected: 0, desired: CounterSessions.stopping, ordering: .sequentiallyConsistent)
+        expected: 0, desired: CounterSessions.starting, ordering: .sequentiallyConsistent)
       if claimed {
         let generation =
           (field(index, Field.generation).pointee.load(ordering: .relaxed) &+ 1) & 0x7fff_ffff_ffff
@@ -147,10 +169,8 @@ public struct CounterSessions: @unchecked Sendable {
         field(index, Field.total).pointee.store(0, ordering: .relaxed)
         field(index, Field.samples).pointee.store(0, ordering: .relaxed)
         field(index, Field.unscheduled).pointee.store(0, ordering: .relaxed)
+        field(index, Field.scheduled).pointee.store(0, ordering: .relaxed)
         field(index, Field.generation).pointee.store(generation, ordering: .releasing)
-        if scope != .system { word(8).pointee.add(1, ordering: .sequentiallyConsistent) }
-        self.key(index).pointee.store(key, ordering: .sequentiallyConsistent)
-        word(16).pointee.add(1, ordering: .sequentiallyConsistent)
         return CounterSessions.token(index: index, generation: generation)
       }
       offset += 1
@@ -158,12 +178,43 @@ public struct CounterSessions: @unchecked Sendable {
     return 0
   }
 
+  /// Make one unpublished token visible to every CPU's next adoption scan.
+  /// False when the token is not in the starting state, which is a lifecycle
+  /// error rather than a race the caller may ignore.
+  public func publish(_ token: UInt64, scope: CounterTargetScope, target: UInt64) -> Bool {
+    guard let keyValue = CounterSessions.key(scope, target), let index = index(of: token) else {
+      return false
+    }
+    guard key(index).pointee.compareExchange(
+      expected: CounterSessions.starting, desired: keyValue, ordering: .sequentiallyConsistent
+    ).exchanged else { return false }
+    if scope != .system { word(8).pointee.add(1, ordering: .sequentiallyConsistent) }
+    word(16).pointee.add(1, ordering: .sequentiallyConsistent)
+    return true
+  }
+
+  /// Roll back one token that was never published. The next generation is
+  /// installed before the key becomes free, as in `finish`, so the dead
+  /// token cannot be accepted while its record is reused.
+  public func discardUnpublished(_ token: UInt64) -> Bool {
+    guard let index = index(of: token),
+      key(index).pointee.load(ordering: .sequentiallyConsistent) == CounterSessions.starting
+    else { return false }
+    let generation = token >> 17
+    guard field(index, Field.generation).pointee.compareExchange(
+      expected: generation, desired: (generation &+ 1) & 0x7fff_ffff_ffff,
+      ordering: .sequentiallyConsistent
+    ).exchanged else { return false }
+    key(index).pointee.store(0, ordering: .sequentiallyConsistent)
+    return true
+  }
+
   /// Stop matching the session: no CPU schedules it from now on. False when
   /// the token names no started session.
   public func close(_ token: UInt64) -> Bool {
     guard let index = index(of: token) else { return false }
     let current = key(index).pointee.load(ordering: .sequentiallyConsistent)
-    guard current > CounterSessions.stopping else { return false }
+    guard current > CounterSessions.starting else { return false }
     let (closed, _) = key(index).pointee.compareExchange(
       expected: current, desired: CounterSessions.stopping, ordering: .sequentiallyConsistent)
     guard closed else { return false }

@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree regulator links and operating constraints, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -609,6 +609,24 @@ identity. A board composition maps those node identities to DeviceKit registry
 identifiers and supplies the resulting `DevicePowerDependency` list; the
 decoder deliberately does not invent that registry mapping or treat a clock
 index or supply name as a power edge of its own.
+
+`deviceTreeRegulatorConstraints` reads the operating envelope of the same
+regulator namespace in two allocation-free linear passes: the first validates
+and counts the whole table before any output write, the second writes it.
+Records are in tree order and use the same immutable node-name identities as
+the supply-link provider records. It preserves `regulator-name` by immutable
+tree position, validates voltage and current minima/maxima, offset,
+input-current limit, uncaptured system load, power budget, maximum safe
+voltage step, active-discharge choice, ramp and settling times, initial
+and allowed modes, and the exact always-on/boot-on/bypass/set-load,
+soft-start, pull-down, system-critical and over-current flags. A malformed or
+repeated known fact or an inverted range fails the whole table; unknown
+`regulator-` properties keep the node in the namespace without becoming
+kernel facts, so newer binding fields cannot silently alter power policy. Coupling arrays, protection-limit
+families and suspend-state subnodes are deliberately unmodelled until their
+graph and state semantics have exact kernel surfaces. The decoder reports the
+facts only: a composition or regulator driver still decides which requests
+are legal for the actual controller.
 
 `DeviceSleepDriver` asks the manager to suspend or resume one node and waits
 for the answer. A board's `SuspendPlatform` forwards `suspendDevice` and

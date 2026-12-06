@@ -70,6 +70,7 @@ final class Host: @unchecked Sendable {
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let resources: UnsafeMutablePointer<ResourceDirectory>
   let counters: UnsafeMutablePointer<KernelCounterSpace>
+  let sampleIndex: UnsafeMutablePointer<KernelCounterSampleIndex>
   let units: [Unit]
   let cpus: UnsafeMutablePointer<CpuCounters<UnitHardware>>
   let table: UnsafeMutableRawBufferPointer
@@ -82,7 +83,10 @@ final class Host: @unchecked Sendable {
   private var deadlines: [UInt64]
   private var storage: [UnsafeMutableRawPointer] = []
   private(set) var destroyedElsewhere = 0
+  private(set) var destroyedMemoryObjects = 0
   private(set) var remoteReaps = 0
+  private(set) var sampleRingRegions: [UnsafeMutableRawBufferPointer] = []
+  private(set) var sampleRingHeaders: [UnsafePointer<ObjectHeader>] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -111,6 +115,7 @@ final class Host: @unchecked Sendable {
     tasks = .allocate(capacity: 1)
     resources = .allocate(capacity: 1)
     counters = .allocate(capacity: 1)
+    sampleIndex = .allocate(capacity: 1)
     let debugHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     let probeHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     debug = UnsafePointer(debugHeader)
@@ -171,12 +176,15 @@ final class Host: @unchecked Sendable {
       (cpus + cpu).initialize(
         to: CpuCounters(hardware: UnitHardware(unit: units[cpu]), sessions: sessions))
     }
+    let sampleEntries = slab(KernelCounterSampleIndexEntry.self, Int(started))
+    sampleIndex.initialize(to: KernelCounterSampleIndex(entries: sampleEntries)!)
     counters.initialize(
       to: KernelCounterSpace(
         objects: UnsafePointer(space), koids: UnsafePointer(koids),
         resources: UnsafePointer(resources),
         records: slab(PerformanceSessionRecord.self, pool),
-        headers: slab(ObjectHeader.self, pool))!)
+        headers: slab(ObjectHeader.self, pool), sampleIndex: UnsafePointer(sampleIndex))!)
+    storage.append(UnsafeMutableRawPointer(sampleIndex))
     storage.append(UnsafeMutableRawPointer(mutating: debug))
     storage.append(UnsafeMutableRawPointer(mutating: probe))
   }
@@ -191,12 +199,28 @@ final class Host: @unchecked Sendable {
   func machine(cpu: Int = 0) -> Machine { Machine(host: self, threadSlot: cpu, cpuSlot: cpu) }
 
   /// An object of `kind` the host owns; the caller installs handles to it.
-  func object(_ kind: UInt32, rights: UInt64 = TarwinRights.defaultCreated) -> UnsafePointer<ObjectHeader> {
+  func object(
+    _ kind: UInt32, rights: UInt64 = TarwinRights.defaultCreated, ownerJob: UInt64 = 1
+  ) -> UnsafePointer<ObjectHeader> {
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     header.initialize(
-      to: ObjectHeader(source: koids.pointee, ownerJob: 1, kind: kind, maximumRights: rights)!)
+      to: ObjectHeader(source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)!)
     storage.append(UnsafeMutableRawPointer(header))
     return UnsafePointer(header)
+  }
+
+  /// One test Memory object and aligned backing for the sample-ring
+  /// provider, standing in for the memory composition the kernel plugs in.
+  func makeSampleRing(ownerJob: UInt64, capacity: UInt64) -> CounterSampleRingAllocation? {
+    guard let bytes = PerformanceSampleRingLayout.regionBytes(capacity: capacity) else { return nil }
+    let region = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(bytes), alignment: 4096)
+    storage.append(region.baseAddress!)
+    let header = object(
+      TarwinKind.memory, rights: TarwinRights.defaultCreated | TarwinRights.map,
+      ownerJob: ownerJob)
+    sampleRingRegions.append(region)
+    sampleRingHeaders.append(header)
+    return CounterSampleRingAllocation(header: header, region: region, capacity: capacity)
   }
 
   func process(handles: Int) -> UnsafeMutablePointer<ProcessCallState> {
@@ -343,6 +367,10 @@ final class Host: @unchecked Sendable {
     ) -> ObjectInfoOutcome { .unsupported }
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
       if host.counters.pointee.destroy(header) { return }
+      if header.pointee.kind == TarwinKind.memory {
+        host.record { $0.destroyedMemoryObjects += 1 }
+        return
+      }
       host.record { $0.destroyedElsewhere += 1 }
     }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {}
@@ -377,6 +405,15 @@ final class Host: @unchecked Sendable {
   }
 }
 
+/// The test memory composition's no-capture creation entry point.
+func hostSampleRing(
+  _ context: UnsafeRawPointer?, _ ownerJob: UInt64, _ capacity: UInt64
+) -> CounterSampleRingAllocation? {
+  guard let context else { return nil }
+  let host = Unmanaged<Host>.fromOpaque(context).takeUnretainedValue()
+  return host.makeSampleRing(ownerJob: ownerJob, capacity: capacity)
+}
+
 extension CallProvider {
   mutating func call(_ number: UInt64, _ arguments: [UInt64]) -> CallResult {
     arguments.withUnsafeBufferPointer { invoke(number: number, words: $0) }
@@ -402,8 +439,11 @@ struct Client {
     self.process = process
     calls = KernelCallContext(
       space: UnsafePointer(host.space), process: process, machine: host.machine(cpu: cpu))
+    let provider = CounterSampleRingProvider(
+      context: Unmanaged.passUnretained(host).toOpaque(), create: hostSampleRing)
     sessions = PerformanceSessionCalls(
-      context: KernelCounterContext(calls: calls, space: UnsafePointer(host.counters)))
+      context: KernelCounterContext(
+        calls: calls, space: UnsafePointer(host.counters), sampleRingProvider: provider))
     handles = HandleCalls(context: calls)
   }
 

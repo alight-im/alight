@@ -447,6 +447,36 @@ public struct SignalObserverSet: ~Copyable {
     return removeLive(ticket.slot)
   }
 
+  /// Move every still-armed wait of a replaced capability from the
+  /// invalidated old name to the atomically substituted replacement name.
+  /// Replacement is a downgrade of one capability, not close-plus-create:
+  /// waits whose Wait authority survived the downgrade must remain reachable
+  /// by the replacement's later close edge. The scan follows only the old
+  /// exact-handle hash chain; unrelated observers and unrelated objects are
+  /// never touched. Arming order, signal masks, modes, keys, destination pins
+  /// and repeating-completion-in-flight state are unchanged.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func migrateHandle(owner: UInt64, handle: UInt64, replacement: UInt64) -> Int {
+    guard owner != 0, handle != 0, replacement != 0, replacement != handle,
+      let buckets = handleBuckets,
+      let bucketIndex = handleBucket(owner: owner, handle: handle)
+    else { return 0 }
+    var migrated = 0
+    var slot = buckets[bucketIndex].first
+    while slot != -1 {
+      let next = observers[slot].nextInHandle
+      if observers[slot].handleOwner == owner, observers[slot].handle == handle {
+        unlinkHandle(slot)
+        observers[slot].handle = replacement
+        appendHandle(slot)
+        migrated += 1
+      }
+      slot = next
+    }
+    return migrated
+  }
+
   /// Cancel every wait admitted through exactly `(owner, handle)`, in the
   /// order those waits armed. The exact-handle hash chain is the scan bound:
   /// unrelated objects are never touched and unrelated capabilities on this
