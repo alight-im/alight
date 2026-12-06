@@ -3419,4 +3419,50 @@ tarwin_x64_vmx_run:
     ret
 .size tarwin_x64_vmx_run, . - tarwin_x64_vmx_run
 
+/* uint64_t tarwin_x64_vmxon(uint64_t regionPhysical)
+ *
+ * Enter VMX root operation on the current CPU.  The operand is the physical
+ * address of the caller's validated VMXON region.  Returns 0 when the CPU is
+ * in VMX root operation, 1 for VMfailInvalid and 2 for VMfailValid (whose
+ * error number is architectural VMX-instruction-error evidence owned by the
+ * caller).  Every register other than RAX is preserved.
+ */
+.balign 16
+.globl tarwin_x64_vmxon
+.type tarwin_x64_vmxon, @function
+tarwin_x64_vmxon:
+    endbr64
+    push %rdi
+    vmxon (%rsp)
+    mov $0, %eax                    /* mov preserves the instruction result flags */
+    jc 1f                           /* VMfailInvalid */
+    jnz 2f                          /* success */
+    mov $2, %eax                    /* VMfailValid */
+    jmp 2f
+1:  mov $1, %eax
+2:  pop %rdi
+    ret
+.size tarwin_x64_vmxon, . - tarwin_x64_vmxon
+
+/* uint64_t tarwin_x64_vmxoff(void)
+ *
+ * Leave VMX root operation on the current CPU, with the same result encoding
+ * as tarwin_x64_vmxon.  CR4.VMXE is separate architectural state and remains
+ * the caller's explicit second teardown step.
+ */
+.balign 16
+.globl tarwin_x64_vmxoff
+.type tarwin_x64_vmxoff, @function
+tarwin_x64_vmxoff:
+    endbr64
+    vmxoff
+    mov $0, %eax                    /* mov preserves the instruction result flags */
+    jc 1f                           /* VMfailInvalid */
+    jnz 2f                          /* success */
+    mov $2, %eax                    /* VMfailValid */
+    jmp 2f
+1:  mov $1, %eax
+2:  ret
+.size tarwin_x64_vmxoff, . - tarwin_x64_vmxoff
+
 #endif

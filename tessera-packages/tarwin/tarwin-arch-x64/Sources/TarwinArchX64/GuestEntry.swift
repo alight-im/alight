@@ -99,8 +99,9 @@ public enum X64VMXRunResult: UInt64, Equatable, Sendable {
   ///
   /// The caller has interrupts disabled, owns both pages on this CPU (the
   /// VMCB, and a zeroed page-aligned page for this CPU's own VMSAVE state),
-  /// has EFER.SVME set and VM_HSAVE_PA written, and reads the exit code from
-  /// the VMCB afterwards. `spills` holds the guest's registers in
+  /// has completed `x64ActivateSVM` so EFER.SVME is set and VM_HSAVE_PA names
+  /// that host page, and reads the exit code from the VMCB afterwards.
+  /// `spills` holds the guest's registers in
   /// `X64GuestSpill` order and is updated with their values at the exit.
   /// Returns false, running nothing, when an argument cannot be valid.
   // Invariant: The guard proved the spill bank holds exactly
@@ -123,8 +124,9 @@ public enum X64VMXRunResult: UInt64, Equatable, Sendable {
   /// Enter the guest of this CPU's current VMCS and return at its next VM
   /// exit, or report why the entry failed.
   ///
-  /// The caller has interrupts disabled and has written every host-state
-  /// field except the host RSP, RIP and SSP, which belong to this call.
+  /// The caller has interrupts disabled, has entered VMX root operation with
+  /// `x64ActivateVMX`, has loaded this CPU's current VMCS and has written every
+  /// host-state field except the host RSP, RIP and SSP, which belong to this call.
   /// `launched` is false for the first entry on a VMCS since it was cleared.
   /// `spills` and `rax` hold the guest's registers and are updated at the
   /// exit; they are unchanged when the entry fails. Returns nil, entering

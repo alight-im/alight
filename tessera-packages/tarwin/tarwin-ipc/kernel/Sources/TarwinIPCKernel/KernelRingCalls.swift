@@ -55,6 +55,7 @@ extension KernelRingPortContext where M: ChannelCallMachine {
   @_semantics("tarwin.context.any")
   public mutating func join(_ routing: KernelCallRouting) {
     self.routing = routing
+    if ports.completionWaits == nil { ports.completionWaits = routing.completionWaits }
     deadlineHook = { machine, deadline in machine.callDeadlineChanged(deadline) }
   }
 }
@@ -75,6 +76,9 @@ extension KernelRingPortContext {
     return unsafe routing.calls.pointee.expire(now: now, limit: limit) { pending, _, _ in
       // A call that was cancelled meanwhile is parked and refuses this; its
       // cancellation is what completes it.
+      unsafe routing.endCompletionWork(
+        port: pending.port, source: pending.operation.source,
+        operation: pending.transaction, machine: ports.calls.machine)
       finish(pending.operation, port: pending.port) { callFailed(25) }
     }
   }
@@ -135,13 +139,20 @@ extension KernelRingPortContext {
             let end = unsafe pair.end(of: header)
           else { return }
           if work.extra & callWorkReply != 0 {
+            unsafe routing.endCompletionWork(
+              port: koid, source: work.operation.source, operation: work.operands.2,
+              machine: machine)
             if Self.headAnswers(&pair, end, work.operands.2, &transfers) {
               _ = unsafe pair.discardNext(
                 at: end, transfers: &transfers, retire: { unsafe lifecycle.retire($0) },
                 notify: { unsafe publishChannelSignals(objects, machine, $0) })
             }
-          } else {
-            _ = unsafe routing.calls.pointee.cancel(end: index, operation: work.operation)
+          } else if let pending = unsafe routing.calls.pointee.cancel(
+            end: index, operation: work.operation)
+          {
+            unsafe routing.endCompletionWork(
+              port: pending.port, source: pending.operation.source,
+              operation: pending.transaction, machine: machine)
           }
           unsafe routing.route(
             &pair, objects: objects, machine: machine, transfers: &transfers,
@@ -494,9 +505,12 @@ extension KernelRingPortContext {
             notify: notify)
         }
         if status != .ok,
-          unsafe callSpace.pointee.cancel(end: index, operation: operation) != nil
+          let pending = unsafe callSpace.pointee.cancel(end: index, operation: operation)
         {
           // The channel refused the request: the call's error completion.
+          unsafe routing.endCompletionWork(
+            port: pending.port, source: pending.operation.source,
+            operation: pending.transaction, machine: machine)
           finish(operation, port: port) { callFailed(channelError(status)) }
         }
         return CallResult()

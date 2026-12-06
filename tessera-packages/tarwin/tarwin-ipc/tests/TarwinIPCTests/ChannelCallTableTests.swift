@@ -91,6 +91,27 @@ final class ChannelCallTableTests: XCTestCase {
     XCTAssertEqual(harness.table.count, 0)
   }
 
+  /// The completion-donation key exists only while an activated transaction
+  /// is live, and looking at it never consumes the response match.
+  func testCompletionWorkLookupReflectsActivationAndConsumption() {
+    let harness = ChannelCallHarness()
+    guard case .reserved(let reservation) = harness.begin(44) else {
+      return XCTFail("begin failed")
+    }
+    XCTAssertNil(harness.table.completionWork(for: 44))
+    guard let operation = harness.activate(reservation, object: 33) else {
+      return XCTFail("activation failed")
+    }
+    let expected = ChannelCallCompletionWork(port: 70, source: operation.source, transaction: 44)
+    XCTAssertEqual(harness.table.completionWork(for: 44), expected)
+    XCTAssertEqual(harness.table.completionWork(for: 44), expected)
+    XCTAssertEqual(harness.table.count, 1)
+    guard case .matched = harness.table.matchResponse(transaction: 44, now: 0) else {
+      return XCTFail("lookup consumed the response match")
+    }
+    XCTAssertNil(harness.table.completionWork(for: 44))
+  }
+
   func testBeginValidationCapacityAndReuse() {
     let harness = ChannelCallHarness(capacity: 3)
     XCTAssertEqual(harness.begin(0), .invalidTransaction)

@@ -14,44 +14,61 @@ import DocKit
 @DocPage(title: "Tarwin documentation", path: "tarwin")
 enum TarwinDocumentationIndex {
     static let content: [DocNode] = DocContentBuilder.build {
-        DocText(#"""
-        This directory is the documentation lane's canonical index for the Tarwin implementation. It separates three kinds of material that are easy to confuse:
-        """#)
+        DocMarkdown(#"""
+        This directory is the documentation lane's canonical index for the Tarwin
+        implementation. It separates three kinds of material that are easy to confuse:
 
-        DocText(#"""
-        - `coverage.md` — the requirement-by-requirement evidence ledger. It records what exists, what the evidence does not prove and what remains before a requirement can be called implemented.
-        """#)
+        - [coverage.md](coverage.md) — the requirement-by-requirement evidence ledger.
+          It records what exists, what the evidence does not prove and what remains
+          before a requirement can be called implemented.
+        - [decisions.md](decisions.md) — the implementation decision ledger. Entries
+          record the exact mechanism chosen where the specification leaves a design
+          choice, together with the reason and the tests that pin it.
+        - [spec-audit.md](spec-audit.md) — the rolling audit of landed implementation
+          evidence against the specification. It is a historical and current-state
+          audit trail, not an operator guide.
+        - [validation.md](validation.md) — the operator guide for repeating boot,
+          hosted user-mode, macOS integration, conformance and release-packaging
+          validation without mistaking one evidence class for another.
 
-        DocText(#"""
-        - `decisions.md` — the implementation decision ledger. Entries record the exact mechanism chosen where the specification leaves a design choice, together with the reason and the tests that pin it.
-        """#)
-
-        DocText(#"""
-        - `spec-audit.md` — the rolling audit of landed implementation evidence against the specification. It is a historical and current-state audit trail, not an operator guide.
-        """#)
-
-        DocText(#"""
-        - `validation.md` — the operator guide for repeating boot, hosted user-mode, macOS integration, conformance and release-packaging validation without mistaking one evidence class for another.
-        """#)
-
-        DocText(#"""
-        Package-owned specifications and wire formats remain beside their packages. In particular, the end-to-end boot harness owns its boot-validation contract and the generated boundary ledger `conformance/e2e/boundaries.tsv`; release packaging owns the release-packaging contract. This index links those documents rather than copying their detailed contracts. In the DocKit tree the contracts themselves are the boot-validation and release-packaging pages listed below, while `boundaries.tsv` remains generated harness data rather than documentation content.
+        Package-owned specifications and wire formats remain beside their packages.
+        In particular, the end-to-end boot harness owns
+        [../conformance/e2e/README.md](../conformance/e2e/README.md) and the generated
+        boundary ledger
+        [../conformance/e2e/boundaries.tsv](../conformance/e2e/boundaries.tsv); release
+        packaging owns [../packaging/README.md](../packaging/README.md). This index
+        links those documents rather than copying their detailed contracts.
         """#)
 
         DocText("Status discipline").docHeading(1).tocID("status-discipline")
 
-        DocText(#"""
-        Tarwin is still release-blocked. Hosted user-mode execution on macOS is real development evidence, but it is not native hardware acceptance and not a substitute for the reference-ISA conformance and performance gates. QEMU boots that stop at a recorded implementation boundary are evidence of the current boundary, not evidence that the rest of the chain works. A tool or emulator missing from a host produces missing harness evidence, not a passing result.
+        DocMarkdown(#"""
+        Tarwin is still release-blocked. Hosted user-mode execution on macOS is real
+        development evidence, but it is not native hardware acceptance and not a
+        substitute for the reference-ISA conformance and performance gates. QEMU boots
+        that stop at a recorded implementation boundary are evidence of the current
+        boundary, not evidence that the rest of the chain works. A tool or emulator
+        missing from a host produces missing harness evidence, not a passing result.
+
+        When implementation behavior or validation harnesses change, update the
+        relevant package document and the appropriate ledger in this directory in the
+        same request. Do not edit `conformance/e2e/boundaries.tsv` by hand; it is
+        rewritten only by the boot harness's recording mode when a boot boundary has
+        actually moved.
         """#)
 
         DocText(#"""
-        When implementation behavior or validation harnesses change, update the relevant package document and the appropriate ledger in this directory in the same request. Do not edit `conformance/e2e/boundaries.tsv` by hand; it is rewritten only by the boot harness's recording mode when a boot boundary has actually moved.
+        Conversion note: the source index above is contiguous and exactly as written. In this DocKit tree the linked end-to-end boot validation and release-packaging contracts are additionally represented by the full-fidelity pages listed below; `boundaries.tsv` remains generated harness data rather than documentation content.
         """#)
 
         DocText("Pages").docHeading(1).tocID("pages")
 
         DocText(#"""
         This catalogue is the central integration point for Tarwin DocKit pages landed in the shared documentation tree. It is grouped by shard so subsystem lanes can land independently without the index losing a page. Decision rows are represented by their additive shard structure because a row-by-row copy would duplicate the multi-thousand-row decision ledger rather than add navigation.
+        """#)
+
+        DocText(#"""
+        Catalogue completeness at this ledger revision: all 254 non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, and the additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -397,6 +414,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Tarwin operator-guide conversion integrity (`tarwin/validation/conversion-integrity`) — `validation/ConversionIntegrity.swift`.
+        """#)
+
+        DocText(#"""
         Tarwin 26.11.1 acceptance (`tarwin/validation/acceptance`) — `validation/AcceptanceConformance.swift`.
         """#)
 
@@ -515,6 +536,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Platform implementation status — 26.11.1 (`tarwin/validation/platform-implementation-status`) — `package-owned/PlatformImplementationStatus.swift`.
+        """#)
+
+        DocText(#"""
         Tarwin conformance harness (`tarwin/conformance/harness`) — `conformance/ConformanceHarness.swift`.
         """#)
 
@@ -549,6 +574,14 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        tarboot raw payload for SoC boot chains (`tarwin/boot/soc-chain-operator-contract`) — `package-owned/SoCChainOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        tarboot as a PE32+ UEFI application (`tarwin/boot/uefi-chain-operator-contract`) — `package-owned/UEFIChainOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
         packaging (`tarwin/release-packaging`) — `package-owned/ReleasePackaging.swift`.
         """#)
 
@@ -572,6 +605,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         LibTessera startup and runtime (`tarwin/libtessera/startup-runtime`) — `libtessera/StartupAndRuntime.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera user trace rings (`tarwin/libtessera/trace-rings`) — `libtessera/TraceRings.swift`.
         """#)
 
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
@@ -644,6 +681,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         aarch64 memory and translation (`tarwin/arch-aarch64/memory-translation`) — `tarwin-arch-aarch64/MemoryAndTranslation.swift`.
+        """#)
+
+        DocText(#"""
+        aarch64 stage-two translation control (`tarwin/arch-aarch64/stage-two-translation-control`) — `tarwin-arch-aarch64/HypervisorStageTwoTranslation.swift`.
         """#)
 
         DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
@@ -768,6 +809,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin artifact verification pipeline (`tarwin/image/verification`) — `tarwin-image/ArtifactVerification.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-image (`tarwin/image/operator-contract`) — `package-owned/ImageOperatorContract.swift`.
         """#)
 
         DocText("Inter-process communication").docHeading(2).tocID("catalogue-tarwin-ipc")
@@ -908,6 +953,10 @@ enum TarwinDocumentationIndex {
         Tarwin recovery cable (`tarwin/panic/recovery-cable`) — `tarwin-panic/RecoveryCable.swift`.
         """#)
 
+        DocText(#"""
+        tarwin-panic (`tarwin/panic/operator-contract`) — `package-owned/PanicRecoveryOperatorContract.swift`.
+        """#)
+
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
 
         DocText(#"""
@@ -1014,6 +1063,10 @@ enum TarwinDocumentationIndex {
         Job freeze execution (`tarwin/task/job-freeze-execution`) — `tarwin-task/JobFreezeExecution.swift`.
         """#)
 
+        DocText(#"""
+        Job termination lifecycle (`tarwin/task/job-termination-lifecycle`) — `tarwin-task/JobTerminationLifecycle.swift`.
+        """#)
+
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
 
         DocText(#"""
@@ -1062,6 +1115,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin update trains (`tarwin/update/trains`) — `tarwin-update/UpdateTrains.swift`.
+        """#)
+
+        DocText(#"""
+        tarwin-update (`tarwin/update/operator-contract`) — `package-owned/UpdateOperatorContract.swift`.
         """#)
 
         DocText("TRFS storage").docHeading(2).tocID("catalogue-trfs")
@@ -1115,11 +1172,11 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. The markdown originals are deleted only when the DocKit pipeline renders the converted tree end-to-end.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. The markdown originals are deleted only when the DocKit pipeline renders the converted tree end-to-end. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all thirty-nine pairs in that map satisfy it.
         """#)
 
         DocText(#"""
-        `docs/README.md` — converted into this index page, `tarwin`. Conversion note: the source's markdown links are represented as named document references in prose because the flat DocKit core surface does not yet carry inline links; no source statement is intentionally dropped.
+        `docs/README.md` — converted into this index page, `tarwin`. Conversion note: the first heading is the page title, `Status discipline` is a typed DocKit heading, and every remaining nonblank source line is preserved contiguously and in order in DocKit markdown nodes, including the original markdown links and line wrapping. A separate conversion note after the complete source explains how the linked package-owned contracts are represented in this tree; no source statement is intentionally dropped.
         """#)
 
         DocText(#"""
@@ -1159,7 +1216,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — converted twice and intentionally reconciled rather than deduplicated by dropping either lane. `package-owned/ReleasePackaging.swift` is this lane's exact full-fidelity operator conversion at page `tarwin/release-packaging`; the landed `packaging` shard presents the same source as the subsystem-oriented pages `tarwin/packaging`, `tarwin/packaging/mirror-distribution`, `tarwin/packaging/release-artifacts` and `tarwin/packaging/operations`. Conversion note: in the exact operator conversion the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including command blocks, bullets and the complete library inventory.
+        `packaging/README.md` — converted to `package-owned/ReleasePackaging.swift` as page `tarwin/release-packaging`. The landed `packaging` shard also provides subsystem-oriented navigation at `tarwin/packaging`, `tarwin/packaging/mirror-distribution`, `tarwin/packaging/release-artifacts` and `tarwin/packaging/operations`; those pages are additive navigation and context, not a reason to drop or compress the exact package-owned conversion. Conversion note: in the exact operator conversion the first heading is the page title, lower-level headings are typed DocKit headings, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including command blocks, bullets and the complete library inventory.
         """#)
 
         DocText("Package-owned validation probe conversions").docHeading(2).tocID("conversion-package-owned-validation")
@@ -1189,6 +1246,36 @@ enum TarwinDocumentationIndex {
         `trfs/tests/GuestIO/README.md` — converted to `package-owned/GuestIOValidation.swift` as page `tarwin/validation/debug-guest-storage-check`.
 
         Conversion note for this probe and hosted-harness group: first markdown headings are represented exactly by page titles, lower-level headings are typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes. Tables, command blocks, links, bullets, indentation and limitation statements therefore remain source text rather than summaries.
+        """#)
+
+        DocText("Additional package-owned operator conversions").docHeading(2).tocID("conversion-additional-package-owned-operator")
+
+        DocText(#"""
+        `tarboot/soc/README.md` — converted to `package-owned/SoCChainOperatorContract.swift` as page `tarwin/boot/soc-chain-operator-contract`. The landed `tarboot` shard remains additive subsystem navigation; this package-owned page is the exact line-preserving conversion.
+        """#)
+
+        DocText(#"""
+        `tarboot/uefi/README.md` — converted to `package-owned/UEFIChainOperatorContract.swift` as page `tarwin/boot/uefi-chain-operator-contract`. The landed `tarboot` shard remains additive subsystem navigation; this package-owned page is the exact line-preserving conversion.
+        """#)
+
+        DocText(#"""
+        `tarwin-update/README.md` — converted to `package-owned/UpdateOperatorContract.swift` as page `tarwin/update/operator-contract`. The landed `tarwin-update` shard remains additive subsystem navigation; this package-owned page is the exact line-preserving conversion.
+        """#)
+
+        DocText(#"""
+        `kcore/PLATFORM.md` — converted to `package-owned/PlatformImplementationStatus.swift` as page `tarwin/validation/platform-implementation-status`.
+        """#)
+
+        DocText(#"""
+        `tarwin-image/README.md` — converted to `package-owned/ImageOperatorContract.swift` as page `tarwin/image/operator-contract`. The landed `tarwin-image` shard remains additive subsystem navigation; this package-owned page is the exact line-preserving conversion.
+        """#)
+
+        DocText(#"""
+        `tarwin-panic/README.md` — converted to `package-owned/PanicRecoveryOperatorContract.swift` as page `tarwin/panic/operator-contract`. The landed `tarwin-panic` shard remains additive subsystem navigation; this package-owned page is the exact line-preserving conversion.
+        """#)
+
+        DocText(#"""
+        Conversion note for these six operator contracts: the first markdown heading is represented exactly by each page title, lower-level markdown headings outside fenced code become typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes, including file inventory tables, command blocks, validation equipment requirements, embedded-compile boundaries, evidence exclusions and QEMU probe limitations.
         """#)
 
         DocText(#"""
@@ -1246,10 +1333,7 @@ enum TarwinDocumentationIndex {
         - `drivers/usb/README.md`
         - `drivers/usb4/README.md`
         - `drivers/virtio/README.md`
-        - `kcore/PLATFORM.md`
         - `libtessera/README.md`
-        - `tarboot/soc/README.md`
-        - `tarboot/uefi/README.md`
         - `tarwin-arch-hosted/README.md`
         - `tarwin-block/README.md`
         - `tarwin-block/kernel-ports/README.md`
@@ -1264,7 +1348,6 @@ enum TarwinDocumentationIndex {
         - `tarwin-gpu/MosaicDisplay.md`
         - `tarwin-gpu/README.md`
         - `tarwin-gpu/kmetal-driver/README.md`
-        - `tarwin-image/README.md`
         - `tarwin-ipc/README.md`
         - `tarwin-ipc/ring-memory/README.md`
         - `tarwin-loader/IMAGE-WIRE.md`
@@ -1276,7 +1359,6 @@ enum TarwinDocumentationIndex {
         - `tarwin-net/README.md`
         - `tarwin-net/WORKER.md`
         - `tarwin-object/decisions.md`
-        - `tarwin-panic/README.md`
         - `tarwin-panic/decisions.md`
         - `tarwin-power/README.md`
         - `tarwin-power/decisions.md`
@@ -1289,7 +1371,6 @@ enum TarwinDocumentationIndex {
         - `tarwin-task/decisions.md`
         - `tarwin-time/decisions.md`
         - `tarwin-trace/decisions.md`
-        - `tarwin-update/README.md`
         - `tarwin-update/decisions.md`
         - `trfs/README.md`
         - `trfs/TRFS.md`

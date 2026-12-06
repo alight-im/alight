@@ -6,6 +6,7 @@ import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSched
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -45,15 +46,82 @@ let callWorkExpired: UInt64 = 1 << 60
 public struct KernelCallRouting {
   public let calls: UnsafePointer<KernelCallSpace>
   public let ports: UnsafePointer<KernelPortSpace>
+  /// Fixed completion-lending storage shared by the port and service
+  /// compositions, or nil where the kernel has no scheduler propagation
+  /// boundary for port completions (Tarwin §12.2 rule 3, IP-051).
+  public let completionWaits: UnsafeMutablePointer<PortCompletionWaits>?
 
-  /// Both are pinned kernel storage that outlives every context holding the
-  /// routing; `calls` is built over the channel space of those contexts and
-  /// `ports` over the same object space.
+  /// All three are pinned kernel storage that outlive every context holding
+  /// the routing; `calls` is built over the channel space of those contexts
+  /// and `ports` over the same object space. `completionWaits` is already
+  /// initialized and is touched only under the scheduler propagation lock.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
-  public init(calls: UnsafePointer<KernelCallSpace>, ports: UnsafePointer<KernelPortSpace>) {
+  public init(
+    calls: UnsafePointer<KernelCallSpace>, ports: UnsafePointer<KernelPortSpace>,
+    completionWaits: UnsafeMutablePointer<PortCompletionWaits>? = nil
+  ) {
     unsafe self.calls = calls
     unsafe self.ports = ports
+    unsafe self.completionWaits = completionWaits
+  }
+
+  /// Record `owner` as the producer of the completion identified by
+  /// `(source, operation)` on `port` (IP-051). A nil result means lending is
+  /// not composed; the table result itself is returned unchanged otherwise.
+  // Invariant: `completionWaits` is the pinned initialized table the
+  // initializer was promised. The machine's boundary takes only scheduler
+  // propagation locks.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  func beginCompletionWork<M: CallMachine>(
+    port: UInt64, source: UInt64, operation: UInt64, owner: UInt64, machine: M
+  ) -> PortCompletionWaitResult? {
+    guard let waits = unsafe completionWaits,
+      let boundary = machine as? any PortCompletionLendingMachine
+    else { return nil }
+    return boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.beginWork(
+        port: port, source: source, operation: operation, owner: owner,
+        graph: &graph, baseClass: baseClass, apply: apply)
+    }
+  }
+
+  /// End the completion work identified by `(port, source, operation)`.
+  /// Ending work nobody recorded is the table's `.absent` no-op, which lets
+  /// every terminal completion path use one unconditional call.
+  // Invariant: As for `beginCompletionWork`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  func endCompletionWork<M: CallMachine>(
+    port: UInt64, source: UInt64, operation: UInt64, machine: M
+  ) -> PortCompletionWaitResult? {
+    guard let waits = unsafe completionWaits,
+      let boundary = machine as? any PortCompletionLendingMachine
+    else { return nil }
+    return boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.endWork(
+        port: port, source: source, operation: operation, graph: &graph,
+        baseClass: baseClass, apply: apply)
+    }
+  }
+
+  /// Release every completion operation `thread` still owns because the
+  /// thread is exiting. The count is the operations removed; nil means this
+  /// routing is not composed for lending, the machine exposes no propagation
+  /// boundary, or the scheduler refused part of the release. The kernel's
+  /// thread-exit path calls this after the service-space exit cleanup.
+  // Invariant: As for `beginCompletionWork`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func releaseCompletionOwner<M: CallMachine>(_ thread: UInt64, machine: M) -> Int? {
+    guard let waits = unsafe completionWaits,
+      let boundary = machine as? any PortCompletionLendingMachine
+    else { return nil }
+    return boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.releaseOwner(
+        thread, graph: &graph, baseClass: baseClass, apply: apply)
+    }
   }
 
   /// Park work for `operation` on the port `koid` and wake one of the
@@ -126,6 +194,9 @@ public struct KernelCallRouting {
         // outstanding will never be answered.
         if !readable, pair.isShut(at: end) {
           while let pending = unsafe calls.pointee.takeClosed(end: index) {
+            unsafe endCompletionWork(
+              port: pending.port, source: pending.operation.source,
+              operation: pending.transaction, machine: machine)
             _ = unsafe park(
               pending.operation, port: pending.port, operands: (0, 0, 0), extra: callWorkClosed,
               objects: objects, machine: machine)
@@ -141,11 +212,20 @@ public struct KernelCallRouting {
       case .expired(let pending):
         // The deadline passed before the reply came: the call ends as
         // Timeout and the reply to it is discarded (Tarwin §16.5).
+        unsafe endCompletionWork(
+          port: pending.port, source: pending.operation.source,
+          operation: pending.transaction, machine: machine)
         _ = unsafe park(
           pending.operation, port: pending.port, operands: (0, 0, 0), extra: callWorkExpired,
           objects: objects, machine: machine)
         parked = false
       case .matched(let pending):
+        // The serving thread has produced the reply; its completion is now
+        // only kernel transport state, so the donation edge ends before the
+        // completion is parked on the port.
+        unsafe endCompletionWork(
+          port: pending.port, source: pending.operation.source,
+          operation: pending.transaction, machine: machine)
         let response = pending.response
         parked = unsafe park(
           pending.operation, port: pending.port,

@@ -119,3 +119,65 @@ extension DirectSwitchCPU where Self: ~Copyable {
     reply(loan, now: now, deliver: deliver) ? .replied : .failed
   }
 }
+
+/// A copyable direct-switch CPU handle over pinned noncopyable processor
+/// state. Small `CallMachine` values can carry this handle while the state
+/// itself remains in scheduler-owned storage. The handle forwards every
+/// operation in place; copying it copies only the pointer-like reference,
+/// never a second scheduler state.
+///
+/// The initializer's storage promise is the composition's: `state` is pinned,
+/// initialized and exclusively owned by the scheduler for every use of the
+/// handle, and operations run with preemption off exactly as they would on
+/// the state itself.
+@safe
+public struct DirectSwitchCPUHandle<CPU: DirectSwitchCPU & ~Copyable>: DirectSwitchCPU {
+  public typealias Receiver = CPU.Receiver
+  public typealias Donation = CPU.Donation
+
+  /// Pinned processor state this handle forwards to.
+  public let state: UnsafeMutablePointer<CPU>
+
+  // Invariant: The caller's pinned-storage promise above.
+  @_semantics("tarwin.context.any")
+  public init(state: UnsafeMutablePointer<CPU>) { unsafe self.state = state }
+
+  public var running: UInt64 {
+    @_semantics("tarwin.context.any") mutating get { unsafe state.pointee.running }
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func waitForService(_ service: UInt64, now: UInt64) -> Receiver? {
+    unsafe state.pointee.waitForService(service, now: now)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func withdraw(_ wait: Receiver, now: UInt64) -> Bool {
+    unsafe state.pointee.withdraw(wait, now: now)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func call(
+    _ service: UInt64, waiting: Receiver, now: UInt64,
+    deliver: () -> Bool
+  ) -> Donation? {
+    unsafe state.pointee.call(service, waiting: waiting, now: now, deliver: deliver)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func reply(_ loan: Donation, now: UInt64, deliver: () -> Bool) -> Bool {
+    unsafe state.pointee.reply(loan, now: now, deliver: deliver)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func replyAndWaitResult(
+    _ loan: Donation, now: UInt64, deliver: () -> Bool
+  ) -> DirectSwitchReplyWait<Receiver> {
+    unsafe state.pointee.replyAndWaitResult(loan, now: now, deliver: deliver)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func revoke(_ loan: Donation, now: UInt64) -> Bool {
+    unsafe state.pointee.revoke(loan, now: now)
+  }
+}

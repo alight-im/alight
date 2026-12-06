@@ -19,6 +19,7 @@ public enum X64EFER {
   public static let lme: UInt64 = 1 << 8
   public static let lma: UInt64 = 1 << 10
   public static let nxe: UInt64 = 1 << 11
+  public static let svme: UInt64 = 1 << 12
   public static let tarwinMandatory = sce | lme | nxe
 }
 

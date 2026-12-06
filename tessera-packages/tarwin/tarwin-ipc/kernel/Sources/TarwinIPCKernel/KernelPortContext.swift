@@ -1,10 +1,12 @@
 import TarwinABI
 import TarwinCallKernel
 import TarwinIPC
+import TarwinIPCChannels
 import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSched
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -158,24 +160,36 @@ public struct KernelPortContext<M: PortCallMachine> {
   /// The kernel's dedicated ring polling, when it has any: ring ports are
   /// enrolled there as they are made and withdrawn as they are shut.
   public let polling: UnsafePointer<KernelPollSpace>?
+  /// Fixed completion-lending table storage shared by this kernel's port,
+  /// ring and service compositions, or nil where the machine does not expose
+  /// scheduler propagation for port completions (Tarwin §12.2 rule 3,
+  /// IP-051). The table is initialized before the context is first used.
+  public internal(set) var completionWaits: UnsafeMutablePointer<PortCompletionWaits>?
 
   /// `ports` and `polling` are pinned kernel storage that outlives the
-  /// call, built over the object space `calls` uses.
+  /// call, built over the object space `calls` uses. `completionWaits` is
+  /// pinned storage initialized as a `PortCompletionWaits` and touched only
+  /// under the machine's scheduler propagation lock.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
   public init(
     calls: KernelCallContext<M>, ports: UnsafePointer<KernelPortSpace>, settleLimit: Int = 64,
-    polling: UnsafePointer<KernelPollSpace>? = nil
+    polling: UnsafePointer<KernelPollSpace>? = nil,
+    completionWaits: UnsafeMutablePointer<PortCompletionWaits>? = nil
   ) {
     self.calls = calls
     unsafe self.ports = ports
     self.settleLimit = settleLimit
     unsafe self.polling = polling
+    unsafe self.completionWaits = completionWaits
   }
 
-  /// The scheduler `Port.wait` sleeps through.
+  /// The scheduler `Port.wait` sleeps through, including completion lending
+  /// when this context was given the fixed table for it.
   @_semantics("tarwin.context.any")
-  public func waiter() -> KernelPortWaiter<M> { KernelPortWaiter(calls: calls) }
+  public func waiter() -> KernelPortWaiter<M> {
+    unsafe KernelPortWaiter(calls: calls, completionWaits: completionWaits)
+  }
 
   /// Carry out pending port closes and destructions and the cancellations
   /// owed for closed handle names, at most `settleLimit` of them. The caller
@@ -414,6 +428,9 @@ extension KernelPortContext: PortEnterCaller {
 public struct KernelPortWaitTicket {
   let sleep: SleepTicket
   let port: UInt64
+  /// Scheduler identity enrolled in completion lending, zero when lending is
+  /// not composed. Kept in the ticket so exactly one terminal park removes it.
+  let waiter: UInt64
 }
 
 /// How a thread sleeps in `Port.wait` (Tarwin §16.3). The sleeper is pinned
@@ -426,9 +443,32 @@ public struct KernelPortWaitTicket {
 public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
   public typealias Ticket = KernelPortWaitTicket
   var calls: KernelCallContext<M>
+  let completionWaits: UnsafeMutablePointer<PortCompletionWaits>?
 
   @_semantics("tarwin.context.any")
-  init(calls: KernelCallContext<M>) { self.calls = calls }
+  init(
+    calls: KernelCallContext<M>, completionWaits: UnsafeMutablePointer<PortCompletionWaits>? = nil
+  ) {
+    self.calls = calls
+    unsafe self.completionWaits = completionWaits
+  }
+
+  /// Remove the lending record of a waiter after a refused sleep enrollment
+  /// or a terminal park. `.absent` is intentionally as good as removal here:
+  /// duplicate terminal paths must not disturb another waiter's record.
+  // Invariant: `completionWaits` is the pinned initialized table the context
+  // was promised. This runs under no lock the propagation lock cannot sit
+  // beneath; enrollment removal is still under the port lock by the caller.
+  @_semantics("tarwin.context.any")
+  private func unblockCompletion(waiter: UInt64) {
+    guard waiter != 0, let waits = unsafe completionWaits,
+      var boundary = calls.machine as? any PortCompletionLendingMachine
+    else { return }
+    _ = boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.unblock(
+        waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
+    }
+  }
 
   /// A sleeper is always pinned to a name; `Port.wait` and `Port.enter`
   /// enroll by name, so nothing reaches this form.
@@ -446,6 +486,23 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
   ) -> Ticket? {
     let calls = self.calls
     let koid = unsafe port.pointee.koid
+    var lendingWaiter: UInt64 = 0
+    if let waits = unsafe completionWaits,
+      var boundary = calls.machine as? any PortCompletionLendingMachine
+    {
+      let waiter = boundary.thread
+      // A composition that promised completion lending cannot represent an
+      // anonymous waiter. Fail closed before consuming a sleep-ticket slot.
+      guard waiter != 0 else { return nil }
+      let admission = boundary.withPropagation { graph, baseClass, apply in
+        unsafe waits.pointee.block(
+          port: koid, waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
+      }
+      switch admission {
+      case .done, .inconsistent: lendingWaiter = waiter
+      case .invalid, .duplicate, .noSpace, .absent: return nil
+      }
+    }
     var enrolled: Ticket? = nil
     _ = unsafe calls.withWaitObject(name: name, mask: 1) { object in
       guard unsafe object == port else { return .completed(failure(2)) }
@@ -458,18 +515,22 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
         load: { 0 }, now: { now },
         change: { calls.change($0, deadline: deadline) })
       guard case .blocked(let ticket) = armed else { return .completed(failure(23)) }
-      enrolled = Ticket(sleep: ticket, port: koid)
+      enrolled = Ticket(sleep: ticket, port: koid, waiter: lendingWaiter)
       return .blocked(ticket)
     }
+    if enrolled == nil { unblockCompletion(waiter: lendingWaiter) }
     return enrolled
   }
 
   public mutating func parkWaiter(_ ticket: Ticket) -> PortWaitEnd {
+    let end: PortWaitEnd
     switch calls.park(ticket.sleep) {
-    case .woken: return .woken
-    case .timeout: return .timeout
-    case .cancelled: return .cancelled
+    case .woken: end = .woken
+    case .timeout: end = .timeout
+    case .cancelled: end = .cancelled
     }
+    unblockCompletion(waiter: ticket.waiter)
+    return end
   }
 
   // Invariant: The wait table is the object space's pinned storage. Only the

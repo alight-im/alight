@@ -23,7 +23,7 @@ import XCTest
 /// notification, a timer) on whichever of its threads looks first.
 final class ServiceRig: @unchecked Sendable {
   let host: Host
-  let services: UnsafeMutablePointer<KernelServiceSpace<BootstrapCPU>>
+  let services: UnsafeMutablePointer<KernelServiceSpace<DirectSwitchCPUHandle<BootstrapCPU>>>
   let cpus: UnsafeMutablePointer<BootstrapCPU>
   let cpuCount: Int
   let areas: KernelServiceAreas
@@ -98,7 +98,7 @@ final class ServiceRig: @unchecked Sendable {
     services.initialize(
       to: KernelServiceSpace(
         channels: UnsafePointer(host.channels), koids: UnsafePointer(host.koids), tables: tables,
-        locals: slab(KernelServiceLocal<BootstrapCPU>.self, count),
+        locals: slab(KernelServiceLocal<DirectSwitchCPUHandle<BootstrapCPU>>.self, count),
         workHeads: slab(Int.self, count),
         bindingSlots: slab(ServiceBindingSlot.self, bindings),
         bindingObjects: slab(ServiceBindingObjectStorage.self, bindings),
@@ -106,8 +106,8 @@ final class ServiceRig: @unchecked Sendable {
         parkSlots: slab(ServiceParkSlot.self, bindings),
         servingSlots: slab(ServiceParkSlot.self, bindings),
         queuedSlots: slab(QueuedServiceWaitSlot.self, queued),
-        waiterSlots: slab(ServiceWaiterSlot<BootstrapCPU>.self, count * 4),
-        activeSlots: slab(ActiveServiceCallSlot<BootstrapCPU>.self, count * 4))!)
+        waiterSlots: slab(ServiceWaiterSlot<DirectSwitchCPUHandle<BootstrapCPU>>.self, count * 4),
+        activeSlots: slab(ActiveServiceCallSlot<DirectSwitchCPUHandle<BootstrapCPU>>.self, count * 4))!)
     host.rig = self
   }
 
@@ -162,12 +162,13 @@ final class ServiceRig: @unchecked Sendable {
       let end = host.channels.pointee.ends(of: slot).a
       let started = request.withUnsafeBytes { bytes in
         host.channels.pointee.withPair(end) { pair in
-          services.pointee.startCall(
+          var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus)
+          return services.pointee.startCall(
             pair: &pair, from: .a, caller: UInt64(1_000 + index), deadline: .max,
             message: ServiceMessage(bytes: bytes, names: .init(start: nil, count: 0)),
             output: BlockingCallOutput(
               bytes: .init(start: nil, count: 0), names: .init(start: nil, count: 0), size: size),
-            sender: &table, peer: nil, cpu: &cpus[0], on: 0, now: now(),
+            sender: &table, peer: nil, cpu: &cpuHandle, on: 0, now: now(),
             invalidate: { _ in }, retire: { self.drop($0) }, notify: { _ in })
         }
       }
@@ -214,12 +215,14 @@ final class ServiceRig: @unchecked Sendable {
     }
     interrupts[cpu] = []
     if takeWork(cpu) {
+      var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
       services.pointee.runWork(
-        cpu: &cpus[cpu], on: UInt32(cpu), now: now(), retire: { self.drop($0) },
+        cpu: &cpuHandle, on: UInt32(cpu), now: now(), retire: { self.drop($0) },
         notify: { self.notify($0) })
     }
     if let deadline = services.pointee.nextDeadline(on: UInt32(cpu)), deadline <= now() {
-      _ = services.pointee.expire(cpu: &cpus[cpu], on: UInt32(cpu), now: now())
+      var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
+      _ = services.pointee.expire(cpu: &cpuHandle, on: UInt32(cpu), now: now())
     }
   }
 
@@ -245,7 +248,9 @@ final class ServiceRig: @unchecked Sendable {
           continue
         }
         if deadline != .max, now() >= deadline {
-          if services.pointee.withdraw(thread: thread, cpu: &cpus[cpu], on: UInt32(cpu), now: now())
+          var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
+          if services.pointee.withdraw(
+            thread: thread, cpu: &cpuHandle, on: UInt32(cpu), now: now())
           {
             resume = .timeout
           }
@@ -287,7 +292,7 @@ final class ServiceRig: @unchecked Sendable {
 
   // MARK: The machine's side
 
-  func onCPU<R>(_ thread: UInt64, deadline: UInt64, _ body: (inout BootstrapCPU, UInt32) -> R)
+  func onCPU<R>(_ thread: UInt64, deadline: UInt64, _ body: (inout DirectSwitchCPUHandle<BootstrapCPU>, UInt32) -> R)
     -> (R, ServiceResume)
   {
     gate.lock()
@@ -303,7 +308,8 @@ final class ServiceRig: @unchecked Sendable {
     }
     gate.unlock()
     // Preemption is off: nothing else touches this CPU's state.
-    let result = body(&cpus[cpu], UInt32(cpu))
+    var handle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
+    let result = body(&handle, UInt32(cpu))
     gate.lock()
     defer { gate.unlock() }
     interrupt(cpu)
@@ -354,9 +360,9 @@ final class ServiceRig: @unchecked Sendable {
 }
 
 extension Host.Machine: ServiceCallMachine {
-  typealias CPU = BootstrapCPU
+  typealias CPU = DirectSwitchCPUHandle<BootstrapCPU>
   var thread: UInt64 { UInt64(threadSlot + 1) }
-  func onCPU<R>(deadline: UInt64, _ body: (inout BootstrapCPU, UInt32) -> R) -> (R, ServiceResume) {
+  func onCPU<R>(deadline: UInt64, _ body: (inout DirectSwitchCPUHandle<BootstrapCPU>, UInt32) -> R) -> (R, ServiceResume) {
     host.rig!.onCPU(thread, deadline: deadline, body)
   }
   func withPropagation<R>(

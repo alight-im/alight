@@ -73,9 +73,9 @@ private final class Fixture {
   }
 
   @discardableResult
-  func end(_ source: UInt64, _ operation: UInt64) -> PortCompletionWaitResult {
+  func end(port: UInt64, _ source: UInt64, _ operation: UInt64) -> PortCompletionWaitResult {
     waits.endWork(
-      source: source, operation: operation, graph: &graph,
+      port: port, source: source, operation: operation, graph: &graph,
       baseClass: threads.baseClass, apply: threads.apply)
   }
 
@@ -135,7 +135,7 @@ final class PortCompletionWaitTests: XCTestCase {
     XCTAssertEqual(f.begin(port: port, service, 1, by: serverA), .done)
     XCTAssertEqual(f.waits.worker(for: ui), serverA)
     XCTAssertEqual(f.waits.worker(for: low), serverA)
-    XCTAssertEqual(f.waits.lenders(source: service, operation: 1), 2)
+    XCTAssertEqual(f.waits.lenders(port: port, source: service, operation: 1), 2)
     XCTAssertEqual(f.threads.effective(serverA), SchedClass.interactive)
 
     // The high-class thread is woken; the low one keeps waiting and never
@@ -179,9 +179,9 @@ final class PortCompletionWaitTests: XCTestCase {
     f.block(low, on: port)
     XCTAssertEqual(f.threads.effective(serverC), SchedClass.background)
     f.begin(port: port, service, 3, by: serverC)
-    XCTAssertEqual(f.waits.lenders(source: service, operation: 1), 1)
-    XCTAssertEqual(f.waits.lenders(source: service, operation: 2), 1)
-    XCTAssertEqual(f.waits.lenders(source: service, operation: 3), 1)
+    XCTAssertEqual(f.waits.lenders(port: port, source: service, operation: 1), 1)
+    XCTAssertEqual(f.waits.lenders(port: port, source: service, operation: 2), 1)
+    XCTAssertEqual(f.waits.lenders(port: port, source: service, operation: 3), 1)
     XCTAssertGreaterThan(f.threads.effective(serverC), SchedClass.background)
     let raised = [serverA, serverB, serverC].map { f.threads.effective($0) }.sorted()
     XCTAssertEqual(raised, [SchedClass.utility, SchedClass.initiated, SchedClass.interactive])
@@ -202,11 +202,11 @@ final class PortCompletionWaitTests: XCTestCase {
     let lone = [ui, mid, low].first {
       let worker = f.waits.worker(for: $0)!
       let operation: UInt64 = worker == serverA ? 1 : 2
-      return f.waits.lenders(source: service, operation: operation) == 1
+      return f.waits.lenders(port: port, source: service, operation: operation) == 1
     }!
     f.unblock(lone)
-    XCTAssertEqual(f.waits.lenders(source: service, operation: 1), 1)
-    XCTAssertEqual(f.waits.lenders(source: service, operation: 2), 1)
+    XCTAssertEqual(f.waits.lenders(port: port, source: service, operation: 1), 1)
+    XCTAssertEqual(f.waits.lenders(port: port, source: service, operation: 2), 1)
     XCTAssertGreaterThan(f.threads.effective(serverA), SchedClass.background)
     XCTAssertGreaterThan(f.threads.effective(serverB), SchedClass.background)
   }
@@ -221,14 +221,14 @@ final class PortCompletionWaitTests: XCTestCase {
     f.begin(port: port, service, 2, by: serverB)
     XCTAssertEqual(f.threads.effective(serverB), SchedClass.utility)
 
-    XCTAssertEqual(f.end(service, 1), .done)
+    XCTAssertEqual(f.end(port: port, service, 1), .done)
     XCTAssertEqual(f.threads.effective(serverA), SchedClass.background)
     XCTAssertEqual(f.threads.effective(serverB), SchedClass.interactive)
 
-    XCTAssertEqual(f.end(service, 2), .done)
+    XCTAssertEqual(f.end(port: port, service, 2), .done)
     XCTAssertEqual(f.threads.effective(serverB), SchedClass.utility)
     XCTAssertNil(f.waits.worker(for: ui))
-    XCTAssertEqual(f.end(service, 2), .absent)
+    XCTAssertEqual(f.end(port: port, service, 2), .absent)
 
     // Still blocked: the next operation is raised at once.
     f.begin(port: port, service, 3, by: serverA)
@@ -315,7 +315,7 @@ final class PortCompletionWaitTests: XCTestCase {
     XCTAssertEqual(f.block(0, on: port), .invalid)
     XCTAssertEqual(f.begin(port: port, service, 1, by: serverA), .done)
     XCTAssertEqual(f.begin(port: port, service, 1, by: serverB), .duplicate)
-    XCTAssertEqual(f.waits.owner(source: service, operation: 1), serverA)
+    XCTAssertEqual(f.waits.owner(port: port, source: service, operation: 1), serverA)
     XCTAssertEqual(f.begin(port: port + 1, service, 2, by: serverA), .noSpace, "no port record")
     XCTAssertEqual(f.begin(port: port, service, 2, by: serverA), .done)
     XCTAssertEqual(f.begin(port: port, service, 3, by: serverA), .noSpace)
@@ -324,8 +324,8 @@ final class PortCompletionWaitTests: XCTestCase {
     XCTAssertEqual(f.block(low, on: port), .done)
     XCTAssertEqual(f.block(mid, on: port), .noSpace)
 
-    f.end(service, 1)
-    f.end(service, 2)
+    f.end(port: port, service, 1)
+    f.end(port: port, service, 2)
     f.unblock(ui)
     f.unblock(low)
     XCTAssertEqual(f.waits.portCount, 0)
@@ -335,6 +335,26 @@ final class PortCompletionWaitTests: XCTestCase {
     XCTAssertEqual(f.begin(port: port + 1, service, 7, by: serverA), .done)
     XCTAssertEqual(f.begin(port: port + 1, service, 8, by: serverA), .done)
     XCTAssertEqual(f.block(mid, on: port + 1), .done)
+  }
+
+  /// Completion identity is the exact triple of port, source object and
+  /// operation serial. Two completion ports may issue the same serial for
+  /// work on the same object without one terminal path ending the other.
+  func testEqualOperationSerialsOnDifferentPortsDoNotCollide() {
+    let f = Fixture()
+    f.threads.base = [
+      ui: SchedClass.interactive, serverA: SchedClass.background,
+      serverB: SchedClass.utility,
+    ]
+    XCTAssertEqual(f.begin(port: port, service, 1, by: serverA), .done)
+    XCTAssertEqual(f.begin(port: port + 1, service, 1, by: serverB), .done)
+    XCTAssertEqual(f.waits.owner(port: port, source: service, operation: 1), serverA)
+    XCTAssertEqual(f.waits.owner(port: port + 1, source: service, operation: 1), serverB)
+
+    XCTAssertEqual(f.end(port: port, service, 1), .done)
+    XCTAssertNil(f.waits.owner(port: port, source: service, operation: 1))
+    XCTAssertEqual(f.waits.owner(port: port + 1, source: service, operation: 1), serverB)
+    XCTAssertEqual(f.end(port: port + 1, service, 1), .done)
   }
 
   func testARefusedSchedulerUpdateIsReportedAndTheTablesStillChange() {
@@ -391,7 +411,7 @@ final class PortCompletionWaitTests: XCTestCase {
       case 3:
         guard let operation = live.keys.sorted().dropFirst(random(max(live.count, 1))).first
         else { break }
-        XCTAssertEqual(f.end(7, operation), .done)
+        XCTAssertEqual(f.end(port: live[operation]!.port, 7, operation), .done)
         live[operation] = nil
       case 4:
         let waiter = waiterIDs[random(waiterIDs.count)]
@@ -418,7 +438,7 @@ final class PortCompletionWaitTests: XCTestCase {
             lent[worker] = max(lent[worker] ?? 0, min(f.threads.base[waiter]!, SchedClass.interactive))
           }
         }
-        let counts = operations.keys.map { f.waits.lenders(source: 7, operation: $0)! }
+        let counts = operations.keys.map { f.waits.lenders(port: live[$0]!.port, source: 7, operation: $0)! }
         XCTAssertEqual(counts.reduce(0, +), operations.isEmpty ? 0 : waiting.count, "step \(step)")
         if counts.contains(0) {
           XCTAssertFalse(counts.contains { $0 > 1 }, "an operation is unraised beside a doubly served one at step \(step)")
@@ -467,7 +487,7 @@ final class PortCompletionWaitBenchmarkTests: XCTestCase {
       guard f.begin(port: 7, 9, operation, by: 2) == .done, f.block(1, on: 7) == .done
       else { return .infinity }
       lent &+= Int(f.threads.inherited[2] ?? 0)
-      guard f.end(9, operation) == .done, f.unblock(1) == .done else { return .infinity }
+      guard f.end(port: 7, 9, operation) == .done, f.unblock(1) == .done else { return .infinity }
     }
     let elapsed = Self.nanoseconds() - start
     XCTAssertEqual(lent, rounds * Int(SchedClass.interactive))
