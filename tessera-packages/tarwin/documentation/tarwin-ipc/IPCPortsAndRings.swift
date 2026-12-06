@@ -27,6 +27,10 @@ enum IPCPortsAndRings {
         Completions are written in completion order per object. A completion reserves its slot in the port's bounded capacity when its operation is taken on, not when it fires: reserving at submission is what lets every taken-on operation promise exactly one completion whatever happens later, and exhausting the port's reservations refuses the operation at submission rather than losing its completion. A full completion ring holds completions in the kernel, bounded by the port's capacity, until space is available; nothing is lost.
         """#)
 
+        DocText(#"""
+        Closing a port is not backend cancellation. It discards completions not yet consumed and reports only the signal observers their backends still own, so those backends can detach the operations from the object being observed. The port keeps an intrusive chain of live signal operations — pending and cancelling, never other asynchronous operations, completed slots or spare capacity — and close walks exactly that chain. The operation therefore stays constant-time as unrelated pending work, reserved capacity and completed history grow, which the close scale benchmark checks by comparing small and large slabs with different populations of live non-signal operations after the same amount of completed work.
+        """#)
+
         DocText("The submission ring").docHeading(1).tocID("submission-ring")
 
         DocText(#"""
@@ -74,7 +78,7 @@ enum IPCPortsAndRings {
         DocText("Validation").docHeading(1).tocID("validation")
 
         DocText(#"""
-        `PortSpaceBenchmarkTests` measures a port's whole life (create, post, wait, close) and a post and wait on a standing port with 16 and with 16,384 other ports open. `PortRingBenchmarkTests` does the same for one operation through a port's rings and for creating and closing a ring-backed port. `KernelRingPollingBenchmarkTests` measures one polled operation and one grant and revoke with 16 and with 4,096 other ring ports enrolled, and `PortDeferredWorkTests` measures parking and taking work with few and with many other operations pending. Each fails when the larger scale costs more:
+        `PortSpaceBenchmarkTests` measures a port's whole life (create, post, wait, close) and a post and wait on a standing port with 16 and with 16,384 other ports open. `PortRingBenchmarkTests` does the same for one operation through a port's rings and for creating and closing a ring-backed port. `KernelRingPollingBenchmarkTests` measures one polled operation and one grant and revoke with 16 and with 4,096 other ring ports enrolled, and `PortDeferredWorkTests` measures parking and taking work with few and with many other operations pending. `OperationScaleBenchmarkTests` additionally measures close after identical completed histories in 256- and 4,096-slot ports. Each fails when the larger scale costs more:
         """#)
 
         DocCode(#"""

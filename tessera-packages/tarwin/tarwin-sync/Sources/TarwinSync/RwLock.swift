@@ -89,6 +89,19 @@ public enum RwAcquireResult: Equatable {
   case invalid
 }
 
+/// Result of a nonblocking reader-writer acquisition. `contended` covers
+/// every semantic reason the acquisition would have had to queue: active
+/// ownership, writer preference or another already queued reader. `full` is
+/// possible only for a shared acquisition whose fast path is otherwise open
+/// but whose fixed active-reader storage is exhausted; it is distinct because
+/// waiting readers can make progress as owner slots are released.
+public enum RwTryAcquireResult: Equatable, Sendable {
+  case acquired
+  case contended
+  case full
+  case invalid
+}
+
 public struct RwWake: Equatable, Sendable {
   public let kind: RwWaitKind
   public let thread: UInt64
@@ -590,6 +603,114 @@ public struct KernelRwLock: ~Copyable {
       #endif
       donateToOwners(precedence: precedence, context: context, donate: donate)
     }
+    return result
+  }
+
+  // Caller holds the gate. Shared try admission deliberately uses the same
+  // fast-path predicate as `readLockCritical`: a writer queued behind active
+  // readers, or readers already queued by owner-slot capacity, makes the
+  // acquisition contended rather than letting a try overtake FIFO waiting.
+  @_semantics("tarwin.context.any")
+  private borrowing func tryReadLockCritical(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> RwTryAcquireResult {
+    if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
+    guard state.pointee.writerThread == 0, !writerQueued(), state.pointee.readHead == -1 else {
+      return .contended
+    }
+    guard let slot = takeFreeReaderSlot() else { return .full }
+    activateReader(
+      slot, thread: thread, context: context, precedence: precedence,
+      inheritedContext: context, inheritedPrecedence: precedence)
+    return .acquired
+  }
+
+  // Caller holds the gate. Exclusive try admission is empty-lock ownership
+  // exactly as the fast path of `writeLockCritical`, with no waiter storage
+  // consumed on failure.
+  @_semantics("tarwin.context.any")
+  private borrowing func tryWriteLockCritical(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> RwTryAcquireResult {
+    if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
+    guard state.pointee.writerThread == 0, state.pointee.activeReaders == 0 else {
+      return .contended
+    }
+    state.pointee.writerThread = thread
+    state.pointee.writerContext = context
+    state.pointee.writerPrecedence = precedence
+    state.pointee.writerInheritedContext = context
+    state.pointee.writerInheritedPrecedence = precedence
+    return .acquired
+  }
+
+  /// Try shared acquisition without queueing. Success activates one fixed
+  /// reader-owner record exactly as `readLock`'s fast path. Contention or
+  /// writer preference leaves every queue untouched. In a debug lock-order
+  /// image success is recorded as held but records no order edge because a
+  /// non-waiting acquisition cannot close a cycle (SY-024).
+  @_semantics("tarwin.context.any")
+  public borrowing func tryReadLock(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> RwTryAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    gate.lock()
+    let result = tryReadLockCritical(thread: thread, context: context, precedence: precedence)
+    #if TARWIN_LOCK_ORDER
+      if result == .acquired { LockOrderDebug.hold(lockClass) }
+    #endif
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `tryReadLock`, masking only the state-gate
+  /// critical section shared with any interrupted lower-priority context.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryReadLockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwTryAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let result = tryReadLockCritical(thread: thread, context: context, precedence: precedence)
+    #if TARWIN_LOCK_ORDER
+      if result == .acquired { LockOrderDebug.hold(lockClass) }
+    #endif
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    return result
+  }
+
+  /// Try exclusive acquisition without queueing. Success publishes the
+  /// writer and its base/inherited state exactly as `writeLock`'s empty-lock
+  /// fast path; any active ownership is contention and consumes no waiter.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryWriteLock(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> RwTryAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    gate.lock()
+    let result = tryWriteLockCritical(thread: thread, context: context, precedence: precedence)
+    #if TARWIN_LOCK_ORDER
+      if result == .acquired { LockOrderDebug.hold(lockClass) }
+    #endif
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `tryWriteLock`, masking only the state-gate
+  /// critical section.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryWriteLockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwTryAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let result = tryWriteLockCritical(thread: thread, context: context, precedence: precedence)
+    #if TARWIN_LOCK_ORDER
+      if result == .acquired { LockOrderDebug.hold(lockClass) }
+    #endif
+    gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
   }
 

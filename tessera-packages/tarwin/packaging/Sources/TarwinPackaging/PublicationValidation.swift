@@ -5,6 +5,11 @@ import TarwinImage
 import TarwinUpdate
 import TarwinUpdateAuthority
 
+/// The most delta base editions one published train may carry. UP-071 bounds
+/// publication input to the 52 delta bases of the signed train window; the
+/// whole-image edition is separate and always present.
+public let trainPublicationMaximumDeltaEditions = 52
+
 /// The first way a published train directory fails the release packaging
 /// contract. Validation stops at the first violation: bytes after it are not
 /// packaging evidence either way.
@@ -15,6 +20,7 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
   case foreignObject(String)
   case nonRegularObject(String)
   case malformedEditionDirectory(String)
+  case tooManyDeltaEditions(Int)
   case malformedManifest(String)
   case manifestSignature(String)
   case bootSetAuthentication(BootSlot)
@@ -34,6 +40,8 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
     case .foreignObject(let path): return "foreign publication object \(path)"
     case .nonRegularObject(let path): return "publication object is not a regular file \(path)"
     case .malformedEditionDirectory(let path): return "malformed edition directory \(path)"
+    case .tooManyDeltaEditions(let count):
+      return "publication carries \(count) delta editions, more than the signed train window's 52"
     case .malformedManifest(let path): return "malformed train manifest \(path)"
     case .manifestSignature(let path): return "train manifest signature does not verify: \(path)"
     case .bootSetAuthentication(let slot):
@@ -534,7 +542,11 @@ func validateTrainPublication(
   guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
     throw publicationError(.unreadable(root.path))
   }
-  for name in names.sorted() where name.hasPrefix("FROM-") {
+  let editionNames = names.filter { $0.hasPrefix("FROM-") }
+  guard editionNames.count <= trainPublicationMaximumDeltaEditions else {
+    throw publicationError(.tooManyDeltaEditions(editionNames.count))
+  }
+  for name in editionNames.sorted() {
     let hex = String(name.dropFirst(5))
     guard let base = digestFromHex(hex) else {
       throw publicationError(.malformedEditionDirectory(name))

@@ -366,6 +366,25 @@ final class PublicationValidationTests: XCTestCase {
     }
   }
 
+  func testMoreThanFiftyTwoDeltaEditionsAreRejectedBeforeTheirObjectsAreRead() throws {
+    let fixture = try preparePublication()
+    defer { remove(fixture.root) }
+    // The fixture already carries one valid edition. Empty well-formed
+    // directory names are enough for the rest because the window bound is a
+    // namespace failure: validation must stop before opening their objects.
+    for index in 1...52 {
+      let name = "FROM-" + String(format: "%064x", index)
+      try FileManager.default.createDirectory(
+        at: fixture.root.appendingPathComponent(name), withIntermediateDirectories: false)
+    }
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainPublicationValidationError, .tooManyDeltaEditions(53))
+    }
+  }
+
   func testADeltaEditionMustNameItsBaseRoot() throws {
     let fixture = try preparePublication()
     defer { remove(fixture.root) }

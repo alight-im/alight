@@ -26,11 +26,25 @@ enum NativeImageFormatGuide {
         DocText("Tessera notes").docHeading(1).tocID("tessera-notes")
 
         DocText(#"""
-        The Tessera notes are the image's self-describing evidence. Note 1 carries the BLAKE3-256 build identifier. Note 2 carries the hybrid signature envelope. Note 3 carries the canonical entitlement array. Note 4 carries build train, TIR version and expiry train. Note 5 carries the TVISA target, feature list and scalable-vector evidence. Note 7 carries the image profile and kind. The producer emits these in canonical form; the verifier does not infer missing facts or repair noncanonical encodings.
+        The Tessera notes are the image's self-describing evidence. Note 1 carries the BLAKE3-256 build identifier. Note 2 carries the hybrid signature envelope. Note 3 carries the canonical entitlement array. Note 4 carries build train, TIR version and expiry train. Note 5 carries the TVISA target, feature list and scalable-vector evidence. Note 6, present only in a finalized image, carries the TVISA-input hash followed by the finalizer build hash. Note 7 carries the image profile and kind. The producer emits these in canonical form; the verifier does not infer missing facts or repair noncanonical encodings.
         """#)
 
         DocText(#"""
         The build identifier is a recomputation boundary, not a string in a report. Verification removes the signature-dependent bytes in the exact way the wire format defines, recomputes the identifier over the immutable image and compares it with note 1. A signed image is then verified over the exact transcript the format fixes. The two signatures are Ed25519 and ML-DSA-65; both must verify against the leaf keys of the carried chain before the artifact is even self-contained signature evidence. Enrollment, revocation and validity time are additional installation evidence, not properties artifact bytes can grant themselves.
+        """#)
+
+        DocText("Finalization").docHeading(1).tocID("finalization")
+
+        DocText(#"""
+        Finalization is an explicit artifact transformation before signing. `finalizeNativeImage` accepts only verified unsigned bytes of the requested role, appends note 6 to the authenticated note stream, recomputes note 1 over the enlarged artifact and returns an unsigned finalized image. Repeating finalization is refused because note 6 is singular; applying it after signing is refused because the hybrid proof must cover finalization evidence rather than being silently invalidated.
+        """#)
+
+        DocText(#"""
+        The transformation deliberately does not shift `.tirload`, pass-through metadata, string tables or the section table. It copies the one verified note stream into newly aligned unallocated file space, retargets both `PT_NOTE` and `.note.tessera` to that exact stream and leaves superseded bytes unreferenced. This preserves every loader-visible metadata offset while making the ELF section representation and program-header note stream identical, as the format requires.
+        """#)
+
+        DocText(#"""
+        Verification discovers finalization from the artifact, never from a mode flag. An unfinalized candidate must not carry note 6 and a finalized candidate must carry exactly one well-formed note 6. The verifier reports both 32-byte finalizer hashes. When a caller supplies independent finalization evidence, note 6 must match both hashes exactly; evidence supplied for an unfinalized artifact is a validation failure, not an ignored option.
         """#)
 
         DocText("Loader records").docHeading(1).tocID("loader-records")
@@ -66,7 +80,7 @@ enum NativeImageFormatGuide {
         DocText("Roles").docHeading(1).tocID("roles")
 
         DocText(#"""
-        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts.
+        Note 7 separates the kernel, system executables, system frameworks and drivers. Verification cross-checks the required role against those bytes after structure and signature proof, because a valid image of the wrong role is not evidence for the boot-set member being validated. Kernel images additionally have an entry and a bounded zero-based extent; non-kernel images follow their own loader contracts. Role validation is narrower than note comparison for the kernel: even when note 7 honestly says kernel and note 1 has been recomputed, verification refuses PT_TLS, `.tdata`, `.tbss` and unwind-table sections because sections 7.5 and 8.1 do not admit that machinery in kernel images.
         """#)
 
         DocText(#"""

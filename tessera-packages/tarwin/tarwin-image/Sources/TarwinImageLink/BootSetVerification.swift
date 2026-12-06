@@ -85,6 +85,10 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// image while withholding the debug-image flag, so the handoff it asks
   /// for cannot be admitted by the kernel.
   case debugKernelOptionsWithoutDebugImage
+  /// Section 6.3 admits only unfinalized native code in a boot set. A member
+  /// carrying note 6 is valid image-format evidence elsewhere, but not as a
+  /// boot-set member.
+  case finalizedNativeImage(String)
 }
 
 /// The enrolled signer class established for a non-kernel native image. This
@@ -217,7 +221,9 @@ private func bootSetAuthentication<S: ByteSource>(
 }
 
 /// Verify one TIRA boot-set archive's internal artifact consistency and the
-/// native images it carries for `architecture`.
+/// native images it carries for `architecture`. Every native image must be
+/// unfinalized: note 6 is valid device-finalization evidence elsewhere but is
+/// outside the section 6.3 boot-set contract.
 ///
 /// `driverNames` is the installation policy in load order, as tarboot's
 /// inventory admission requires. When the archive's detached signature has
@@ -262,10 +268,18 @@ public func verifyBootSetArtifact<S: ByteSource>(
     return bytes
   }
 
+  func unfinalized(_ verification: ImageVerification, _ name: String)
+    throws(BootSetVerificationRejection) -> ImageVerification
+  {
+    guard !verification.finalized else { throw .finalizedNativeImage(name) }
+    return verification
+  }
+
   func image(_ member: BootMember, _ name: String, role: ImageRole)
     throws(BootSetVerificationRejection) -> ImageVerification
   {
     let bytes = try memberBytes(member, name)
+    let verification: ImageVerification
     if role != .kernel,
       let authenticationInput = nonKernelImageAuthentication,
       let loaderRoots = nonKernelLoaderRoots
@@ -277,16 +291,18 @@ public func verifyBootSetArtifact<S: ByteSource>(
           enrolledRoots: loaderRoots)
         authenticatedImageSigners[name] = bootSetNativeImageSignerClass(
           forLoader: imageAuthentication.signerClass)
-        return imageAuthentication.artifact
+        verification = imageAuthentication.artifact
       } catch let rejection {
         throw .imageAuthentication(member: name, rejection: rejection)
       }
+    } else {
+      do {
+        verification = try verifyImageArtifact(bytes, architecture: architecture, role: role)
+      } catch let rejection {
+        throw .image(member: name, rejection: rejection)
+      }
     }
-    do {
-      return try verifyImageArtifact(bytes, architecture: architecture, role: role)
-    } catch let rejection {
-      throw .image(member: name, rejection: rejection)
-    }
+    return try unfinalized(verification, name)
   }
 
   let inventory = bootSet.inventory

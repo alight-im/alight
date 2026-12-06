@@ -51,6 +51,8 @@ public func composeBootSetArtifactFiles(
       throw .memberUnreadable(file: file, archivePath: archivePath)
     case .unwritableArchive:
       throw .archiveUnwritable(destination)
+    case .undurableArchive:
+      throw .archiveDurabilityUnproven(destination)
     }
   }
 

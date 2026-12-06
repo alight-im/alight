@@ -311,4 +311,41 @@ final class CompletionPortTests: XCTestCase {
       XCTAssertNil(port.publishNext(to: &p))
     }
   }
+
+  /// Closing a port disarms exactly the signal operations their backends
+  /// still own: pending and cancelling ones, not operations that already
+  /// finished and not other completion kinds. Completed packets are simply
+  /// discarded; the close itself never becomes backend cancellation.
+  func testCloseDisarmsExactlyTheLiveSignalOperations() {
+    var slab = [PortSlot](repeating: PortSlot(), count: 16)
+    slab.withUnsafeMutableBufferPointer { storage in
+      var port = CompletionPort(storage: storage)!
+      let finished = port.reserve(object: 10, key: 1, kind: 1)!
+      XCTAssertEqual(port.finish(finished, at: 1) { PortPacket() }, 1)
+      XCTAssertNotNil(port.take())
+
+      let pendingSignal = port.reserve(object: 11, key: 2, kind: 1, attachment: 21)!
+      let pendingTimer = port.reserve(object: 12, key: 3, kind: 2)!
+      let cancellingSignal = port.reserve(object: 13, key: 4, kind: 1, attachment: 23)!
+      var scheduled: [PortOperation] = []
+      XCTAssertEqual(port.cancel(key: 4) { scheduled.append($0) }, 1)
+      XCTAssertEqual(scheduled, [cancellingSignal])
+
+      var disarmed: [PortOperation] = []
+      var objects: [UInt64] = []
+      port.close { object, operation in
+        objects.append(object)
+        disarmed.append(operation)
+      }
+      XCTAssertEqual(Set(objects), [11, 13])
+      XCTAssertEqual(disarmed.count, 2)
+      XCTAssertTrue(disarmed.contains(pendingSignal))
+      XCTAssertTrue(disarmed.contains(cancellingSignal))
+      XCTAssertFalse(disarmed.contains(pendingTimer))
+      XCTAssertFalse(disarmed.contains(finished))
+      XCTAssertEqual(port.available, 0)
+      XCTAssertNil(port.take())
+    }
+  }
+
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §34, Conformance and performance. Status: Gap.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 34491–35657.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 34491–35656.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§34 Conformance and performance — Gap", path: "tarwin/spec-audit/systems/34-conformance-and-performance")
 enum Section34ConformanceAndPerformanceAudit {

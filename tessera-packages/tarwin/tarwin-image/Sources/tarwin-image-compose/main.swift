@@ -136,6 +136,8 @@ do {
     fail("member \(file) for \(archivePath) is not a stable readable file")
   case .archiveUnwritable:
     fail("cannot write or install \(outputPath)")
+  case .archiveDurabilityUnproven:
+    fail("installed \(outputPath), but durability of the replacement is unproven")
   case .archiveUnreadable:
     fail("cannot read back the packed archive for verification")
   }

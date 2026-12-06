@@ -149,11 +149,20 @@ public struct VirtBackingKey: Equatable, Sendable {
 public struct VirtBackingIdentity: Equatable, Sendable {
   public let backing: VirtBackingKey
   public let object: UInt64
+  /// Generation evidence of the memory object's slot. Equality remains the
+  /// backing key alone, but a serialized composition needs this half to
+  /// reacquire the exact logical object entry for a backing operation or a
+  /// publication. Zero means the identity came from compatibility evidence
+  /// that predates generation-qualified object reacquisition.
+  public let objectGeneration: UInt64
   public let page: Int
 
-  public init(object: UInt64, page: Int, backing: VirtBackingKey) {
+  public init(
+    object: UInt64, page: Int, backing: VirtBackingKey, objectGeneration: UInt64 = 0
+  ) {
     self.backing = backing
     self.object = object
+    self.objectGeneration = objectGeneration
     self.page = page
   }
 

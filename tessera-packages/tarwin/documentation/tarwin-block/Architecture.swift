@@ -21,13 +21,13 @@ enum TarwinBlockArchitecture {
         """#)
 
         DocText(#"""
-        The composition, not the wire or scheduler, connects those pieces. It authenticates a driver against the kernel-only Block family endpoint, decides the stable nonzero device identity, allocates ring memory and pending slabs, registers the device in the control directory, constructs one scheduler per hardware queue and publishes probe events. The package deliberately does not hide those decisions behind a global registry: ownership remains explicit and auditable.
+        The composition, not the wire or scheduler, connects those pieces. It authenticates a driver against the kernel-only Block family endpoint, decides the stable nonzero device identity, allocates ring memory and pending slabs, binds a control session for the driver instance, constructs the device scheduler with its registered hardware-queue lanes and publishes probe events. The package deliberately does not hide those decisions behind a global registry: ownership remains explicit and auditable.
         """#)
 
         DocText("Registration truth").docHeading(1).tocID("registration")
 
         DocText(#"""
-        A registration is a complete device-shape declaration. Geometry includes capacity, logical block bytes, physical block bytes when known, optimal transfer blocks when known, maximum scatter or gather vectors, queue count and per-queue depth. Features include flush, forced unit access, discard, write-zeroes, read-only media, atomic-write units and zone geometry. The declaration also states the zoned-device model, write-cache truth and inline-encryption form. Inline encryption useful to TRFS is AES-256-XTS with hardware-wrapped keys plus the number of simultaneously programmed key slots.
+        A registration is a complete device-shape declaration. Geometry includes capacity, logical block bytes, physical block bytes when known, optimal transfer blocks when known, maximum scatter or gather vectors, queue count and per-queue depth. Features include flush, forced unit access, discard, write-zeroes, read-only media, atomic-write units and zone geometry. The declaration also states the zoned-device model, write-cache truth and inline-encryption form. Inline encryption useful to TRFS is AES-256-XTS with hardware-wrapped keys plus the number of simultaneously programmed key slots. Every one of those facts is inside the sixteen words of a 64-byte control record; a fact that falls outside the transport boundary would be indistinguishable from absence and is therefore a wire bug, not implementation freedom.
         """#)
 
         DocText(#"""
@@ -36,6 +36,20 @@ enum TarwinBlockArchitecture {
 
         DocText(#"""
         Health is dynamic evidence rather than immutable registration. Wear uses thousandths of percent of rated endurance, with `UInt32.max` meaning unavailable. Temperature uses millikelvin, with zero meaning unavailable. The media-error count uses `UInt64.max` when no such counter exists. Self-test evidence is explicit: unknown, passed, failed, aborted or running. A zero report generation is malformed.
+        """#)
+
+        DocText("Control transport").docHeading(1).tocID("control-transport")
+
+        DocText(#"""
+        `BlockControlSession` is the ordered consumer of one driver instance's control ring. It is created only after the composition authenticates the kernel-only family connection and chooses the stable device identity, so the session itself never guesses which device a record describes. Its role is part of that authentication boundary: an initial session creates the control entry with its first registration; a replacement session may only reproduce the currently published shape exactly.
+        """#)
+
+        DocText(#"""
+        The session enforces control-plane order without retaining history. Health before registration and a second registration are protocol violations. A malformed or directory-rejected record is consumed once and reported once, but does not rewrite previously admitted truth. Cursor corruption is stronger evidence than a bad record: the shared-memory endpoint has failed Appendix A.4 ordering, so the driver instance must be treated as faulty rather than given another chance to mutate interpretation.
+        """#)
+
+        DocText(#"""
+        Draining control records is deliberately bounded. The caller chooses the budget, receives the count, stop reason and producer-notification evidence, and pays cost only for records actually consumed. This keeps control ingestion proportional to control traffic rather than to the number of registered devices or the length of earlier health history.
         """#)
 
         DocText("Scheduling and quality of service").docHeading(1).tocID("scheduling")

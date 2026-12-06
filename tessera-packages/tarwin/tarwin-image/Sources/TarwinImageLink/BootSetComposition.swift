@@ -26,6 +26,11 @@ public enum BootSetCompositionRejection: Error, Equatable, Sendable {
   /// The file-backed archive could not be written, flushed, validated or
   /// installed at its destination. No partial archive is left behind.
   case archiveUnwritable(String)
+  /// Atomic replacement of a file-backed archive succeeded, but syncing the
+  /// containing directory did not prove the new name durable. The bytes may
+  /// already be installed; callers must treat durability as unproven rather
+  /// than assuming either the old or new archive.
+  case archiveDurabilityUnproven(String)
   /// The just-written file-backed archive could not be opened or streamed
   /// for the verification pass composition requires before installation.
   case archiveUnreadable(String)

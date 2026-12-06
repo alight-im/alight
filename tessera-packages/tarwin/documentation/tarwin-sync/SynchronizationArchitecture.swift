@@ -17,11 +17,11 @@ enum SynchronizationArchitecture {
         DocText("Kernel locks").docHeading(1).tocID("kernel-locks")
 
         DocText(#"""
-        `KernelSpinLock` is the short-critical-section primitive. Its fast path is one atomic exchange and its waiting path is a FIFO ticket. Waiting threads read only the owner word after claiming a ticket, so the lock does not collapse into an unrelated memory-location retry loop. Architectures compose their interrupt mask and restore operations around exactly one lock critical section; the lock does not invent a second meaning for the architecture token.
+        `KernelSpinLock` is the short-critical-section primitive. Acquisition is one FIFO ticket claim followed by reads of the owner word, so waiting threads neither collapse into an unrelated memory-location retry loop nor starve behind later arrivals. `tryLock` succeeds only when no earlier ticket is outstanding. Architectures compose their interrupt mask and restore operations around exactly one lock critical section; the lock does not invent a second meaning for the architecture token.
         """#)
 
         DocText(#"""
-        `KernelMutex` is the sleeping mutual-exclusion primitive. It performs a bounded adaptive spin while owner evidence says spinning is useful, then either acquires or inserts an intrusive FIFO waiter. Waiter precedence forms a maximum-ordered inheritance view without disturbing FIFO ownership handoff. The first queued waiter carries no donation because the owner had no waiter when it acquired; later waiters publish donation evidence for the current owner. Handoff transfers ownership inside the mutex gate before scheduler wake publication, so no later acquisition can overtake the transferred owner.
+        `KernelMutex` is the sleeping mutual-exclusion primitive. It performs a bounded adaptive spin while owner evidence says spinning is useful, then either acquires or inserts an intrusive FIFO waiter. Waiter precedence forms a maximum-ordered inheritance view without disturbing FIFO ownership handoff. Every queued waiter whose precedence raises the current inheritance maximum publishes exact donation evidence for the current owner. Handoff transfers ownership inside the mutex gate before scheduler wake publication, so no later acquisition can overtake the transferred owner.
         """#)
 
         DocText(#"""
@@ -29,11 +29,15 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
+        Both sleeping locks also have nonblocking try forms for callers that cannot sleep. These are not weaker parallel locks: they use the same serialized fast paths and admission predicates, consume no waiter slot on failure and cannot overtake FIFO waiters or writer preference. Their typed evidence separates semantic contention, re-entry or invalid use and, for shared reader-writer acquisition, exhaustion of fixed active-reader storage.
+        """#)
+
+        DocText(#"""
         `KernelSeqLock` is the publication primitive for read-mostly data. Writers hold the write side exclusively and bracket publication with odd/even sequence values. Readers copy payload between two sequence samples and retry if the sequence changed or was odd. `KernelBoundedSeqLock` in the advanced package adds the caller-selected retry bound and locked fallback so a reader cannot starve indefinitely behind a stream of writers.
         """#)
 
         DocText(#"""
-        Epoch reclamation lets readers enter an epoch without locking a central word. Writers defer reclamation until every CPU or participant has left every epoch that could have observed the old object. The package separates epoch state from reclamation evidence so reclamation reports can name the exact participant lag or invalid edge instead of treating all deferred work alike.
+        Epoch reclamation lets readers enter an epoch without locking a central word. Writers defer reclamation until every CPU or participant has left every epoch that could have observed the old object. `EpochReclaimer` keeps pending, grace-period and ready work in distinct intrusive chains and maintains their exact cardinalities incrementally, so a backpressure report is constant-time even when a large object population is waiting. `inspectLag` composes that backlog with the epoch domain's diagnostic scan. The scan is deliberately outside the reader fast path, visits exact participant slots and nested-read counts and rechecks the ticket after scanning; evidence from a grace period that completed during the scan is reported inactive rather than reused as a valid snapshot.
         """#)
 
         DocText("Wait queues and completion").docHeading(1).tocID("wait-queues")

@@ -42,13 +42,29 @@ public func memoryObjectPageLimit(pageSize: Int) -> Int? {
 
 public struct MemoryObjectHandle: Equatable, Sendable {
   public let slot: Int
-  /// Generation is module-internal composition metadata: exact reverse-index
-  /// keys need it, but it is not part of the public handle interface.
+  /// Generation is composition metadata: exact backing-coordination keys and
+  /// reacquisition inside the memory owner need it, but it is not part of the
+  /// user handle interface.
   let generation: UInt64
 
   init(slot: Int, generation: UInt64) {
     self.slot = slot
     self.generation = generation
+  }
+
+  /// Generation-qualified identity used by backing coordination. The value
+  /// is not a capability by itself: every use is still validated against the
+  /// live object record, and a stale generation names nothing.
+  public var coordinationGeneration: UInt64 { generation }
+
+  /// Rebuild the kernel-internal handle named by backing-coordination
+  /// evidence. `objectEvidence` is the nonzero slot encoding carried by
+  /// `VirtBackingIdentity`; nil when it is zero, negative or unrepresentable.
+  /// The memory owner still validates slot and generation before use, so a
+  /// reconstructed stale handle can never resurrect a destroyed object.
+  public init?(coordinationObject objectEvidence: UInt64, generation: UInt64) {
+    guard objectEvidence != 0, objectEvidence <= UInt64(Int.max) + 1 else { return nil }
+    self.init(slot: Int(objectEvidence - 1), generation: generation)
   }
 }
 

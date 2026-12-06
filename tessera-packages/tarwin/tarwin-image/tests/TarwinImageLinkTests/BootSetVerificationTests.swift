@@ -3,6 +3,7 @@ import Tarboot
 import TarbootSet
 import TarwinImage
 import TarwinImageLink
+import TarwinLoader
 import Testing
 
 private let bootSetTrain = KernelImageVersion(year: 26, month: 11, week: 1)
@@ -18,6 +19,15 @@ func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
     expiryTrain: bootSetTrain)!
   metadata.role = role
   return try linkKernelImage(link.bytes(), architecture: .aarch64, metadata: metadata).bytes
+}
+
+private func bootSetFinalizationEvidence() -> LoaderFinalizationEvidence {
+  func cv(_ base: UInt32) -> BlakeCv {
+    BlakeCv(
+      w0: base, w1: base &+ 1, w2: base &+ 2, w3: base &+ 3,
+      w4: base &+ 4, w5: base &+ 5, w6: base &+ 6, w7: base &+ 7)
+  }
+  return LoaderFinalizationEvidence(tvisaInput: cv(0x5100_0001), libtirrtBuild: cv(0x5200_0001))
 }
 
 private struct VerificationArchiveBytes: ByteSource {
@@ -146,6 +156,19 @@ func verificationBootSet(
     {
       try verifyBootSetArtifact(
         fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    }
+  }
+
+  /// Note 6 is valid image-format evidence outside the boot path, but a
+  /// boot-set member must remain unfinalized native code. Archive validation
+  /// refuses the exact member rather than silently widening boot authority.
+  @Test func finalizedNativeImageIsNotABootSetMember() throws {
+    let finalizedKernel = try finalizeNativeImage(
+      bootSetImage(.kernel), architecture: .aarch64,
+      evidence: bootSetFinalizationEvidence())
+    let archive = try verificationBootSet(kernel: finalizedKernel).archive
+    #expect(throws: BootSetVerificationRejection.finalizedNativeImage("kernel")) {
+      try verifyBootSetArtifact(archive, architecture: .aarch64, driverNames: [bootDriverPath])
     }
   }
 

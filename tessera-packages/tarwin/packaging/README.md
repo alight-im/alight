@@ -556,7 +556,12 @@ target system root, kernel architecture, kernel and system call table
 digests, the package's own digest and size, and every image edition with its
 base root, size and digest. A mirror or device learns what an update
 decision needs without downloading the archive; in particular it never
-offers an update artifact for the wrong kernel architecture.
+offers an update artifact for the wrong kernel architecture. The first
+edition record is always the whole-image edition, because section 29.1 makes
+it the fallback when no delta from the inactive snapshot is published. At
+most 52 nonzero delta editions follow, the UP-071 signed-train-window bound;
+the same bound is a publication validation failure before edition objects are
+read, not merely a publisher convention.
 
 ```
 tarwin-package-pack metadata --package <archive> --output <metadata>
@@ -891,7 +896,13 @@ match the metadata and whose size and SHA-256 bind the metadata bytes. A
 broken discovery chain therefore fails before an image transfer. Only then is
 every object of both slots and every edition the metadata names fetched
 through the device's own HTTP/1.1 range transport from the release prefix's
-`objects/` tree, exactly as a device fetches it. The assembled
+`objects/` tree, exactly as a device fetches it. Fetching is bounded before
+authentication rather than merely after it: a manifest cannot exceed the
+fixed manifest record size, a signature cannot exceed the device transport's
+signature capacity, each image cannot exceed the exact size its TRM1 edition
+record publishes, and a boot set cannot exceed the bound package byte count.
+A mirror streaming beyond those limits fails closed at the first excess byte,
+so reconstruction cannot be turned into an unbounded staging write. The assembled
 publication authenticates under installation trust exactly as
 `tarwin-package-check` validates a served directory before one output byte is
 written; a mirror serving bytes that are no authentic train fails there. The

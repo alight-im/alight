@@ -68,6 +68,34 @@ final class FaultLookupTests: XCTestCase {
     XCTAssertNotEqual(remaining.mappingEpoch, resident.mappingEpoch)
   }
 
+  /// Directed publication reacquires logical backing ownership through the
+  /// generation-qualified evidence carried by the fault snapshot. A live
+  /// object reconstructs exactly; zero-generation compatibility evidence and
+  /// malformed object evidence are refused before any object entry is read.
+  func testBackingEvidenceReacquiresTheLiveObjectGeneration() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [9]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      case .mapping(let snapshot)? = lookup(host, client, base),
+      let mapped = host.memory.pointee.mappedPage(at: base, in: map)
+    else { return XCTFail("setup") }
+
+    let identity = snapshot.backing.identity
+    XCTAssertNotEqual(identity.objectGeneration, 0)
+    XCTAssertEqual(
+      host.memory.pointee.reacquireObject(forBacking: identity), mapped.object)
+    let ungenerated = VirtBackingIdentity(
+      object: identity.object, page: identity.page, backing: identity.backing)
+    XCTAssertNil(host.memory.pointee.reacquireObject(forBacking: ungenerated))
+    let malformed = VirtBackingIdentity(
+      object: 0, page: identity.page, backing: identity.backing,
+      objectGeneration: identity.objectGeneration)
+    XCTAssertNil(host.memory.pointee.reacquireObject(forBacking: malformed))
+  }
+
   func testFaultLookupNamesOnlyALiveAddressSpace() {
     let host = Host()
     var client = Client(host)

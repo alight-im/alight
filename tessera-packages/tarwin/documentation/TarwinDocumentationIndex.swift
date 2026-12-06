@@ -311,6 +311,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Tarwin systems specification audit verification (`tarwin/spec-audit/systems/conversion-verification`) — `spec-audit/systems/SystemsSpecAuditConversionVerification.swift`.
+        """#)
+
+        DocText(#"""
         §19 Device access and the kernel side of DeviceKit — Partial (`tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`) — `spec-audit/systems/Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift`.
         """#)
 
@@ -576,6 +580,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         x64 retired-instruction meter (`tarwin/arch-x64/instruction-meter`) — `tarwin-arch-x64/X64InstructionMeterGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 native-probe machine boundary (`tarwin/arch-x64/native-probes`) — `tarwin-arch-x64/X64NativeProbeGuide.swift`.
         """#)
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
@@ -958,6 +966,10 @@ enum TarwinDocumentationIndex {
         TVMM snapshots and migration state (`tarwin/tvmm/snapshots`) — `tvmm/TVMMSnapshots.swift`.
         """#)
 
+        DocText(#"""
+        TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.
+        """#)
+
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
@@ -1020,8 +1032,120 @@ enum TarwinDocumentationIndex {
         `docs/spec-audit.md` — in progress. The foundation and systems shards cover the normative ledger sections §1–§35; the historical fold narrative before the ledger and the trailing boundary-protocol, specification-correction and open-question appendices are not yet fully represented in the shard, so the source is not marked converted.
         """#)
 
+        DocText("Unreconciled package-owned markdown inventory").docHeading(2).tocID("unreconciled-package-owned-markdown")
+
         DocText(#"""
-        Package-owned specifications and wire formats beside their packages — pending survey beyond the validation, end-to-end boot harness, hosted-conformance and release-packaging operator contracts converted here. Each remaining specification or wire-format document converts into its subsystem shard, one page per document.
+        The central documents above are not the only markdown still beside Tarwin packages. The following inventory is exact rather than a summary: each path is a markdown source present beside the tree that has not yet been reconciled in this ledger with an explicit full-fidelity DocKit conversion entry. A path's presence here is not a claim that no subsystem page overlaps it; it means the conversion owner still has to prove and record the correspondence. Most of these conversions belong to their subsystem lanes. When one lands, remove the path here and add a converted entry naming the exact page or pages in the same request.
+        """#)
+
+        DocText(#"""
+        - `TARWIN-CHANGES.md`
+        - `drivers/acpi-ec/README.md`
+        - `drivers/acpi-power/README.md`
+        - `drivers/acpi-thermal/README.md`
+        - `drivers/adreno-gpu/README.md`
+        - `drivers/gpio/README.md`
+        - `drivers/hid-sensors/README.md`
+        - `drivers/i2c-designware/README.md`
+        - `drivers/i2c-hid/README.md`
+        - `drivers/input/README.md`
+        - `drivers/mac-audio/README.md`
+        - `drivers/mac-display/README.md`
+        - `drivers/mac-hid/README.md`
+        - `drivers/mac-power/README.md`
+        - `drivers/metal-gpu/README.md`
+        - `drivers/nvme/README.md`
+        - `drivers/pinctrl/README.md`
+        - `drivers/platform/README.md`
+        - `drivers/ps2/README.md`
+        - `drivers/rtc/README.md`
+        - `drivers/scmi/README.md`
+        - `drivers/tvgpu/README.md`
+        - `drivers/ufs/README.md`
+        - `drivers/usb-audio/README.md`
+        - `drivers/usb-bluetooth/README.md`
+        - `drivers/usb-ccid/README.md`
+        - `drivers/usb-dfu/README.md`
+        - `drivers/usb-net/README.md`
+        - `drivers/usb-printer/README.md`
+        - `drivers/usb-serial/README.md`
+        - `drivers/usb-storage/README.md`
+        - `drivers/usb-typec/README.md`
+        - `drivers/usb-video/README.md`
+        - `drivers/usb/README.md`
+        - `drivers/usb4/README.md`
+        - `drivers/virtio/README.md`
+        - `drivers/virtio/tests/GuestController/README.md`
+        - `kcore/PLATFORM.md`
+        - `libtessera/README.md`
+        - `tarboot/soc/README.md`
+        - `tarboot/tests/AArch64TransferProbe/README.md`
+        - `tarboot/tests/FirmwareProbe/README.md`
+        - `tarboot/tests/RV64TransferProbe/README.md`
+        - `tarboot/tests/VHEProbe/README.md`
+        - `tarboot/tests/X64TransferProbe/README.md`
+        - `tarboot/uefi/README.md`
+        - `tarwin-arch-hosted/README.md`
+        - `tarwin-block/README.md`
+        - `tarwin-block/hosted/tarwin-block-hosted/README.md`
+        - `tarwin-block/kernel-ports/README.md`
+        - `tarwin-block/qos/README.md`
+        - `tarwin-block/qos/kernel/README.md`
+        - `tarwin-block/qos/lifecycle-consumer/README.md`
+        - `tarwin-boot/decisions.md`
+        - `tarwin-device/README.md`
+        - `tarwin-device/device-memory/README.md`
+        - `tarwin-device/restart-paths/README.md`
+        - `tarwin-device/restart/README.md`
+        - `tarwin-gpu/MosaicDisplay.md`
+        - `tarwin-gpu/README.md`
+        - `tarwin-gpu/kmetal-driver/README.md`
+        - `tarwin-hv/tests/ArmStageTwoProbe/README.md`
+        - `tarwin-hv/tests/StageTwoHarness/README.md`
+        - `tarwin-hv/tests/VMXMachine/README.md`
+        - `tarwin-image/README.md`
+        - `tarwin-ipc/ring-memory/README.md`
+        - `tarwin-loader/IMAGE-WIRE.md`
+        - `tarwin-loader/INTEGRITY.md`
+        - `tarwin-loader/SIGN-FIXTURE.md`
+        - `tarwin-loader/hosted/README.md`
+        - `tarwin-loader/tests/LoaderExecutionProbe/README.md`
+        - `tarwin-loader/w0/README.md`
+        - `tarwin-mm/hosted/README.md`
+        - `tarwin-net/AUDIT.md`
+        - `tarwin-net/COMPOSITION.md`
+        - `tarwin-net/README.md`
+        - `tarwin-net/WORKER.md`
+        - `tarwin-net/hosted/tarwin-net-hosted/README.md`
+        - `tarwin-object/decisions.md`
+        - `tarwin-panic/README.md`
+        - `tarwin-panic/decisions.md`
+        - `tarwin-power/README.md`
+        - `tarwin-power/decisions.md`
+        - `tarwin-probe/decisions.md`
+        - `tarwin-probe/tests/NativeHitProbe/README.md`
+        - `tarwin-security/decisions.md`
+        - `tarwin-security/random/README.md`
+        - `tarwin-security/tests/SecurityExecutionProbe/README.md`
+        - `tarwin-security/tests/SpeculationExecutionProbe/README.md`
+        - `tarwin-sync/decisions.md`
+        - `tarwin-syscall/decisions.md`
+        - `tarwin-syscall/hosted/README.md`
+        - `tarwin-syscall/tests/ExecutionProbe/README.md`
+        - `tarwin-syscall/tests/UserTrapProbe/README.md`
+        - `tarwin-task/README.md`
+        - `tarwin-task/decisions.md`
+        - `tarwin-time/decisions.md`
+        - `tarwin-trace/decisions.md`
+        - `tarwin-update/README.md`
+        - `tarwin-update/decisions.md`
+        - `trfs/README.md`
+        - `trfs/TRFS.md`
+        - `trfs/external-reference/README.md`
+        - `trfs/hosted/trfs-hosted/README.md`
+        - `trfs/journal/README.md`
+        - `trfs/tests/GuestIO/README.md`
+        - `tvmm/ANDROID.md`
         """#)
     }
 }

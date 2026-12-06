@@ -130,6 +130,11 @@ public struct PortSlot {
   fileprivate var bucketHead = -1, bucketNext = -1
   fileprivate var keyHead = -1, keyTail = -1, keyPrev = -1, keyNext = -1
   fileprivate var ownerHead = -1, ownerTail = -1, ownerPrev = -1, ownerNext = -1
+  // Intrusive chain of signal operations whose backends still own them
+  // (pending or cancelling). Close disarms exactly those slots rather than
+  // walking unrelated asynchronous operations, spare capacity or operations
+  // that already finished.
+  fileprivate var liveLinked = false, livePrev = -1, liveNext = -1
   // The slot is on the chain of reservations `takeNewOwner` has still to
   // report. It stays there through the slot's reuse until it is taken.
   fileprivate var unreported = false
@@ -185,6 +190,7 @@ public struct CompletionPort: ~Copyable {
   private var publishedThrough: UInt32 = 0, consumedThrough: UInt32 = 0
   private var serial: UInt64 = 0
   private var unreportedHead = -1
+  private var liveHead = -1
   private var deferredHead = -1, deferredTail = -1
   private var draining = false
   // A thread of another process was turned away from the head of the parked
@@ -305,8 +311,31 @@ public struct CompletionPort: ~Copyable {
     free = i
   }
 
+  private mutating func linkLive(_ index: Int) {
+    slots[index].liveLinked = true
+    slots[index].livePrev = -1
+    slots[index].liveNext = liveHead
+    if liveHead >= 0 { slots[liveHead].livePrev = index }
+    liveHead = index
+  }
+
+  private mutating func unlinkLive(_ index: Int) {
+    guard slots[index].liveLinked else { return }
+    slots[index].liveLinked = false
+    let previous = slots[index].livePrev
+    let next = slots[index].liveNext
+    if previous >= 0 { slots[previous].liveNext = next }
+    else if liveHead == index { liveHead = next }
+    if next >= 0 { slots[next].livePrev = previous }
+    slots[index].livePrev = -1
+    slots[index].liveNext = -1
+  }
+
   /// Reserve the terminal packet and, for a subscription, one reusable MORE
   /// packet. Cancellation never needs to wait for space or discard a packet.
+  /// A signal reservation joins the close chain: while a backend owns it,
+  /// closing the port can find it without scanning unrelated operations,
+  /// slots whose operations already finished or slots that were never used.
   public mutating func reserve(
     object: UInt64, key: UInt64, kind: UInt32, owner: OperationHandle? = nil,
     repeating: Bool = false, attachment: UInt64 = 0
@@ -328,6 +357,7 @@ public struct CompletionPort: ~Copyable {
     slots[i].attachment = attachment
     slots[i].parksCancel = false
     linkCancellation(i)
+    if kind == 1 { linkLive(i) }
     if owner != nil, !slots[i].unreported {
       slots[i].unreported = true
       slots[i].unreportedNext = unreportedHead
@@ -653,6 +683,7 @@ public struct CompletionPort: ~Copyable {
     let kind = slots[i].packet.kind
     let cancelled = slots[i].state == .cancelling
     unlinkCancellation(i)
+    unlinkLive(i)
     let p = slots[i].credit
     if p >= 0 {
       slots[p].subscription = -1
@@ -786,20 +817,28 @@ public struct CompletionPort: ~Copyable {
   }
 
   /// Closing the port discards results; it does not cancel backend I/O.
+  /// The signal observers still owned by their backends are found through
+  /// the close chain, so a port does not scan unrelated pending operations,
+  /// its completed history or its reserved capacity. The callback runs
+  /// under the caller's port serialization and must not re-enter the port.
   public mutating func close(disarmSignal: (UInt64, PortOperation) -> Void = { _, _ in }) {
     guard !closed else { return }
     closed = true
-    for i in slots.indices {
-      if slots[i].packet.kind == 1 && (slots[i].state == .pending || slots[i].state == .cancelling)
-      {
-        disarmSignal(
-          slots[i].object,
-          PortOperation(
-            index: i, serial: slots[i].serial, attachment: slots[i].attachment,
-            source: slots[i].object, kind: slots[i].packet.kind))
-      }
-      slots[i] = PortSlot()
+    var index = liveHead
+    while index >= 0 {
+      let next = slots[index].liveNext
+      let disarm = slots[index].packet.kind == 1
+        && (slots[index].state == .pending || slots[index].state == .cancelling)
+      let operation = PortOperation(
+        index: index, serial: slots[index].serial, attachment: slots[index].attachment,
+        source: slots[index].object, kind: slots[index].packet.kind)
+      slots[index].liveLinked = false
+      slots[index].livePrev = -1
+      slots[index].liveNext = -1
+      if disarm { disarmSignal(slots[index].object, operation) }
+      index = next
     }
+    liveHead = -1
     unreportedHead = -1
     deferredHead = -1
     deferredTail = -1

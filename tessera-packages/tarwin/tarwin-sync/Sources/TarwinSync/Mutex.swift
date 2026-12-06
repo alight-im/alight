@@ -107,6 +107,17 @@ public enum MutexAcquireResult: Equatable {
   case invalid
 }
 
+/// Result of a nonblocking mutex acquisition. `contended` means ownership
+/// already existed (including the transitional publication edge of another
+/// acquisition); the caller was not queued and no waiter state was consumed.
+/// Unlike `MutexAcquireResult.full`, there is no fixed-storage exhaustion
+/// case because a try acquisition never allocates a waiter slot.
+public enum MutexTryAcquireResult: Equatable, Sendable {
+  case acquired
+  case contended
+  case invalid
+}
+
 public struct MutexHandoff: Equatable, Sendable {
   public let thread: UInt64
   public let context: UInt64
@@ -314,6 +325,56 @@ public struct KernelMutex: ~Copyable {
         LockOrderDebug.release(lockClass, context: orderContext)
       }
     #endif
+    return result
+  }
+
+  // Caller holds the gate. A try acquisition uses the same serialized owner
+  // publication as sleeping admission but never appends to the waiter chain.
+  @_semantics("tarwin.context.any")
+  private borrowing func tryLockCritical(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> MutexTryAcquireResult {
+    waitForPublication()
+    if owner() == thread { return .invalid }
+    return tryAcquire(thread: thread, context: context, precedence: precedence)
+      ? .acquired : .contended
+  }
+
+  /// Try to acquire without adaptive spinning or queueing. Success publishes
+  /// the caller as owner exactly as `lock`'s immediate acquisition does;
+  /// contention leaves every waiter and the owner word untouched. In a debug
+  /// lock-order image a successful try is recorded as held but records no
+  /// order edge, because an acquisition that never waits cannot close a
+  /// cycle (SY-024). `thread` and `context` follow `lock`'s validation.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryLock(
+    thread: UInt64, context: UInt64, precedence: UInt32
+  ) -> MutexTryAcquireResult {
+    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
+    gate.lock()
+    let result = tryLockCritical(thread: thread, context: context, precedence: precedence)
+    #if TARWIN_LOCK_ORDER
+      if result == .acquired { LockOrderDebug.hold(lockClass) }
+    #endif
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `tryLock`. This operation never sleeps, but the
+  /// state gate can be shared with an interrupted lower-priority context on
+  /// the same CPU, so the architecture mask wraps exactly that gate section.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryLockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> MutexTryAcquireResult {
+    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let result = tryLockCritical(thread: thread, context: context, precedence: precedence)
+    #if TARWIN_LOCK_ORDER
+      if result == .acquired { LockOrderDebug.hold(lockClass) }
+    #endif
+    gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
   }
 

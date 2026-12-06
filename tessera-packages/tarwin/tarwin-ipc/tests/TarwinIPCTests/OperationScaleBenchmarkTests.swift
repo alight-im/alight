@@ -214,6 +214,55 @@ final class OperationScaleBenchmarkTests: XCTestCase {
       "cancellation cost \(perOperation) ns exceeds the constant-time bound for the state machine")
   }
 
+
+  /// Closing a port must disarm the signal operations a backend still owns,
+  /// not scan spare capacity or unrelated asynchronous work. Each round
+  /// builds its port, completes its history and leaves non-signal operations
+  /// pending before the clock starts, so the measured operation is only the
+  /// close. A scan would grow with slab capacity or pending decoys; the
+  /// signal close chain keeps the two populations level.
+  func testPortCloseCostDoesNotScanUnusedCapacity() {
+    func closeOnce(capacity: Int, completed: Int, liveNonSignals: Int) -> UInt64 {
+      var slab = [PortSlot](repeating: PortSlot(), count: capacity)
+      var elapsed: UInt64 = 0
+      slab.withUnsafeMutableBufferPointer { storage in
+        var port = CompletionPort(storage: storage)!
+        for iteration in 0..<completed {
+          guard let operation = port.reserve(object: 9, key: 1, kind: 2) else {
+            XCTFail("port capacity exhausted before the measured close")
+            return
+          }
+          _ = port.finish(operation, at: UInt64(iteration)) { PortPacket() }
+          _ = port.take()
+        }
+        for index in 0..<liveNonSignals {
+          guard port.reserve(object: 10_000, key: UInt64(2_000 + index), kind: 2) != nil else {
+            XCTFail("port capacity exhausted before the measured close")
+            return
+          }
+        }
+        let start = Self.nanoseconds()
+        port.close()
+        elapsed = Self.nanoseconds() - start
+      }
+      return elapsed
+    }
+
+    let rounds = 12
+    var small: [UInt64] = []
+    var large: [UInt64] = []
+    for _ in 0..<rounds {
+      small.append(closeOnce(capacity: 256, completed: 64, liveNonSignals: 64))
+      large.append(closeOnce(capacity: 4096, completed: 64, liveNonSignals: 2_048))
+    }
+    guard let smallBest = small.min(), let largeBest = large.min() else { return }
+    print("port close at capacity 256/4096: \(smallBest)/\(largeBest) ns")
+    print("port close samples: \(small) versus \(large)")
+    XCTAssertLessThanOrEqual(
+      largeBest, smallBest * 5 + 1_000,
+      "closing a port scanned capacity or unrelated live work: \(smallBest) ns at 256 slots versus \(largeBest) ns at 4096")
+  }
+
   /// One operation is a 64-byte ring record published by the producer and
   /// consumed by its peer. The shared cursors must wrap by mask in constant
   /// time; scanning records or revalidating the header on every operation

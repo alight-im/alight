@@ -340,6 +340,52 @@ final class TrainReleaseMetadataTests: XCTestCase {
     }
   }
 
+  func testMetadataRequiresTheWholeImageEdition() throws {
+    let (archive, root) = try packFixture(editionBases: [baseRoot(1)])
+    defer {
+      try? FileManager.default.removeItem(atPath: archive)
+      try? FileManager.default.removeItem(at: root)
+    }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    var metadata = try emitTrainReleaseMetadata(package: archive, output: output)
+    metadata.editions.removeFirst()
+    XCTAssertThrowsError(try decodeTrainReleaseMetadata(encodeTrainReleaseMetadata(metadata))) {
+      error in
+      guard case TrainReleaseMetadataError.malformedMetadata(let detail) = error,
+        detail == "missing whole-image edition"
+      else { return XCTFail("expected missing whole-image refusal, got \(error)") }
+    }
+  }
+
+  func testMetadataCannotCarryMoreEditionsThanTheSignedTrainWindow() throws {
+    let (archive, root) = try packFixture()
+    defer {
+      try? FileManager.default.removeItem(atPath: archive)
+      try? FileManager.default.removeItem(at: root)
+    }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    var metadata = try emitTrainReleaseMetadata(package: archive, output: output)
+    func digest(_ byte: UInt8) -> Digest256 {
+      var raw = [UInt8](repeating: 0, count: 32)
+      raw[0] = byte
+      return raw.withUnsafeBytes { Digest256($0, at: 0) }
+    }
+    metadata.editions = [metadata.editions[0]] + (1...53).map { index in
+      TrainReleaseEdition(
+        baseRoot: digest(UInt8(index)), imageSize: 1, imageDigest: sha256([UInt8(index)]))
+    }
+    XCTAssertThrowsError(try decodeTrainReleaseMetadata(encodeTrainReleaseMetadata(metadata))) {
+      error in
+      guard case TrainReleaseMetadataError.malformedMetadata = error else {
+        return XCTFail("expected malformedMetadata, got \(error)")
+      }
+    }
+  }
+
   func testMetadataRejectsAnUnknownKernelArchitecture() throws {
     let (archive, root) = try packFixture()
     defer {

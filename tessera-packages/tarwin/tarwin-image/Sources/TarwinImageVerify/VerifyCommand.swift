@@ -27,6 +27,36 @@ private func hex(_ bytes: [UInt8]) -> String {
   bytes.map { String(format: "%02x", $0) }.joined()
 }
 
+private func blakeCvFromHexDigest(_ text: String) -> BlakeCv? {
+  guard text.count == 64 else { return nil }
+  var bytes: [UInt8] = []
+  bytes.reserveCapacity(32)
+  var index = text.startIndex
+  while index < text.endIndex {
+    let next = text.index(index, offsetBy: 2)
+    guard let byte = UInt8(text[index..<next], radix: 16) else { return nil }
+    bytes.append(byte)
+    index = next
+  }
+  func word(_ at: Int) -> UInt32 {
+    UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16
+      | UInt32(bytes[at + 3]) << 24
+  }
+  return BlakeCv(
+    w0: word(0), w1: word(4), w2: word(8), w3: word(12),
+    w4: word(16), w5: word(20), w6: word(24), w7: word(28))
+}
+
+private func finalizationEvidenceArgument(_ text: String) -> LoaderFinalizationEvidence? {
+  guard let colon = text.firstIndex(of: ":") else { return nil }
+  let inputText = String(text[..<colon])
+  let buildText = String(text[text.index(after: colon)...])
+  guard let input = blakeCvFromHexDigest(inputText),
+    let build = blakeCvFromHexDigest(buildText)
+  else { return nil }
+  return LoaderFinalizationEvidence(tvisaInput: input, libtirrtBuild: build)
+}
+
 private func readFile(_ path: String) throws(TarwinImageVerifyFailure) -> [UInt8] {
   guard let contents = FileManager.default.contents(atPath: path), !contents.isEmpty else {
     throw commandFailure("cannot read \(path)")
@@ -115,7 +145,8 @@ public func runTarwinImageVerify(
       "usage: tarwin-image-verify <aarch64|x64|rv64>"
         + " [--role <kernel|system-executable|system-framework|driver>]"
         + " [--authenticate --enrolled-root <class>=<der>..."
-        + " --revocations <trv1> --at <unix-time>] <image>"
+        + " --revocations <trv1> --at <unix-time>]"
+        + " [--finalization-evidence <tvisa-blake3-256>:<finalizer-build-blake3-256>] <image>"
         + " or tarwin-image-verify <aarch64|x64|rv64> --boot-set"
         + " --driver <path> [--driver <path>...]"
         + " [--signature <tsg1> --enrolled-root <class>=<der>..."
@@ -129,6 +160,7 @@ public func runTarwinImageVerify(
   var signaturePath: String?
   var revocationsPath: String?
   var authenticationTimeText: String?
+  var finalizationEvidenceText: String?
   var enrolledRootArguments: [String] = []
   var positional: [String] = []
   var index = 1
@@ -175,6 +207,13 @@ public func runTarwinImageVerify(
         throw commandFailure("--enrolled-root needs <class>=<der-file>")
       }
       enrolledRootArguments.append(arguments[index])
+    case "--finalization-evidence":
+      index += 1
+      guard index < arguments.count, !arguments[index].isEmpty, finalizationEvidenceText == nil
+      else {
+        throw commandFailure("--finalization-evidence needs <tvisa-blake3-256>:<finalizer-build-blake3-256>")
+      }
+      finalizationEvidenceText = arguments[index]
     default:
       positional.append(arguments[index])
     }
@@ -186,6 +225,9 @@ public func runTarwinImageVerify(
     guard !roleGiven else { throw commandFailure("--role is for one image, not --boot-set") }
     guard !authenticateImage else {
       throw commandFailure("--authenticate is for one image, not --boot-set")
+    }
+    guard finalizationEvidenceText == nil else {
+      throw commandFailure("--finalization-evidence is for one image, not --boot-set")
     }
     guard !driverNames.isEmpty else {
       throw commandFailure("--boot-set needs at least one --driver")
@@ -266,6 +308,8 @@ public func runTarwinImageVerify(
       case .debugKernelOptionsWithoutDebugImage:
         throw commandFailure(
           "boot-set configuration requests debug-only kernel options without the debug-image flag")
+      case .finalizedNativeImage(let member):
+        throw commandFailure("boot-set member \(member) is finalized, not unfinalized native code")
       }
     }
     guard !archive.failed else { throw commandFailure("cannot read \(positional[0])") }
@@ -325,6 +369,16 @@ public func runTarwinImageVerify(
   let artifact = try readFile(positional[0])
   guard driverNames.isEmpty else { throw commandFailure("--driver is for --boot-set") }
   guard signaturePath == nil else { throw commandFailure("--signature is for --boot-set") }
+  let finalizationEvidence: LoaderFinalizationEvidence?
+  if let finalizationEvidenceText {
+    guard let parsed = finalizationEvidenceArgument(finalizationEvidenceText) else {
+      throw commandFailure(
+        "--finalization-evidence needs two 64-digit hexadecimal BLAKE3-256 digests")
+    }
+    finalizationEvidence = parsed
+  } else {
+    finalizationEvidence = nil
+  }
   var imageEnrolledRoots: [NativeImageEnrolledRoot] = []
   var imageAuthenticationTime: Int64?
   var imageRevocationBytes: [UInt8]?
@@ -363,7 +417,7 @@ public func runTarwinImageVerify(
       let authentication = try verifyNativeImageSignature(
         image: artifact, architecture: architecture, role: role,
         revocations: imageRevocationBytes, at: imageAuthenticationTime,
-        enrolledRoots: imageEnrolledRoots)
+        enrolledRoots: imageEnrolledRoots, finalizationEvidence: finalizationEvidence)
       verification = authentication.artifact
       authenticatedImageSigner = authentication.signerClass
     } catch let rejection {
@@ -371,7 +425,9 @@ public func runTarwinImageVerify(
     }
   } else {
     do {
-      verification = try verifyImageArtifact(artifact, architecture: architecture, role: role)
+      verification = try verifyImageArtifact(
+        artifact, architecture: architecture, role: role,
+        finalizationEvidence: finalizationEvidence)
     } catch let rejection {
       switch rejection {
       case .notAnImage:
@@ -381,6 +437,10 @@ public func runTarwinImageVerify(
           "signed structure, but the build identifier or hybrid proof does not verify")
       case .roleMismatch(let profile, let kind):
         throw commandFailure("note 7 is profile \(profile) kind \(kind), not the required role")
+      case .finalizationEvidenceWithoutNote:
+        throw commandFailure("finalization evidence was supplied for an unfinalized image")
+      case .finalizationEvidenceMismatch:
+        throw commandFailure("note 6 does not match the independent finalization evidence")
       }
     }
   }
@@ -421,6 +481,14 @@ public func runTarwinImageVerify(
   }
   lines.append("profile=\(verification.profile)")
   lines.append("kind=\(verification.kind)")
+  lines.append("finalized=\(verification.finalized ? "yes" : "no")")
+  if let tvisaHash = verification.finalizerTVISAHash,
+    let buildHash = verification.finalizerBuildHash
+  {
+    lines.append("finalizer-tvisa-blake3-256=\(hex(tvisaHash))")
+    lines.append("finalizer-build-blake3-256=\(hex(buildHash))")
+    lines.append("finalization-evidence=\(finalizationEvidence == nil ? "not-supplied" : "verified")")
+  }
   lines.append("entitlements=\(verification.entitlementCount)")
   lines.append("entitlement-bytes=\(verification.entitlementBytes.count)")
   return lines.joined(separator: "\n") + "\n"

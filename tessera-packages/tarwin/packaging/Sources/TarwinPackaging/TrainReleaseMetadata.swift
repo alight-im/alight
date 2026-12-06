@@ -23,7 +23,7 @@ import TarwinUpdateAuthority
 // | 64 | target system root of the train |
 // | 96 | kernel digest of the train |
 // | 128 | system call table digest of the train |
-// | 160 | `u64` edition count (1...1024) |
+// | 160 | `u64` edition count (1...53) |
 // | 168 | edition records, sorted by base root bytes ascending |
 //
 // The architecture byte is 1 for aarch64, 2 for x64 and 3 for rv64. Zero is
@@ -31,8 +31,12 @@ import TarwinUpdateAuthority
 // decision needs.
 //
 // Each edition record is 72 bytes: base root (zero for the whole-image
-// edition), `u64` image size, image SHA-256. The record ends with a 32-byte
-// trailer: the SHA-256 of every byte before it.
+// edition), `u64` image size, image SHA-256. The first record is always the
+// whole-image edition's zero base root: section 29.1 makes the whole image
+// the fallback whenever no delta from the inactive snapshot is published, so
+// a train without it is not publishable. At most 52 nonzero delta bases
+// follow, the signed-train-window bound of UP-071. The record ends with a
+// 32-byte trailer: the SHA-256 of every byte before it.
 //
 // Emission is a cryptographic cross-check, not a copy: every manifest field
 // is decoded from the signed manifests inside the verified archive, each
@@ -48,7 +52,7 @@ public let trainReleaseMetadataFormatVersion: UInt64 = 2
 public let trainReleaseMetadataHeaderBytes = 168
 public let trainReleaseMetadataRecordBytes = 72
 public let trainReleaseMetadataTrailerBytes = 32
-public let trainReleaseMetadataMaximumEditions = 1024
+public let trainReleaseMetadataMaximumEditions = 1 + trainPublicationMaximumDeltaEditions
 
 /// The first way emitting or reading train release metadata fails its
 /// contract.
@@ -228,6 +232,9 @@ public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseM
           imageSize: readMetadataWord(raw, at: base + 32, count: 8),
           imageDigest: Digest256(raw, at: base + 40)))
     }
+  }
+  guard let whole = editions.first, whole.baseRoot.isZero else {
+    throw TrainReleaseMetadataError.malformedMetadata("missing whole-image edition")
   }
   for index in 1..<editions.count {
     let before = (0..<32).map { editions[index - 1].baseRoot.byte($0) }

@@ -27,11 +27,15 @@ enum FoundationSpecAuditIndex {
         DocText("Refresh verification").docHeading(1).tocID("refresh-verification")
 
         DocText(#"""
-        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; markdown link, emphasis and list-marker transformations are the only textual rewrites; and the Swift parser accepts every page. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
+        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; markdown link, emphasis and list-marker transformations are the only textual rewrites; the Swift parser accepts every page; the page bodies typecheck against the DocKit core once the source-only `@DocPage` extraction attribute is removed; and the dockit compiler ingests the shard in strict mode without warnings. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
         """#)
 
         DocText(#"""
         The source span is visible on every audit page rather than only in a Swift comment, so the rendered page keeps its provenance after comments are stripped by documentation extraction. The markdown ledger remains canonical until the DocKit pipeline renders this tree end-to-end; conversion never deletes or rewrites it.
+        """#)
+
+        DocText(#"""
+        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")

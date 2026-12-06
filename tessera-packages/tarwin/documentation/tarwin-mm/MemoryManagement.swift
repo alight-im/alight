@@ -17,13 +17,13 @@ enum TarwinMemoryManagementGuide {
         """#)
 
         DocText(#"""
-        Fault handling is therefore a transaction, not a table update. The memory owner first snapshots the mapping and backing under serialization. Demand-zero allocation, copy-on-write separation, private-file copy, pager read and write-upgrade then execute through the backing-completion contract. Publication happens last. If translation-table capacity, reverse-index capacity or backing handoff evidence is unavailable, the access fails closed as a table refusal rather than publishing a partial or unaccounted translation.
+        Fault handling is therefore a transaction, not a table update. The memory owner first snapshots the mapping and backing under serialization. Demand-zero allocation, copy-on-write separation, private-file copy, pager read and write-upgrade then execute through the backing-completion contract. Publication happens last. The production publication bridge reacquires the generation-qualified object named by backing evidence, validates that the memory owner still names the same backing storage, writes exactly the faulting page through the real translation owner, and answers the director in the same serialized critical section. If translation-table capacity, reverse-index capacity or backing handoff evidence is unavailable, the access fails closed as a table refusal rather than publishing a partial or unaccounted translation.
         """#)
 
         DocText("Backing identity and revocation").docHeading(1).tocID("backing-revocation")
 
         DocText(#"""
-        Backing identities are typed storage keys. Resident frames, compressed blocks, swap generations and pager leases deliberately occupy separate namespaces because equal integers in different storage systems are not the same backing. Every published translation is a relation between one backing identity, one consumer and one virtual address, with write and execute authority recorded separately. CPU contexts, device page-request consumers and device translated-access consumers are distinct consumer identities.
+        Backing identities are typed storage keys. Resident frames, compressed blocks, swap generations and pager leases deliberately occupy separate namespaces because equal integers in different storage systems are not the same backing. Logical object evidence is generation-qualified so a serialized composition can reacquire exactly the object generation that reached the storage while a stale generation remains invalid. Equality of backing identities is still the typed storage key alone: sharing and revocation are properties of storage, not of whichever object entry faulted first. Every published translation is a relation between one backing identity, one consumer and one virtual address, with write and execute authority recorded separately. CPU contexts, device page-request consumers and device translated-access consumers are distinct consumer identities.
         """#)
 
         DocText(#"""

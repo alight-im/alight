@@ -246,6 +246,28 @@ final class MirrorFetchTests: XCTestCase {
     XCTAssertEqual(reproduced, original)
   }
 
+  func testAnImageLongerThanItsDiscoveryRecordIsRefusedBeforeReconstruction() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture) { server in
+      let inside = String(fixture.releasePrefix.dropFirst())
+      if let bytes = fixture.objects["objects/IMAGE-A.TDL"] {
+        server.publish(inside + "objects/IMAGE-A.TDL", bytes: bytes, behavior: .extend)
+      }
+    }
+    defer { server.stop() }
+    let output = fetchOutputPath()
+
+    XCTAssertThrowsError(try fetch(fixture, server: server, output: output)) { error in
+      guard case TrainMirrorFetchError.objectOverlong(let object) = error else {
+        XCTFail("expected objectOverlong, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "IMAGE-A.TDL")
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output))
+  }
+
   func testTamperedObjectFailsAuthenticationAndProducesNoOutput() throws {
     let fixture = try prepareMirrorFetchFixture()
     defer { removeMirrorFetchFixture(fixture) }
