@@ -1,0 +1,229 @@
+import TarwinBlockWire
+
+/// One caller-pinned slot of the block device control directory. A slot with
+/// `device == 0` is empty; its `next` link is then the empty-slot chain.
+/// Live slots use `next` and `previous` as their hash-bucket chain.
+public struct BlockDeviceControlSlot {
+  var device: UInt64 = 0
+  var driver: UInt64 = 0
+  var registration: BlockDeviceRegistration?
+  var health: BlockDeviceHealth?
+  var healthDriver: UInt64 = 0
+  var next: Int32 = -1
+  var previous: Int32 = -1
+  public init() {}
+}
+
+/// Why control-plane mutation was refused. These are typed authority and
+/// capacity facts, not strings for presentation.
+public enum BlockDeviceControlRejection: Equatable {
+  /// A device or driver instance identity was zero.
+  case zeroIdentity
+  /// The device already has a live registration.
+  case duplicateDevice
+  /// `replace` named the driver instance already serving the device; restart
+  /// replacement must be exact and therefore cannot be a duplicate re-use.
+  case duplicateDriver
+  /// Fixed storage had no empty device slot.
+  case capacity
+  /// The device is not registered.
+  case missingDevice
+  /// A health report or replacement did not come from the serving driver.
+  case wrongDriver
+  /// A replacement driver declared a different device shape. Restart may
+  /// resume the same device, never redefine it underneath existing clients.
+  case registrationChanged
+  /// A health report did not advance the reporting driver instance's
+  /// generation. Reports of a new instance are admitted once because the
+  /// instance itself authenticates the generation boundary.
+  case staleHealth
+}
+
+/// Fixed-capacity kernel control-plane projection of registered block
+/// devices. The device identity is the composition's stable nonzero device
+/// name (normally the DeviceKit node); the driver identity is the nonzero
+/// instance/session name the composition authenticated when it connected to
+/// the Block family. This directory owns neither the ring memory nor the
+/// scheduler: it is the exact registration and health evidence from which
+/// the composition constructs them.
+///
+/// Restart is explicit. `replace` admits a new driver instance only for the
+/// same live device and byte-identical logical registration, so a restarted
+/// driver cannot narrow queues or features beneath operations the scheduler
+/// kept. Health reports are accepted only from the current instance. Within
+/// one instance they must advance their generation; a replacement instance's
+/// first report is admitted because the instance boundary itself orders it
+/// after the old driver's reports.
+///
+/// Every lookup and mutation is a hash-bucket operation over caller-pinned
+/// storage. Nothing scans devices, request history or driver history, and
+/// nothing allocates after construction.
+public struct BlockDeviceControl: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<BlockDeviceControlSlot>
+  private let buckets: UnsafeMutableBufferPointer<Int32>
+  private var vacantHead: Int32 = -1
+  public private(set) var count = 0
+  /// Permanent boot-capacity evidence that a new device registration was
+  /// refused for lack of fixed control storage. Later removals or successful
+  /// registrations do not erase the fact.
+  public private(set) var didOverflow = false
+
+  /// Construct over initialized empty slots and bucket storage at least as
+  /// wide as the slot table. Both stay pinned and exclusive for the
+  /// directory's lifetime. Nil when the shape cannot sustain indexed lookup.
+  public init?(
+    slots: UnsafeMutableBufferPointer<BlockDeviceControlSlot>,
+    buckets: UnsafeMutableBufferPointer<Int32>
+  ) {
+    guard !slots.isEmpty, buckets.count >= slots.count,
+      slots.count <= Int(Int32.max), buckets.count <= Int(Int32.max)
+    else { return nil }
+    for index in slots.indices where slots[index].device != 0 { return nil }
+    self.slots = slots
+    self.buckets = buckets
+    for index in buckets.indices { buckets[index] = -1 }
+    for index in slots.indices {
+      slots[index].driver = 0
+      slots[index].registration = nil
+      slots[index].health = nil
+      slots[index].healthDriver = 0
+      slots[index].previous = -1
+      slots[index].next = index + 1 < slots.count ? Int32(index + 1) : -1
+    }
+    vacantHead = 0
+  }
+
+  private static func mixed(_ device: UInt64) -> UInt64 {
+    var x = device &* 0x9e37_79b9_7f4a_7c15
+    x ^= x >> 29
+    x &*= 0xbf58_476d_1ce4_e5b9
+    x ^= x >> 32
+    return x
+  }
+
+  private func bucketIndex(of device: UInt64) -> Int {
+    Int(Self.mixed(device) % UInt64(buckets.count))
+  }
+
+  private func slot(of device: UInt64) -> Int? {
+    var at = buckets[bucketIndex(of: device)]
+    while at >= 0 {
+      let index = Int(at)
+      if slots[index].device == device { return index }
+      at = slots[index].next
+    }
+    return nil
+  }
+
+  /// The live registration of `device`, or nil when absent.
+  public func registration(for device: UInt64) -> BlockDeviceRegistration? {
+    guard device != 0, let index = slot(of: device) else { return nil }
+    return slots[index].registration
+  }
+
+  /// The serving driver instance of `device`, or nil when absent.
+  public func driver(for device: UInt64) -> UInt64? {
+    guard device != 0, let index = slot(of: device) else { return nil }
+    return slots[index].driver
+  }
+
+  /// The newest admitted health report of `device`, or nil when no current
+  /// evidence exists.
+  public func health(for device: UInt64) -> BlockDeviceHealth? {
+    guard device != 0, let index = slot(of: device) else { return nil }
+    return slots[index].health
+  }
+
+  /// Admit the first registration of a live device. The registration value
+  /// has already been strictly decoded; this directory adds exact identity,
+  /// uniqueness and fixed-capacity authority.
+  @discardableResult
+  public mutating func register(
+    device: UInt64, driver: UInt64, registration: BlockDeviceRegistration
+  ) -> BlockDeviceControlRejection? {
+    guard device != 0, driver != 0 else { return .zeroIdentity }
+    guard slot(of: device) == nil else { return .duplicateDevice }
+    guard vacantHead >= 0 else {
+      didOverflow = true
+      return .capacity
+    }
+    let index = Int(vacantHead)
+    vacantHead = slots[index].next
+    let bucket = bucketIndex(of: device)
+    let oldHead = buckets[bucket]
+    slots[index].device = device
+    slots[index].driver = driver
+    slots[index].registration = registration
+    slots[index].health = nil
+    slots[index].healthDriver = 0
+    slots[index].next = oldHead
+    slots[index].previous = -1
+    if oldHead >= 0 { slots[Int(oldHead)].previous = Int32(index) }
+    buckets[bucket] = Int32(index)
+    count += 1
+    return nil
+  }
+
+  /// Replace the serving instance after a driver restart. The device must be
+  /// live, the replacement must be a different nonzero instance, and the
+  /// declared registration must equal the shape the outstanding scheduler
+  /// and clients already know. Existing health evidence remains device
+  /// evidence, but generation comparison restarts at the instance boundary.
+  @discardableResult
+  public mutating func replace(
+    device: UInt64, driver: UInt64, registration: BlockDeviceRegistration
+  ) -> BlockDeviceControlRejection? {
+    guard device != 0, driver != 0 else { return .zeroIdentity }
+    guard let index = slot(of: device) else { return .missingDevice }
+    guard slots[index].driver != driver else { return .duplicateDriver }
+    guard slots[index].registration == registration else { return .registrationChanged }
+    slots[index].driver = driver
+    slots[index].healthDriver = 0
+    return nil
+  }
+
+  /// Admit one health report from the current driver instance. Reports from
+  /// a stale driver instance are evidence of restart confusion and are not
+  /// merged; reports within one instance must move forward exactly by their
+  /// declared generation.
+  @discardableResult
+  public mutating func reportHealth(
+    device: UInt64, driver: UInt64, health: BlockDeviceHealth
+  ) -> BlockDeviceControlRejection? {
+    guard device != 0, driver != 0 else { return .zeroIdentity }
+    guard let index = slot(of: device) else { return .missingDevice }
+    guard slots[index].driver == driver else { return .wrongDriver }
+    if slots[index].healthDriver == driver,
+      let existing = slots[index].health, health.generation <= existing.generation
+    { return .staleHealth }
+    slots[index].health = health
+    slots[index].healthDriver = driver
+    return nil
+  }
+
+  /// Remove exactly the live device registration. Scheduler terminal removal
+  /// and ring teardown are the composition's adjacent work; this directory's
+  /// contract is that the device identity cannot resolve afterward.
+  @discardableResult
+  public mutating func remove(device: UInt64) -> Bool {
+    guard device != 0, let index = slot(of: device) else { return false }
+    let next = slots[index].next
+    let previous = slots[index].previous
+    if previous >= 0 {
+      slots[Int(previous)].next = next
+    } else {
+      buckets[bucketIndex(of: device)] = next
+    }
+    if next >= 0 { slots[Int(next)].previous = previous }
+    slots[index].device = 0
+    slots[index].driver = 0
+    slots[index].registration = nil
+    slots[index].health = nil
+    slots[index].healthDriver = 0
+    slots[index].previous = -1
+    slots[index].next = vacantHead
+    vacantHead = Int32(index)
+    count -= 1
+    return true
+  }
+}

@@ -101,6 +101,74 @@ final class ThermalZoneRegistryTests: XCTestCase {
     }
   }
 
+  /// An event that says the input changed but supplies no trustworthy
+  /// replacement removes the old measurement instead of leaving it fresh.
+  /// The zone remains registered, so evaluation fails closed rather than
+  /// silently dropping the constraint.
+  func testSampleInvalidationFailsClosedWithoutDroppingTheZone() {
+    withThermalZones(1) { zones in
+      let zone = zones.register(
+        owner: 7, origin: .firmwareTable, role: .platform,
+        fair: 50_000, serious: 65_000, critical: 80_000, staleAfter: .max)
+      XCTAssertNotEqual(zone, 0)
+      XCTAssertTrue(zones.record(owner: 7, id: zone, millidegrees: 40_000, now: 10))
+      XCTAssertEqual(zones.evaluate(now: 20, handheld: false).band, .nominal)
+      XCTAssertFalse(zones.invalidateSample(owner: 8, id: zone))
+      XCTAssertTrue(zones.invalidateSample(owner: 7, id: zone))
+      let evaluation = zones.evaluate(now: 21, handheld: false)
+      XCTAssertEqual(evaluation.band, .critical)
+      XCTAssertFalse(evaluation.complete)
+      XCTAssertEqual(evaluation.zoneCount, 1)
+      XCTAssertNil(zones.zone(id: zone)?.millidegrees)
+      XCTAssertNil(zones.zone(id: zone)?.sampledAt)
+    }
+  }
+
+  /// Firmware threshold changes reuse the same trip derivation as boot:
+  /// the measurement survives a valid replacement, while malformed or
+  /// foreign input changes nothing.
+  func testFirmwareThresholdUpdatePreservesTheSampleAndValidatesInput() throws {
+    try withThermalZones(2) { zones in
+      let margins = try XCTUnwrap(
+        ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000))
+      let initialTrips = [
+        try XCTUnwrap(ThermalTrip(kind: .critical, millidegrees: 90_000)),
+        try XCTUnwrap(ThermalTrip(kind: .hot, millidegrees: 75_000)),
+        try XCTUnwrap(ThermalTrip(kind: .passive, millidegrees: 70_000)),
+      ]
+      let zone = initialTrips.withUnsafeBufferPointer { trips in
+        zones.registerFirmwareZone(
+          owner: 7, role: .platform, trips: trips, margins: margins, staleAfter: 100)
+      }
+      XCTAssertNotEqual(zone, 0)
+      XCTAssertTrue(zones.record(owner: 7, id: zone, millidegrees: 75_000, now: 10))
+      XCTAssertEqual(zones.evaluate(now: 20, handheld: false).band, .serious)
+
+      let replacementTrips = [
+        try XCTUnwrap(ThermalTrip(kind: .critical, millidegrees: 100_000)),
+        try XCTUnwrap(ThermalTrip(kind: .hot, millidegrees: 90_000)),
+        try XCTUnwrap(ThermalTrip(kind: .passive, millidegrees: 85_000)),
+      ]
+      let updated = replacementTrips.withUnsafeBufferPointer { trips in
+        zones.updateFirmwareThresholds(owner: 7, id: zone, trips: trips, margins: margins)
+      }
+      XCTAssertTrue(updated)
+      XCTAssertEqual(zones.zone(id: zone)?.fair, 85_000)
+      XCTAssertEqual(zones.zone(id: zone)?.serious, 90_000)
+      XCTAssertEqual(zones.zone(id: zone)?.critical, 100_000)
+      XCTAssertEqual(zones.zone(id: zone)?.millidegrees, 75_000)
+      XCTAssertEqual(zones.evaluate(now: 20, handheld: false).band, .nominal)
+
+      let empty = UnsafeBufferPointer<ThermalTrip>(start: nil, count: 0)
+      XCTAssertFalse(zones.updateFirmwareThresholds(owner: 7, id: zone, trips: empty, margins: margins))
+      XCTAssertFalse(
+        replacementTrips.withUnsafeBufferPointer { trips in
+          zones.updateFirmwareThresholds(owner: 8, id: zone, trips: trips, margins: margins)
+        })
+      XCTAssertEqual(zones.zone(id: zone)?.critical, 100_000)
+    }
+  }
+
   func testGovernorConsumesRegistryEvaluationAndActuatorFailureStaysClosed() throws {
     try withThermalZones(1) { zones in
       let platform = zones.register(

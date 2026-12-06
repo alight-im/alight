@@ -40,6 +40,9 @@ private final class BackingPort: ProbeVerifiedBackingPorts {
     events.append("unpin:\(bytes):\(memory.count)")
   }
   func verifiedProbeMapEntropy() -> (UInt64, UInt64) { (17, 23) }
+  func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64) {
+    (guard: 0x1122_3344_5566_7700, failure: 0x9000)
+  }
 }
 
 private func withBacking<R>(_ body: (borrowing ProbeVerifiedBackingStore<BackingPort>, BackingPort) -> R) -> R {

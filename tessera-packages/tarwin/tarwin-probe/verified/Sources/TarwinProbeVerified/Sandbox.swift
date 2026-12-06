@@ -31,24 +31,30 @@ public func probeHelperVectorPage(
 }
 
 /// Fill the helper-vector page below canonical `text` with the entries of
-/// the kernel's seven bounded helpers. False leaves the page unsealed and the
-/// image unattached. The verifier never signs these addresses: they are the
+/// the kernel's seven bounded helpers plus the installed stack-protector
+/// guard and nonreturning failure entry. False leaves the page unsealed and
+/// the image unattached. The verifier never signs these addresses: they are the
 /// running kernel's own entries, so they must be written after signature
 /// verification and before W^X sealing, never taken from image bytes.
 @safe
-public func installProbeHelperVector(belowText text: UnsafeMutableRawBufferPointer) -> Bool {
+public func installProbeHelperVector(
+  belowText text: UnsafeMutableRawBufferPointer, stackGuard: UInt64, stackFailure: UInt64
+) -> Bool {
   guard let page = probeHelperVectorPage(belowText: text) else { return false }
-  return unsafe ProbeHelperVector.fill(page, entry: probeHelperEntryAddress)
+  return unsafe ProbeHelperVector.fill(
+    page, stackGuard: stackGuard, stackFailure: stackFailure, entry: probeHelperEntryAddress)
 }
 
 /// Whether one helper-vector page is exactly the kernel-controlled vector:
-/// seven nonzero helper entries in slot order, little-endian, and zero in
-/// every other byte. The signed image never carries these addresses, so a
+/// seven nonzero helper entries in slot order, the exact nonzero
+/// stack-protector guard and failure values in slots 7 and 8, little-endian,
+/// and zero in every later byte. The signed image never carries these addresses, so a
 /// nonzero byte outside the slots or a wrong/zero slot is evidence of memory
 /// corruption or incomplete installation, never a valid vector variation.
 @safe
 public func probeHelperVectorPageIsExact(
-  _ page: UnsafeRawBufferPointer, entry: (ProbeHelper) -> UInt64
+  _ page: UnsafeRawBufferPointer, stackGuard: UInt64, stackFailure: UInt64,
+  entry: (ProbeHelper) -> UInt64
 ) -> Bool {
   guard UInt64(page.count) == ProbeHelperVector.pageBytes else { return false }
   var slot: UInt64 = 0
@@ -64,7 +70,20 @@ public func probeHelperVectorPageIsExact(
     }
     slot += 1
   }
-  var index = Int(ProbeHelperVector.slots * ProbeHelperVector.slotBytes)
+  func exact(_ slot: UInt64, _ expected: UInt64) -> Bool {
+    guard expected != 0 else { return false }
+    var byte: UInt64 = 0
+    while byte < ProbeHelperVector.slotBytes {
+      let index = Int(slot * ProbeHelperVector.slotBytes + byte)
+      guard unsafe page[index] == UInt8((expected >> (byte * 8)) & 255) else { return false }
+      byte += 1
+    }
+    return true
+  }
+  guard exact(ProbeHelperVector.guardSlot, stackGuard),
+    exact(ProbeHelperVector.failureSlot, stackFailure)
+  else { return false }
+  var index = Int((ProbeHelperVector.failureSlot + 1) * ProbeHelperVector.slotBytes)
   while index < page.count {
     guard unsafe page[index] == 0 else { return false }
     index += 1
@@ -78,11 +97,12 @@ public func probeHelperVectorPageIsExact(
 /// image is not executable input and must not be sealed or published.
 @safe
 public func installedProbeHelperVectorIsExact(
-  belowText text: UnsafeMutableRawBufferPointer
+  belowText text: UnsafeMutableRawBufferPointer, stackGuard: UInt64, stackFailure: UInt64
 ) -> Bool {
   guard let page = probeHelperVectorPage(belowText: text) else { return false }
   return probeHelperVectorPageIsExact(
-    UnsafeRawBufferPointer(page), entry: probeHelperEntryAddress)
+    UnsafeRawBufferPointer(page), stackGuard: stackGuard, stackFailure: stackFailure,
+    entry: probeHelperEntryAddress)
 }
 
 /// The boot-time owner of native probe execution. Storage is fixed and

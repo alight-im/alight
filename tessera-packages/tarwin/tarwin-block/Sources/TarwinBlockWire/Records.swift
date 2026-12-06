@@ -176,18 +176,74 @@ private func sortDmaVectorOrder(
   }
 }
 
-/// Registration snapshots the device's limits. An unavailable feature must
-/// be reported as unsupported, never silently downgraded (notably FUA/atomic).
+/// The zoned-device model a registration declares. `hostManaged` is the
+/// sequential-write-required model whose one write pointer the scheduler
+/// orders; `hostAware` accepts the same zone management operations while
+/// the device may also tolerate conventional writes. The model is control
+/// evidence only: ordering remains conservative wherever zone geometry is
+/// present.
+public enum BlockZoneModel: UInt32 {
+  case none = 0
+  case hostManaged = 1
+  case hostAware = 2
+}
+
+/// The write-cache truth a device declares. `unknown` is transitional
+/// absence of evidence, never a claim that writes are durable before a
+/// flush; `writeThrough` and `writeBack` both mean a cache is present, with
+/// only `writeBack` needing flush or FUA for durability.
+public enum BlockWriteCache: UInt32 {
+  case unknown = 0
+  case none = 1
+  case writeThrough = 2
+  case writeBack = 3
+}
+
+/// Inline encryption a controller can perform without software ever
+/// reading its keys. The only form Tarwin can use for TRFS is AES-256-XTS
+/// with hardware-wrapped keys; `inlineKeySlots` in `BlockLimits` is the
+/// number of simultaneously programmed wrapped keys the device declares.
+public enum BlockInlineEncryption: UInt32 {
+  case none = 0
+  case aes256XtsWrappedKeys = 1
+}
+
+/// Registration snapshots the device's limits and declared media shape.
+/// An unavailable feature must be reported as unsupported, never silently
+/// downgraded (notably FUA/atomic). Geometry fields with the value zero
+/// mean the driver has no evidence: they are not permission to invent the
+/// logical block size or one block as the physical or optimal shape.
 public struct BlockLimits: Equatable {
   public let capacity: UInt64, blockBytes: UInt32, maxVectors: UInt32
   public let flush: Bool, fua: Bool, discard: Bool, zero: Bool, readOnly: Bool
   public let atomicUnit: UInt32, zoneBlocks: UInt64
+  /// Physical bytes per medium block, zero when unknown. When known it is
+  /// an integral multiple of the logical block size.
+  public let physicalBlockBytes: UInt32
+  /// Device-declared optimal transfer length in logical blocks, zero when
+  /// unknown. This is performance evidence, not an admission limit.
+  public let optimalTransferBlocks: UInt64
+  public let writeCache: BlockWriteCache
+  public let zoneModel: BlockZoneModel
+  public let inlineEncryption: BlockInlineEncryption
+  public let inlineKeySlots: UInt32
   public init?(
     capacity: UInt64, blockBytes: UInt32, maxVectors: UInt32, flush: Bool, fua: Bool,
-    discard: Bool, zero: Bool, readOnly: Bool, atomicUnit: UInt32 = 0, zoneBlocks: UInt64 = 0
+    discard: Bool, zero: Bool, readOnly: Bool, atomicUnit: UInt32 = 0, zoneBlocks: UInt64 = 0,
+    physicalBlockBytes: UInt32 = 0, optimalTransferBlocks: UInt64 = 0,
+    writeCache: BlockWriteCache = .unknown, zoneModel: BlockZoneModel = .none,
+    inlineEncryption: BlockInlineEncryption = .none, inlineKeySlots: UInt32 = 0
   ) {
+    // Registrations predating the explicit model field already used nonzero
+    // zoneBlocks with host-managed sequential-write semantics. Preserve that
+    // meaning rather than silently turning the device into an undeclared model.
+    let model = zoneBlocks != 0 && zoneModel == .none ? BlockZoneModel.hostManaged : zoneModel
     guard capacity != 0, blockBytes >= 512, blockBytes.nonzeroBitCount == 1,
-      maxVectors > 0, maxVectors <= 65536, UInt64(atomicUnit) <= capacity, zoneBlocks <= capacity
+      maxVectors > 0, maxVectors <= 65536, UInt64(atomicUnit) <= capacity, zoneBlocks <= capacity,
+      physicalBlockBytes == 0 || physicalBlockBytes % blockBytes == 0,
+      optimalTransferBlocks == 0 || optimalTransferBlocks <= capacity,
+      (zoneBlocks == 0) == (model == .none),
+      (inlineEncryption == .none) == (inlineKeySlots == 0)
     else { return nil }
     self.capacity = capacity
     self.blockBytes = blockBytes
@@ -199,6 +255,12 @@ public struct BlockLimits: Equatable {
     self.readOnly = readOnly
     self.atomicUnit = atomicUnit
     self.zoneBlocks = zoneBlocks
+    self.physicalBlockBytes = physicalBlockBytes
+    self.optimalTransferBlocks = optimalTransferBlocks
+    self.writeCache = writeCache
+    self.zoneModel = model
+    self.inlineEncryption = inlineEncryption
+    self.inlineKeySlots = inlineKeySlots
   }
   /// Feature and media-shape validation independent of a request's DMA vector
   /// list. The in-kernel scheduler uses this before vector grants exist; the

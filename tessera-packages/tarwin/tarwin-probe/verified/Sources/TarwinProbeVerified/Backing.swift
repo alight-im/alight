@@ -67,6 +67,8 @@ public protocol ProbeVerifiedBackingPorts {
     object: UInt64, bytes: UInt64, memory: UnsafeMutableRawBufferPointer
   )
   func verifiedProbeMapEntropy() -> (UInt64, UInt64)
+  /// Current kernel stack-protector guard and nonreturning failure entry.
+  func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64)
 }
 
 private enum ProbeVerifiedRangeState {
@@ -417,5 +419,9 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
 
   public func verifiedProbeMapKey() -> (UInt64, UInt64) {
     ports.verifiedProbeMapEntropy()
+  }
+
+  public func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64) {
+    ports.verifiedProbeStackProtection()
   }
 }

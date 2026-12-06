@@ -26,10 +26,58 @@ public enum AcpiThermalFailure: UInt8, Equatable, Sendable, Error {
   case capacity = 3
 }
 
+/// Read one thermal zone's trip points into caller-pinned scratch: `_CRT`
+/// as critical, `_HOT` as hot, `_PSV` as passive and `_AC0` to `_AC9` as
+/// active, in that order. The answer is the number of leading initialized
+/// elements. A zone must have a `_TMP`; every present trip must evaluate to
+/// a temperature the ACPI thermal model allows. Nothing is written beyond
+/// the trips that the whole successful read produced.
+///
+/// This is the single-zone form used both at boot enumeration and when ACPI
+/// `Notify` 0x81 says firmware changed the thresholds. A failed re-read
+/// leaves the caller's prior registered policy in place; the event router
+/// then invalidates the sample rather than weakening thermal protection.
+public func acpiThermalTrips<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, zone node: AcpiNodeID,
+  into trips: UnsafeMutableBufferPointer<ThermalTrip>
+) -> Result<Int, AcpiThermalFailure> {
+  guard acpi.ownObject(node, acpiName("_TMP")) != nil else { return .failure(.malformedZone) }
+  var tripCount = 0
+  var failure: AcpiThermalFailure?
+  func trip(_ name: [UInt8], _ kind: ThermalTripKind) {
+    guard failure == nil else { return }
+    switch acpi.ownValue(node, name) {
+    case .absent: return
+    case .failed: failure = .evaluation
+    case .value(let value):
+      guard let deciKelvin = acpiUInt32(value),
+        let trip = ThermalTrip(kind: kind, deciKelvin: deciKelvin)
+      else {
+        failure = .malformedZone
+        return
+      }
+      guard tripCount < trips.count else {
+        failure = .capacity
+        return
+      }
+      trips.initializeElement(at: tripCount, to: trip)
+      tripCount += 1
+    }
+  }
+  trip(acpiName("_CRT"), .critical)
+  trip(acpiName("_HOT"), .hot)
+  trip(acpiName("_PSV"), .passive)
+  var active = acpiName("_AC0")
+  for index in 0..<10 {
+    active[3] = 0x30 + UInt8(index)
+    trip(active, .active)
+  }
+  if let failure { return .failure(failure) }
+  return .success(tripCount)
+}
+
 /// Read every thermal zone of the namespace, in tree order, handing each to
-/// `zone` with its trip points: `_CRT` as critical, `_HOT` as hot, `_PSV` as
-/// passive and `_AC0` to `_AC9` as active, in that order. Returns how many
-/// zones were handed over.
+/// `zone` with its trip points. Returns how many zones were handed over.
 ///
 /// A zone that cannot be read fails the whole read: a zone left out would be
 /// heat the policy never sees. Zones already handed over have been seen by
@@ -40,39 +88,12 @@ public func acpiThermalZones<Host: AcpiHost>(
   _ zone: (AcpiThermalZone, UnsafeBufferPointer<ThermalTrip>) -> Void
 ) -> Result<Int, AcpiThermalFailure> {
   let zones = acpi.namespaceObjects { $0 == .thermalZone }
-  var active = acpiName("_AC0")
   for node in zones {
-    guard acpi.ownObject(node, acpiName("_TMP")) != nil else { return .failure(.malformedZone) }
-    var tripCount = 0
-    var failure: AcpiThermalFailure?
-    func trip(_ name: [UInt8], _ kind: ThermalTripKind) {
-      guard failure == nil else { return }
-      switch acpi.ownValue(node, name) {
-      case .absent: return
-      case .failed: failure = .evaluation
-      case .value(let value):
-        guard let deciKelvin = acpiUInt32(value),
-          let trip = ThermalTrip(kind: kind, deciKelvin: deciKelvin)
-        else {
-          failure = .malformedZone
-          return
-        }
-        guard tripCount < trips.count else {
-          failure = .capacity
-          return
-        }
-        trips.initializeElement(at: tripCount, to: trip)
-        tripCount += 1
-      }
+    let tripCount: Int
+    switch acpiThermalTrips(&acpi, zone: node, into: trips) {
+    case .success(let count): tripCount = count
+    case .failure(let failure): return .failure(failure)
     }
-    trip(acpiName("_CRT"), .critical)
-    trip(acpiName("_HOT"), .hot)
-    trip(acpiName("_PSV"), .passive)
-    for index in 0..<10 {
-      active[3] = 0x30 + UInt8(index)
-      trip(active, .active)
-    }
-    if let failure { return .failure(failure) }
 
     var polling: UInt32 = 0
     switch acpi.ownValue(node, acpiName("_TZP")) {

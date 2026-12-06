@@ -1124,6 +1124,15 @@ runs against the hosted model (decision AH-074):
   `HostedInterruptMask` is the preemption measurement's
   `PreemptionMaskSource`, the CPU's complete prior mask state travelling as
   the token (section 12.9).
+- `TarwinArchHostedMM`: `HostedUserInvalidator` as tarwin-mm's
+  `TranslationInvalidator` (sections 13.1 and 18.3). Exact page-aligned
+  ranges use the hosted translation unit's range invalidation; malformed,
+  wrapping or user-boundary-crossing ranges widen once to the whole
+  address-space identifier, never to a smaller operation. On a machine
+  without broadcast invalidation the port completes through the machine's
+  waited remote-call interrupt instead of pretending that a local flush
+  reached other CPUs. The port composes directly as the invalidation half
+  of tarwin-mm's production `DirectMapTableMemory`.
 - `TarwinArchHostedDevice`: `HostedPCIConfigurationAccess` as tarwin-device's
   `PciEnumerationAccess`, `HostedPCIEnumeration`, which runs tarwin-device's
   own ECAM walk, function probe and isolation-group input over the hosted PCI

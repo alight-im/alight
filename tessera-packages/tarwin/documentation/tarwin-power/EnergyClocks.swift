@@ -1,0 +1,45 @@
+import DocKit
+
+/// Energy attribution, idle-state selection, clocks and firmware power interfaces.
+@DocPage(title: "Energy, clocks and firmware power", path: "tarwin/power/energy-clocks")
+enum EnergyClocksGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Power management is complete only when the kernel can explain what work consumed energy, how idle time was entered and which clocks or firmware interfaces carried the transition. Tarwin keeps those mechanisms inspectable and bounded rather than folding them into suspend side effects.
+        """#)
+
+        DocText("Energy attribution").docHeading(1).tocID("energy")
+
+        DocText(#"""
+        Process-energy accounting starts from scheduler CPU-time evidence and machine energy-model coefficients. Work performed for a process is attributed to that process; unmodelled work is explicit rather than silently distributed. Export walks live accounting objects and preserves gaps, because missing counter coverage is materially different from zero energy. Handles are generationed and owner checks prevent one process from rewriting another process's attribution.
+        """#)
+
+        DocText(#"""
+        Energy accounting is intentionally incremental. It does not retain an unbounded process history in order to answer a query, and settlement does not scan empty capacity. This is why fixed caller-pinned tables and intrusive live-object iteration are architectural requirements, not implementation taste.
+        """#)
+
+        DocText("Idle and clocks").docHeading(1).tocID("idle-clocks")
+
+        DocText(#"""
+        CPU idle-state evidence comes from devicetree or ACPI. The decoder validates entry latency, exit latency, residency and power before the idle selector may use a state. Selection chooses the deepest state that satisfies the available idle budget and wake latency constraint. Control handoff remains machine-specific: PSCI, ACPI or platform registers are composition inputs. The generic selector only proves that the chosen state is represented evidence.
+        """#)
+
+        DocText(#"""
+        Clock-frequency coordination is represented separately from thermal ceilings. Devicetree operating points and performance domains describe what hardware can do; thermal policy decides what the machine may do now; actuators program cluster ceilings. Keeping those layers distinct prevents a firmware table error from becoming an unexamined thermal decision and prevents thermal pressure from rewriting hardware capability.
+        """#)
+
+        DocText("Firmware interfaces").docHeading(1).tocID("firmware")
+
+        DocText(#"""
+        ACPI supplies system power states, sleep-button and wake evidence, thermal methods, processor objects and device power resources. Devicetree supplies power domains, idle states, operating points and wake-source properties. Both are untrusted input. Whole-table validation, exact type checks, range checks and bounded output scratch are required before kernel state is changed.
+        """#)
+
+        DocText(#"""
+        Firmware power-management support does not end at boot decoding. Dynamic ACPI thermal notifications are a concrete example: event-driven zones can replace measurement and threshold evidence after boot. The kernel must route those events by exact namespace node, refuse ambiguous duplicate bindings and invalidate contradictory evidence fail-closed. Similar discipline is required for any future firmware power-resource or processor-performance event surface.
+        """#)
+
+        DocText(#"""
+        Hosted clocks and paravirtual time evidence are part of power correctness because suspend, wake alarms, thermal staleness and idle budgets all consume time. Time must be monotonic in kernel evidence even when a host or firmware clock is not trusted for security identity. A wake alarm or stale sample evaluated against the wrong clock domain is a correctness failure, not merely a measurement error.
+        """#)
+    }
+}

@@ -119,7 +119,7 @@ final class TestExtents {
     byteCount: Int(ProbeHelperVector.pageBytes), alignment: 4096)
   defer { page.deallocate() }
   for index in page.indices { page[index] = 0xaa }
-  #expect(ProbeHelperVector.fill(page) { 0x1000 + $0.rawValue * 0x40 })
+  #expect(ProbeHelperVector.fill(page, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000) { 0x1000 + $0.rawValue * 0x40 })
   var seen = Set<UInt64>()
   for helper in ProbeHelper.allCases {
     let slot = Int(ProbeHelperVector.pageBytes - ProbeHelperVector.distanceBelowText(helper))
@@ -134,9 +134,9 @@ final class TestExtents {
   #expect(nonzero <= ProbeHelper.allCases.count * 2)
 
   // A missing entry, or storage that is not the page, fills nothing.
-  #expect(!ProbeHelperVector.fill(page) { $0 == .ringEmit ? 0 : 0x1000 })
+  #expect(!ProbeHelperVector.fill(page, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000) { $0 == .ringEmit ? 0 : 0x1000 })
   let short = UnsafeMutableRawBufferPointer(rebasing: page[0..<64])
-  #expect(!ProbeHelperVector.fill(short) { _ in 0x1000 })
+  #expect(!ProbeHelperVector.fill(short, stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000) { _ in 0x1000 })
 }
 
 @Test func arrayHelpersLoadWhatWasStoredAndFaultOutsideTheMap() {

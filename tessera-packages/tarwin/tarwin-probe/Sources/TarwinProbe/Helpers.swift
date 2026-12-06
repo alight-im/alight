@@ -27,42 +27,65 @@ extension ProbeHelper: CaseIterable {}
 
 /// The helper vector: one page mapped read-only at the image's address zero,
 /// so its last byte is directly below the text load at 0x1000. Slot `n` is
-/// the 64-bit address of helper `n`'s kernel entry; the rest of the page is
-/// zero.
+/// the 64-bit address of helper `n`'s kernel entry. Slot `guardSlot` holds
+/// the kernel's stack-protector guard value itself — not its address — and
+/// slot `failureSlot` the kernel's nonreturning stack-protector failure
+/// entry. The compiler's frame checks load the guard through the first and,
+/// on mismatch, reach the second through the linker's failure stub. The rest
+/// of the page is zero.
 public enum ProbeHelperVector {
   public static let pageBytes: UInt64 = 0x1000
   public static let slotBytes: UInt64 = 8
   public static let slots: UInt64 = 7
+  public static let guardSlot: UInt64 = 7
+  public static let failureSlot: UInt64 = 8
 
   /// Distance from the first byte of the text back to slot `helper`.
   public static func distanceBelowText(_ helper: ProbeHelper) -> UInt64 {
-    pageBytes - helper.rawValue * slotBytes
+    distanceBelowText(slot: helper.rawValue)
+  }
+
+  /// Distance from the first byte of the text back to vector slot `slot`.
+  public static func distanceBelowText(slot: UInt64) -> UInt64 {
+    pageBytes - slot * slotBytes
   }
 
   /// Fill the vector page before it is mapped read-only. `entry` gives each
-  /// helper's kernel entry address; a zero address is refused, so a probe can
-  /// never jump to address zero through a slot.
+  /// helper's kernel entry address; zero helper and failure entries are
+  /// refused, so a probe can never jump to address zero through a slot. The
+  /// guard must have the kernel stack protector's shape: nonzero, with its
+  /// lowest-addressed byte zero. It is copied once while the vector is still
+  /// writable and then frozen with the helper entries.
   public static func fill(
-    _ page: UnsafeMutableRawBufferPointer, entry: (ProbeHelper) -> UInt64
+    _ page: UnsafeMutableRawBufferPointer,
+    stackGuard: UInt64,
+    stackFailure: UInt64,
+    entry: (ProbeHelper) -> UInt64
   ) -> Bool {
-    guard UInt64(page.count) == pageBytes else { return false }
+    guard UInt64(page.count) == pageBytes, stackGuard != 0, stackGuard & 0xff == 0,
+      stackFailure != 0
+    else { return false }
     var slot: UInt64 = 0
     while slot < slots {
       guard let helper = ProbeHelper(rawValue: slot), entry(helper) != 0 else { return false }
       slot += 1
     }
     for index in page.indices { page[index] = 0 }
-    slot = 0
-    while slot < slots {
-      guard let helper = ProbeHelper(rawValue: slot) else { return false }
-      slot += 1
-      let address = entry(helper)
+    func put(_ slot: UInt64, _ value: UInt64) {
       var byte: UInt64 = 0
       while byte < slotBytes {
-        page[Int(helper.rawValue * slotBytes + byte)] = UInt8((address >> (byte * 8)) & 255)
+        page[Int(slot * slotBytes + byte)] = UInt8((value >> (byte * 8)) & 255)
         byte += 1
       }
     }
+    slot = 0
+    while slot < slots {
+      guard let helper = ProbeHelper(rawValue: slot) else { return false }
+      put(slot, entry(helper))
+      slot += 1
+    }
+    put(guardSlot, stackGuard)
+    put(failureSlot, stackFailure)
     return true
   }
 }

@@ -50,7 +50,23 @@ public final class HostedBlockDriver: @unchecked Sendable {
       discard: !device.readOnly && device.zoneBlocks == 0,
       zero: !device.readOnly, readOnly: device.readOnly,
       atomicUnit: device.readOnly ? 0 : device.atomicUnit,
-      zoneBlocks: device.zoneBlocks)!
+      zoneBlocks: device.zoneBlocks,
+      physicalBlockBytes: UInt32(HostedBlockDevice.blockBytes),
+      optimalTransferBlocks: min(128, device.blocks),
+      writeCache: .writeBack,
+      zoneModel: device.zoneBlocks == 0 ? .none : .hostManaged,
+      inlineEncryption: .none, inlineKeySlots: 0)!
+  }
+
+  /// A truthful hosted health report for generation `generation`. A sparse
+  /// host file has no physical wear counter, no media temperature sensor, no
+  /// device media-error counter and no embedded self-test. The report says so
+  /// with the wire's unknown sentinels rather than manufacturing healthy
+  /// physical evidence from successful file I/O.
+  public func health(generation: UInt64) -> BlockDeviceHealth? {
+    BlockDeviceHealth(
+      generation: generation, wearMilliPercent: .max, temperatureMilliKelvin: 0,
+      mediaErrors: .max, selfTest: .unknown)
   }
 
   /// The canonical control-plane registration of this hosted device when the

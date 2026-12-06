@@ -62,6 +62,7 @@ final class LoadedProbe {
       guard
         ProbeHelperVector.fill(
           UnsafeMutableRawBufferPointer(start: mapped, count: page),
+          stackGuard: 0x1122_3344_5566_7700, stackFailure: 0x9000,
           entry: probeHelperEntryAddress)
       else { return nil }
       code.withUnsafeBytes { (mapped + page).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }

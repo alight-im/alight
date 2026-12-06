@@ -12,7 +12,9 @@ import TarwinProbe
 //     0    entry veneer: the landing pad, then a jump to `tarwin_probe_entry`
 //     16   seven helper stubs of 16 bytes, in `ProbeHelper` order; each jumps
 //          to the address in its slot of the helper vector below the text
-//     128  the sections the entry reaches, in the order they are reached
+//     128  the stack-protector failure stub, which jumps to the failure entry
+//          in the vector; compiler frame checks never name a load address
+//     144  the sections the entry reaches, in the order they are reached
 
 public enum ProbeLinkRefusal: Equatable, Sendable {
   /// Not a little-endian ELF64 relocatable object for the architecture, or
@@ -69,8 +71,11 @@ extension ProbeHelper {
 public enum ProbeLinkLayout {
   /// Bytes of the entry veneer and of each helper stub.
   public static let stubBytes: UInt64 = 16
+  /// The synthetic stub through which a compiler-generated frame check enters
+  /// the kernel's nonreturning stack-protector failure path.
+  public static let stackFailureStubOffset: UInt64 = stubBytes * (1 + ProbeHelperVector.slots)
   /// Where the first reached section starts.
-  public static let headerBytes: UInt64 = stubBytes * (1 + ProbeHelperVector.slots)
+  public static let headerBytes: UInt64 = stackFailureStubOffset + stubBytes
   /// Largest linked text. Every stub and veneer reaches its target within
   /// this distance on all three architectures.
   public static let maximumBytes: UInt64 = 1 << 20
@@ -124,6 +129,10 @@ private struct Linker {
   var text: [UInt8] = []
   /// The helper each undefined symbol's name offset stands for.
   var helperNames: [UInt32: ProbeHelper] = [:]
+  /// Undefined compiler runtime symbols the vector supplies: the stack
+  /// protector's guard value and nonreturning failure entry.
+  var stackGuardNames: Set<UInt32> = []
+  var stackFailureNames: Set<UInt32> = []
 
   init(_ object: [UInt8], _ architecture: ProbeArchitecture) {
     self.object = object
@@ -233,10 +242,19 @@ private struct Linker {
   /// The helper a symbol names, when it is undefined in the object.
   func helper(_ symbol: Symbol) -> ProbeHelper? { helperNames[symbol.name] }
 
-  /// Resolve the undefined symbols that name helpers, once.
+  /// Resolve the undefined symbols that name helpers or the two compiler
+  /// stack-protector runtime symbols, once.
   mutating func findHelpers() {
     for symbol in symbols where symbol.section == 0 && helperNames[symbol.name] == nil {
       let name = string(strings, UInt64(symbol.name))
+      if name == "__stack_chk_guard" {
+        stackGuardNames.insert(symbol.name)
+        continue
+      }
+      if name == "__stack_chk_fail" {
+        stackFailureNames.insert(symbol.name)
+        continue
+      }
       for helper in ProbeHelper.allCases where helper.symbol == name {
         helperNames[symbol.name] = helper
       }
@@ -281,7 +299,9 @@ private struct Linker {
         let symbol = symbols[Int(relocation.symbol)]
         if ignored(relocation.kind) { continue }
         if symbol.section == 0 {
-          if helper(symbol) == nil {
+          if helper(symbol) == nil, !stackGuardNames.contains(symbol.name),
+            !stackFailureNames.contains(symbol.name)
+          {
             throw Refused(refusal: .unresolved(string(strings, UInt64(symbol.name))))
           }
         } else if symbol.section >= 0xff00 || Int(symbol.section) >= sections.count {
@@ -305,16 +325,27 @@ private struct Linker {
     }
   }
 
-  /// Text offset a symbol stands for.
-  func address(_ symbol: Symbol) -> UInt64? {
+  /// Signed text-relative position a symbol stands for. Defined symbols and
+  /// synthetic stubs are positive text offsets; the vector is at negative
+  /// offsets because it lies directly below the text. Signedness matters for
+  /// the stack guard, whose compiler-generated frame checks load the guard
+  /// value itself from vector slot 7.
+  func address(_ symbol: Symbol) -> Int64? {
     if symbol.section == 0 {
-      guard let helper = helper(symbol) else { return nil }
-      return ProbeLinkLayout.stubOffset(helper)
+      if let helper = helper(symbol) { return Int64(ProbeLinkLayout.stubOffset(helper)) }
+      if stackGuardNames.contains(symbol.name) {
+        return -Int64(ProbeHelperVector.distanceBelowText(slot: ProbeHelperVector.guardSlot))
+      }
+      if stackFailureNames.contains(symbol.name) {
+        return Int64(ProbeLinkLayout.stackFailureStubOffset)
+      }
+      return nil
     }
     guard let base = placed[Int(symbol.section)],
-      symbol.value <= sections[Int(symbol.section)].size
+      symbol.value <= sections[Int(symbol.section)].size,
+      base + symbol.value <= UInt64(Int64.max)
     else { return nil }
-    return base + symbol.value
+    return Int64(base + symbol.value)
   }
 
   // MARK: Writing instructions
@@ -347,8 +378,11 @@ private struct Linker {
   mutating func header(entry: UInt64) throws(Refused) {
     let far = Refused(refusal: .reach(section: "", offset: 0))
     text = [UInt8](repeating: architecture == .x64 ? 0xcc : 0, count: Int(ProbeLinkLayout.headerBytes))
-    func slot(_ helper: ProbeHelper, from place: UInt64) -> Int64 {
-      -Int64(ProbeHelperVector.distanceBelowText(helper)) - Int64(place)
+    func slot(_ slot: UInt64, from place: UInt64) -> Int64 {
+      -Int64(ProbeHelperVector.distanceBelowText(slot: slot)) - Int64(place)
+    }
+    func helperSlot(_ helper: ProbeHelper, from place: UInt64) -> Int64 {
+      slot(helper.rawValue, from: place)
     }
     switch architecture {
     case .x64:
@@ -360,10 +394,16 @@ private struct Linker {
       for helper in ProbeHelper.allCases {
         // jmp *slot(%rip)
         let at = ProbeLinkLayout.stubOffset(helper)
-        guard let distance = signed(slot(helper, from: at + 6), bits: 32) else { throw far }
+        guard let distance = signed(helperSlot(helper, from: at + 6), bits: 32) else { throw far }
         put(at, 0x25ff, 2)
         put(at + 2, distance, 4)
       }
+      let failure = ProbeLinkLayout.stackFailureStubOffset
+      guard let failureDistance = signed(
+        slot(ProbeHelperVector.failureSlot, from: failure + 6), bits: 32)
+      else { throw far }
+      put(failure, 0x25ff, 2)
+      put(failure + 2, failureDistance, 4)
     case .aarch64:
       // bti c; b entry
       put(0, 0xd503_245f, 4)
@@ -374,10 +414,16 @@ private struct Linker {
       for helper in ProbeHelper.allCases {
         // ldr x16, slot; br x16
         let at = ProbeLinkLayout.stubOffset(helper)
-        guard let distance = signed(slot(helper, from: at) >> 2, bits: 19) else { throw far }
+        guard let distance = signed(helperSlot(helper, from: at) >> 2, bits: 19) else { throw far }
         put(at, 0x5800_0010 | distance << 5, 4)
         put(at + 4, 0xd61f_0200, 4)
       }
+      let failure = ProbeLinkLayout.stackFailureStubOffset
+      guard let failureDistance = signed(
+        slot(ProbeHelperVector.failureSlot, from: failure) >> 2, bits: 19)
+      else { throw far }
+      put(failure, 0x5800_0010 | failureDistance << 5, 4)
+      put(failure + 4, 0xd61f_0200, 4)
     case .rv64:
       // lpad 0; jal x0, entry
       put(0, 0x17, 4)
@@ -386,7 +432,7 @@ private struct Linker {
       for helper in ProbeHelper.allCases {
         // auipc t2, hi; ld t2, lo(t2); jr t2
         let at = ProbeLinkLayout.stubOffset(helper)
-        let distance = slot(helper, from: at)
+        let distance = helperSlot(helper, from: at)
         let high = (distance + 0x800) >> 12
         let low = distance - high << 12
         guard let upper = signed(high, bits: 20), let lower = signed(low, bits: 12) else {
@@ -396,6 +442,16 @@ private struct Linker {
         put(at + 4, 0x0003_b383 | lower << 20, 4)
         put(at + 8, 0x0003_8067, 4)
       }
+      let failure = ProbeLinkLayout.stackFailureStubOffset
+      let failureDistance = slot(ProbeHelperVector.failureSlot, from: failure)
+      let failureHigh = (failureDistance + 0x800) >> 12
+      let failureLow = failureDistance - failureHigh << 12
+      guard let failureUpper = signed(failureHigh, bits: 20),
+        let failureLower = signed(failureLow, bits: 12)
+      else { throw far }
+      put(failure, 0x0000_0397 | failureUpper << 12, 4)
+      put(failure + 4, 0x0003_b383 | failureLower << 20, 4)
+      put(failure + 8, 0x0003_8067, 4)
     }
   }
 
@@ -425,7 +481,7 @@ private struct Linker {
           let target = address(symbols[Int(relocation.symbol)])
         else { throw refuse() }
         let place = base + relocation.offset
-        let value = Int64(target) &+ relocation.addend
+        let value = target &+ relocation.addend
         let room = section.size - relocation.offset
         func field(_ value: Int64, _ bits: Int64) throws(Refused) -> UInt64 {
           guard let field = signed(value, bits: bits) else { throw refuse() }

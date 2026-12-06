@@ -166,3 +166,278 @@ final class AcpiThermalZoneTests: XCTestCase {
     XCTAssertLessThan(large.poll, max(small.poll, 50) * 8)
   }
 }
+
+private func withThermalEventTable<Result>(
+  _ capacity: Int, _ body: (inout AcpiThermalEventTable) throws -> Result
+) throws -> Result {
+  var slots = [AcpiThermalEventSlot](repeating: AcpiThermalEventSlot(), count: capacity)
+  var bucketCount = 1
+  while bucketCount < capacity { bucketCount <<= 1 }
+  var nodeBuckets = [Int](repeating: -1, count: bucketCount)
+  var zoneBuckets = [Int](repeating: -1, count: bucketCount)
+  return try slots.withUnsafeMutableBufferPointer { slotBuffer in
+    try nodeBuckets.withUnsafeMutableBufferPointer { nodeBuffer in
+      try zoneBuckets.withUnsafeMutableBufferPointer { zoneBuffer in
+        var table = AcpiThermalEventTable(
+          slots: slotBuffer, nodeBuckets: nodeBuffer, zoneBuckets: zoneBuffer)!
+        return try body(&table)
+      }
+    }
+  }
+}
+
+private func withZoneRegistry<Result>(
+  _ capacity: Int, _ body: (inout ThermalZones) throws -> Result
+) throws -> Result {
+  var slots = [ThermalZoneSlot](repeating: ThermalZoneSlot(), count: capacity)
+  var bucketCount = 1
+  while bucketCount < capacity { bucketCount <<= 1 }
+  var ownerBuckets = [Int](repeating: -1, count: bucketCount)
+  return try slots.withUnsafeMutableBufferPointer { slotBuffer in
+    try ownerBuckets.withUnsafeMutableBufferPointer { ownerBuffer in
+      var zones = ThermalZones(slots: slotBuffer, ownerBuckets: ownerBuffer)!
+      return try body(&zones)
+    }
+  }
+}
+
+final class AcpiThermalEventTests: XCTestCase {
+  /// Notify 0x80 is the event-driven zone's measurement channel: the router
+  /// reads that zone's `_TMP` and records it under the firmware owner.
+  func testTemperatureNotifyRecordsTheZonesOwnReading() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try read(&acpi).get()
+    let eventZone = decoded[0]
+    let margins = try XCTUnwrap(
+      ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000))
+    let tripScratch = UnsafeMutableBufferPointer<ThermalTrip>.allocate(capacity: 16)
+    defer { tripScratch.deallocate() }
+    try withZoneRegistry(2) { zones in
+      let zone = eventZone.trips.withUnsafeBufferPointer { trips in
+        zones.registerFirmwareZone(
+          owner: 7, role: .platform, trips: trips, margins: margins, staleAfter: .max)
+      }
+      XCTAssertNotEqual(zone, 0)
+      try withThermalEventTable(2) { table in
+        XCTAssertTrue(table.bind(node: eventZone.zone.node, owner: 7, zone: zone))
+        let outcome = table.notify(
+          &acpi, node: eventZone.zone.node, value: 0x80, zones: &zones,
+          trips: tripScratch, margins: margins, now: 10)
+        XCTAssertEqual(outcome, .sampleRecorded(zone: zone, millidegrees: 45_050))
+        XCTAssertEqual(zones.zone(id: zone)?.millidegrees, 45_050)
+        XCTAssertEqual(zones.zone(id: zone)?.sampledAt, 10)
+        XCTAssertEqual(
+          table.notify(
+            &acpi, node: acpi.root, value: 0x80, zones: &zones,
+            trips: tripScratch, margins: margins, now: 11), .unboundNode)
+        XCTAssertEqual(
+          table.notify(
+            &acpi, node: eventZone.zone.node, value: 0xf0, zones: &zones,
+            trips: tripScratch, margins: margins, now: 11), .unsupportedNotify(0xf0))
+        XCTAssertEqual(
+          table.notify(
+            &acpi, node: eventZone.zone.node, value: 0x80, zones: &zones,
+            trips: tripScratch, margins: margins, now: 9), .sampleRecordRefused(zone: zone))
+        XCTAssertEqual(zones.zone(id: zone)?.sampledAt, 10)
+        XCTAssertTrue(zones.remove(owner: 7, id: zone))
+        XCTAssertEqual(
+          table.notify(
+            &acpi, node: eventZone.zone.node, value: 0x80, zones: &zones,
+            trips: tripScratch, margins: margins, now: 12), .staleBinding(zone: zone))
+      }
+    }
+  }
+
+  /// Notify 0x81 re-reads the zone's live trip objects rather than freezing
+  /// the boot table. The measurement survives because only the thresholds
+  /// changed.
+  func testThresholdNotifyRereadsTripsAndPreservesTheSample() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try read(&acpi).get()
+    let eventZone = decoded[1]
+    let margins = try XCTUnwrap(
+      ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000))
+    let tripScratch = UnsafeMutableBufferPointer<ThermalTrip>.allocate(capacity: 4)
+    defer { tripScratch.deallocate() }
+    try withZoneRegistry(2) { zones in
+      // Start with a stale critical-only shape. Firmware's replacement table
+      // has hot and passive trips, so the update is observable in all three
+      // derived thresholds even though this fixture's objects are constant.
+      let staleTrips = eventZone.trips.filter { $0.kind == .critical }
+      let zone = staleTrips.withUnsafeBufferPointer { trips in
+        zones.registerFirmwareZone(
+          owner: 7, role: .platform, trips: trips, margins: margins, staleAfter: .max)
+      }
+      XCTAssertNotEqual(zone, 0)
+      XCTAssertEqual(zones.zone(id: zone)?.serious, 100_050)
+      XCTAssertTrue(zones.record(owner: 7, id: zone, millidegrees: 30_050, now: 10))
+      let scratch = UnsafeMutableBufferPointer<ThermalTrip>.allocate(capacity: 16)
+      defer { scratch.deallocate() }
+      try withThermalEventTable(2) { table in
+        XCTAssertTrue(table.bind(node: eventZone.zone.node, owner: 7, zone: zone))
+        let outcome = table.notify(
+          &acpi, node: eventZone.zone.node, value: 0x81, zones: &zones,
+          trips: scratch, margins: margins, now: 11)
+        XCTAssertEqual(outcome, .thresholdsUpdated(zone: zone, tripCount: 5))
+        XCTAssertEqual(zones.zone(id: zone)?.fair, 80_050)
+        XCTAssertEqual(zones.zone(id: zone)?.serious, 95_050)
+        XCTAssertEqual(zones.zone(id: zone)?.critical, 105_050)
+        XCTAssertEqual(zones.zone(id: zone)?.millidegrees, 30_050)
+      }
+    }
+  }
+
+  /// A temperature event whose replacement measurement fails contradicts the
+  /// old value. The router keeps the zone but invalidates its sample, so the
+  /// next evaluation is the fail-closed incomplete-input answer.
+  func testFailedTemperatureNotifyInvalidatesTheOldSample() throws {
+    var acpi = loaded(zoneFailingTable)
+    let node = try XCTUnwrap(acpi.lookup(Array("\\_TZ.TZ00".utf8)))
+    let margins = try XCTUnwrap(
+      ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000))
+    let tripScratch = UnsafeMutableBufferPointer<ThermalTrip>.allocate(capacity: 16)
+    defer { tripScratch.deallocate() }
+    try withZoneRegistry(1) { zones in
+      let zone = zones.register(
+        owner: 7, origin: .firmwareTable, role: .platform,
+        fair: 50_000, serious: 65_000, critical: 80_000, staleAfter: .max)
+      XCTAssertNotEqual(zone, 0)
+      XCTAssertTrue(zones.record(owner: 7, id: zone, millidegrees: 40_000, now: 10))
+      try withThermalEventTable(1) { table in
+        XCTAssertTrue(table.bind(node: node, owner: 7, zone: zone))
+        let outcome = table.notify(
+          &acpi, node: node, value: 0x80, zones: &zones,
+          trips: tripScratch, margins: margins, now: 11)
+        XCTAssertEqual(outcome, .sampleInvalidated(zone: zone))
+        XCTAssertNil(zones.zone(id: zone)?.millidegrees)
+        let evaluation = zones.evaluate(now: 12, handheld: false)
+        XCTAssertEqual(evaluation.band, .critical)
+        XCTAssertFalse(evaluation.complete)
+      }
+    }
+  }
+
+  /// A threshold event whose replacement table cannot be represented is also
+  /// contradictory input. Old thresholds and temperatures are not silently
+  /// retained as fresh evidence.
+  func testFailedThresholdNotifyInvalidatesTheOldSample() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try read(&acpi).get()
+    let eventZone = decoded[1]
+    let margins = try XCTUnwrap(
+      ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000))
+    let shortScratch = UnsafeMutableBufferPointer<ThermalTrip>.allocate(capacity: 4)
+    defer { shortScratch.deallocate() }
+    try withZoneRegistry(1) { zones in
+      let zone = eventZone.trips.withUnsafeBufferPointer { trips in
+        zones.registerFirmwareZone(
+          owner: 7, role: .platform, trips: trips, margins: margins, staleAfter: .max)
+      }
+      XCTAssertNotEqual(zone, 0)
+      XCTAssertTrue(zones.record(owner: 7, id: zone, millidegrees: 30_050, now: 10))
+      try withThermalEventTable(1) { table in
+        XCTAssertTrue(table.bind(node: eventZone.zone.node, owner: 7, zone: zone))
+        let outcome = table.notify(
+          &acpi, node: eventZone.zone.node, value: 0x81, zones: &zones,
+          trips: shortScratch, margins: margins, now: 11)
+        XCTAssertEqual(outcome, .thresholdUpdateInvalidated(zone: zone))
+        XCTAssertNil(zones.zone(id: zone)?.millidegrees)
+        XCTAssertEqual(zones.evaluate(now: 12, handheld: false).band, .critical)
+      }
+    }
+  }
+
+  /// Binding validation rejects duplicate node/zone routes without disturbing
+  /// the live route, and unbinding removes exactly that zone's route.
+  func testEventBindingValidationAndUnbind() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try read(&acpi).get()
+    try withThermalEventTable(2) { table in
+      XCTAssertTrue(table.bind(node: decoded[0].zone.node, owner: 7, zone: 101))
+      XCTAssertFalse(table.bind(node: decoded[0].zone.node, owner: 7, zone: 102))
+      XCTAssertFalse(table.bind(node: decoded[1].zone.node, owner: 7, zone: 101))
+      XCTAssertTrue(table.bind(node: decoded[1].zone.node, owner: 8, zone: 102))
+      XCTAssertFalse(table.bind(node: acpi.root, owner: 8, zone: 103))
+      XCTAssertEqual(table.count, 2)
+      XCTAssertEqual(table.binding(node: decoded[0].zone.node)?.zone, 101)
+      XCTAssertEqual(table.binding(zone: 102)?.node, decoded[1].zone.node)
+      XCTAssertTrue(table.unbind(zone: 101))
+      XCTAssertNil(table.binding(node: decoded[0].zone.node))
+      XCTAssertEqual(table.count, 1)
+      XCTAssertFalse(table.unbind(zone: 101))
+    }
+  }
+
+  /// Notify 0x82 is meaningful firmware evidence even though Tarwin's zone
+  /// registry does not own cooling-device associations.
+  func testDeviceAssociationNotifyIsRoutedWithoutMutatingThermalInput() throws {
+    var acpi = loaded(x64Table)
+    let decoded = try read(&acpi).get()
+    let margins = try XCTUnwrap(
+      ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000))
+    let scratch = UnsafeMutableBufferPointer<ThermalTrip>.allocate(capacity: 16)
+    defer { scratch.deallocate() }
+    try withZoneRegistry(1) { zones in
+      let zone = zones.register(
+        owner: 7, origin: .firmwareTable, role: .platform,
+        fair: 50_000, serious: 65_000, critical: 80_000, staleAfter: .max)
+      XCTAssertTrue(zones.record(owner: 7, id: zone, millidegrees: 30_050, now: 10))
+      try withThermalEventTable(1) { table in
+        XCTAssertTrue(table.bind(node: decoded[1].zone.node, owner: 7, zone: zone))
+        XCTAssertEqual(
+          table.notify(
+            &acpi, node: decoded[1].zone.node, value: 0x82, zones: &zones,
+            trips: scratch, margins: margins, now: 11),
+          .deviceAssociationsChanged(zone: zone))
+        XCTAssertEqual(zones.zone(id: zone)?.millidegrees, 30_050)
+      }
+    }
+  }
+
+  /// Event dispatch is interrupt-path lookup work. The fixed node hash keeps
+  /// the last zone's lookup level when the machine's zone count grows; a scan
+  /// of registrations or empty slots diverges.
+  func testEventLookupCostDoesNotGrowWithZoneCapacity() throws {
+    func nanoseconds() -> UInt64 {
+      var time = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    }
+    func measure(_ count: Int) throws -> Double {
+      var acpi = loaded(thermalZoneBlock(count: count))
+      let decoded = try read(&acpi).get()
+      XCTAssertEqual(decoded.count, count)
+      return try withThermalEventTable(count) { table in
+        for (index, zone) in decoded.enumerated() {
+          XCTAssertTrue(table.bind(node: zone.zone.node, owner: 1, zone: UInt64(index + 1)))
+        }
+        // A fixed spread of nodes avoids letting one random collision chain
+        // decide the comparison; 1,280 lookups are enough to measure the
+        // chain walk rather than the clock.
+        let strideBy = max(1, count / 64)
+        var targets: [AcpiNodeID] = []
+        for index in Swift.stride(from: 0, to: count, by: strideBy) {
+          targets.append(decoded[index].zone.node)
+        }
+        var best = UInt64.max
+        for _ in 0..<5 {
+          let start = nanoseconds()
+          var found = 0
+          for _ in 0..<20 {
+            for target in targets {
+              if table.binding(node: target) != nil { found += 1 }
+            }
+          }
+          let elapsed = nanoseconds() - start
+          XCTAssertEqual(found, targets.count * 20)
+          best = min(best, elapsed)
+        }
+        return Double(best) / Double(targets.count * 20)
+      }
+    }
+    let small = try measure(64)
+    let large = try measure(1_024)
+    print("ACPI thermal event lookup: \(small) ns at 64 zones, \(large) at 1,024")
+    XCTAssertLessThan(large, max(small, 50) * 3)
+  }
+}

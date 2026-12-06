@@ -11,9 +11,16 @@ private final class NVMeQueueLane {
 
 /// NVM command set, polling, one admin queue and one I/O queue pair per
 /// hardware queue the composition supplied pages for. Wire queue 0 is
-/// queue identifier 1; wire queue `q` is identifier `q + 1`. Caller
-/// serializes all methods; after timeout/fault keep every pin until the
-/// slot drains DMA.
+/// queue identifier 1; wire queue `q` is identifier `q + 1`.
+///
+/// A namespace whose identification descriptors report the zoned command set
+/// is published with `BlockLimits.zoneBlocks` taken from the selected LBA
+/// format's ZNS Identify entry. Its Tarwin zone actions are issued as exact
+/// single-zone Zone Management Send commands; ordinary namespaces publish
+/// zero zone geometry and refuse those actions in shape validation.
+///
+/// Caller serializes all methods; after timeout/fault keep every pin until
+/// the slot drains DMA.
 public struct NVMeController: ~Copyable {
   private let io: any NVMeAccess, pages: NVMePages
   private var lanes: [NVMeQueueLane]
@@ -58,7 +65,14 @@ public struct NVMeController: ~Copyable {
     // The completion-queue doorbell of the highest supplied pair sits at
     // index 2q+1; the whole doorbell extent must be inside the BAR.
     let doorbellEnd = 0x1000 + UInt64(2 * (1 + pages.ioQueues.count) + 1) * stride + 4
-    guard cap & (1 << 37) != 0, cap >> 48 & 15 == 0, UInt64(depth - 1) <= cap & 65535,
+    // CAP.CSS is a bit vector of the command sets the controller can
+    // expose. The NVM bit is the ordinary block command set; the I/O
+    // command-set-indexed bit admits zoned namespaces. A zoned namespace is
+    // bound through exactly the same queue, read and write machinery, so
+    // either bit can make this controller useful.
+    let commandSets = (cap >> 37) & 0xff
+    guard commandSets & 1 != 0 || commandSets & (1 << 6) != 0,
+      cap >> 48 & 15 == 0, UInt64(depth - 1) <= cap & 65535,
       doorbellEnd <= io.barBytes, io.register(8) >= 0x10100,
       io.register(20) & 1 == 0, io.register(28) & 3 == 0
     else { throw NVMeError.configuration }
@@ -96,12 +110,72 @@ public struct NVMeController: ~Copyable {
         io.pause()
       }
     }
-    func identify(_ cns: UInt32, _ ns: UInt32) throws {
+    func identify(_ cns: UInt32, _ ns: UInt32, csi: UInt32 = 0) throws {
       var cmd = Command(6)
       cmd.ns = ns
       cmd.prp1 = pages.scratch
       cmd.d10 = cns
+      // Identify's CSI occupies byte 3 of dword 11; the CNS-specific
+      // identifier in its low half is zero for every query this driver makes.
+      cmd.d11 = csi << 24
       try execute(cmd)
+    }
+    /// Byte-granular little-endian access to Identify bytes. Namespace
+    /// identification descriptors are packed by byte length, not dword
+    /// alignment; composing aligned dword reads keeps the transport's access
+    /// contract exact without ever asking it for an unaligned wide access.
+    func byte(_ at: UInt64) -> UInt8 {
+      let aligned = at & ~UInt64(3)
+      let shift = Int(at - aligned) * 8
+      return UInt8(truncatingIfNeeded: io.load(aligned) >> shift)
+    }
+    func little32(_ at: UInt64) -> UInt32 {
+      if at & 3 == 0 { return io.load(at) }
+      return UInt32(byte(at)) | UInt32(byte(at + 1)) << 8
+        | UInt32(byte(at + 2)) << 16 | UInt32(byte(at + 3)) << 24
+    }
+    /// The namespace identification descriptor list is the authoritative
+    /// command-set evidence of one namespace. A controller advertising I/O
+    /// command-set-indexed namespaces must provide that descriptor; absence,
+    /// malformed packing, a duplicate or an unknown command set is never
+    /// guessed as ordinary NVM media.
+    func identifyCommandSet(_ ns: UInt32) throws -> UInt8 {
+      let csiRequired = commandSets & (1 << 6) != 0
+      do {
+        try identify(3, ns)
+      } catch NVMeError.command(let status) where [1, 2].contains(status & 0x7ff) {
+        // A controller that neither advertises command-set indexing nor
+        // implements the descriptor list is an ordinary pre-1.3 NVM
+        // controller. When the capability bit is present the missing list is
+        // contradictory firmware evidence instead.
+        guard !csiRequired else { throw NVMeError.configuration }
+        return 0
+      }
+      var reported: UInt8?
+      var position: UInt64 = 0
+      while position + 4 <= 4096 {
+        let header = little32(pages.scratch + position)
+        let type = UInt8(truncatingIfNeeded: header)
+        let length = UInt8(truncatingIfNeeded: header >> 8)
+        if length == 0 { break }
+        guard header & 0xffff_0000 == 0,
+          UInt64(length) <= 4096 - position - 4
+        else { throw NVMeError.configuration }
+        if type == 4 {  // Namespace Identification Descriptor: command set index.
+          guard length == 1, reported == nil else { throw NVMeError.configuration }
+          reported = byte(pages.scratch + position + 4)
+        }
+        position += 4 + UInt64(length)
+      }
+      guard let reported else {
+        guard !csiRequired else { throw NVMeError.configuration }
+        return 0
+      }
+      // This driver implements the NVM command set and the zoned extension
+      // of it. Other I/O command sets have different media semantics and are
+      // not interchangeable merely because their queue machinery matches.
+      guard reported == 0 || reported == 2 else { throw NVMeError.configuration }
+      return reported
     }
     try identify(1, 0)
     let controllerPowerFailBlocks = UInt64(io.load(pages.scratch + 528) & 0xffff) + 1
@@ -201,7 +275,40 @@ public struct NVMeController: ~Copyable {
       }
     }
     let atomicUnit = UInt32(unit)
+    let namespaceReadOnly = (io.load(pages.scratch + 96) >> 24) & 1 != 0
     guard (9...12).contains(shift), format & 65535 == 0 else { throw NVMeError.configuration }
+
+    // Discovering the command set reuses the one pinned Identify page, so
+    // every fact the ordinary Identify Namespace answer contributes must
+    // already have been copied into local storage above. Zoned geometry is
+    // command-set evidence, never inferred from a nonzero zone-like size in
+    // vendor bytes: only a namespace whose descriptor list reports CSI 2 is
+    // zoned, and only its command-set-specific Identify answer supplies the
+    // zone size of the selected LBA format.
+    let commandSet = try identifyCommandSet(ns)
+    var zoneBlocks: UInt64 = 0
+    if commandSet == 2 {
+      try identify(5, ns, csi: 2)
+      let zoneOperationCharacteristics = io.load(pages.scratch) & 0xffff
+      // Any nonzero zone-operation-characteristic bit advertises behavior
+      // outside the zoned contract this driver implements. Refuse such a
+      // namespace at binding rather than accepting media whose required
+      // characteristics the upper layer cannot express.
+      guard zoneOperationCharacteristics == 0 else { throw NVMeError.configuration }
+      // The ZNS command-set-specific Identify Namespace structure reserves
+      // bytes 20...2815 and then carries one sixteen-byte LBA-format entry.
+      // ZSZE is the first eight bytes of the selected format's entry.
+      let formatEntry = pages.scratch + 2816 + UInt64(fmt) * 16
+      zoneBlocks = UInt64(io.load(formatEntry)) | UInt64(io.load(formatEntry + 4)) << 32
+      // ZNS zone size is a count of logical blocks, not the zero-based
+      // encoding used by several other NVMe limit fields. The power-of-two
+      // shape is part of the zoned storage model and keeps zone-index
+      // arithmetic exact; a final short zone remains representable through
+      // BlockLimits' capacity rule.
+      guard zoneBlocks != 0, zoneBlocks <= blocks, zoneBlocks.nonzeroBitCount == 1
+      else { throw NVMeError.configuration }
+    }
+
     // One controller page holds 2^(12 - shift) logical blocks; NLB's
     // sixteen bits cap every command at 65536 blocks regardless of WZSL.
     let zeroBlockShift = maxZeroPageShift + 12 - Int(shift)
@@ -235,8 +342,8 @@ public struct NVMeController: ~Copyable {
         maxVectors: UInt32(prpDataPageCapacity(listPages: listPoolFloor)),
         flush: true, fua: true,
         discard: maxDiscard != 0, zero: writeZeroes,
-        readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0,
-        atomicUnit: atomicUnit)
+        readOnly: namespaceReadOnly,
+        atomicUnit: atomicUnit, zoneBlocks: zoneBlocks)
     else { throw NVMeError.configuration }
     var create = Command(5)
     create.prp1 = pages.cq
@@ -308,7 +415,7 @@ public struct NVMeController: ~Copyable {
     case .flush: opcode = 0
     case .zero: opcode = 8
     case .discard: opcode = 9
-    default: throw NVMeError.configuration
+    case .zone: opcode = 0x79  // Zone Management Send.
     }
     var cmd = Command(opcode)
     var payload = PrivatePayload.none
@@ -344,6 +451,25 @@ public struct NVMeController: ~Copyable {
       guard r.blocks <= UInt64(maxDiscardBlocks) else { throw NVMeError.configuration }
       cmd.d11 = 4  // Single range (NR=0), Deallocate attribute.
       payload = .deallocate(lba: r.lba, blocks: UInt32(r.blocks))
+    } else if r.op == .zone {
+      // Zone Management Send carries the zone's starting LBA in the same
+      // SLBA fields as a data command, while its action is byte 0 of dword
+      // 13. The block wire names exactly one whole zone, so Select All is
+      // never set: a broadcast-looking action cannot hide behind a malformed
+      // range. Tarwin's action names are semantic; the NVMe values below are
+      // the wire encoding, not a raw passthrough of the upper-layer enum.
+      let action: UInt32 =
+        switch r.payload.zone {
+        case .close: 1
+        case .finish: 2
+        case .open: 3
+        case .reset: 4
+        case .none: 0
+        }
+      guard action != 0 else { throw NVMeError.configuration }
+      cmd.d10 = UInt32(truncatingIfNeeded: r.lba)
+      cmd.d11 = UInt32(r.lba >> 32)
+      cmd.d13 = action
     } else if r.op != .flush {
       cmd.d10 = UInt32(truncatingIfNeeded: r.lba)
       cmd.d11 = UInt32(r.lba >> 32)

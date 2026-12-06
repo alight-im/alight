@@ -20,6 +20,10 @@ public protocol ProbeVerifiedBacking: ~Copyable {
   func pinVerifiedProbeMap(_ memory: UnsafePointer<ObjectHeader>, bytes: UInt64) -> ProbeMapMemory?
   func unpinVerifiedProbeMap(_ token: UInt64)
   func verifiedProbeMapKey() -> (UInt64, UInt64)
+  /// The kernel's installed stack-protector guard and the address of its
+  /// nonreturning `__stack_chk_fail` entry. The vector copies both while it
+  /// is writable; zero is never a valid protection state.
+  func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64)
 }
 
 /// A `ProbeCallMachine` composed from the kernel's existing `CallMachine`,
@@ -72,8 +76,11 @@ public struct VerifiedProbeMachine<
   }
 
   public func sealProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool {
-    guard installProbeHelperVector(belowText: text),
-      installedProbeHelperVectorIsExact(belowText: text),
+    let protection = unsafe backing.verifiedProbeStackProtection()
+    guard installProbeHelperVector(
+      belowText: text, stackGuard: protection.guard, stackFailure: protection.failure),
+      installedProbeHelperVectorIsExact(
+        belowText: text, stackGuard: protection.guard, stackFailure: protection.failure),
       let vector = probeHelperVectorPage(belowText: text)
     else { return false }
     guard unsafe backing.sealVerifiedProbeHelperVector(vector) else { return false }

@@ -253,6 +253,40 @@ public struct ThermalZones: ~Copyable {
     return true
   }
 
+  /// Forget the zone's current sample with the owner's authority. This is
+  /// not the failed-read path of a polled sensor (that sample is allowed to
+  /// age out); it is for an event whose meaning is "the input changed" when
+  /// the replacement measurement or threshold table cannot be read. Keeping
+  /// the old value forever would contradict the event, while dropping the
+  /// zone would drop the constraint. A zone with no sample evaluates as
+  /// incomplete input and therefore fails closed to Critical.
+  public mutating func invalidateSample(owner: UInt64, id: UInt64) -> Bool {
+    guard let slot = liveSlot(id), var zone = slots[slot].zone, zone.owner == owner else {
+      return false
+    }
+    zone.millidegrees = nil
+    zone.sampledAt = nil
+    slots[slot].zone = zone
+    return true
+  }
+
+  /// Replace the zone's validated thresholds with the owner's authority.
+  /// The ordering rule is exactly the registration rule, and the sample is
+  /// preserved: a firmware threshold-change event does not mean that the
+  /// temperature measurement itself is unknown. False changes nothing.
+  public mutating func updateThresholds(
+    owner: UInt64, id: UInt64, fair: Int, serious: Int, critical: Int
+  ) -> Bool {
+    guard fair < serious, serious < critical,
+      let slot = liveSlot(id), let zone = slots[slot].zone, zone.owner == owner
+    else { return false }
+    slots[slot].zone = ThermalZoneState(
+      id: zone.id, owner: zone.owner, origin: zone.origin, role: zone.role,
+      fair: fair, serious: serious, critical: critical, staleAfter: zone.staleAfter,
+      millidegrees: zone.millidegrees, sampledAt: zone.sampledAt)
+    return true
+  }
+
   public mutating func remove(owner: UInt64, id: UInt64) -> Bool {
     guard let slot = liveSlot(id), slots[slot].zone?.owner == owner else { return false }
     retireSlot(slot)

@@ -31,11 +31,11 @@ enum ProbeVerificationAndTrust {
         DocText("Backing protection").docHeading(1).tocID("backing-protection")
 
         DocText(#"""
-        Authentication does not itself make memory safe to execute. `ProbeVerifiedBackingStore` reserves fixed range and pin slots before invoking platform primitives, refuses overlapping executable ranges, synchronizes instruction fetch before writable-to-executable transition, installs the helper vector byte-for-byte and seals it read-only before sealing text, and requires exact live spans or nonzero pin tokens for unseal and unpin. Failure leaves text unsealed or rolls the vector seal back atomically from the caller's view.
+        Authentication does not itself make memory safe to execute. `ProbeVerifiedBackingStore` reserves fixed range and pin slots before invoking platform primitives, refuses overlapping executable ranges, synchronizes instruction fetch before writable-to-executable transition, installs the helper vector byte-for-byte — helper entries, the boot-installed stack-protector guard and the kernel failure entry — and seals it read-only before sealing text, and requires exact live spans or nonzero pin tokens for unseal and unpin. Failure leaves text unsealed or rolls the vector seal back atomically from the caller's view.
         """#)
 
         DocText(#"""
-        The helper vector is part of the sandbox, not an optimization. Signed probe text reaches kernel helpers only through the read-only vector page directly below the text. Comparing the installed vector before sealing catches corruption or partial installation before the sandbox boundary is armed.
+        The helper vector is part of the sandbox, not an optimization. Signed probe text reaches kernel helpers only through the read-only vector page directly below the text; the same page supplies the guard value and nonreturning failure entry used by compiler-generated frame checks. Comparing the installed vector before sealing catches corruption or partial installation before the sandbox boundary is armed.
         """#)
 
         DocText("Remaining integration evidence").docHeading(1).tocID("remaining-integration-evidence")
