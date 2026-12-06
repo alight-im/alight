@@ -202,5 +202,19 @@ enum DecisionsConversionIntegrity {
         DocText(#"""
         The round-13 strict render gate passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,206 flat nodes, 9,510 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
         """#)
+
+        DocText("Round-14 compiled-artifact verification").docHeading(2).tocID("round-14-compiled-artifact-verification")
+
+        DocText(#"""
+        Round 14 synced the workspace cleanly to main sequence 23979 and repeated the mission-specific audit against the unchanged `docs/decisions.md` digest recorded above. The independent source audit again found exactly the nine row-start lines TJ-001 through TJ-009 on physical lines 8 through 16, exactly one digest-named page for each in the `tj` shard, correct filename digests from the raw row bytes, correct source-line provenance, exact Decision and Reason payloads, the TJ shard's nine links exactly in source order and no volatile direct TJ row links in the stable Tessera context.
+        """#)
+
+        DocText(#"""
+        The same round audited the compiled renderer catalog rather than only the Swift sources. Each of the nine compiled TJ row pages contained exactly its source Decision and Reason cell as a compiled markdown-format node in source order, with no extra source-cell markdown node and with the correct line provenance retained in the compiled page. The catalog's 3,152 page identifiers, titles and paths were unique, and the strict compiler reported zero diagnostics.
+        """#)
+
+        DocText(#"""
+        The round-14 strict render gate passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,210 flat nodes, 9,511 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
+        """#)
     }
 }
