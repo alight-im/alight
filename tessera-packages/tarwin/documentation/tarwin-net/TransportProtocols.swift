@@ -26,7 +26,7 @@ enum TarwinNetTransportGuide {
         DocText("UDP and datagrams").docHeading(1).tocID("udp")
 
         DocText(#"""
-        UDP endpoints bind exact address-family tuples, support connected default peers, batch sends and receives, multicast membership, broadcast authorization, hop limits, DSCP marking, packet transmit times, receive timestamps and error reporting. Wildcard addresses are input wildcards, never evidence of an output source: output source selection uses assigned interface inventory and fails closed when none exists.
+        UDP endpoints bind exact address-family tuples, support connected default peers, batch sends and receives, multicast membership, broadcast authorization, hop limits, DSCP marking, packet transmit times, receive timestamps and error reporting. Wildcard addresses are input wildcards, never evidence of an output source: output source selection uses assigned interface inventory and fails closed when none exists. In worker composition that inventory is fixed `InterfaceAddressList` memory rather than an unbounded array; replacement beyond the generation's limit is refused atomically, while IPv4, IPv6 link-local and RFC 8981 temporary-address selection preserve assignment order.
         """#)
 
         DocText(#"""

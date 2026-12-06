@@ -446,7 +446,9 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
     }
     #expect(count == 4)
     #expect(UInt32(littleEndian: read) == 1)
-    // A value of the wrong width is refused by the kernel.
+    // A u32-shaped option of the wrong width is a local wire-shape refusal:
+    // no kernel entry is made for it.
+    let entries = kernel.gateEntries
     var wide = UInt64(1)
     #expect(
       failure {
@@ -454,6 +456,107 @@ private func loopback(_ port: UInt16) -> NetAddress { NetAddress(ipv4: (127, 0, 
           try tessera.endpointSetOption(endpoint, option: .noDelay, value: $0)
         }
       }?.code == .invalidArgument)
+    #expect(kernel.gateEntries == entries)
+
+    // The keep-alive selectors are public typed options of the same u32
+    // contract, and the production kernel state reads back what was set.
+    var probes = UInt32(7).littleEndian
+    try withUnsafeBytes(of: &probes) {
+      try tessera.endpointSetOption(endpoint, option: .keepAliveCount, value: $0)
+    }
+    var readProbes = UInt32(0)
+    let probeBytes = try withUnsafeMutableBytes(of: &readProbes) {
+      try tessera.endpointGetOption(endpoint, option: .keepAliveCount, out: $0)
+    }
+    #expect(probeBytes == 4)
+    #expect(UInt32(littleEndian: readProbes) == 7)
+  }
+}
+
+@Test func variableEndpointOptionsKeepTheirExactWireShapes() throws {
+  for isa in everyISA {
+    let kernel = NetworkKernel()
+    kernel.entitlements = client
+    var tessera = kernel.tessera(isa: isa)
+    let endpoint = try tessera.endpointCreate(family: .ipv4, protocol: .udp)
+
+    // BindToInterface is the one string-valued option. The loopback worker's
+    // exact name round-trips through the production endpoint decoder.
+    let interfaceName = Array("lo".utf8)
+    try interfaceName.withUnsafeBytes {
+      try tessera.endpointSetOption(endpoint, option: .bindToInterface, value: $0)
+    }
+    var interfaceOut = [UInt8](repeating: 0, count: 8)
+    let interfaceBytes = try interfaceOut.withUnsafeMutableBytes {
+      try tessera.endpointGetOption(endpoint, option: .bindToInterface, out: $0)
+    }
+    #expect(Array(interfaceOut.prefix(interfaceBytes)) == interfaceName)
+
+    // Malformed UTF-8 and a NetAddress without its trailing interface word
+    // are malformed option values, so neither enters the kernel.
+    let malformedName: [UInt8] = [0xC0, 0xAF]
+    let entries = kernel.gateEntries
+    #expect(
+      failure {
+        try malformedName.withUnsafeBytes {
+          try tessera.endpointSetOption(endpoint, option: .bindToInterface, value: $0)
+        }
+      }?.code == .invalidArgument)
+    var group = NetAddress(ipv4: (224, 0, 0, 1), port: 0)
+    #expect(
+      failure {
+        try withUnsafeBytes(of: &group) {
+          try tessera.endpointSetOption(endpoint, option: .multicastJoin, value: $0)
+        }
+      }?.code == .invalidArgument)
+    #expect(kernel.gateEntries == entries)
+
+    // Exactly NetAddress + interface reaches the kernel decoder. The test
+    // worker's interface number is 1, so membership is actually joined.
+    let membership = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: NetAddress.byteCount + 4, alignment: 8)
+    defer { membership.deallocate() }
+    withUnsafeBytes(of: &group) { membership.copyMemory(from: $0) }
+    var interface = UInt32(1).littleEndian
+    withUnsafeBytes(of: &interface) {
+      membership.baseAddress!.advanced(by: NetAddress.byteCount)
+        .copyMemory(from: $0.baseAddress!, byteCount: 4)
+    }
+    let admitted = kernel.gateEntries
+    try tessera.endpointSetOption(
+      endpoint, option: .multicastJoin, value: UnsafeRawBufferPointer(membership))
+    #expect(kernel.gateEntries == admitted + 1)
+  }
+}
+
+@Test func undefinedEndpointFlagsAndOptionWidthsNeverEnterTheKernel() throws {
+  for isa in everyISA {
+    let kernel = NetworkKernel()
+    kernel.entitlements = client
+    var tessera = kernel.tessera(isa: isa)
+    let endpoint = try tessera.endpointCreate(family: .ipv4, protocol: .udp)
+    let port = Handle(raw: kernel.object(kind: TarwinKind.port, rights: 15)!.handle)
+    let payload = Pinned("x")
+    let entries = kernel.gateEntries
+
+    #expect(
+      failure {
+        try tessera.endpointSend(
+          endpoint, buffers: payload.buffers, flags: SendFlags(rawValue: 1 << 7), port: port,
+          key: 1)
+      }?.code == .invalidArgument)
+    #expect(
+      failure {
+        try tessera.endpointReceive(
+          endpoint, buffers: payload.buffers, flags: ReceiveFlags(rawValue: 1 << 7), port: port,
+          key: 2)
+      }?.code == .invalidArgument)
+    #expect(
+      failure {
+        try tessera.endpointCreate(
+          family: .ipv4, protocol: .udp, options: EndpointOptions(rawValue: 1 << 7))
+      }?.code == .invalidArgument)
+    #expect(kernel.gateEntries == entries)
   }
 }
 

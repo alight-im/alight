@@ -101,47 +101,60 @@ public struct HostedUEFITables: Equatable, Sendable {
 /// admission (`admitUEFIRuntimeServices`) validates the bytes, so a hosted
 /// composition proves the complete handoff path — signature, revision,
 /// header, checksum, placement and required-service evidence — rather than a
-/// value constructed already admitted. Nil when the buffer cannot hold both
-/// tables. `offered` names the entry points published; a firmware that omits
-/// a required service is a useful negative-test machine, so the writer does
-/// not correct it.
+/// value constructed already admitted. `systemTableOffset` is the system
+/// table's physical address within the zero-indexed pinned window and must
+/// be eight-byte aligned; the runtime-services pointer is the corresponding
+/// nonzero physical table address, never a relative offset mistaken for one.
+/// Nil when the buffer cannot hold both tables at that address. `offered`
+/// names the entry points published; a firmware that omits a required service
+/// is a useful negative-test machine, so the writer does not correct it.
 public func publishHostedUEFITables(
   into buffer: UnsafeMutableRawBufferPointer,
+  systemTableOffset: Int = 0,
   offered: HostedRuntimeServiceSet = .all
 ) -> HostedUEFITables? {
-  guard buffer.count >= hostedUEFITableWindowBytes, buffer.baseAddress != nil else { return nil }
-  for index in 0..<hostedUEFITableWindowBytes { buffer[index] = 0 }
+  // The buffer is the pinned physical window indexed from zero. The system
+  // table may sit at a nonzero physical address in it; the runtime pointer
+  // is therefore an address in that window, never merely a relative offset.
+  guard systemTableOffset >= 0, systemTableOffset % 8 == 0,
+    systemTableOffset <= buffer.count,
+    buffer.count - systemTableOffset >= hostedUEFITableWindowBytes,
+    buffer.baseAddress != nil
+  else { return nil }
+  for index in 0..<hostedUEFITableWindowBytes { buffer[systemTableOffset + index] = 0 }
 
   // The system table: signature, revision 2.x, the full header and the
   // runtime services pointer at its architected offset. Nothing else of the
   // table is live after the handoff, so the remaining words stay zero.
-  writeLE(buffer, 0, UEFITableLayout.systemTableSignature, bytes: 8)
-  writeLE(buffer, 8, 2 << 16, bytes: 4)
-  writeLE(buffer, 12, UInt64(hostedUEFISystemTableBytes), bytes: 4)
-  writeLE(buffer, Int(UEFITableLayout.runtimeServicesPointerOffset), UInt64(hostedUEFIRuntimeTableOffset), bytes: 8)
+  let system = systemTableOffset
+  let runtime = systemTableOffset + hostedUEFIRuntimeTableOffset
+  writeLE(buffer, system, UEFITableLayout.systemTableSignature, bytes: 8)
+  writeLE(buffer, system + 8, 2 << 16, bytes: 4)
+  writeLE(buffer, system + 12, UInt64(hostedUEFISystemTableBytes), bytes: 4)
+  writeLE(
+    buffer, system + Int(UEFITableLayout.runtimeServicesPointerOffset), UInt64(runtime), bytes: 8)
   let systemCRC = hostedTableCRC32(
-    UnsafeRawBufferPointer(rebasing: buffer[0..<hostedUEFISystemTableBytes]),
+    UnsafeRawBufferPointer(rebasing: buffer[system..<(system + hostedUEFISystemTableBytes)]),
     zeroing: Int(UEFITableLayout.checksumOffset)..<(Int(UEFITableLayout.checksumOffset) + 4))
-  writeLE(buffer, Int(UEFITableLayout.checksumOffset), UInt64(systemCRC), bytes: 4)
+  writeLE(buffer, system + Int(UEFITableLayout.checksumOffset), UInt64(systemCRC), bytes: 4)
 
   // The runtime services table: the header and one entry point per
   // service in declaration order, zero where firmware does not offer it.
-  let base = hostedUEFIRuntimeTableOffset
-  writeLE(buffer, base, UEFITableLayout.runtimeServicesSignature, bytes: 8)
-  writeLE(buffer, base + 8, 2 << 16, bytes: 4)
-  writeLE(buffer, base + 12, UInt64(hostedUEFIRuntimeTableBytes), bytes: 4)
+  writeLE(buffer, runtime, UEFITableLayout.runtimeServicesSignature, bytes: 8)
+  writeLE(buffer, runtime + 8, 2 << 16, bytes: 4)
+  writeLE(buffer, runtime + 12, UInt64(hostedUEFIRuntimeTableBytes), bytes: 4)
   var raw: UInt8 = 0
   while raw < 14 {
     if let service = UEFIRuntimeService(rawValue: raw), offered.contains(hostedServiceBit(service)) {
-      writeLE(buffer, base + Int(service.tableOffset), hostedUEFIEntryPoint(service), bytes: 8)
+      writeLE(buffer, runtime + Int(service.tableOffset), hostedUEFIEntryPoint(service), bytes: 8)
     }
     raw += 1
   }
   let runtimeCRC = hostedTableCRC32(
-    UnsafeRawBufferPointer(rebasing: buffer[base..<(base + hostedUEFIRuntimeTableBytes)]),
+    UnsafeRawBufferPointer(rebasing: buffer[runtime..<(runtime + hostedUEFIRuntimeTableBytes)]),
     zeroing: Int(UEFITableLayout.checksumOffset)..<(Int(UEFITableLayout.checksumOffset) + 4))
-  writeLE(buffer, base + Int(UEFITableLayout.checksumOffset), UInt64(runtimeCRC), bytes: 4)
-  return HostedUEFITables(systemTableOffset: 0, runtimeTableOffset: UInt64(base))
+  writeLE(buffer, runtime + Int(UEFITableLayout.checksumOffset), UInt64(runtimeCRC), bytes: 4)
+  return HostedUEFITables(systemTableOffset: UInt64(system), runtimeTableOffset: UInt64(runtime))
 }
 
 // MARK: - The calling-convention transition
@@ -331,30 +344,35 @@ public struct HostedRuntimeServiceInvoker: Sendable {
   ) -> UInt64 {
     guard let units = readVariableName(name) else { return UEFIStatus.invalidParameter.rawValue }
     let key = HostedVariableKey(name: units, vendor: readGUID(vendor))
-    let capacity = Int(readMemory(dataSize, 0, bytes: 8))
-    guard capacity <= 64 * 1024 * 1024 else { return UEFIStatus.invalidParameter.rawValue }
-    var storage = [UInt8](repeating: 0, count: capacity)
-    let answer = storage.withUnsafeMutableBytes { buffer in
-      access.getVariable(key, into: buffer)
+    let capacityWord = readMemory(dataSize, 0, bytes: 8)
+    guard capacityWord <= UInt64(Int.max) else { return UEFIStatus.invalidParameter.rawValue }
+    let capacity = Int(capacityWord)
+    let answer: HostedVariableRead
+    if data == 0 {
+      // A null data pointer is the sizing form: the firmware still answers
+      // attributes and the required size, but no bytes can be copied.
+      answer = access.getVariable(key, into: UnsafeMutableRawBufferPointer(start: nil, count: 0))
+    } else {
+      guard let pointer = UnsafeMutableRawPointer(bitPattern: UInt(data)) else {
+        return UEFIStatus.invalidParameter.rawValue
+      }
+      // Firmware writes directly into the caller's buffer. Copying through a
+      // capacity-sized staging allocation would make the cost of a small
+      // variable proportional to the caller's claim rather than its data.
+      answer = access.getVariable(
+        key, into: UnsafeMutableRawBufferPointer(start: pointer, count: capacity))
     }
     if attributes != 0 {
       writeMemory(attributes, 0, UInt64(answer.attributes.rawValue), bytes: 4)
     }
     writeMemory(dataSize, 0, UInt64(answer.byteCount), bytes: 8)
-    if answer.status == .success, data != 0, answer.byteCount <= capacity {
-      guard let pointer = UnsafeMutableRawPointer(bitPattern: UInt(data)) else {
-        return UEFIStatus.invalidParameter.rawValue
-      }
-      for index in 0..<answer.byteCount {
-        pointer.advanced(by: index).storeBytes(of: storage[index], as: UInt8.self)
-      }
-    }
     return answer.status.code
   }
 
   private func getNextVariableName(nameSize: UInt64, name: UInt64, vendor: UInt64) -> UInt64 {
-    let capacity = Int(readMemory(nameSize, 0, bytes: 8))
-    guard capacity >= 2, capacity <= 131_072 else { return UEFIStatus.invalidParameter.rawValue }
+    let capacityWord = readMemory(nameSize, 0, bytes: 8)
+    guard capacityWord >= 2, capacityWord <= 131_072 else { return UEFIStatus.invalidParameter.rawValue }
+    let capacity = Int(capacityWord)
     guard let units = readVariableName(name, scanLimit: capacity) else {
       return UEFIStatus.invalidParameter.rawValue
     }
@@ -379,22 +397,24 @@ public struct HostedRuntimeServiceInvoker: Sendable {
     guard let units = readVariableName(name), !units.isEmpty else {
       return UEFIStatus.invalidParameter.rawValue
     }
-    guard dataSize <= 64 * 1024 * 1024 else { return UEFIStatus.invalidParameter.rawValue }
-    var bytes = [UInt8](repeating: 0, count: Int(dataSize))
-    if dataSize != 0 {
-      guard let pointer = UnsafeRawPointer(bitPattern: UInt(data)) else {
-        return UEFIStatus.invalidParameter.rawValue
-      }
-      for index in 0..<Int(dataSize) {
-        bytes[index] = pointer.load(fromByteOffset: index, as: UInt8.self)
-      }
-    }
+    guard dataSize <= UInt64(Int.max) else { return UEFIStatus.invalidParameter.rawValue }
     let key = HostedVariableKey(name: units, vendor: readGUID(vendor))
-    return bytes.withUnsafeBytes { buffer in
-      access.setVariable(
-        key, attributes: HostedVariableAttributes(rawValue: UInt32(attributes)), data: buffer
+    let variableAttributes = HostedVariableAttributes(rawValue: UInt32(attributes))
+    if dataSize == 0 {
+      return access.setVariable(
+        key, attributes: variableAttributes,
+        data: UnsafeRawBufferPointer(start: nil, count: 0)
       ).code
     }
+    guard let pointer = UnsafeRawPointer(bitPattern: UInt(data)) else {
+      return UEFIStatus.invalidParameter.rawValue
+    }
+    // Firmware consumes the input during the call; no intermediate copy of
+    // the variable is part of the interface transition.
+    return access.setVariable(
+      key, attributes: variableAttributes,
+      data: UnsafeRawBufferPointer(start: pointer, count: Int(dataSize))
+    ).code
   }
 
   private func queryVariableInfo(

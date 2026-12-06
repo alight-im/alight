@@ -177,3 +177,91 @@ public func acpiProfile(
   }
   return total
 }
+
+// Instantiates the device wake-resource decoder over the same concrete host.
+// AML interpretation is cold boot work and may allocate; fixed output
+// validation, exact GPE/reference representation and publication remain part
+// of the embedded object profile.
+public func acpiWakeProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ devices: UnsafeMutablePointer<AcpiDeviceWake>, _ deviceCount: Int,
+  _ powerResources: UnsafeMutablePointer<AcpiNodeID>, _ resourceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiDeviceWakeResources(
+    &acpi,
+    devices: UnsafeMutableBufferPointer(start: devices, count: deviceCount),
+    powerResources: UnsafeMutableBufferPointer(start: powerResources, count: resourceCount))
+  {
+    return tables.deviceCount + tables.referenceCount
+  }
+  return 0
+}
+
+// Instantiates `_PR0`…`_PR3` device power-resource list decoding in the same
+// embedded object profile, including reference validation and fixed flat
+// output publication.
+public func acpiDevicePowerResourceProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ lists: UnsafeMutablePointer<AcpiDevicePowerResourceList>, _ listCount: Int,
+  _ powerResources: UnsafeMutablePointer<AcpiNodeID>, _ resourceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiDevicePowerResources(
+    &acpi,
+    lists: UnsafeMutableBufferPointer(start: lists, count: listCount),
+    powerResources: UnsafeMutableBufferPointer(start: powerResources, count: resourceCount))
+  {
+    return tables.listCount + tables.referenceCount
+  }
+  return 0
+}
+
+// Instantiates control-method battery static decoding in the embedded object
+// profile, including flat string publication. `_BST` itself is a runtime ACPI
+// effect read by the battery driver rather than a boot-table scan.
+public func acpiBatteryProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ batteries: UnsafeMutablePointer<AcpiBatteryInformation>, _ batteryCount: Int,
+  _ stringBytes: UnsafeMutablePointer<UInt8>, _ byteCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiBatteryInformation(
+    &acpi,
+    batteries: UnsafeMutableBufferPointer(start: batteries, count: batteryCount),
+    stringBytes: UnsafeMutableBufferPointer(start: stringBytes, count: byteCount))
+  {
+    return tables.batteryCount + tables.stringByteCount
+  }
+  return 0
+}
+
+// Instantiates power-source static/topology decoding in the embedded object
+// profile. `_PSR` remains a runtime machine read outside the boot scan.
+public func acpiPowerSourceProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ sources: UnsafeMutablePointer<AcpiPowerSource>, _ sourceCount: Int,
+  _ stringBytes: UnsafeMutablePointer<UInt8>, _ byteCount: Int,
+  _ consumers: UnsafeMutablePointer<AcpiNodeID>, _ consumerCount: Int,
+  _ redundancy: UnsafeMutablePointer<AcpiNodeID>, _ redundancyCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiPowerSources(
+    &acpi,
+    sources: UnsafeMutableBufferPointer(start: sources, count: sourceCount),
+    stringBytes: UnsafeMutableBufferPointer(start: stringBytes, count: byteCount),
+    consumers: UnsafeMutableBufferPointer(start: consumers, count: consumerCount),
+    redundancy: UnsafeMutableBufferPointer(start: redundancy, count: redundancyCount))
+  {
+    return tables.sourceCount + tables.consumerReferenceCount + tables.redundancyReferenceCount
+  }
+  return 0
+}

@@ -145,7 +145,10 @@ public final class NetWorker {
   /// Valid addresses composition has assigned to this interface generation.
   /// They are the only source inventory a wildcard or unbound endpoint may
   /// use; the network service updates them whenever address policy changes.
-  private var interfaceAddresses: [InterfaceAddress] = []
+  /// The inventory itself is fixed owner memory (decision NET-134); the
+  /// hosted store only retains that memory while this worker lives.
+  private let interfaceAddressStore: InterfaceAddressStore
+  private let interfaceAddresses: InterfaceAddressList
 
   /// One attached packet filter. The handler is the probe dispatcher or a
   /// composition test double; this layer never executes unverified native
@@ -188,10 +191,25 @@ public final class NetWorker {
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
     rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
-    interfaceOffloads: InterfaceOffloads? = nil
+    interfaceOffloads: InterfaceOffloads? = nil,
+    interfaceAddressLimit: Int = InterfaceAddressList.limitBound
   ) {
+    // Invariant: the fixed composition capacity below is positive and far
+    // under the table's arithmetic bound, so its measured storage formats.
+    fastOpenCookieStore = TcpFastOpenCookieStore(capacity: Self.fastOpenCookieLimit)!
+    guard let interfaceAddressStore = InterfaceAddressStore(limit: interfaceAddressLimit)
+    else { preconditionFailure("interface-address memory does not format") }
+    self.interfaceAddressStore = interfaceAddressStore
+    interfaceAddresses = interfaceAddressStore.list
     func word() -> UInt64 { UInt64(entropy().0) << 32 | UInt64(entropy().0) }
-    pump = NetPump(capacity: capacity, demuxKey: (word(), word()))
+    // Loopback reinjection memory exactly covers the worker-created fair
+    // queue below: sixty-four frames of the largest packet this IP stack can
+    // emit on the link. A larger caller-supplied bridge simply experiences
+    // honest reinjection backpressure and remains queued for a later pass.
+    let loopbackFrameBytes = min(65_535, max(2048, Int(linkMtu)))
+    pump = NetPump(
+      capacity: capacity, demuxKey: (word(), word()),
+      loopbackPackets: 64, loopbackBytes: 64 * loopbackFrameBytes)
     // Every promoted stream occupies one connection-table slot until it is
     // accepted or reset, so the table capacity is the exact worst-case accept
     // queue size. Sizing it once makes the worker's promotion memory fixed
@@ -273,17 +291,30 @@ public final class NetWorker {
       bridge: bridge, entropy: entropy, interfaceName: registration.name,
       fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
       rssIngress: steering, loopback: registration.kind == .loopback,
-      linkMtu: linkMtu, interfaceOffloads: registration.offloads)
-    interfaceAddresses = registration.addresses
+      linkMtu: linkMtu, interfaceOffloads: registration.offloads,
+      interfaceAddressLimit: registration.addressLimit)
+    // A NetInterface's own fixed list enforces the same limit as it is
+    // mutated, so this initial replacement cannot fail.
+    _ = updateInterfaceAddresses(registration.addresses)
   }
 
   /// Replace the source-address inventory for this interface generation.
   /// Address assignment is serialized network-service policy; the worker
   /// stores only the current facts and never derives them from traffic.
-  public func updateInterfaceAddresses(_ addresses: [InterfaceAddress]) {
-    interfaceAddresses = addresses
+  /// False, changing nothing, means the replacement names more records than
+  /// the generation's fixed interface inventory holds.
+  @discardableResult
+  public func updateInterfaceAddresses(_ addresses: [InterfaceAddress]) -> Bool {
+    guard addresses.count <= interfaceAddresses.limit else { return false }
+    interfaceAddresses.removeAll()
+    for address in addresses {
+      // Capacity was proven above and reassignment of a duplicate only
+      // refreshes that record, so admission cannot fail after validation.
+      _ = interfaceAddresses.assign(address, at: clock)
+    }
     pump.setMembershipSource(membershipSource(.v4), interface: UInt64(interface), family: .v4)
     pump.setMembershipSource(membershipSource(.v6), interface: UInt64(interface), family: .v6)
+    return true
   }
 
   // MARK: - packet-filter hooks (§21.3, §27.3)
@@ -476,27 +507,37 @@ public final class NetWorker {
   public func sourceAddress(forRemote remote: [UInt8], at now: UInt64) -> [UInt8]? {
     let family: IpFamily = remote.count == 4 ? .v4 : remote.count == 16 ? .v6 : .v4
     guard remote.count == 4 || remote.count == 16 else { return nil }
-    let candidates = interfaceAddresses.filter {
-      $0.family == family && $0.valid(at: now) && $0.preferred(at: now)
-        && !Self.isUnspecifiedAddress($0.bytes)
+    var first: InterfaceAddress?
+    var firstLoopback: InterfaceAddress?
+    var firstLinkLocal: InterfaceAddress?
+    var firstOrdinary: InterfaceAddress?
+    var firstTemporary: InterfaceAddress?
+    var position = 0
+    while position < interfaceAddresses.count {
+      let candidate = interfaceAddresses[position]
+      position += 1
+      guard candidate.family == family, candidate.valid(at: now), candidate.preferred(at: now),
+        !Self.isUnspecifiedAddress(candidate.bytes)
+      else { continue }
+      if first == nil { first = candidate }
+      let loopback = Self.isLoopbackAddress(candidate.bytes)
+      let linkLocal = Self.isLinkLocalAddress(candidate.bytes)
+      if loopback, firstLoopback == nil { firstLoopback = candidate }
+      if linkLocal, firstLinkLocal == nil { firstLinkLocal = candidate }
+      guard !loopback, !linkLocal else { continue }
+      if firstOrdinary == nil { firstOrdinary = candidate }
+      if family == .v6, candidate.temporary, firstTemporary == nil {
+        firstTemporary = candidate
+      }
     }
-    guard !candidates.isEmpty else { return nil }
-    if Self.isLoopbackAddress(remote),
-      let loopback = candidates.first(where: { Self.isLoopbackAddress($0.bytes) })
-    { return loopback.bytes }
-    if Self.isLinkLocalAddress(remote),
-      let linkLocal = candidates.first(where: { Self.isLinkLocalAddress($0.bytes) })
-    { return linkLocal.bytes }
+    guard first != nil else { return nil }
+    if Self.isLoopbackAddress(remote), let loopback = firstLoopback { return loopback.bytes }
+    if Self.isLinkLocalAddress(remote), let linkLocal = firstLinkLocal { return linkLocal.bytes }
     // RFC 8981: a valid preferred temporary address is the ordinary
     // outgoing source before the stable address of the same scope. It does
     // not override exact loopback or link-local selection above.
-    let ordinary = candidates.filter {
-      !Self.isLinkLocalAddress($0.bytes) && !Self.isLoopbackAddress($0.bytes)
-    }
-    if family == .v6, let temporary = ordinary.first(where: { $0.temporary }) {
-      return temporary.bytes
-    }
-    return ordinary.first?.bytes ?? candidates.first?.bytes
+    if let temporary = firstTemporary { return temporary.bytes }
+    return firstOrdinary?.bytes ?? first?.bytes
   }
 
   /// RFC 4443 §2.2 source selection for ICMPv6 errors originated by this
@@ -507,8 +548,15 @@ public final class NetWorker {
     replyDestination: [UInt8], originalDestination: [UInt8], at now: UInt64
   ) -> [UInt8]? {
     guard replyDestination.count == 16, originalDestination.count == 16 else { return nil }
-    let assigned = interfaceAddresses.contains {
-      $0.family == .v6 && $0.bytes == originalDestination && $0.valid(at: now)
+    var assigned = false
+    var position = 0
+    while position < interfaceAddresses.count {
+      let address = interfaceAddresses[position]
+      position += 1
+      if address.family == .v6 && address.bytes == originalDestination && address.valid(at: now) {
+        assigned = true
+        break
+      }
     }
     if assigned { return originalDestination }
     return sourceAddress(forRemote: replyDestination, at: now)
@@ -1636,7 +1684,8 @@ public final class NetWorker {
     }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     let fastOpen = fastOpenStart(
-      remote: remote, remotePort: remotePort, enabled: pendingFastOpenEnabled(koid), at: now)
+      remote: path.remoteAddress, remotePort: remotePort, enabled: pendingFastOpenEnabled(koid),
+      at: now)
     pump.connect(id, at: now, fastOpen: fastOpen) { self.publishEgress($0) }
     rebind(koid, to: .stream(connection: id, session: nil))
     // TCP connect turns a wildcard or absent bind into the exact connected
@@ -2136,21 +2185,17 @@ public final class NetWorker {
     return false
   }
 
-  /// Bounded FIFO client cookie cache. Keys are exact remote address bytes
-  /// plus port; port-specific failure cannot poison another service. The
-  /// bound is composition memory policy, not protocol state.
-  private var fastOpenCookies: [[UInt8]: (cookie: [UInt8], expiry: UInt64)] = [:]
-  private var fastOpenCookieOrder: [[UInt8]] = []
+  /// Bounded FIFO client cookie cache. Keys are exact remote wire identity
+  /// — address family, every address bit and port — so port-specific failure
+  /// cannot poison another service. The fixed table is the kernel mechanism
+  /// (decision NET-132); the hosted worker merely owns its measured words.
+  private let fastOpenCookieStore: TcpFastOpenCookieStore
   private static let fastOpenCookieLimit = 128
 
-  private func fastOpenCacheKey(remote: [UInt8], remotePort: UInt16) -> [UInt8] {
-    [UInt8(remote.count)] + remote + [UInt8(remotePort >> 8), UInt8(remotePort & 0xff)]
-  }
-
-  private func fastOpenCookieExpiry(_ cookie: [UInt8], at now: UInt64) -> UInt64 {
+  private func fastOpenCookieExpiry(_ cookie: PacketBytes, at now: UInt64) -> UInt64 {
     guard cookie.count == 16 else { return UInt64.max }
     var value: UInt64 = 0
-    for byte in cookie.prefix(8) { value = value << 8 | UInt64(byte) }
+    for index in 0..<8 { value = value << 8 | UInt64(cookie[index]) }
     // The expiry prefix is private to this implementation's server cookies.
     // Foreign sixteen-byte cookies are opaque: only a value inside the
     // configured lifetime window is usable as an expiry hint; anything else
@@ -2159,14 +2204,11 @@ public final class NetWorker {
   }
 
   private func fastOpenStart(
-    remote: [UInt8], remotePort: UInt16, enabled: Bool, at now: UInt64
+    remote: NetAddress, remotePort: UInt16, enabled: Bool, at now: UInt64
   ) -> TcpFastOpenStart {
     guard enabled else { return .disabled }
-    let key = fastOpenCacheKey(remote: remote, remotePort: remotePort)
-    if let cached = fastOpenCookies[key] {
-      if now < cached.expiry { return .cookie(cached.cookie) }
-      fastOpenCookies[key] = nil
-      fastOpenCookieOrder.removeAll { $0 == key }
+    if let cached = fastOpenCookieStore.table.cookie(remote: remote, port: remotePort, at: now) {
+      return .cookie(cached)
     }
     return .requestCookie
   }
@@ -2179,19 +2221,15 @@ public final class NetWorker {
   public func harvestFastOpenCookie(_ connection: UInt64, at now: UInt64) {
     guard
       let learned = pump.withConnectionAccess(connection, {
-        (path: $0.path.remote, port: $0.path.remotePort, cookie: $0.fastOpenCookieReceived?.bytes)
+        (
+          path: $0.path.remoteAddress, port: $0.path.remotePort,
+          cookie: $0.fastOpenCookieReceived)
       }),
-      let cookie = learned.cookie, tcpFastOpenOption(cookie: cookie) != nil
+      let cookie = learned.cookie
     else { return }
-    let expiry = fastOpenCookieExpiry(cookie, at: now)
-    let key = fastOpenCacheKey(remote: learned.path, remotePort: learned.port)
-    fastOpenCookieOrder.removeAll { $0 == key }
-    fastOpenCookieOrder.append(key)
-    fastOpenCookies[key] = (cookie: cookie, expiry: expiry)
-    while fastOpenCookieOrder.count > Self.fastOpenCookieLimit {
-      let oldest = fastOpenCookieOrder.removeFirst()
-      fastOpenCookies[oldest] = nil
-    }
+    let expiry = cookie.with { fastOpenCookieExpiry($0, at: now) }
+    _ = fastOpenCookieStore.table.insert(
+      remote: learned.path, port: learned.port, cookie: cookie, expiry: expiry)
   }
 
   /// Apply one option to a live connection.
@@ -2671,7 +2709,11 @@ public final class NetWorker {
   /// interface has one, the unspecified address (RFC 3376 §4.2.13,
   /// RFC 3590).
   private func membershipSource(_ family: IpFamily) -> [UInt8] {
-    for address in interfaceAddresses where address.family == family && address.valid(at: clock) {
+    var position = 0
+    while position < interfaceAddresses.count {
+      let address = interfaceAddresses[position]
+      position += 1
+      guard address.family == family, address.valid(at: clock) else { continue }
       if Self.isUnspecifiedAddress(address.bytes) || Self.isLoopbackAddress(address.bytes) {
         continue
       }
@@ -3297,8 +3339,9 @@ public final class NetWorker {
       if loopback, let bridge {
         _ = bridge.drain(at: now, congested: false) { bytes, _, _, _, _ in
           // The bridge-owned byte view ends with this synchronous transmit
-          // callback. Loopback reinjection owns an Array copy, exactly as
-          // the direct software path always did.
+          // callback. Reinjection copies it into the pump's fixed ring; a
+          // full ring is transmit backpressure and leaves the bridge packet
+          // queued for a later pass.
           self.pump.publishLoopback(Array(bytes))
         }
       }

@@ -15,7 +15,7 @@ enum TarwinNetTcpFastOpenGuide {
         """#)
 
         DocText(#"""
-        The cookie byte string is opaque to clients and to every relaying composition layer. A cookie received in a SYN/ACK is stored against the exact remote address by endpoint composition and is never interpreted, trimmed or refreshed by transport. A request is represented distinctly from a cookie because the empty-cookie request and an absent option have different wire meaning.
+        The cookie byte string is opaque to clients and to every relaying composition layer. A cookie received in a SYN/ACK is stored against exact remote wire identity — address family, every address bit and destination port — by endpoint composition and is never interpreted, trimmed or refreshed by transport. Port identity is part of the key so failure or policy at one service cannot poison another service on the same address. Tarwin's own sixteen-byte server cookie additionally exposes a plausible monotonic expiry hint; foreign cookies remain opaque and are bounded by cache memory rather than decoded. A request is represented distinctly from a cookie because the empty-cookie request and an absent option have different wire meaning.
         """#)
 
         DocText("Active open").docHeading(1).tocID("active-open")
@@ -41,7 +41,7 @@ enum TarwinNetTcpFastOpenGuide {
         DocText("Composition boundary").docHeading(1).tocID("composition-boundary")
 
         DocText(#"""
-        The transport package supplies the wire codec, cookie authority and synchronized state-machine behavior. Listener promotion still owns the service decision: whether a valid Fast Open SYN creates a connection immediately, waits behind a bounded half-open policy or falls back conservatively. Endpoint composition owns the peer-address cookie cache, application opt-in and any policy that disables Fast Open for privacy-sensitive or replay-sensitive services. Those choices are deliberately not global mechanism constants.
+        The transport package supplies the wire codec, cookie authority and synchronized state-machine behavior. Listener promotion still owns the service decision: whether a valid Fast Open SYN creates a connection immediately, waits behind a bounded half-open policy or falls back conservatively. Endpoint composition owns the client cookie cache, application opt-in and any policy that disables Fast Open for privacy-sensitive or replay-sensitive services. The cache is `TcpFastOpenCookieTable` over owner-supplied fixed words: exact-key lookup is indexed, updates move a key to the newest end of FIFO eviction order, expired entries are removed when observed, and capacity eviction is explicit composition memory policy. The hosted worker owns one measured allocation for that table; kernel composition formats the same mechanism directly. Those choices are deliberately not global mechanism constants.
         """#)
     }
 }

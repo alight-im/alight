@@ -309,7 +309,12 @@ final class RuntimeServicesPortTests: XCTestCase {
   }
 
   func testVariableInfoAnswersTheStoreSizesThroughTheWire() throws {
-    let rig = try platform()
+    let storeBytes = 160 * 1024
+    let variableBytes = 4096
+    let rig = try platform(
+      HostedRuntimeServicesConfiguration(
+        nonVolatileBytes: storeBytes, maximumVariableBytes: variableBytes,
+        nonVolatileWriteMicroseconds: 0))
     let memory = TableMemory()
     let caller = try admit(memory)
     rig.machine.run(cpu: 0) {
@@ -324,9 +329,9 @@ final class RuntimeServicesPortTests: XCTestCase {
         guard case .success(let status) = answer else { return XCTFail() }
         XCTAssertEqual(status, .success)
       }
-      XCTAssertEqual(words[0], 256 * 1024, "the configured non-volatile store size")
-      XCTAssertEqual(words[1], 256 * 1024, "nothing is stored yet")
-      XCTAssertGreaterThan(words[2], 0)
+      XCTAssertEqual(words[0], UInt64(storeBytes), "the configured store size crosses the wire")
+      XCTAssertEqual(words[1], UInt64(storeBytes), "nothing is stored yet")
+      XCTAssertEqual(words[2], UInt64(variableBytes), "the configured variable limit crosses the wire")
     }
   }
 

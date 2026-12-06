@@ -49,8 +49,8 @@ tarwin_soft_reboot_trampoline:
      * virtual-supervisor state it never installed.  Turn guest second-stage
      * translation and its VMID off, invalidate the replaced machine's guest
      * translations, and clear the delegation, interrupt, counter,
-     * environment, guest-external, time-delta, interrupt-pending and
-     * trap-vector controls before the entered kernel can
+     * environment, guest-external, time-delta and interrupt-pending controls
+     * before the entered kernel can
      * mistake them for state it installed itself. */
     li t3, 0x200000000
     csrw hstatus, t3
@@ -65,7 +65,6 @@ tarwin_soft_reboot_trampoline:
     csrw henvcfg, zero
     csrw hgeie, zero
     csrw htimedelta, zero
-    csrw htvec, zero
     csrw satp, zero
     sfence.vma
     mv t2, a0

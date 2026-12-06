@@ -21,9 +21,10 @@ import PackageDescription
 //   fault-recoverable `UserCopyPrimitive` (section 10.3).
 // - `TarwinArchHostedBoot`: the hosted root of trust's register window as
 //   tarwin-boot's `TPMFIFORegisters`, the machine entropy instruction as
-//   the boot information block's seeded hardware entropy (section 5.2), and
-//   the hosted 16550A as tarwin-boot's early-console register transport
-//   (sections 4, 6 and 28.5).
+//   the boot information block's seeded hardware entropy (section 5.2),
+//   pinned protected-slot and anti-rollback Names with the slot byte-store
+//   adapter (sections 6.4 and 6.5), and the hosted 16550A as tarwin-boot's
+//   early-console register transport (sections 4, 6 and 28.5).
 // - `TarwinArchHostedPanic`: the hosted watchdog and stop/reset hardware as
 //   tarwin-panic's `PlatformWatchdog` and `PanicPlatform` edges (section 30).
 // - `TarwinArchHostedDevice`: the hosted PCI Express hierarchy as
@@ -74,6 +75,7 @@ let package = Package(
     .package(name: "TarwinSecurityKernel", path: "../../tarwin-security/security-kernel"),
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-boot"),
+    .package(name: "Tarboot", path: "../../tarboot"),
     .package(path: "../../tarwin-panic"),
     .package(path: "../../tarwin-device"),
     .package(path: "../../tarwin-object"),
@@ -129,6 +131,7 @@ let package = Package(
       dependencies: [
         "TarwinArchHostedBoot",
         .product(name: "KCore", package: "kcore"),
+        .product(name: "Tarboot", package: "Tarboot"),
       ]),
     .target(
       name: "TarwinArchHostedPanic",

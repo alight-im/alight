@@ -62,7 +62,8 @@ public func userKeyEnrollmentByteCount(_ keyClass: KeyringKeyClass) -> Int {
 /// wrap, and it is destroyed before return whether or not the wrap
 /// succeeds: no path leaves a credential-derived key in the keyring.
 /// `output` is exactly `userKeyEnrollmentByteCount` of the key's class and
-/// disjoint from the credential, the salt and the keyring's pinned storage.
+/// disjoint from the credential and the salt. Credential, salt and output
+/// are all outside the keyring's pinned storage.
 /// False — with the credential key destroyed and no output byte written —
 /// when the key is not usable, the salt or output is the wrong length, an
 /// input overlaps the output, or the iteration count is outside the
@@ -79,6 +80,7 @@ public func enrollUserKey(
     output.count == userKeyEnrollmentByteCount(keyClass),
     outputDisjoint(from: credential, into: output),
     outputDisjoint(from: salt, into: output),
+    keyring.storageIsDisjoint(from: credential), keyring.storageIsDisjoint(from: salt),
     keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(output))
   else { return false }
   var stretched = InlineArray<32, UInt8>(repeating: 0)
@@ -150,13 +152,16 @@ public func userKeyEnrollmentFacts(
 /// produces a wrong wrapping key, whose unwrap failure is indistinguishable
 /// from tampered record bytes: both leave no user key behind. The unlocked
 /// key is a fresh locked-then-unlocked keyring entry; the original wrapped
-/// bytes never enter the keyring in clear. Nil on any refusal: a malformed
+/// bytes never enter the keyring in clear. Record and credential storage are
+/// outside the keyring's pinned backing. Nil on any refusal: a malformed
 /// record, an unusable record shape, a wrong credential or a full keyring.
 public func unlockUserKey(
   _ record: UnsafeRawBufferPointer, credential: UnsafeRawBufferPointer,
   keyring: inout KernelKeyring
 ) -> UInt64? {
-  guard let facts = userKeyEnrollmentFacts(record) else { return nil }
+  guard keyring.storageIsDisjoint(from: record), keyring.storageIsDisjoint(from: credential),
+    let facts = userKeyEnrollmentFacts(record)
+  else { return nil }
   var stretched = InlineArray<32, UInt8>(repeating: 0)
   let reference: UInt64? = withUnsafeMutableBytes(of: &stretched) { stretchedBytes in
     guard userCredentialStretch(

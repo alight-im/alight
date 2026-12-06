@@ -100,6 +100,14 @@ void tarwin_aarch64_populate_user_copy_faults(uint64_t *out14);
 /* PSCI and validated translation-root transitions. */
 uint64_t tarwin_psci_smc(uint64_t fid, uint64_t a, uint64_t b, uint64_t c);
 void tarwin_aarch64_smccc_call(uint64_t fid, uint64_t a, uint64_t b, uint64_t c, uint64_t *results4);
+
+/* One SMC64 RMI invocation. The eight scalar arguments are the function id
+ * followed by architectural x1-x7; results8 receives x0-x7 exactly. Returns
+ * nonzero after the monitor call completes. The caller validates the RMI
+ * function, pins the result block and owns concurrency/delegation proofs. */
+uint64_t tarwin_aarch64_rmi_call(uint64_t fid, uint64_t x1, uint64_t x2,
+  uint64_t x3, uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7,
+  uint64_t *results8);
 uint32_t tarwin_w1_switch_user_root(uint64_t user, uint64_t host);
 uint32_t tarwin_w1_switch_user_root_tagged(uint64_t user, uint64_t host);
 uint32_t tarwin_w1_switch_guarded_root(uint64_t user, uint64_t host);

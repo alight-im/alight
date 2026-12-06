@@ -481,7 +481,7 @@ import Testing
   try onEveryISA { tessera, seen in
     var descriptor = StreamDescriptor(
       deviceClass: .audioOutput, deviceId: 12, bufferCount: 8, bufferSize: 4096)
-    descriptor.format.0 = 48_000
+    descriptor.format = StreamFormat(audio: AudioStreamFormat(sampleRate: 48_000, channels: 2, sampleFormat: .f32, framesPerBuffer: 480, channelMask: 0x3))
     try tessera.streamOpen(descriptor, port: Handle(raw: 0x9), key: 110)
     #expect(seen.forwarded.count == 1)
     let record = seen.descriptors[0]
@@ -490,7 +490,11 @@ import Testing
       #expect(raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self) == 12)
       #expect(raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self) == 8)
       #expect(raw.loadUnaligned(fromByteOffset: 20, as: UInt32.self) == 4096)
-      #expect(raw.loadUnaligned(fromByteOffset: 32, as: UInt64.self) == 48_000)
+      #expect(raw.loadUnaligned(fromByteOffset: 32, as: UInt32.self) == 48_000)
+      #expect(raw.loadUnaligned(fromByteOffset: 36, as: UInt32.self) == 2)
+      #expect(raw.loadUnaligned(fromByteOffset: 40, as: UInt32.self) == AudioSampleFormat.f32.rawValue)
+      #expect(raw.loadUnaligned(fromByteOffset: 44, as: UInt32.self) == 480)
+      #expect(raw.loadUnaligned(fromByteOffset: 48, as: UInt64.self) == 0x3)
     }
     let slot = try tessera.streamBuffer(Handle(raw: 0x60), index: 3)
     #expect(slot.raw == 0xB003)
@@ -505,13 +509,149 @@ import Testing
     }
     #expect(seen.forwarded.count == 3)
     #expect(seen.forwarded[2].words[1] == 5 && seen.forwarded[2].words[7] == 112)
-    // A ring with no buffers is not a stream.
-    refused {
-      try tessera.streamOpen(
-        StreamDescriptor(deviceClass: .camera, deviceId: 1, bufferCount: 0, bufferSize: 4096),
-        port: Handle(raw: 0x9), key: 113)
+    // Ring geometry outside 2...32 slots is impossible and never enters.
+    let entriesBeforeRefusals = tessera.gate.entries
+    for count: UInt32 in [0, 1, 33] {
+      refused {
+        try tessera.streamOpen(
+          StreamDescriptor(deviceClass: .camera, deviceId: 1, bufferCount: count, bufferSize: 4096),
+          port: Handle(raw: 0x9), key: 113)
+      }
+      refused {
+        try tessera.streamReconfigure(
+          Handle(raw: 0x60),
+          descriptor: StreamDescriptor(
+            deviceClass: .camera, deviceId: 1, bufferCount: count, bufferSize: 4096),
+          port: Handle(raw: 0x9), key: 114)
+      }
     }
+    var unknown = StreamDescriptor(
+      deviceClass: .camera, deviceId: 1, bufferCount: 2, bufferSize: 4096)
+    unknown.flags = StreamFlags(rawValue: 1 << 3)
+    refused { try tessera.streamOpen(unknown, port: Handle(raw: 0x9), key: 115) }
+    #expect(tessera.gate.entries == entriesBeforeRefusals)
+
+    // Zero is not an impossible requested size in an open: it asks the
+    // device to compute the size from the format. The kernel sees the same
+    // zero in the descriptor record.
+    var computed = StreamDescriptor(
+      deviceClass: .audioInput, deviceId: 2, bufferCount: 2, bufferSize: 0)
+    computed.format = StreamFormat(
+      audio: AudioStreamFormat(sampleRate: 44_100, channels: 1, sampleFormat: .i16,
+        framesPerBuffer: 256))
+    try tessera.streamOpen(computed, port: Handle(raw: 0x9), key: 116)
+    let computedRecord = seen.descriptors[1]
+    #expect(computedRecord.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self) } == 0)
+
+    // The fixed 64 MiB stream ceiling is a range refusal with its own
+    // error, not malformed input, and it is answered before either entry.
+    let beforeOversize = tessera.gate.entries
+    let oversize = StreamDescriptor(
+      deviceClass: .camera, deviceId: 1, bufferCount: 2,
+      bufferSize: StreamDescriptor.maximumBufferSize + 1)
+    #expect(
+      refusal { try tessera.streamOpen(oversize, port: Handle(raw: 0x9), key: 117) }
+        == .outOfRange)
+    #expect(
+      refusal {
+        try tessera.streamReconfigure(
+          Handle(raw: 0x60), descriptor: oversize, port: Handle(raw: 0x9), key: 118)
+      } == .outOfRange)
+    #expect(tessera.gate.entries == beforeOversize)
   }
+}
+
+
+@Test func streamFormatsExposeEveryClassLayoutAndRejectNoncanonicalBytes() {
+  func bytes(_ format: StreamFormat) -> [UInt8] {
+    var encoded = [UInt8](repeating: 0, count: 64)
+    encoded.withUnsafeMutableBytes { raw in
+      Wire.put(format.rawWords.0, raw, 0)
+      Wire.put(format.rawWords.1, raw, 8)
+      Wire.put(format.rawWords.2, raw, 16)
+      Wire.put(format.rawWords.3, raw, 24)
+      Wire.put(format.rawWords.4, raw, 32)
+      Wire.put(format.rawWords.5, raw, 40)
+      Wire.put(format.rawWords.6, raw, 48)
+      Wire.put(format.rawWords.7, raw, 56)
+    }
+    return encoded
+  }
+  func u32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+    bytes.withUnsafeBytes { Wire.u32($0, offset) }
+  }
+  func u16(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+    bytes.withUnsafeBytes { Wire.u16($0, offset) }
+  }
+  func u64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+    bytes.withUnsafeBytes { Wire.u64($0, offset) }
+  }
+
+  let audio = AudioStreamFormat(
+    sampleRate: 48_000, channels: 2, sampleFormat: .i24, framesPerBuffer: 240,
+    channelMask: 0x1_0000_0003)
+  let audioWire = StreamFormat(audio: audio)
+  #expect(audioWire.decodeAudio() == audio)
+  let audioBytes = bytes(audioWire)
+  #expect(u32(audioBytes, 0) == 48_000)
+  #expect(u32(audioBytes, 4) == 2)
+  #expect(u32(audioBytes, 8) == AudioSampleFormat.i24.rawValue)
+  #expect(u32(audioBytes, 12) == 240)
+  #expect(u64(audioBytes, 16) == 0x1_0000_0003)
+  #expect(audioBytes[24...].allSatisfy { $0 == 0 })
+
+  let camera = CameraStreamFormat(
+    pixelFormat: 7, width: 1_920, height: 1_080, framesPerSecondQ16: 60 << 16,
+    colorSpace: 2, hdrMode: 1)
+  let cameraWire = StreamFormat(camera: camera)
+  #expect(cameraWire.decodeCamera() == camera)
+  let cameraBytes = bytes(cameraWire)
+  #expect(cameraBytes[..<24].allSatisfy { $0 == 0 })
+  #expect(u32(cameraBytes, 24) == 7)
+  #expect(u32(cameraBytes, 28) == 1_920)
+  #expect(u32(cameraBytes, 32) == 1_080)
+  #expect(u32(cameraBytes, 36) == 60 << 16)
+  #expect(u32(cameraBytes, 40) == 2)
+  #expect(u32(cameraBytes, 44) == 1)
+
+  let sensor = SensorStreamFormat(
+    rateHz: 200, maxReportLatency: 40_000_000, sampleFormat: .quaternionF32)
+  let sensorWire = StreamFormat(sensor: sensor)
+  #expect(sensorWire.decodeSensor() == sensor)
+  let sensorBytes = bytes(sensorWire)
+  #expect(u32(sensorBytes, 48) == 200)
+  #expect(u16(sensorBytes, 52) == UInt16(SensorSampleFormat.quaternionF32.rawValue))
+  #expect(u64(sensorBytes, 56) == 40_000_000)
+
+  let haptic = HapticStreamFormat(patternFormat: .amplitudeF32AtHz, rateHz: 1_000)
+  let hapticWire = StreamFormat(haptic: haptic)
+  #expect(hapticWire.decodeHaptic() == haptic)
+  let hapticBytes = bytes(hapticWire)
+  #expect(u32(hapticBytes, 48) == 1_000)
+  #expect(u16(hapticBytes, 54) == UInt16(HapticPatternFormat.amplitudeF32AtHz.rawValue))
+
+  // The class areas are concatenated, not a union: camera payload bytes do
+  // not reserve or corrupt the audio projection, and both projections decode
+  // from one fixed record.
+  var combined = audioWire
+  combined.rawWords.3 = cameraWire.rawWords.3
+  combined.rawWords.4 = cameraWire.rawWords.4
+  combined.rawWords.5 = cameraWire.rawWords.5
+  #expect(combined.decodeAudio() == audio)
+  #expect(combined.decodeCamera() == camera)
+
+  // Unknown sample or pattern enumerants are not silently rounded into a
+  // format the caller did not ask for. Because every enumerant exists in the
+  // fixed record, the same canonical validation applies to every projection.
+  var corrupt = audioWire
+  corrupt.rawWords.1 = (corrupt.rawWords.1 & 0xffff_ffff_0000_0000) | 99
+  #expect(corrupt.decodeAudio() == nil)
+  corrupt = sensorWire
+  corrupt.rawWords.6 = (corrupt.rawWords.6 & ~(UInt64(0xffff) << 32)) | (UInt64(7) << 32)
+  #expect(corrupt.decodeSensor() == nil)
+  corrupt = hapticWire
+  corrupt.rawWords.6 = (corrupt.rawWords.6 & ~(UInt64(0xffff) << 48)) | (UInt64(7) << 48)
+  #expect(corrupt.decodeHaptic() == nil)
 }
 
 @Test func systemInfoDecodesEachTopic() throws {

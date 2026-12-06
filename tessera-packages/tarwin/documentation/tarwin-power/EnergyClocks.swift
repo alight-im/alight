@@ -33,6 +33,10 @@ enum EnergyClocksGuide {
         """#)
 
         DocText(#"""
+        Boot-time clock configuration is a separate firmware surface from those links. `deviceTreeAssignedClocks` validates `assigned-clocks`, `assigned-clock-parents` and `assigned-clock-rates` against the provider table, preserving variable-width endpoint specifiers and the exact index alignment of the three parallel properties. A zero parent cell remains the binding's explicit no-reparenting marker and a zero rate remains no rate change; neither is confused with an absent property. The decoder is deliberately evidence-only. A clock controller composition decides whether and when to reparent or program hardware, and malformed firmware never leaves a partial assignment table behind.
+        """#)
+
+        DocText(#"""
         Regulator supplies use a different devicetree shape and are decoded differently. Every `<supply>-supply` property of an enabled consumer is one single-phandle link; the prefix is the exact supply position, not a semantic request the kernel may reinterpret. `deviceTreeRegulators` accepts a target as regulator evidence even when the rail node has no optional regulator properties, because simple fixed rails can be identified by being referenced, while unrelated phandle nodes stay outside the regulator namespace. A regulator's own `vin-supply` is part of the same graph, so dependency projection orders a rail behind the rail feeding it as well as a device behind its supply.
         """#)
 
@@ -47,7 +51,27 @@ enum EnergyClocksGuide {
         """#)
 
         DocText(#"""
-        Firmware power-management support does not end at boot decoding. Dynamic ACPI thermal notifications are a concrete example: event-driven zones can replace measurement and threshold evidence after boot. The kernel must route those events by exact namespace node, refuse ambiguous duplicate bindings and invalidate contradictory evidence fail-closed. Similar discipline is required for any future firmware power-resource or processor-performance event surface.
+        Devicetree wake capability is exact node evidence, not wake routing. `deviceTreeWakeSources` validates that `wakeup-source` is an unrepeated empty boolean and reports the immutable node identity, phandle and enabled bit in tree order. A disabled node remains distinct from absent firmware capability. The property does not name an interrupt, GPIO or packet filter, so board composition must join it with DeviceKit's device and interrupt inventory before a source can be armed.
+        """#)
+
+        DocText(#"""
+        ACPI wake evidence is richer and must not be compressed to the inventory's boolean. `acpiDeviceWakeResources` preserves whether `_PRW` names a fixed GPE bit or a bit in a GPE block device, the deepest system sleep state, the ordered power resources wake requires and the separate `_S0W` deepest device state for wake while the system remains in S0. `_S0W` alone never manufactures a `_PRW` row or event route. Every object is validated before fixed output is published, so malformed AML cannot leave half a wake table in kernel composition.
+        """#)
+
+        DocText(#"""
+        ACPI device power resources are state topology, not merely evidence that a D-state exists. `acpiDevicePowerResources` reads `_PR0` through `_PR3` in exact D-state and firmware-reference order. Even an empty package remains a row because object presence is part of the ACPI vocabulary, while `_PSn` methods stay outside the read-only decoder because executing them would be a device power effect. A power plane uses these lists to retain and order rails; it must never treat the inventory's power-state bitmask as a substitute for the resources behind it.
+        """#)
+
+        DocText(#"""
+        Control-method batteries are energy evidence with units and uncertainty, not a ready-made percentage. `acpiBatteryInformation` validates `_BIX` or `_BIF`, requires the mutable `_BST` object and rejects disagreement between the two static forms because they describe the same battery. Exact capacity units, design warning and low values, measurement limits, cycle count, swapping capability and identifying strings survive in fixed output. `acpiBatteryStatus` separately evaluates `_BST` at runtime, preserving unknown DWORD markers and rejecting impossible state bits. Policy may derive percentages or time-to-empty only after joining these words with machine power-source evidence.
+        """#)
+
+        DocText(#"""
+        ACPI power sources complete the supply half of that evidence. `_PIF` carries redundancy, sharing, rated output and input power plus identity strings; `_PCL` and `_PRL` preserve powered-consumer and redundancy topology; `_PSR` is the mutable online read. `acpiPowerSources` validates those shapes without deciding whether a machine is on battery, and `acpiPowerSourceOnline` refuses values outside ACPI's exact zero/one vocabulary. A power service can then join battery status with supply topology instead of treating “AC present” as a universal truth.
+        """#)
+
+        DocText(#"""
+        Firmware power-management support does not end at boot decoding. Dynamic ACPI thermal notifications are a concrete example: event-driven zones can replace measurement and threshold evidence after boot. The kernel must route those events by exact namespace node, refuse ambiguous duplicate bindings and invalidate contradictory evidence fail-closed. Similar discipline is required for processor-performance, power-resource and wake-event surfaces as machine compositions bind them.
         """#)
 
         DocText(#"""

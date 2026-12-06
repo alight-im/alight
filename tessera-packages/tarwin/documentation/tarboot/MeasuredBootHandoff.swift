@@ -50,7 +50,7 @@ enum TarbootMeasuredBootHandoffGuide {
         """#)
 
         DocText(#"""
-        The kernel receives the copy, never a pointer into firmware boot-time memory that disappears or changes ownership after exit-boot-services. A malformed overlay, incomplete copy or memory-coverage failure refuses handoff publication rather than passing a partial tree.
+        The kernel receives the copy, never a pointer into firmware boot-time memory that disappears or changes ownership after exit-boot-services. A malformed overlay, incomplete copy or memory-coverage failure refuses handoff publication rather than passing a partial tree. The failure path also has ownership: scratch pages are returned whenever copying or merging does not complete, and the unfinished tree reservation is returned as well. Only a tree that survives complete validation remains deliberately pinned for the handoff, so a rejected boot set cannot accumulate anonymous boot-services memory while slot fallback is still being decided.
         """#)
 
         DocText("Boot information block").docHeading(1).tocID("tbib")

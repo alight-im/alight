@@ -62,25 +62,49 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     let scratchBytes = bootDeviceTreeOverlayRoom + deviceTreeOverlayPathBytes
     guard let treePageCount = uefiWholePageCount(bytes: UInt64(storageBytes)),
       let scratchPageCount = uefiWholePageCount(bytes: UInt64(scratchBytes)),
-      let treePages = firmware.reserveLoaderPages(treePageCount),
-      let scratchPages = firmware.reserveLoaderPages(scratchPageCount),
-      treePages.length <= UInt64(Int.max), scratchPages.length <= UInt64(Int.max),
-      let treeBase = UnsafeMutableRawPointer(bitPattern: UInt(treePages.base)),
-      let scratchBase = UnsafeMutableRawPointer(bitPattern: UInt(scratchPages.base))
+      let treePages = firmware.reserveLoaderPages(treePageCount)
     else { return nil }
+    guard treePages.length <= UInt64(Int.max),
+      let treeBase = UnsafeMutableRawPointer(bitPattern: UInt(treePages.base))
+    else {
+      _ = firmware.releaseLoaderPages(treePages)
+      return nil
+    }
+    guard let scratchPages = firmware.reserveLoaderPages(scratchPageCount) else {
+      _ = firmware.releaseLoaderPages(treePages)
+      return nil
+    }
+    guard scratchPages.length <= UInt64(Int.max),
+      let scratchBase = UnsafeMutableRawPointer(bitPattern: UInt(scratchPages.base))
+    else {
+      _ = firmware.releaseLoaderPages(scratchPages)
+      _ = firmware.releaseLoaderPages(treePages)
+      return nil
+    }
     let storage = UnsafeMutableRawBufferPointer(start: treeBase, count: Int(treePages.length))
     let scratch = UnsafeMutableRawBufferPointer(start: scratchBase, count: Int(scratchPages.length))
-    guard openDeviceTree(source, into: storage) != nil else { return nil }
+    guard openDeviceTree(source, into: storage) != nil else {
+      _ = firmware.releaseLoaderPages(scratchPages)
+      _ = firmware.releaseLoaderPages(treePages)
+      return nil
+    }
 
     guard mergeMeasuredBootSetDeviceTreeOverlays(
       measured, archive: archive, into: storage, scratch: scratch)
-    else { return nil }
+    else {
+      _ = firmware.releaseLoaderPages(scratchPages)
+      _ = firmware.releaseLoaderPages(treePages)
+      return nil
+    }
     // The scratch is loader work memory only. Whether firmware accepts the
     // release or not, nothing names it after boot services exit; the tree copy
     // remains pinned by design.
     _ = firmware.releaseLoaderPages(scratchPages)
     guard let bytes = deviceTreeByteCount(UnsafeRawBufferPointer(storage)), bytes <= storage.count
-    else { return nil }
+    else {
+      _ = firmware.releaseLoaderPages(treePages)
+      return nil
+    }
     return UEFIDeviceTreeCopy(pages: consume treePages, bytes: bytes)
   }
 
@@ -118,6 +142,9 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// Read the selected archive/signature pair into independent exact-size
   /// loader-page reservations. Recovery pairing is enforced by the firmware
   /// file scan; normal A/B objects share the launching volume by construction.
+  /// A nil result returns every reservation this function acquired: failure
+  /// must not turn a half-read pair into anonymous boot-services memory while
+  /// protected-slot fallback may still select another object.
   @unsafe public func readSelectedUEFIBootSetPair(
     firmware: borrowing FirmwareBootServices,
     selection: ProtectedBootSelection,
@@ -146,17 +173,32 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
         signaturePathScratch: signaturePathScratch,
         handleScratch: handleScratch,
         reserveArchive: { reserve($0, storing: &archiveAllocation) },
-        reserveSignature: { reserve($0, storing: &signatureAllocation) }),
-      let archivePages = archiveAllocation,
-      let signaturePages = signatureAllocation,
-      pair.archive.bytes > 0, UInt64(pair.archive.bytes) <= archivePages.length,
+        reserveSignature: { reserve($0, storing: &signatureAllocation) })
+    else {
+      if let archivePages = archiveAllocation { _ = firmware.releaseLoaderPages(archivePages) }
+      if let signaturePages = signatureAllocation { _ = firmware.releaseLoaderPages(signaturePages) }
+      return nil
+    }
+    guard let archivePages = archiveAllocation else {
+      if let signaturePages = signatureAllocation { _ = firmware.releaseLoaderPages(signaturePages) }
+      return nil
+    }
+    guard let signaturePages = signatureAllocation else {
+      _ = firmware.releaseLoaderPages(archivePages)
+      return nil
+    }
+    guard pair.archive.bytes > 0, UInt64(pair.archive.bytes) <= archivePages.length,
       pair.archive.storage.count == Int(archivePages.length),
       pair.archive.storage.baseAddress == UnsafeMutableRawPointer(bitPattern: UInt(archivePages.base)),
       pair.signature.bytes > 0, UInt64(pair.signature.bytes) <= signaturePages.length,
       pair.signature.storage.count == Int(signaturePages.length),
       pair.signature.storage.baseAddress
         == UnsafeMutableRawPointer(bitPattern: UInt(signaturePages.base))
-    else { return nil }
+    else {
+      _ = firmware.releaseLoaderPages(archivePages)
+      _ = firmware.releaseLoaderPages(signaturePages)
+      return nil
+    }
     return UEFIBootSetPair(
       archivePages: archivePages, archiveBytes: pair.archive.bytes,
       signaturePages: signaturePages, signatureBytes: pair.signature.bytes)

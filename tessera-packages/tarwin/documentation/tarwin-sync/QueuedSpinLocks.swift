@@ -62,7 +62,7 @@ enum QueuedSpinLocks {
         DocText("Validation evidence").docHeading(1).tocID("validation")
 
         DocText(#"""
-        The host tests prove the behavioral contract rather than implementation constants: invalid indexes are refused, overlapping node use is non-destructive evidence, failed try acquisition retires its node completely, stale tickets cannot release reused nodes, racing copies of one ticket have exactly one release winner, deterministic queue formation hands ownership in exact FIFO order, interrupt tokens survive only successful admission and are restored on failure, and concurrent workers never overlap critical sections at fixed-node scale. Benchmarks cover uncontended turnover and contended turnover so the hot path remains constant-time rather than scanning the node population.
+        The host tests prove the behavioral contract rather than implementation constants: invalid indexes are refused, overlapping node use is non-destructive evidence that records no lock-order edge, failed try acquisition retires its node completely, stale tickets cannot release reused nodes, racing copies of one ticket have exactly one release winner, deterministic queue formation hands ownership in exact FIFO order, interrupt tokens survive only successful admission and are restored on failure, and concurrent workers never overlap critical sections at fixed-node scale. Benchmarks cover uncontended turnover and contended turnover so the hot path remains constant-time rather than scanning the node population.
         """#)
 
         DocText(#"""

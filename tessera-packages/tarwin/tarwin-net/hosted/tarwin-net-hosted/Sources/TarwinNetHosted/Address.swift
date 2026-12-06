@@ -139,6 +139,14 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
       port: port)!
   }
 
+  /// Whether this address has the RFC 4291 IPv4-mapped IPv6 form. The
+  /// distinction matters at the endpoint surface: a dual-stack IPv6 endpoint
+  /// keeps that spelling even though the flow uses IPv4 wire transport.
+  public var isIPv4Mapped: Bool {
+    family == .v6 && bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff
+      && bytes[11] == 0xff
+  }
+
   /// Unscoped IPv4-mapped IPv6 addresses are judged as the IPv4 address
   /// they carry. A mapped address with a zone stays IPv6: dropping the
   /// scope would make two different peers compare equal.

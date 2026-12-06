@@ -579,4 +579,44 @@ final class ScaleBenchmarkTests: XCTestCase {
     }
     XCTAssertLessThan(best, 1_000_000_000, "400k resource authority checks")
   }
+
+  func testCapabilityCheckedKeyOperationsAtKeyringScale() {
+    // A key reference resolves through one generation-checked slot, never by
+    // scanning live keys. Populate nearly 4,096 keys, then repeatedly use the
+    // last one through the full rights-admission and HMAC path.
+    let capacity = 4095
+    let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: capacity + 1)
+    defer { storage.deallocate() }
+    guard var keyring = KernelKeyring(storage: storage) else {
+      return XCTFail("scale keyring rejected")
+    }
+    var reference: UInt64 = 0
+    for index in 0..<capacity {
+      var material = [UInt8](repeating: 0, count: 32)
+      material[0] = UInt8(truncatingIfNeeded: index)
+      reference = material.withUnsafeMutableBytes {
+        keyring.install(material: $0, as: .authentication)
+      } ?? 0
+      XCTAssertNotEqual(reference, 0)
+    }
+    let capability = KernelKeyObjectCapability(
+      reference: reference, rights: KernelKeyRights.authenticate)
+    XCTAssertEqual(
+      kernelKeyUseAdmission(keyring: keyring, capability: capability, use: .authenticate),
+      .admitted)
+
+    let message = [UInt8](repeating: 3, count: 64)
+    var tag = [UInt8](repeating: 0, count: 32)
+    let best = bestOf(3) {
+      for _ in 0..<10_000 {
+        let done = message.withUnsafeBytes { message in
+          tag.withUnsafeMutableBytes {
+            keyring.authenticate(message, with: capability, into: $0)
+          }
+        }
+        XCTAssertTrue(done)
+      }
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "10k capability-checked key operations at 4095 keys")
+  }
 }

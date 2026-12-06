@@ -73,7 +73,9 @@ public func firmwarePowerLinkProfile(
   _ referenceScratch: UnsafeMutablePointer<DeviceTreeFirmwareReference>,
   _ regulatorScratch: UnsafeMutablePointer<DeviceTreeRegulatorScanFrame>,
   _ constraints: UnsafeMutablePointer<DeviceTreeRegulatorConstraints>, _ constraintCount: Int,
-  _ constraintScratch: UnsafeMutablePointer<DeviceTreeRegulatorConstraintScanFrame>
+  _ constraintScratch: UnsafeMutablePointer<DeviceTreeRegulatorConstraintScanFrame>,
+  _ assignedRows: UnsafeMutablePointer<DeviceTreeAssignedClock>, _ assignedCount: Int,
+  _ assignedScratch: UnsafeMutablePointer<DeviceTreeAssignedClockScanFrame>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
@@ -94,6 +96,15 @@ public func firmwarePowerLinkProfile(
         references: UnsafeBufferPointer(start: references, count: tables.referenceCount),
         providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
         into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
+      if clocks,
+        case .success(let assigned) = deviceTreeAssignedClocks(
+          tree,
+          providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
+          into: UnsafeMutableBufferPointer(start: assignedRows, count: assignedCount),
+          scratchNodes: UnsafeMutableBufferPointer(start: assignedScratch, count: depthCount))
+      {
+        total += assigned
+      }
     }
   }
   if case .success(let tables) = deviceTreeRegulators(
@@ -151,4 +162,24 @@ public func firmwareRegulatorStateAndCouplingProfile(
     total += count
   }
   return total
+}
+
+// Instantiates the wake-source capability decoder in the same object check.
+// Its two immutable-tree passes, exact status/phandle handling and atomic
+// fixed-output copy are cold boot work and must stay allocation-free below
+// the firmware interpretation layer.
+public func firmwareWakeSourceProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ sources: UnsafeMutablePointer<DeviceTreeWakeSource>, _ sourceCount: Int,
+  _ depth: UnsafeMutablePointer<DeviceTreeWakeSourceScanFrame>, _ depthCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  if case .success(let count) = deviceTreeWakeSources(
+    tree,
+    into: UnsafeMutableBufferPointer(start: sources, count: sourceCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: depth, count: depthCount))
+  {
+    return count
+  }
+  return 0
 }

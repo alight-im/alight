@@ -890,6 +890,22 @@ do {
       presence: Handle(raw: 5), mode: .openDirectories, options: options, token: token,
       port: Handle(raw: 9), key: UInt64(i))
   }
+
+  // Text validation is linear in the caller's spans and never in grant or
+  // picker history. Measure the largest wire shape the Presence boundary
+  // carries: 4 KiB each of suggested name input (ignored by this open mode
+  // for path syntax but still validated as UTF-8), kind list and title.
+  let widestText = [UInt8](repeating: UInt8(ascii: "x"), count: 4096)
+  widestText.withUnsafeBytes { text in
+    options.suggestedName = Buffer(text)
+    options.allowedKinds = Buffer(text)
+    options.title = Buffer(text)
+    measure("picker present validate 3×4 KiB text", iterations: iterations) { i in
+      try? tessera.pickerPresent(
+        presence: Handle(raw: 5), mode: .openDirectories, options: options, token: token,
+        port: Handle(raw: 9), key: UInt64(i))
+    }
+  }
 }
 
 // The hypervisor domain (section 23.3). The gate stands in for the kernel

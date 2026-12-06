@@ -244,7 +244,7 @@ public struct SubmissionRing: ~Copyable {
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>,
     flags: SendFlags = SendFlags(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !buffers.isEmpty, flags.admits(first: buffers[0]) else {
+    guard !buffers.isEmpty, flags.hasOnlyWireFlags, flags.admits(first: buffers[0]) else {
       throw TesseraError(.invalidArgument)
     }
     return try submit(
@@ -258,7 +258,7 @@ public struct SubmissionRing: ~Copyable {
     _ endpoint: Handle, buffers: UnsafeBufferPointer<Buffer>,
     flags: ReceiveFlags = ReceiveFlags(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !buffers.isEmpty, flags.hasOnlyWireFlags else { throw TesseraError(.invalidArgument) }
     return try submit(
       call: TarwinCall.endpointReceive, key: key, endpoint.raw, address(buffers.baseAddress),
       UInt64(buffers.count), UInt64(flags.rawValue))
@@ -290,7 +290,7 @@ public struct SubmissionRing: ~Copyable {
     address destination: UnsafePointer<NetAddress>, flags: SendFlags = SendFlags(rawValue: 0),
     key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !buffers.isEmpty, flags.admits(first: buffers[0]) else {
+    guard !buffers.isEmpty, flags.hasOnlyWireFlags, flags.admits(first: buffers[0]) else {
       throw TesseraError(.invalidArgument)
     }
     return try submit(
@@ -306,7 +306,7 @@ public struct SubmissionRing: ~Copyable {
     source: UnsafeMutablePointer<NetAddress>, flags: ReceiveFlags = ReceiveFlags(rawValue: 0),
     key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !buffers.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !buffers.isEmpty, flags.hasOnlyWireFlags else { throw TesseraError(.invalidArgument) }
     return try submit(
       call: TarwinCall.endpointReceiveFrom, key: key, endpoint.raw,
       address(buffers.baseAddress), UInt64(buffers.count), address(source),
@@ -319,9 +319,9 @@ public struct SubmissionRing: ~Copyable {
     _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>,
     flags: SendFlags = SendFlags(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !messages.isEmpty, flags.admits(each: UnsafeBufferPointer(messages)) else {
-      throw TesseraError(.invalidArgument)
-    }
+    guard !messages.isEmpty, flags.hasOnlyWireFlags,
+      flags.admits(each: UnsafeBufferPointer(messages))
+    else { throw TesseraError(.invalidArgument) }
     return try submit(
       call: TarwinCall.endpointSendMany, key: key, endpoint.raw, address(messages.baseAddress),
       UInt64(messages.count), UInt64(flags.rawValue))
@@ -333,7 +333,7 @@ public struct SubmissionRing: ~Copyable {
     _ endpoint: Handle, messages: UnsafeMutableBufferPointer<Datagram>,
     flags: ReceiveFlags = ReceiveFlags(rawValue: 0), key: UInt64
   ) throws(TesseraError) -> Bool {
-    guard !messages.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !messages.isEmpty, flags.hasOnlyWireFlags else { throw TesseraError(.invalidArgument) }
     return try submit(
       call: TarwinCall.endpointReceiveMany, key: key, endpoint.raw,
       address(messages.baseAddress), UInt64(messages.count), UInt64(flags.rawValue))
@@ -573,12 +573,15 @@ public struct SubmissionRing: ~Copyable {
   /// `Stream.open` through the ring; result0 is the stream handle. The
   /// canonical descriptor is encoded into `storage` immediately before
   /// publication; that storage remains valid and unchanged until completion.
+  /// The geometry rules are exactly those of the system-call form: two to
+  /// 32 slots, no unknown flags, and zero size means computed from format.
   @discardableResult
   public mutating func streamOpen(
     _ descriptor: StreamDescriptor, storage: UnsafeMutableRawBufferPointer, key: UInt64
   ) throws(TesseraError) -> Bool {
+    try descriptor.validateRequestShape()
     guard storage.count >= StreamDescriptor.byteCount, let base = storage.baseAddress,
-      UInt(bitPattern: base) & 7 == 0, descriptor.bufferCount != 0, descriptor.bufferSize != 0
+      UInt(bitPattern: base) & 7 == 0
     else { throw TesseraError(.invalidArgument) }
     descriptor.encode(into: storage)
     return try submit(call: TarwinCall.streamOpen, key: key, address(base))
@@ -593,11 +596,11 @@ public struct SubmissionRing: ~Copyable {
     storage: UnsafeMutableRawBufferPointer, key: UInt64
   ) throws(TesseraError) -> Bool {
     guard storage.count >= StreamPacket.byteCount, let base = storage.baseAddress,
-      UInt(bitPattern: base) & 7 == 0
+      UInt(bitPattern: base) & 7 == 0, packet.hasValidFlags
     else { throw TesseraError(.invalidArgument) }
     Wire.put(packet.timestamp, storage, 0)
     Wire.put(packet.length, storage, 8)
-    Wire.put(packet.flags, storage, 12)
+    Wire.put(packet.flags.rawValue, storage, 12)
     Wire.put(packet.sequence, storage, 16)
     return try submit(
       call: TarwinCall.streamEnqueue, key: key, stream.raw, UInt64(index), address(base))
@@ -630,6 +633,7 @@ public struct SubmissionRing: ~Copyable {
     _ stream: Handle, descriptor: StreamDescriptor, storage: UnsafeMutableRawBufferPointer,
     key: UInt64
   ) throws(TesseraError) -> Bool {
+    try descriptor.validateRequestShape()
     guard storage.count >= StreamDescriptor.byteCount, let base = storage.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { throw TesseraError(.invalidArgument) }

@@ -143,17 +143,17 @@ import Testing
   /// supervisor profile itself. The neutral handoff is therefore exact:
   /// hstatus carries only the 64-bit virtual-supervisor baseline while guest
   /// translation and every delegation, interrupt, counter, environment,
-  /// time and trap-vector control is zero.
+  /// time control is zero.
   @Test func rv64HypervisorControlNeutralStateIsExact() {
     func neutral(
       hstatus: UInt64 = 2 << 32, hgatp: UInt64 = 0, hedeleg: UInt64 = 0,
       hideleg: UInt64 = 0, hvip: UInt64 = 0, hie: UInt64 = 0, hcounteren: UInt64 = 0,
-      henvcfg: UInt64 = 0, hgeie: UInt64 = 0, htimedelta: UInt64 = 0, htvec: UInt64 = 0
+      henvcfg: UInt64 = 0, hgeie: UInt64 = 0, htimedelta: UInt64 = 0
     ) -> Bool {
       SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: hstatus, hgatp: hgatp, hedeleg: hedeleg, hideleg: hideleg, hvip: hvip,
         hie: hie, hcounteren: hcounteren, henvcfg: henvcfg, hgeie: hgeie,
-        htimedelta: htimedelta, htvec: htvec)
+        htimedelta: htimedelta)
     }
     var exact = neutral()
     exact = exact && !neutral(hstatus: 0)
@@ -167,7 +167,6 @@ import Testing
     exact = exact && !neutral(henvcfg: 1)
     exact = exact && !neutral(hgeie: 2)
     exact = exact && !neutral(htimedelta: 1)
-    exact = exact && !neutral(htvec: 0x8000_0000)
     #expect(exact)
   }
 

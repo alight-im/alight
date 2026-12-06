@@ -696,6 +696,34 @@ final class NetWorkerEndpointTests: XCTestCase {
     XCTAssertEqual(worker.sourceAddress(forRemote: remote, at: 1), stable)
   }
 
+  func testInterfaceAddressReplacementHonorsFixedInventoryAtomically() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+      interfaceAddressLimit: 1)
+    let first = InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+    let second = InterfaceAddress(family: .v4, bytes: [192, 0, 2, 3], prefixLength: 24)!
+    XCTAssertTrue(worker.updateInterfaceAddresses([first]))
+    XCTAssertFalse(worker.updateInterfaceAddresses([first, second]))
+    XCTAssertEqual(worker.sourceAddress(forRemote: [192, 0, 2, 1], at: 1), first.bytes)
+    XCTAssertTrue(worker.updateInterfaceAddresses([second]))
+    XCTAssertEqual(worker.sourceAddress(forRemote: [192, 0, 2, 1], at: 1), second.bytes)
+  }
+
+  func testRegisteredInterfaceAddressLimitReachesWorkerInventory() {
+    var registration = NetInterface(
+      index: 1, kind: .loopback, mtuRange: 68...9000, queueCount: 0, addressLimit: 1)!
+    let first = InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
+    let second = InterfaceAddress(family: .v4, bytes: [192, 0, 2, 3], prefixLength: 24)!
+    XCTAssertTrue(registration.assign(first, at: 0))
+    XCTAssertFalse(registration.assign(second, at: 0))
+    guard let worker = NetWorker(
+      capacity: 8, registration: registration, linkMtu: 1500,
+      entropy: { (0x1234_5678, nil) })
+    else { return XCTFail("registered loopback worker did not compose") }
+    XCTAssertFalse(worker.updateInterfaceAddresses([first, second]))
+    XCTAssertEqual(worker.sourceAddress(forRemote: [192, 0, 2, 1], at: 1), first.bytes)
+  }
+
   func testLinkLocalConnectPrefersLinkLocalSource() {
     let worker = makeWorker()
     worker.updateInterfaceAddresses([

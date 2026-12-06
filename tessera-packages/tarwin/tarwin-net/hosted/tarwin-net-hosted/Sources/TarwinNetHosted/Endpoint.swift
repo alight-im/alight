@@ -87,6 +87,7 @@ private var tcpKeepAliveIdleOption: Int32 {
 }
 #if os(macOS)
 private typealias ControlLength = socklen_t
+private typealias VectorLength = Int32
 // Darwin keeps the RFC 3542 IPv6 constants behind a C compilation opt-in,
 // while the kernel ABI values are stable. Use those values on Darwin; other
 // system libraries expose their spellings directly.
@@ -94,39 +95,84 @@ private var ipv6ReceivePacketInfoOption: Int32 { 61 }
 private var ipv6PacketInfoType: Int32 { 46 }
 #else
 private typealias ControlLength = Int
+private typealias VectorLength = Int
 private var ipv6ReceivePacketInfoOption: Int32 { Int32(IPV6_RECVPKTINFO) }
 private var ipv6PacketInfoType: Int32 { Int32(IPV6_PKTINFO) }
 #endif
 
-/// Destination-address packet information accompanying one received
-/// datagram. Only packet-info control messages are enabled, so the first
-/// header is authoritative; absence is no evidence rather than a guess.
-private func packetInfoDestination(
+/// Ancillary evidence accompanying one received packet. Destination packet
+/// information is policy evidence for datagrams; timestamps are endpoint
+/// metadata when the host timestamp option generated them. Absence of either
+/// fact is absence of evidence, never a guessed value.
+private struct ControlMetadata {
+  var destination: NetAddress?
+  var timestampNanoseconds: UInt64?
+}
+
+private func alignControlLength(_ length: Int) -> Int {
+  #if os(macOS)
+  // Darwin's CMSG_ALIGN is its 32-bit alignment even in the 64-bit ABI.
+  let alignment = 4
+  #else
+  let alignment = MemoryLayout<Int>.stride
+  #endif
+  return (length + alignment - 1) & ~(alignment - 1)
+}
+
+/// Walk every well-formed control message rather than assuming one enabled
+/// message kind. Datagram receives can carry destination packet information
+/// and a timestamp in either order, and malformed trailing bytes must not
+/// manufacture either fact.
+private func controlMetadata(
   control: UnsafeRawPointer?, count: Int, family: NetAddress.Family
-) -> NetAddress? {
+) -> ControlMetadata {
+  var metadata = ControlMetadata()
   let headerLength = MemoryLayout<cmsghdr>.size
-  guard let control, count >= headerLength else { return nil }
-  var header = cmsghdr()
-  memcpy(&header, control, headerLength)
-  let dataLength = family == .v4 ? MemoryLayout<in_pktinfo>.size : MemoryLayout<in6_pktinfo>.size
-  guard Int(header.cmsg_len) >= headerLength + dataLength, count >= headerLength + dataLength
-  else { return nil }
-  let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
-  let type = family == .v4 ? IP_PKTINFO : ipv6PacketInfoType
-  guard header.cmsg_level == level, header.cmsg_type == type else { return nil }
-  let data = control.advanced(by: headerLength)
-  if family == .v4 {
-    var info = in_pktinfo()
-    memcpy(&info, data, dataLength)
-    guard let bytes = Swift.withUnsafeBytes(of: info.ipi_addr, { NetAddressBytes($0) })
-    else { return nil }
-    return NetAddress(bytes, port: 0)
+  guard let control, count >= headerLength else { return metadata }
+  var offset = 0
+  while offset + headerLength <= count {
+    var header = cmsghdr()
+    memcpy(&header, control.advanced(by: offset), headerLength)
+    let messageLength = Int(header.cmsg_len)
+    guard messageLength >= headerLength, offset + messageLength <= count else { break }
+    let data = control.advanced(by: offset + headerLength)
+    let dataLength = messageLength - headerLength
+
+    let packetInfoLevel = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+    let packetInfoType = family == .v4 ? IP_PKTINFO : ipv6PacketInfoType
+    if header.cmsg_level == packetInfoLevel, header.cmsg_type == packetInfoType {
+      if family == .v4, dataLength >= MemoryLayout<in_pktinfo>.size {
+        var info = in_pktinfo()
+        memcpy(&info, data, MemoryLayout<in_pktinfo>.size)
+        if let bytes = Swift.withUnsafeBytes(of: info.ipi_addr, { NetAddressBytes($0) }) {
+          metadata.destination = NetAddress(bytes, port: 0)
+        }
+      } else if family == .v6, dataLength >= MemoryLayout<in6_pktinfo>.size {
+        var info = in6_pktinfo()
+        memcpy(&info, data, MemoryLayout<in6_pktinfo>.size)
+        if let bytes = Swift.withUnsafeBytes(of: info.ipi6_addr, { NetAddressBytes($0) }) {
+          metadata.destination = NetAddress(bytes, port: 0)
+        }
+      }
+    }
+
+    if header.cmsg_level == SOL_SOCKET, header.cmsg_type == Int32(SCM_TIMESTAMP),
+      dataLength >= MemoryLayout<timeval>.size
+    {
+      var stamp = timeval()
+      memcpy(&stamp, data, MemoryLayout<timeval>.size)
+      let seconds = Int64(stamp.tv_sec)
+      let microseconds = Int64(stamp.tv_usec)
+      if seconds >= 0, microseconds >= 0, microseconds < 1_000_000 {
+        metadata.timestampNanoseconds = UInt64(seconds) * 1_000_000_000 + UInt64(microseconds) * 1_000
+      }
+    }
+
+    let advance = alignControlLength(messageLength)
+    guard advance > 0 else { break }
+    offset += advance
   }
-  var info = in6_pktinfo()
-  memcpy(&info, data, dataLength)
-  guard let bytes = Swift.withUnsafeBytes(of: info.ipi6_addr, { NetAddressBytes($0) })
-  else { return nil }
-  return NetAddress(bytes, port: 0, zone: info.ipi6_ifindex)
+  return metadata
 }
 
 /// One endpoint-local multicast membership. The port of the address type is
@@ -166,9 +212,13 @@ public enum NetError: Error, Equatable {
   case denied(String), limit, closed, wouldBlock, host(Int32)
 }
 
-public enum NetIO: Equatable {
+public enum NetIO: Sendable, Equatable {
   case bytes(Int)
   case wouldBlock
+  /// The operation was refused before emission or reception by endpoint
+  /// state or an endpoint option. This is not transport EOF and does not
+  /// close the endpoint.
+  case denied
   case closed
 }
 
@@ -187,6 +237,49 @@ public struct HostedEndpointInfo: Sendable, Equatable {
   public let peer: NetAddress?
   public let bytesSent: UInt64
   public let bytesReceived: UInt64
+}
+
+/// One stream receive plus the host's receive-time evidence when it exists.
+/// Darwin does not generate timestamp ancillary data for stream sockets;
+/// Linux can. The optional is therefore exact host evidence rather than a
+/// simulated broker clock reading.
+public struct HostedStreamReception: Sendable, Equatable {
+  public let outcome: NetIO
+  public let timestampNanoseconds: UInt64?
+
+  public init(outcome: NetIO, timestampNanoseconds: UInt64?) {
+    self.outcome = outcome
+    self.timestampNanoseconds = timestampNanoseconds
+  }
+}
+
+/// One datagram receive with its endpoint-visible metadata. `transferred`
+/// is the scattered byte count, `truncated` is the host's message-boundary
+/// evidence that payload did not fit, `destination` is the local destination
+/// address exported through packet information, and the timestamp is the host
+/// receive time in nanoseconds when ReceiveTimestamps is enabled and the host
+/// supplied it. Timestamps are never synthesized at application-read time.
+public struct HostedDatagramReception: Sendable, Equatable {
+  public let transferred: Int
+  public let source: NetAddress
+  /// The local destination address selected by the host for this packet when
+  /// the platform exported packet information. Tarwin's receive fast path uses
+  /// this exact tuple evidence for multicast, any-address and v4-mapped packet
+  /// classification rather than inferring it from the bound endpoint address.
+  public let destination: NetAddress?
+  public let timestampNanoseconds: UInt64?
+  public let truncated: Bool
+
+  public init(
+    transferred: Int, source: NetAddress, destination: NetAddress?,
+    timestampNanoseconds: UInt64?, truncated: Bool
+  ) {
+    self.transferred = transferred
+    self.source = source
+    self.destination = destination
+    self.timestampNanoseconds = timestampNanoseconds
+    self.truncated = truncated
+  }
 }
 
 /// One outbound message in a hosted datagram batch. The buffers are the
@@ -214,11 +307,23 @@ public struct HostedDatagramReceiveMessage {
   public var buffers: [UnsafeMutableRawBufferPointer]
   public var source: NetAddress?
   public var transferred: Int
+  /// The host-selected local destination address when packet information was
+  /// generated for this datagram.
+  public var destination: NetAddress?
+  /// Host receive-time evidence for this message when ReceiveTimestamps is
+  /// enabled and the host generated it; never a broker-read-time substitute.
+  public var timestampNanoseconds: UInt64?
+  /// Whether this datagram did not fit the entry's scatter list. Unlike
+  /// stream reads, spare capacity never receives part of a later datagram.
+  public var truncated: Bool
 
   public init(buffers: [UnsafeMutableRawBufferPointer]) {
     self.buffers = buffers
     self.source = nil
     self.transferred = 0
+    self.destination = nil
+    self.timestampNanoseconds = nil
+    self.truncated = false
   }
 }
 
@@ -235,23 +340,35 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   /// native worker; accepted streams inherit their listener's attribution.
   public let creatorBackground: Bool
   public let fd: Int32
+  /// The endpoint surface family. On a dual-stack IPv6 endpoint this stays
+  /// IPv6 even for an IPv4 flow, whose peer is spelled in IPv4-mapped form.
   public let family: NetAddress.Family
+  /// Whether this IPv6 endpoint admits IPv4 flows through IPv4-mapped
+  /// surface addresses. The bit is creation lifecycle state: the backing
+  /// host socket is made dual-mode before bind/connect, never retrofitted.
+  public let dualStack: Bool
   private let network: HostedNetwork
   /// For streams: the peer. For datagrams: the connected peer, if any.
   public let remote: NetAddress?
   private let closed = Atomic(false)
   private let memberships = Mutex(Set<MulticastMembership>())
   private let byteCounts = Mutex((sent: UInt64(0), received: UInt64(0)))
+  /// §15 Broadcast endpoint gate. The broker keeps the host SO_BROADCAST
+  /// mechanism available internally; this bit is the Tarwin-visible decision
+  /// and defaults off exactly as the native endpoint option does.
+  private let broadcastEgressAllowed = Atomic(false)
 
   init(
     kind: Kind, app: String, creatorBackground: Bool = false, fd: Int32,
-    family: NetAddress.Family, remote: NetAddress?, network: HostedNetwork
+    family: NetAddress.Family, dualStack: Bool = false, remote: NetAddress?,
+    network: HostedNetwork
   ) {
     self.kind = kind
     self.app = app
     self.creatorBackground = creatorBackground
     self.fd = fd
     self.family = family
+    self.dualStack = dualStack && family == .v6
     self.remote = remote
     self.network = network
   }
@@ -357,7 +474,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   private func sendVector(_ buffers: [UnsafeRawBufferPointer], to peer: NetAddress?) -> Int {
     withInputVectors(buffers) { vectors, count in
       var message = msghdr(
-        msg_name: nil, msg_namelen: 0, msg_iov: vectors, msg_iovlen: Int32(count),
+        msg_name: nil, msg_namelen: 0, msg_iov: vectors, msg_iovlen: VectorLength(count),
         msg_control: nil, msg_controllen: 0, msg_flags: 0)
       guard let peer else { return sendmsg(fd, &message, noSignalSendFlags) }
       return peer.withSockaddr { address, length in
@@ -374,6 +491,11 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   /// therefore cannot use this operation.
   public func send(vector buffers: [UnsafeRawBufferPointer]) -> NetIO {
     guard kind == .stream || (kind == .datagram && remote != nil), !isClosed else { return .closed }
+    if kind == .datagram, remote?.isLimitedBroadcast == true,
+      !broadcastEgressAllowed.load(ordering: .acquiring)
+    {
+      return .denied
+    }
     if kind == .datagram || buffers.contains(where: { !$0.isEmpty }) {
       let n = sendVector(buffers, to: nil)
       // Zero is end-of-stream on a stream but a valid empty datagram on UDP.
@@ -388,20 +510,49 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     return countSent(Self.io(systemSend(fd, bytes.baseAddress, bytes.count, noSignalSendFlags)))
   }
 
-  /// Receive a stream into its scatter list. The host's `readv` performs the
-  /// same ordered scatter fill the endpoint ABI describes; a short stream
-  /// read is ordinary stream behavior rather than truncation of a message.
-  public func receive(vector buffers: [UnsafeMutableRawBufferPointer]) -> NetIO {
-    guard kind == .stream, !isClosed, buffers.contains(where: { !$0.isEmpty }) else { return .closed }
-    let outcome = withOutputVectors(buffers) { vectors, count in
-      readv(fd, vectors, Int32(count))
+  /// Receive a stream into its scatter list and expose whatever timestamp
+  /// ancillary evidence the host supplied with those bytes. The receive uses
+  /// `recvmsg` rather than copying through broker state; a short stream read
+  /// is ordinary stream behavior rather than truncation of a message. On
+  /// hosts whose stream sockets do not generate timestamp control data the
+  /// timestamp remains nil rather than being replaced by broker-read time.
+  public func receiveDetailed(vector buffers: [UnsafeMutableRawBufferPointer]) -> HostedStreamReception {
+    guard kind == .stream, !isClosed, buffers.contains(where: { !$0.isEmpty }) else {
+      return HostedStreamReception(outcome: .closed, timestampNanoseconds: nil)
     }
-    return countReceived(Self.io(outcome))
+    var control = ControlStorage()
+    let received: (bytes: Int, metadata: ControlMetadata) = withUnsafeMutableBytes(of: &control) {
+      controlBytes in
+      withOutputVectors(buffers) { vectors, count in
+        var message = msghdr(
+          msg_name: nil,
+          msg_namelen: 0,
+          msg_iov: vectors,
+          msg_iovlen: VectorLength(count),
+          msg_control: controlBytes.baseAddress,
+          msg_controllen: ControlLength(controlBytes.count),
+          msg_flags: 0)
+        let n = recvmsg(fd, &message, 0)
+        guard n >= 0 else { return (n, ControlMetadata()) }
+        return (
+          n,
+          controlMetadata(control: controlBytes.baseAddress, count: Int(message.msg_controllen), family: family)
+        )
+      }
+    }
+    return HostedStreamReception(
+      outcome: countReceived(Self.io(received.bytes)),
+      timestampNanoseconds: received.metadata.timestampNanoseconds)
+  }
+
+  /// Receive a stream into its scatter list. This compatibility form drops
+  /// no bytes; it merely omits the metadata returned by `receiveDetailed`.
+  public func receive(vector buffers: [UnsafeMutableRawBufferPointer]) -> NetIO {
+    receiveDetailed(vector: buffers).outcome
   }
 
   public func receive(into buf: UnsafeMutableRawBufferPointer) -> NetIO {
-    guard kind == .stream, !isClosed, !buf.isEmpty else { return .closed }
-    return countReceived(Self.io(recv(fd, buf.baseAddress, buf.count, 0)))
+    receive(vector: [buf])
   }
   public func shutdown(read: Bool, write: Bool) {
     guard read || write else { return }
@@ -574,6 +725,43 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     return UInt8(truncatingIfNeeded: try socketIntOption(fd, level: level, option: option, set: nil))
   }
 
+  /// Tarwin's ReceiveTimestamps option. Enabling it asks the host to attach
+  /// its packet-reception timestamp as ancillary data. Datagram timestamps
+  /// are exact host packet evidence. Stream timestamps depend on host
+  /// support: Linux can attach them to stream receives, while Darwin accepts
+  /// the socket option but currently returns no stream control message, so
+  /// the detailed receive surface reports nil rather than inventing a time.
+  public func setReceiveTimestamps(_ enabled: Bool) throws {
+    try requirePacketEndpoint()
+    _ = try socketIntOption(
+      fd, level: SOL_SOCKET, option: Int32(SO_TIMESTAMP), set: enabled ? 1 : 0)
+  }
+
+  /// Whether host receive-timestamp ancillary generation is enabled.
+  public func receiveTimestamps() throws -> Bool {
+    try requirePacketEndpoint()
+    return try socketIntOption(fd, level: SOL_SOCKET, option: Int32(SO_TIMESTAMP), set: nil) != 0
+  }
+
+  /// Tarwin's Broadcast option. It is a datagram-only endpoint gate on the
+  /// limited-broadcast address, independent of network policy: policy can
+  /// allow a flow, but emission is still refused until this endpoint option
+  /// is enabled. Multicast is not broadcast and is never gated here. The
+  /// host SO_BROADCAST mechanism remains enabled internally so an allowed
+  /// emission is not rejected for the wrong reason.
+  public func setBroadcastAllowed(_ enabled: Bool) throws {
+    try requirePacketEndpoint()
+    guard kind == .datagram else { throw NetError.host(EINVAL) }
+    broadcastEgressAllowed.store(enabled, ordering: .releasing)
+  }
+
+  /// Whether limited-broadcast egress is enabled on this datagram endpoint.
+  public func broadcastAllowed() throws -> Bool {
+    try requirePacketEndpoint()
+    guard kind == .datagram else { throw NetError.host(EINVAL) }
+    return broadcastEgressAllowed.load(ordering: .acquiring)
+  }
+
   /// Accepts one peer. Peers the filter denies are closed before the app
   /// sees them, and accepting continues.
   public func accept() throws -> HostedSocketEndpoint {
@@ -603,7 +791,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       HostedNetwork.configure(c)
       return HostedSocketEndpoint(
         kind: .stream, app: app, creatorBackground: creatorBackground, fd: c,
-        family: peer.family, remote: peer, network: network)
+        family: peer.family, dualStack: dualStack, remote: peer, network: network)
     }
   }
 
@@ -614,24 +802,31 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   /// silently weaken the association endpointConnect created.
   public func sendDatagram(vector buffers: [UnsafeRawBufferPointer], to peer: NetAddress) throws -> NetIO {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
-    let wirePeer = peer.unmapped
-    if let remote, wirePeer != remote { throw NetError.host(EISCONN) }
+    // Tarwin's endpoint surface keeps an IPv4 peer of a dual-stack IPv6
+    // endpoint in mapped IPv6 spelling. The host dual-mode socket expects
+    // that same spelling, while policy judges the IPv4 flow it names.
+    let socketPeer = dualStack && family == .v6 && peer.isIPv4Mapped ? peer : peer.unmapped
+    let policyPeer = peer.unmapped
+    if let remote, socketPeer != remote { throw NetError.host(EISCONN) }
+    if policyPeer.isLimitedBroadcast, !broadcastEgressAllowed.load(ordering: .acquiring) {
+      throw NetError.denied("broadcast")
+    }
     let verdict = network.policy.check(
-      NetFlow(app: app, proto: .udp, direction: .outbound, address: wirePeer))
+      NetFlow(app: app, proto: .udp, direction: .outbound, address: policyPeer))
     guard verdict == .allow else {
       network.count(denied: true)
       if case .deny(let why) = verdict { throw NetError.denied(why) }
       throw NetError.denied("")
     }
-    guard wirePeer.family == family else { throw NetError.host(EAFNOSUPPORT) }
+    guard socketPeer.family == family else { throw NetError.host(EAFNOSUPPORT) }
     // On a connected socket use the association itself even when the caller
     // spelled the same peer explicitly: some hosts reject any destination on
     // sendmsg() once UDP connect fixed it, while Tarwin's sendTo of the fixed
     // peer is the same operation as the connected send.
-    let n = sendVector(buffers, to: remote == nil ? wirePeer : nil)
+    let n = sendVector(buffers, to: remote == nil ? socketPeer : nil)
     // Only a datagram the host accepted creates reply authority; a blocked
     // or failed emission must not admit a later stranger as a reply.
-    if n >= 0 { network.remember(app, wirePeer) }
+    if n >= 0 { network.remember(app, policyPeer) }
     return countSent(n >= 0 ? .bytes(n) : Self.io(n))
   }
 
@@ -673,6 +868,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       }
       guard case .bytes(let count) = outcome else {
         if complete == 0, outcome == .closed { throw NetError.closed }
+        if complete == 0, outcome == .denied { throw NetError.denied("broadcast") }
         return complete
       }
       messages[index].transferred = count
@@ -875,41 +1071,45 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     }
   }
 
-  /// Receives one datagram into its scatter list. Datagrams from sources
-  /// the filter denies are dropped; replies from peers this app sent to are
-  /// allowed. The receive is `recvmsg` rather than `recvfrom` because the
-  /// destination address is evidence: a multicast response usually has a
-  /// unicast source, and only the destination proves that it belongs to an
-  /// authorized discovery group.
-  public func receiveDatagram(vector buffers: [UnsafeMutableRawBufferPointer]) throws -> (Int, NetAddress)? {
+  /// Receives one datagram into its scatter list with endpoint metadata.
+  /// Datagrams from sources the filter denies are dropped; replies from
+  /// peers this app sent to are allowed. The receive is `recvmsg` rather
+  /// than `recvfrom` because destination packet information is policy
+  /// evidence and because timestamp and truncation evidence travel in the
+  /// same control channel. A denied packet is consumed before a later
+  /// permitted packet can appear, preserving wire order exactly.
+  public func receiveDatagramDetailed(
+    vector buffers: [UnsafeMutableRawBufferPointer]
+  ) throws -> HostedDatagramReception? {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
     while true {
       var ss = sockaddr_storage()
       var control = ControlStorage()
-      let received: (bytes: Int, destination: NetAddress?) = withUnsafeMutableBytes(of: &control) {
-        controlBytes in
-        withUnsafeMutablePointer(to: &ss) { storage in
-          storage.withMemoryRebound(to: sockaddr.self, capacity: 1) { source in
-            withOutputVectors(buffers) { vectors, count in
-              var message = msghdr(
-                msg_name: source,
-                msg_namelen: socklen_t(MemoryLayout<sockaddr_storage>.size),
-                msg_iov: vectors,
-                msg_iovlen: Int32(count),
-                msg_control: controlBytes.baseAddress,
-                msg_controllen: ControlLength(controlBytes.count),
-                msg_flags: 0)
-              let n = recvmsg(fd, &message, 0)
-              guard n >= 0 else { return (n, nil) }
-              return (
-                n,
-                packetInfoDestination(
-                  control: controlBytes.baseAddress, count: Int(message.msg_controllen), family: family)
-              )
+      let received: (bytes: Int, metadata: ControlMetadata, truncated: Bool) =
+        withUnsafeMutableBytes(of: &control) { controlBytes in
+          withUnsafeMutablePointer(to: &ss) { storage in
+            storage.withMemoryRebound(to: sockaddr.self, capacity: 1) { source in
+              withOutputVectors(buffers) { vectors, count in
+                var message = msghdr(
+                  msg_name: source,
+                  msg_namelen: socklen_t(MemoryLayout<sockaddr_storage>.size),
+                  msg_iov: vectors,
+                  msg_iovlen: VectorLength(count),
+                  msg_control: controlBytes.baseAddress,
+                  msg_controllen: ControlLength(controlBytes.count),
+                  msg_flags: 0)
+                let n = recvmsg(fd, &message, 0)
+                guard n >= 0 else { return (n, ControlMetadata(), false) }
+                return (
+                  n,
+                  controlMetadata(
+                    control: controlBytes.baseAddress, count: Int(message.msg_controllen), family: family),
+                  message.msg_flags & Int32(MSG_TRUNC) != 0
+                )
+              }
             }
           }
         }
-      }
       let n = received.bytes
       if n < 0 {
         if errno == EINTR { continue }
@@ -919,14 +1119,25 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       guard let peer = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }) else { continue }
       if network.replied(app, peer)
         || network.policy.check(NetFlow(
-          app: app, proto: .udp, direction: .inbound, address: peer, local: received.destination))
-          == .allow
+          app: app, proto: .udp, direction: .inbound, address: peer,
+          local: received.metadata.destination)) == .allow
       {
         byteCounts.withLock { $0.received += UInt64(n) }
-        return (n, peer)
+        return HostedDatagramReception(
+          transferred: n, source: peer, destination: received.metadata.destination,
+          timestampNanoseconds: received.metadata.timestampNanoseconds,
+          truncated: received.truncated)
       }
       network.count(denied: true)
     }
+  }
+
+  /// Compatibility datagram receive form returning only byte count and
+  /// source. It is exactly `receiveDatagramDetailed`; no truncation or
+  /// timestamp fact is consumed or altered by omitting it here.
+  public func receiveDatagram(vector buffers: [UnsafeMutableRawBufferPointer]) throws -> (Int, NetAddress)? {
+    guard let received = try receiveDatagramDetailed(vector: buffers) else { return nil }
+    return (received.transferred, received.source)
   }
 
   /// Receives a datagram batch as an ordered prefix. An empty batch is an
@@ -944,19 +1155,32 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     for index in messages.indices {
       messages[index].transferred = 0
       messages[index].source = nil
-      let received: (Int, NetAddress)?
+      messages[index].destination = nil
+      messages[index].timestampNanoseconds = nil
+      messages[index].truncated = false
+      let received: HostedDatagramReception?
       do {
-        received = try receiveDatagram(vector: messages[index].buffers)
+        received = try receiveDatagramDetailed(vector: messages[index].buffers)
       } catch {
         if complete == 0 { throw error }
         return complete
       }
       guard let one = received else { return complete }
-      messages[index].transferred = one.0
-      messages[index].source = one.1
+      messages[index].transferred = one.transferred
+      messages[index].source = one.source
+      messages[index].destination = one.destination
+      messages[index].timestampNanoseconds = one.timestampNanoseconds
+      messages[index].truncated = one.truncated
       complete += 1
     }
     return complete
+  }
+
+  /// Detailed single-buffer convenience form of `receiveDatagramDetailed`.
+  public func receiveDatagramDetailed(
+    into buf: UnsafeMutableRawBufferPointer
+  ) throws -> HostedDatagramReception? {
+    try receiveDatagramDetailed(vector: [buf])
   }
 
   /// Receives one datagram. Datagrams from sources the filter denies are
@@ -1029,7 +1253,9 @@ public final class HostedNetwork: @unchecked Sendable {
     }
     guard reserve(f.app) else { throw NetError.limit }
   }
-  private func socket(_ family: NetAddress.Family, _ type: Int32, _ app: String) throws -> Int32 {
+  private func socket(
+    _ family: NetAddress.Family, _ type: Int32, _ app: String, dualStack: Bool = false
+  ) throws -> Int32 {
     let fd = systemSocket(family == .v4 ? AF_INET : AF_INET6, type, 0)
     guard fd >= 0 else {
       release(app)
@@ -1037,11 +1263,12 @@ public final class HostedNetwork: @unchecked Sendable {
     }
     Self.configure(fd)
     if family == .v6 {
-      // Hosted endpoints have no dual-stack mode: family is a creation-time
-      // fact, not host-dependent socket defaults. An IPv4 peer reached
-      // through a mapped address uses the IPv4 socket the address names.
-      var one: Int32 = 1
-      guard setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &one, 4) == 0 else {
+      // Family is explicit endpoint lifecycle state, never a host-dependent
+      // socket default. A non-dual IPv6 endpoint is hard v6-only; a
+      // dual-stack endpoint clears the bit before bind/connect so the host
+      // performs the same IPv4-mapped surface normalization Tarwin specifies.
+      var only: Int32 = dualStack ? 0 : 1
+      guard setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &only, 4) == 0 else {
         let e = errno
         _ = systemClose(fd)
         release(app)
@@ -1057,14 +1284,23 @@ public final class HostedNetwork: @unchecked Sendable {
   /// admits no peer, so this remains client authority rather than server
   /// authority. `background` is the immutable QoS attribution of the
   /// creating thread, recorded once rather than inferred per operation.
+  /// When `dualStack` is true the endpoint is an IPv6 endpoint: a peer in
+  /// unscoped IPv4-mapped spelling keeps that spelling on the endpoint while
+  /// policy sees the IPv4 flow it names, matching the native DualStack rule.
   public func connect(
     app: String, on local: NetAddress? = nil, to peer: NetAddress,
-    background: Bool = false
+    background: Bool = false, dualStack: Bool = false
   ) throws -> HostedSocketEndpoint {
-    let wirePeer = peer.unmapped
-    let wireLocal = local?.unmapped
-    try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: wirePeer))
-    let fd = try socket(wirePeer.family, streamSocketType, app)
+    if dualStack {
+      guard peer.family == .v6, local?.family != .v4 else { throw NetError.host(EAFNOSUPPORT) }
+    }
+    let mappedDualPeer = dualStack && peer.zone == 0 && peer.isIPv4Mapped
+    let socketPeer = mappedDualPeer ? peer : peer.unmapped
+    let policyPeer = peer.unmapped
+    let endpointFamily: NetAddress.Family = dualStack ? .v6 : socketPeer.family
+    let socketLocal = dualStack ? local : local?.unmapped
+    try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: policyPeer))
+    let fd = try socket(endpointFamily, streamSocketType, app, dualStack: dualStack)
     // Tarwin stream endpoints begin with NoDelay false, exercising the
     // transport's small-write avoidance exactly as the native stack does.
     // Make that explicit rather than inheriting a host-wide default.
@@ -1078,13 +1314,13 @@ public final class HostedNetwork: @unchecked Sendable {
       release(app)
       throw NetError.host(e)
     }
-    if let wireLocal {
-      guard wireLocal.family == wirePeer.family else {
+    if let socketLocal {
+      guard socketLocal.family == endpointFamily else {
         _ = systemClose(fd)
         release(app)
         throw NetError.host(EAFNOSUPPORT)
       }
-      guard wireLocal.withSockaddr({ bind(fd, $0, $1) }) == 0 else {
+      guard socketLocal.withSockaddr({ bind(fd, $0, $1) }) == 0 else {
         let e = errno
         _ = systemClose(fd)
         release(app)
@@ -1129,13 +1365,27 @@ public final class HostedNetwork: @unchecked Sendable {
   /// authority: policy still filters every destination before sendmsg(), and
   /// no entitlement implies broadcast. Packet information is enabled before
   /// binding so every received datagram can carry destination evidence.
-  private func bindDatagramSocket(_ fd: Int32, local: NetAddress, app: String) throws {
+  /// `reuseAddress` is the hosted rendering of the endpoint creation bit:
+  /// it is chosen before the bind, never inferred from a later operation,
+  /// and same-tuple sharing requires every participant to carry it.
+  private func bindDatagramSocket(
+    _ fd: Int32, local: NetAddress, app: String, reuseAddress: Bool
+  ) throws {
     var broadcast: Int32 = 1
     var packetInfo: Int32 = 1
+    var reuse: Int32 = reuseAddress ? 1 : 0
+    var reusePort: Int32 = reuseAddress ? 1 : 0
     let packetInfoEnabled = local.family == .v4
       ? setsockopt(fd, Int32(IPPROTO_IP), IP_PKTINFO, &packetInfo, 4) == 0
       : setsockopt(fd, Int32(IPPROTO_IPV6), ipv6ReceivePacketInfoOption, &packetInfo, 4) == 0
-    guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, 4) == 0, packetInfoEnabled,
+    // BSD and Linux split the host mechanisms: SO_REUSEADDR relaxes the
+    // address-use check while simultaneous UDP tuple sharing needs
+    // SO_REUSEPORT on every participant. Tarwin has one endpoint creation
+    // bit with the both-participants rule, so the broker uses the pair as
+    // one mechanism rather than exposing host-specific halves.
+    guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, 4) == 0,
+      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, 4) == 0,
+      setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reusePort, 4) == 0, packetInfoEnabled,
       local.withSockaddr({ bind(fd, $0, $1) }) == 0
     else {
       let e = errno
@@ -1148,9 +1398,13 @@ public final class HostedNetwork: @unchecked Sendable {
   /// A UDP endpoint bound to `local` (port 0 picks one). Binding beyond
   /// loopback with a fixed port is a listen and needs `server`.
   /// `background` is immutable creation-time QoS attribution, not a
-  /// per-datagram precedence mutable by the application.
+  /// per-datagram precedence mutable by the application. `reuseAddress`
+  /// mirrors Tarwin's endpoint creation bit: two datagram endpoints may
+  /// share one exact tuple only when both were created with it. The broker
+  /// does not retrofit the option after a bind, where host socket semantics
+  /// can no longer express that lifecycle honestly.
   public func datagram(
-    app: String, on local: NetAddress, background: Bool = false
+    app: String, on local: NetAddress, background: Bool = false, reuseAddress: Bool = false
   ) throws -> HostedSocketEndpoint {
     let listening = local.port != 0 && !local.isLoopback
     if listening {
@@ -1159,7 +1413,7 @@ public final class HostedNetwork: @unchecked Sendable {
       guard reserve(app) else { throw NetError.limit }
     }
     let fd = try socket(local.family, datagramSocketType, app)
-    try bindDatagramSocket(fd, local: local, app: app)
+    try bindDatagramSocket(fd, local: local, app: app, reuseAddress: reuseAddress)
     return HostedSocketEndpoint(
       kind: .datagram, app: app, creatorBackground: background, fd: fd,
       family: local.family, remote: nil, network: self)
@@ -1172,9 +1426,11 @@ public final class HostedNetwork: @unchecked Sendable {
   /// peer's replies even before the first payload emission, exactly as a
   /// connected UDP endpoint's fixed peer does. `background` is immutable
   /// creation-time QoS attribution carried by every datagram operation.
+  /// `reuseAddress` has the same creation-time tuple-sharing contract as
+  /// an unconnected datagram endpoint.
   public func connectDatagram(
     app: String, on local: NetAddress? = nil, to peer: NetAddress,
-    background: Bool = false
+    background: Bool = false, reuseAddress: Bool = false
   ) throws -> HostedSocketEndpoint {
     let wirePeer = peer.unmapped
     let wireLocal = (local ?? .any(wirePeer.family)).unmapped
@@ -1184,7 +1440,7 @@ public final class HostedNetwork: @unchecked Sendable {
       throw NetError.host(EAFNOSUPPORT)
     }
     let fd = try socket(wirePeer.family, datagramSocketType, app)
-    try bindDatagramSocket(fd, local: wireLocal, app: app)
+    try bindDatagramSocket(fd, local: wireLocal, app: app, reuseAddress: reuseAddress)
     let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 else {
       let e = errno

@@ -1957,6 +1957,30 @@ tarwin_aarch64_smccc_call:
     ldr x19, [sp], #16
     ret
 
+/* uint64_t tarwin_aarch64_rmi_call(fid, x1..x7, uint64_t results[8]): one
+ * SMCCC 1.3-or-later RMI invocation. The scalar register positions already
+ * match the SMC exactly; the ninth C argument, the result pointer, is the
+ * first stack argument. It is moved to x19 before the call because firmware
+ * is only architecturally bound to preserve x4-x17 and must never control
+ * where evidence is written. All eight result registers are captured: newer
+ * RMI range commands report progress or count evidence in x4-x7. */
+.balign 16
+.globl tarwin_aarch64_rmi_call
+tarwin_aarch64_rmi_call:
+    bti c
+    str x19, [sp, #-16]!
+    ldr x19, [sp, #16]
+    dsb sy
+    smc #0
+    isb
+    stp x0, x1, [x19]
+    stp x2, x3, [x19, #16]
+    stp x4, x5, [x19, #32]
+    stp x6, x7, [x19, #48]
+    mov x0, #1
+    ldr x19, [sp], #16
+    ret
+
 /* Fully witnessed translation-root replacement.  In addition to the two root
  * values, the caller supplies the exact machine-wide TCR, TCR2 (or all ones
  * when TCR2 is absent), PIR/PIRE0 and MAIR values constructed by

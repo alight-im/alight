@@ -101,12 +101,11 @@ public final class NetPump {
   /// kind's contract (driverless, no rings — input reinjection IS the
   /// transmit path). Composition routes them back through inputWire,
   /// which is the only correct re-entry: demux, reassembly and listener
-  /// scan all apply to looped traffic exactly as to wire traffic.
-  private var loopbackQueue: [[UInt8]] = []
-  /// First undrained frame in `loopbackQueue`. The head cursor keeps a drain
-  /// proportional to the frames drained; removing the head of an array would
-  /// shift every frame behind it and make the same pass quadratic.
-  private var loopbackHead = 0
+  /// scan all apply to looped traffic exactly as to wire traffic. The
+  /// queue itself is fixed memory (decision NET-133); the hosted owner
+  /// below only retains that memory while the pump lives.
+  private let loopbackStore: LoopbackQueueStore
+  private let loopbackQueue: LoopbackQueue
   /// Registered UDP mailboxes by koid. Input demux indexes them by
   /// family+destination port: a packet never scans unrelated endpoints,
   /// while the per-key registration-order array preserves overlapping-bind
@@ -368,16 +367,26 @@ public final class NetPump {
   /// one probe run. `connectionReceiveBytes` and `connectionScratchBytes`
   /// size the table's uniform per-slot slabs; a connection whose creation
   /// parameters exceed them is refused rather than reallocating a slot.
+  /// `loopbackPackets` and `loopbackBytes` are the fixed reinjection memory
+  /// of this pump (decision NET-133). A loopback composition sizes them from
+  /// its transmit queue's worst simultaneous frame occupancy; publication
+  /// beyond them is ordinary backpressure.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
-    connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes
+    connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
+    loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048
   ) {
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
       scratchBytes: connectionScratchBytes)
     states = TcpStateMap(capacity: capacity)
     reassembler = IpReassembler(key: demuxKey)!
+    guard let loopbackStore = LoopbackQueueStore(
+      packets: loopbackPackets, byteCapacity: loopbackBytes)
+    else { preconditionFailure("loopback reinjection memory does not format") }
+    self.loopbackStore = loopbackStore
+    loopbackQueue = loopbackStore.queue
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
@@ -2460,23 +2469,24 @@ public final class NetPump {
 
   /// True when looped frames wait for reinjection — the loop-pass drain
   /// condition.
-  public var loopbackPending: Bool { loopbackHead < loopbackQueue.count }
+  public var loopbackPending: Bool { !loopbackQueue.isEmpty }
 
   /// Queue one frame for loopback reinjection. Composition calls this
   /// instead of ring publication whenever the egress interface is
-  /// loopback-kind. Unbounded by design of the caller's serialization:
-  /// the queue drains completely on the very next drainLoopback in the
-  /// same task turn, so memory never accumulates across turns.
+  /// loopback-kind. False means the fixed reinjection memory is full; the
+  /// publisher treats that exactly like a full driver ring and retries on a
+  /// later serialized pass.
   public func publishLoopback(_ frame: [UInt8]) -> Bool {
-    loopbackQueue.append(frame)
-    return true
+    frame.withUnsafeBytes { loopbackQueue.append(PacketBytes($0)) }
   }
 
   /// Drain looped frames back through the wire input chain. Returns the
   /// count reinjected. Looped egress produced BY the reinjection (a
   /// loopback-hosted service answering) re-queues and is delivered on
   /// the next drain call — composition drives drains until empty within
-  /// one task turn, so no frame starves.
+  /// one task turn, so no frame starves. The oldest frame leaves the fixed
+  /// ring only after input has finished reading it, so an answer published
+  /// during input can never overwrite the frame being parsed.
   @discardableResult
   public func drainLoopback(
     interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
@@ -2490,26 +2500,27 @@ public final class NetPump {
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> Int {
     var count = 0
-    while loopbackHead < loopbackQueue.count {
+    while let held = loopbackQueue.first() {
       // One frame per inputWire call; egress produced mid-drain requeues
       // at the tail and is picked up by this same loop when composition
-      // routes it here — recursion bounded by the wire's own logic.
-      let frame = loopbackQueue[loopbackHead]
-      loopbackHead += 1
+      // routes it here — recursion bounded by the wire's own logic. The
+      // array rendering is the hosted adapter; the fixed ring is the frame
+      // ownership mechanism.
+      let frame = held.bytes
       // Interface packet-filter hooks sit outside transport demux. A false
       // verdict consumes the looped interface unit without feeding the wire
       // chain; redirect side effects belong to the composition closure.
-      guard inputFilter(frame) else { continue }
-      _ = inputWire(
-        frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
-        permit: permit, initial: initial, initialForPath: initialForPath,
-        canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
-        datagramPermit: datagramPermit, publish: publish, looped: true,
-        icmp6ErrorSource: icmp6ErrorSource, endpointFilter: endpointFilter)
-      count += 1
+      if inputFilter(frame) {
+        _ = inputWire(
+          frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
+          permit: permit, initial: initial, initialForPath: initialForPath,
+          canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
+          datagramPermit: datagramPermit, publish: publish, looped: true,
+          icmp6ErrorSource: icmp6ErrorSource, endpointFilter: endpointFilter)
+        count += 1
+      }
+      loopbackQueue.removeFirst()
     }
-    loopbackQueue.removeAll(keepingCapacity: true)
-    loopbackHead = 0
     return count
   }
 

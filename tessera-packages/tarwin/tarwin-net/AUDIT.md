@@ -490,7 +490,9 @@ paces, keyed in owner-supplied storage, NET-084) and `TcpStates`
 keyed in owner-supplied storage, NET-085) and `Pings` (`PingTracker`: the
 outstanding ping echo requests chained in emission order with their keyed
 sequence index, and the bounded ring of completed outcomes that overwrites
-its oldest undrained entry only when the owner stops draining, NET-104).
+its oldest undrained entry only when the owner stops draining, NET-104) and
+`LoopbackQueue` (the fixed packet-and-byte FIFO of frames awaiting
+loopback reinjection, NET-133).
 `TcpConnection`'s receive half is the first connection member on slab
 storage (`TcpReceiveSlab`: `TcpReassembly` over memory fixed at creation,
 reformed in place when the handshake answers scaling and base; the hosted
@@ -751,10 +753,44 @@ append straight into the fixed readable ring. `MpPipe`,
 `MpPipeSchedulerHosted` (a fixed-memory file despite its inherited name)
 and the two send-plane write forms are in the kernel-profile compiled set.
 
-Not converted: the pump and the worker remain classes holding dictionaries
-and arrays of connections, sessions, mailboxes, endpoint objects and
-queued operations, and the other unconverted files of `Sources/TarwinNet`
-remain hosted. Pipe memory geometry and pipe protocol mechanics no longer
-belong to that remainder. The remaining conversion is therefore the
-pump/worker owner graph and retirement or externalization of hosted
-compatibility adapters, not further multipath pipe state.
+NET-132 opens the worker owner-graph conversion with the active Fast Open
+client cookie cache. `TcpFastOpenCookieTable` replaces the worker's
+dictionary plus array FIFO with owner-supplied fixed words: exact remote
+family/address/port keys in a half-full indexed table, inline cookie bytes,
+strict expiry removal and an intrusive FIFO list for update/eviction order.
+The mechanism compiles in the kernel profile with `TcpFastOpen`; hosted
+composition uses `TcpFastOpenCookieStore` only as the measured owner of its
+words. Exact-key behavior, RFC cookie-shape refusal, expiry, replacement
+ordering, eviction, oracle parity and fixed-capacity lookup scale are
+covered in `tests/TarwinNetTests/TcpFastOpenCookieTable.swift`.
+
+NET-133 converts loopback reinjection memory. `LoopbackQueue` is a fixed
+FIFO over the converted message-ring primitive, one packet slot plus frame
+bytes in owner memory. The oldest frame is removed only after input has
+finished reading it, so a same-pass answer cannot overwrite the frame being
+parsed. NetPump sizes the ring once at creation, NetWorker sizes it from
+the loopback fair queue's worst simultaneous frame occupancy, and a full
+ring is transmit backpressure rather than silent loss or growth. The
+mechanism compiles in the kernel profile; wrap, exact-capacity, FIFO
+oracle, move and pump-integration tests cover the behavior, while the
+existing burst benchmark now sizes fixed memory explicitly and proves the
+drain remains linear in frames drained.
+
+NET-134 converts the worker's interface-address inventory. NetWorker no
+longer copies registration inventory into a growing array. One
+`InterfaceAddressStore` holds an `InterfaceAddressList` fixed at the
+registration's address limit (or the mechanism bound for direct workers);
+replacement is atomic at capacity, and IPv4/IPv6 source selection,
+RFC 4443 error-source selection, RFC 8981 temporary-address preference and
+membership source selection traverse the fixed list in assignment order.
+Behavioral coverage proves over-limit replacement leaves the old inventory
+intact and that registration limits reach worker composition.
+
+Not converted: the rest of the pump and the worker remain classes holding
+dictionaries and arrays of connections, sessions, mailboxes, endpoint
+objects and queued operations, and the other unconverted files of
+`Sources/TarwinNet` remain hosted. Pipe memory geometry, pipe protocol
+mechanics, active Fast Open cookie-cache geometry, loopback reinjection
+memory and interface-address inventory no longer belong to that remainder.
+The remaining conversion is therefore the rest of the pump/worker owner
+graph and retirement or externalization of hosted compatibility adapters.

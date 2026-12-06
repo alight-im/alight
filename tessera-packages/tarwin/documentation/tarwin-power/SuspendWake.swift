@@ -35,7 +35,7 @@ enum SuspendWakeGuide {
         """#)
 
         DocText(#"""
-        ACPI GPE and devicetree wake evidence supply machine-specific wake wiring. The decoder's job is validation and representation. It does not decide policy, because the same wake-capable device can be user-disabled, source-disabled or temporarily disarmed. Composition must preserve those distinctions or user wake preference becomes inseparable from firmware capability.
+        ACPI GPE and devicetree wake evidence supply machine-specific wake wiring. `acpiDeviceWakeResources` preserves the exact `_PRW` event form, deepest sleep state, ordered power resources and supplementary `_S0W` state; `deviceTreeWakeSources` preserves the exact node, phandle and enabled bit of `wakeup-source`. Neither decoder decides policy, because the same wake-capable device can be user-disabled, source-disabled or temporarily disarmed. Composition must preserve those distinctions or user wake preference becomes inseparable from firmware capability.
         """#)
     }
 }

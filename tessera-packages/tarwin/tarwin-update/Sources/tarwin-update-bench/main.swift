@@ -111,19 +111,19 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// rv64 hypervisor-entry neutrality is likewise a fixed eleven-register sample:
-// hstatus plus hgatp and the nine control registers the entered kernel can
+// rv64 hypervisor-entry neutrality is likewise a fixed ten-register sample:
+// hstatus plus hgatp and the eight control registers the entered kernel can
 // observe before installing its hypervisor composition.
 for samples in [1_024, 16_384] {
   measure(
     "rv64 trampoline hypervisor residue, \(samples) samples",
-    units: samples * 11, unit: "control word"
+    units: samples * 10, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: 2 << 32, hgatp: 0, hedeleg: 0, hideleg: 0, hvip: 0, hie: 0,
-        hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0, htvec: 0)
+        hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0)
       {
         total &+= 1
       }

@@ -36,7 +36,7 @@ enum TarbootArchitectureGuide {
         DocText("Failure ownership").docHeading(1).tocID("failure-ownership")
 
         DocText(#"""
-        tarboot distinguishes machine refusal, boot-set rejection and kernel-handoff failure. Machine refusal is raised before a platform token exists and carries TARWIN-B0004. Boot-set rejection is tied to the selected slot and spends the one boot try the slot protocol allows. Handoff failure happens after authentication when memory ownership, the copied device tree, the measurement log or the boot information block cannot be published completely.
+        tarboot distinguishes machine refusal, boot-set rejection and kernel-handoff failure. Machine refusal is raised before a platform token exists and carries TARWIN-B0004. Boot-set rejection is tied to the selected slot and spends the one boot try the slot protocol allows. Handoff failure happens after authentication when memory ownership, the copied device tree, the measurement log or the boot information block cannot be published completely. Before boot services exit, every allocation made for a rejected object is returned unless the specification deliberately pins it for a successful handoff; in particular a half-read archive/signature pair and an unfinished device-tree copy are not left as anonymous loader memory.
         """#)
 
         DocText(#"""

@@ -147,17 +147,18 @@ public enum SoftRebootTrampolineEntryControl {
   /// installed. `hgatp` must be zero so no replaced-kernel second-stage
   /// translation or VMID survives. The interrupt delegation, pending-injection,
   /// interrupt-enable, counter-access, environment-configuration,
-  /// guest-external-interrupt, time-delta and hypervisor trap-vector controls must all be zero. Guest
-  /// virtual-supervisor register banks are per-machine state destroyed when
-  /// the hypervisor is quiesced, while transient trap-value registers are
-  /// not entry policy; neither belongs in this machine-wide baseline.
+  /// guest-external-interrupt and time-delta controls must all be zero.
+  /// Guest virtual-supervisor register banks are per-machine state destroyed
+  /// when the hypervisor is quiesced, while transient trap-value registers are
+  /// not entry policy; neither belongs in this machine-wide baseline. There is
+  /// no `htvec`: hypervisor-host traps use `stvec`, which is ordinary kernel
+  /// trap composition rather than machine-control residue.
   public static func rv64HypervisorControlNeutral(
-    hstatus: UInt64, hgatp: UInt64, hedeleg: UInt64, hideleg: UInt64, hvip: UInt64, hie: UInt64,
-    hcounteren: UInt64, henvcfg: UInt64, hgeie: UInt64, htimedelta: UInt64, htvec: UInt64
+    hstatus: UInt64, hgatp: UInt64, hedeleg: UInt64, hideleg: UInt64, hvip: UInt64,
+    hie: UInt64, hcounteren: UInt64, henvcfg: UInt64, hgeie: UInt64, htimedelta: UInt64
   ) -> Bool {
     hstatus == UInt64(2) << 32 && hgatp == 0 && hedeleg == 0 && hideleg == 0 && hvip == 0
       && hie == 0 && hcounteren == 0 && henvcfg == 0 && hgeie == 0 && htimedelta == 0
-      && htvec == 0
   }
 
   /// Whether the sampled non-argument integer registers are neutral.
