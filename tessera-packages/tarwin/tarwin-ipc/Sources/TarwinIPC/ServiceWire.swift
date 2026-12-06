@@ -32,6 +32,52 @@ public enum ServiceWireFormat {
   }
 }
 
+/// Derive the service ordinal of one method or event: FNV-1a 64 over the
+/// exact UTF-8 bytes `service`, one `/` byte and the exact UTF-8 bytes
+/// `method` (LibTessera §10.3). The operation is bytewise and fixed-storage
+/// because generated encoders use it in Embedded Swift without building a
+/// temporary joined string. It is a pure hash of the wire spelling, not a
+/// validation pass: declaration-name validity remains the Kira compiler's.
+@_semantics("tarwin.context.any")
+public func serviceWireOrdinal(
+  service: UnsafeRawBufferPointer,
+  method: UnsafeRawBufferPointer
+) -> UInt64 {
+  var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+  for index in 0..<service.count {
+    hash ^= unsafe UInt64(service[index])
+    hash &*= 0x0000_0100_0000_01b3
+  }
+  hash ^= 47
+  hash &*= 0x0000_0100_0000_01b3
+  for index in 0..<method.count {
+    hash ^= unsafe UInt64(method[index])
+    hash &*= 0x0000_0100_0000_01b3
+  }
+  return hash
+}
+
+/// Compose the protocol CalVer word of LibTessera §10.3: decimal year then
+/// two decimal month digits (`YYYYMM`, so 2026-10 is 202610). Nil means the
+/// month is outside 1...12 or the decimal composition cannot be represented
+/// in the header's u32 version field. A service still decides which versions
+/// it knows; this helper owns only the canonical numeric spelling.
+@_semantics("tarwin.context.any")
+public func serviceWireProtocolVersion(year: UInt32, month: UInt32) -> UInt32? {
+  guard (1...12).contains(month), year <= (UInt32.max - month) / 100 else { return nil }
+  return year * 100 + month
+}
+
+/// Split a protocol CalVer word into its year and month when it is in the
+/// canonical `YYYYMM` shape. Nil means the low two decimal digits are not a
+/// month, so the word is not a CalVer version this helper can reason about.
+@_semantics("tarwin.context.any")
+public func serviceWireProtocolVersionParts(_ version: UInt32) -> (year: UInt32, month: UInt32)? {
+  let month = version % 100
+  guard (1...12).contains(month) else { return nil }
+  return (version / 100, month)
+}
+
 /// The three low flag bits form one of four transport message shapes. Bits
 /// above them are not transport routing data: they are preserved as
 /// protocol-defined service wire data, exactly as the kernel's existing
@@ -289,12 +335,24 @@ public struct ServiceWireWriter {
     return true
   }
 
+  /// Write one signed 32-bit integer in little-endian two's-complement form.
+  @_semantics("tarwin.context.any")
+  public mutating func writeInt32(_ value: Int32) -> Bool {
+    writeUInt32(UInt32(bitPattern: value))
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func writeUInt64(_ value: UInt64) -> Bool {
     guard align(to: 8), remaining >= 8 else { return false }
     unsafe serviceWirePut64(value, into: output, at: position)
     position += 8
     return true
+  }
+
+  /// Write one signed 64-bit integer in little-endian two's-complement form.
+  @_semantics("tarwin.context.any")
+  public mutating func writeInt64(_ value: Int64) -> Bool {
+    writeUInt64(UInt64(bitPattern: value))
   }
 
   /// Write the element count shared by String, Bytes and Vector fields.
@@ -458,12 +516,26 @@ public struct ServiceWireReader {
     return value
   }
 
+  /// Read one little-endian two's-complement signed 32-bit integer.
+  @_semantics("tarwin.context.any")
+  public mutating func readInt32() -> Int32? {
+    guard let value = readUInt32() else { return nil }
+    return Int32(bitPattern: value)
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func readUInt64() -> UInt64? {
     guard align(to: 8), remaining >= 8 else { return nil }
     let value = unsafe serviceWireUInt64(input, at: position)
     position += 8
     return value
+  }
+
+  /// Read one little-endian two's-complement signed 64-bit integer.
+  @_semantics("tarwin.context.any")
+  public mutating func readInt64() -> Int64? {
+    guard let value = readUInt64() else { return nil }
+    return Int64(bitPattern: value)
   }
 
   /// Read the count of a String, Bytes or Vector field. Generated decoders

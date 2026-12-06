@@ -45,6 +45,10 @@ enum ThreadExecutionRegistryGuide {
         """#)
 
         DocText(#"""
+        Deadline realtime is fixed generation state rather than scheduler metadata that can outlive execution. `ThreadRealtimeContract` converts computation divided by period into integer parts per billion with full-width arithmetic rounded upward, so the admitted charge never under-declares bandwidth. The registry accepts installation only for an exact live or suspended generation, replaces the old charge atomically in its fixed aggregate, and marks the generation for deadline scheduling. Ending execution removes the contract before the slot enters teardown and contributes its exact charge to the process-level pending release total; retiring or reusing backing can therefore never resurrect the reservation of an older generation. Job entitlement, ancestry ceilings and terminal standing are enforced by `ProcessExecutionLifecycle`, not duplicated inside the registry. Thermal-pressure revocation is the inverse execution-state edge on the same ownership boundary: `revokeRealtime` removes the contract from a still-live generation, drops its requested class to `UserInteractive` in the same mutation and returns the exact charge for the lifecycle's synchronized job debit. Stopping and ended generations are refused because the end edge already owns their release, so a thermal withdrawal can never double-debit the ancestry or steal a kill claimant's accounting.
+        """#)
+
+        DocText(#"""
         CPU time is cumulative evidence owned per generation. `chargeCPU` accepts nonzero scheduler-measured nanoseconds for unblocked running or stopping generations, applies the whole charge atomically and refuses overflow rather than publishing a wrapped value. A created or currently blocked thread cannot simultaneously be consuming execution CPU, while an ended or retired generation cannot accrue more. The scheduler must therefore charge a running boundary before publishing the block edge, and before it presents voluntary exit, exception termination or safe-point completion; this is the same causal ordering that keeps machine context and teardown exact.
         """#)
 

@@ -314,23 +314,30 @@ final class KernelRingPollingTests: XCTestCase {
   }
 }
 
-/// What a kernel with channels gives its polling CPUs, composed the way
-/// `ChannelRingUser` composes `Port.enter` for a thread of the process.
-private struct PollChannels: RingPollChannels {
+/// The host machine's half of the production ring-channel polling
+/// composition. The structural wiring these tests exercise is the reusable
+/// `KernelRingChannelComposition`, not a duplicate test adapter.
+private struct HostRingPollComposition: KernelRingPollComposition {
+  typealias M = Host.Machine
+  typealias Memory = HostUserMemory
+  typealias Transfers = ChannelWriteNoPageTransfers
+
   let host: Host
   var routing: KernelCallRouting? = nil
-  func ringPorts(_ ports: Ports) -> RingPorts {
-    var channels = Channels(
-      calls: ports.calls, channels: UnsafePointer(host.channels),
-      transfers: ChannelWriteNoPageTransfers())
-    channels.routing = routing
-    var context = RingPorts(
-      ports: ports, space: channels, memory: Memory(host: host),
-      lifecycle: channels.retirement(), transfers: ChannelWriteNoPageTransfers())
-    if let routing { context.join(routing) }
-    return context
+  var channels: UnsafePointer<KernelChannelSpace> { UnsafePointer(host.channels) }
+
+  func transfers(for calls: KernelCallContext<Host.Machine>) -> ChannelWriteNoPageTransfers {
+    ChannelWriteNoPageTransfers()
+  }
+
+  func memory(
+    for process: UnsafeMutablePointer<ProcessCallState>, machine: Host.Machine
+  ) -> HostUserMemory {
+    HostUserMemory(host: host)
   }
 }
+
+private typealias PollChannels = KernelRingChannelComposition<HostRingPollComposition>
 
 private func channelPoller(_ host: Host, routing: KernelCallRouting? = nil)
   -> KernelRingChannelPoller<PollChannels>
@@ -340,7 +347,8 @@ private func channelPoller(_ host: Host, routing: KernelCallRouting? = nil)
     machine: Host.Machine(
       host: host, threadSlot: host.threadCount - 1, cpuSlot: host.threadCount - 1,
       objectWait: false),
-    channels: PollChannels(host: host, routing: routing))
+    channels: PollChannels(
+      composition: HostRingPollComposition(host: host, routing: routing)))
 }
 
 private func grant(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>) -> Bool {

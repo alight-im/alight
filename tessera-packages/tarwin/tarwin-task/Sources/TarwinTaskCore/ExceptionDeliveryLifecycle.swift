@@ -86,7 +86,7 @@ extension ProcessExecutionLifecycle {
   public mutating func deliverException(
     _ message: ExceptionMessage,
     faulting token: ThreadExecutionToken,
-    jobs: borrowing JobTable,
+    jobs: inout JobTable,
     systemCrashHandler: UInt64?,
     resources: ProcessResourceSummary,
     sendCrashReport: (ExceptionMessage) -> Void = { _ in },
@@ -121,11 +121,11 @@ extension ProcessExecutionLifecycle {
     case .threadResumed(let channel):
       return .threadResumed(channel: channel)
     case .threadTerminated(let channel):
-      switch endThreadAtException(token, resources: resources) {
+      switch endThreadAtException(token, resources: resources, jobs: &jobs) {
       case .ended(_, let termination):
         return .threadTerminated(channel: channel, processTermination: termination)
       case .invalidToken, .badState, .alreadyStopping, .alreadyEnded,
-        .inconsistentThreadAccounting:
+        .inconsistentThreadAccounting, .inconsistentRealtimeAccounting:
         return .inconsistentTerminationState
       }
     case .processTerminated(let recordCrash):
@@ -141,6 +141,7 @@ extension ProcessExecutionLifecycle {
         .crashed,
         terminationCode: Int64(message.runtimeCode ?? 0),
         resources: resources,
+        jobs: &jobs,
         alreadyAtSafePoint: { candidate in
           candidate == token || alreadyAtSafePoint(candidate)
         })
@@ -149,7 +150,8 @@ extension ProcessExecutionLifecycle {
         return .processTerminated(
           effects: effects, sweep: sweep,
           crashReportRecorded: crashReportRecorded)
-      case .alreadyTerminated, .unauthorized, .invalidCause:
+      case .alreadyTerminated, .unauthorized, .invalidCause,
+        .inconsistentRealtimeAccounting:
         return .inconsistentTerminationState
       }
     }
@@ -172,7 +174,7 @@ extension ProcessExecutionLifecycle {
     framePointer: UInt64,
     registers: UnsafeBufferPointer<UInt64>,
     backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
-    jobs: borrowing JobTable,
+    jobs: inout JobTable,
     systemCrashHandler: UInt64?,
     resources: ProcessResourceSummary,
     readWord: (UInt64) -> UInt64?,
@@ -219,7 +221,7 @@ extension ProcessExecutionLifecycle {
     let outcome = deliverException(
       message,
       faulting: token,
-      jobs: jobs,
+      jobs: &jobs,
       systemCrashHandler: systemCrashHandler,
       resources: resources,
       sendCrashReport: sendCrashReport,

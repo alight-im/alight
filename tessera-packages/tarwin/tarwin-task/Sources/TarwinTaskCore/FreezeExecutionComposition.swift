@@ -105,10 +105,11 @@ extension ProcessExecutionLifecycle {
   public mutating func requestThreadStopWithFreeze(
     _ token: ThreadExecutionToken,
     resources: ProcessResourceSummary,
+    jobs: inout JobTable,
     freeze: inout JobFreezeController
   ) -> ProcessExecutionStopRequestOutcome {
     requestThreadStop(
-      token, resources: resources,
+      token, resources: resources, jobs: &jobs,
       alreadyAtSafePoint: { candidate in
         let location = freeze.location(of: candidate.id)
         guard location == .stoppedAtUserReturn || location == .stoppedAtTerminalUserReturn else {
@@ -137,7 +138,7 @@ extension ProcessExecutionLifecycle {
     guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
     switch snapshot.phase {
     case .stopping:
-      switch completeThreadStop(token, resources: resources) {
+      switch completeThreadStop(token, resources: resources, jobs: &jobs) {
       case .ended(let processEmpty, let termination):
         return .stopCompleted(processEmpty: processEmpty, termination: termination)
       case .invalidToken:
@@ -149,6 +150,8 @@ extension ProcessExecutionLifecycle {
       case .alreadyEnded:
         return .alreadyEnded
       case .inconsistentThreadAccounting:
+        return .inconsistentThreadAccounting
+      case .inconsistentRealtimeAccounting:
         return .inconsistentThreadAccounting
       }
     case .running:
@@ -191,11 +194,12 @@ extension ProcessExecutionLifecycle {
     terminationCode: Int64,
     authorizedWithManage: Bool = true,
     resources: ProcessResourceSummary,
+    jobs: inout JobTable,
     freeze: inout JobFreezeController
   ) -> ProcessExecutionTerminationClaim {
     terminate(
       cause, terminationCode: terminationCode,
-      authorizedWithManage: authorizedWithManage, resources: resources,
+      authorizedWithManage: authorizedWithManage, resources: resources, jobs: &jobs,
       alreadyAtSafePoint: { token in
         let location = freeze.location(of: token.id)
         guard location == .stoppedAtUserReturn || location == .stoppedAtTerminalUserReturn else {

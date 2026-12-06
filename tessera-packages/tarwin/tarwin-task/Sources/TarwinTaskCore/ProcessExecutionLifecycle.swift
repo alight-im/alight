@@ -53,6 +53,78 @@ public enum ProcessExecutionVisibleState: UInt8, Equatable, Sendable {
   case terminated = 3
 }
 
+/// The termination-reason values of version-one LibTessera `ProcessInfo`.
+/// These are public object-information values rather than the richer internal
+/// first-claimant enumeration: both voluntary process exit and the final
+/// thread's exit are `.exited`, and jetsam is exposed as `.outOfMemory`.
+public enum ProcessInformationTerminationReason: UInt8, Equatable, Sendable {
+  case exited = 0
+  case killed = 1
+  case crashed = 2
+  case jobKilled = 3
+  case outOfMemory = 4
+}
+
+/// One consistent semantic snapshot behind LibTessera `ProcessInfo`.
+/// Identity, state, exit code, CPU time and live-thread population are derived
+/// from this execution owner. Handle count is the object owner's latest exact
+/// publication; resident and mapped bytes are the memory owner's latest exact
+/// publication. Those two publication edges are level state rather than
+/// independently reconstructable copies: every mutation of the owning table
+/// or address space must publish its new count before the information record
+/// is read as current.
+public struct ProcessInformation: Equatable, Sendable {
+  public let processId: UInt64
+  public let jobId: UInt64
+  public let appId: UInt64
+  public let state: ProcessExecutionVisibleState
+  /// Whether the Launcher made this the application main process. This is
+  /// immutable identity evidence from the Startup message, not execution state.
+  public let isMain: Bool
+  /// Zero while live. Once a death claimant wins this is exactly that first
+  /// claimant's terminal code and cannot be rewritten by a later claimant.
+  public let exitCode: Int64
+  /// Boottime instant at which process creation was admitted.
+  public let startTime: UInt64
+  /// Cumulative CPU nanoseconds charged to every generation of the process.
+  public let cpuTime: UInt64
+  /// Execution slots that have not ended. Stopping members still count because
+  /// they remain threads with live machine state; ended slots awaiting
+  /// machine-resource teardown do not.
+  public let threadCount: UInt32
+  /// Current handle-table population as published by the object owner.
+  public let handleCount: UInt32
+  /// Current resident and mapped memory as published by the memory owner.
+  public let residentBytes: UInt64
+  public let mappedBytes: UInt64
+  /// nil while the process is live. The version-one wire format encodes this
+  /// absence as zero because its zero value is also `.exited`; readers use
+  /// `state` to decide whether the reason field is meaningful.
+  public let terminationReason: ProcessInformationTerminationReason?
+
+  public init(
+    processId: UInt64, jobId: UInt64, appId: UInt64,
+    state: ProcessExecutionVisibleState, isMain: Bool, exitCode: Int64,
+    startTime: UInt64, cpuTime: UInt64, threadCount: UInt32, handleCount: UInt32,
+    residentBytes: UInt64, mappedBytes: UInt64,
+    terminationReason: ProcessInformationTerminationReason?
+  ) {
+    self.processId = processId
+    self.jobId = jobId
+    self.appId = appId
+    self.state = state
+    self.isMain = isMain
+    self.exitCode = exitCode
+    self.startTime = startTime
+    self.cpuTime = cpuTime
+    self.threadCount = threadCount
+    self.handleCount = handleCount
+    self.residentBytes = residentBytes
+    self.mappedBytes = mappedBytes
+    self.terminationReason = terminationReason
+  }
+}
+
 /// End of one thread execution slot. `termination` is present only when this
 /// end also made the process's last live thread disappear and therefore won
 /// the process death claim as `.lastThreadExited`; when a process-exit, kill,
@@ -70,6 +142,11 @@ public enum ProcessExecutionThreadEndOutcome: Equatable, Sendable {
   /// exact, so reaching it means memory corruption or a contract violation by
   /// the composition itself.
   case inconsistentThreadAccounting
+  /// The execution end succeeded but the matching realtime-reservation
+  /// release could not be debited from the job. This is composition
+  /// corruption, never user input: a reservation admitted through this
+  /// lifecycle must still be present in the job-side aggregate at that end.
+  case inconsistentRealtimeAccounting
 }
 
 /// Result of accepting kill authority for one thread of the process. As in
@@ -85,6 +162,41 @@ public enum ProcessExecutionStopRequestOutcome: Equatable, Sendable {
   case alreadyEnded
   case invalidToken
   case inconsistentThreadAccounting
+  /// As with thread end, this means the execution and job reservation
+  /// ledgers diverged after a stop that ended immediately at a safe point.
+  case inconsistentRealtimeAccounting
+}
+
+/// Outcome of installing or replacing a deadline reservation through the
+/// process lifecycle. Job capacity, caller entitlement, execution state and
+/// malformed policy are distinct because they are owned and remediated by
+/// different layers. Cluster admission remains the scheduler's separate
+/// 90%-of-capacity ledger; a successful result is exact proof that the job
+/// half and the generationed execution state were installed atomically.
+public enum ProcessRealtimePolicyOutcome: Equatable, Sendable {
+  case installed(ThreadRealtimeContract)
+  case invalidPolicy
+  case notEntitled
+  case processTerminated
+  case invalidToken
+  case badState
+  case jobLimitExceeded
+  case inconsistentJobMembership
+  case inconsistentRealtimeAccounting
+}
+
+/// Thermal-pressure revocation of one member's deadline reservation. This is
+/// the exact inverse installation edge, not an execution end: the thread
+/// survives with its generation and machine state, so success is distinguished
+/// from a thread that never held a reservation and from one whose kill/end
+/// authority already made the end edge the release owner.
+public enum ProcessRealtimeRevocationOutcome: Equatable, Sendable {
+  case revoked(reservationPpb: UInt64)
+  case invalidToken
+  case noReservation
+  case badState
+  case inconsistentJobMembership
+  case inconsistentRealtimeAccounting
 }
 
 /// First-cause process-death claim and the member-thread condemnation sweep
@@ -96,6 +208,11 @@ public enum ProcessExecutionTerminationClaim: Equatable, Sendable {
   case alreadyTerminated
   case unauthorized
   case invalidCause
+  /// The death claim and condemnation sweep were accepted, but releasing
+  /// reservations of members ended inside that sweep exposed divergent job
+  /// accounting. This is machine-integrity evidence rather than a refusal
+  /// that can make the process live again.
+  case inconsistentRealtimeAccounting
 }
 
 /// Commit progress for a terminated process. `awaitingThreadStop` is exact
@@ -153,11 +270,33 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// or lose time when fixed thread backing is reused.
   private var processCPUTime: UInt64 = 0
 
+  /// Immutable validated launch state for this exact process. Keeping it in
+  /// the execution owner prevents one lifecycle from composing machine state
+  /// for a different process or ISA at each start/restore edge. The object
+  /// handles and resources named by the contract remain owned elsewhere.
+  public let launch: ProcessLaunchContract
+
   /// Immutable process/job membership used by policy admission. Job-tree
   /// object lifetime and ancestor accounting remain in `JobTable`; this value
   /// is only the exact job identity whose per-process width limits thread
   /// creation here.
   public let job: UInt64
+
+  /// Immutable Launcher identity and creation-time object information facts.
+  public let isMain: Bool
+  public let startTime: UInt64
+
+  /// Latest exact object-owner and memory-owner publications. A process is
+  /// created with precisely one handle, its bootstrap channel; startup handles
+  /// travel in the channel's Startup message and are not preinstalled. Memory
+  /// starts at the loaded image's exact initial publication.
+  private var publishedHandleCount: UInt32 = 1
+  private var publishedResidentBytes: UInt64
+  private var publishedMappedBytes: UInt64
+  /// Effect-commit facts used to keep object information exact even when the
+  /// owning object and memory systems do not publish a final zero themselves.
+  private var informationHandlesClosed = false
+  private var informationMemoryReleased = false
 
   /// Token of the main thread admitted when the process execution object was
   /// created. It is generationed like every other token and becomes invalid
@@ -174,27 +313,43 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// through a later mutable edge. `initiallySuspended` is launch control
   /// state, not a thread phase: the main thread remains a valid suspended
   /// execution member, but no user-dispatch restore proof is issued until a
-  /// later Manage-authorized process resume.
+  /// later Manage-authorized process resume. `startTime` is the Boottime
+  /// creation instant and the initial memory values are the memory owner's
+  /// exact loaded-image publication; all three are required inputs because a
+  /// process object cannot be published with invented identity or accounting.
   @unsafe public init?(
     threadStorage: UnsafeMutableBufferPointer<ThreadExecutionSlot>,
-    process: UInt64,
+    launch: ProcessLaunchContract,
     job: UInt64,
+    isMain: Bool,
+    startTime: UInt64,
+    initialResidentBytes: UInt64,
+    initialMappedBytes: UInt64,
     mainThreadID: UInt64,
     mainThreadContract: ThreadCreateContract,
     mainThreadRuntime: ThreadRuntimeState,
     mainThreadQoS: UInt8 = 2,
     initiallySuspended: Bool = false
   ) {
-    guard process != 0, job != 0 else { return nil }
+    guard job != 0,
+      mainThreadContract.isa == launch.isa,
+      mainThreadRuntime.isa == launch.isa
+    else { return nil }
     var registry = ProcessThreadRegistry(storage: threadStorage)
     guard case .admitted(let token) = registry.admit(
       id: mainThreadID, contract: mainThreadContract, runtime: mainThreadRuntime,
       qos: mainThreadQoS),
-      let termination = ProcessTerminationContract(process: process, initialThreads: 1)
+      let termination = ProcessTerminationContract(
+        process: launch.identity.process, initialThreads: 1)
     else { return nil }
     threads = consume registry
     self.termination = termination
+    self.launch = launch
     self.job = job
+    self.isMain = isMain
+    self.startTime = startTime
+    publishedResidentBytes = initialResidentBytes
+    publishedMappedBytes = initialMappedBytes
     isSuspended = initiallySuspended
     mainThread = token
   }
@@ -278,6 +433,69 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// consumption before execution ends.
   public var cpuTime: UInt64 { processCPUTime }
 
+  private var informationTerminationReason: ProcessInformationTerminationReason? {
+    guard let reason = termination.termination?.reason else { return nil }
+    switch reason {
+    case .lastThreadExited, .processExit:
+      return .exited
+    case .killedWithManage:
+      return .killed
+    case .crashed:
+      return .crashed
+    case .jobKilled:
+      return .jobKilled
+    case .jetsam:
+      return .outOfMemory
+    }
+  }
+
+  /// The complete semantic record behind version-one LibTessera
+  /// `ProcessInfo`. Producing it copies only fixed per-process state: it never
+  /// scans thread slots, the handle table, memory mappings or job ancestry.
+  /// `threadCount` is active execution membership rather than the death
+  /// contract's withdrawn live-member accounting, so a condemned process still
+  /// truthfully reports its not-yet-ended members while cleanup is running.
+  public var information: ProcessInformation {
+    ProcessInformation(
+      processId: launch.identity.process,
+      jobId: job,
+      appId: launch.identity.application,
+      state: visibleState,
+      isMain: isMain,
+      exitCode: termination.termination?.exitCode ?? 0,
+      startTime: startTime,
+      cpuTime: processCPUTime,
+      threadCount: UInt32(activeThreadCount),
+      handleCount: informationHandlesClosed ? 0 : publishedHandleCount,
+      residentBytes: informationMemoryReleased ? 0 : publishedResidentBytes,
+      mappedBytes: informationMemoryReleased ? 0 : publishedMappedBytes,
+      terminationReason: informationTerminationReason)
+  }
+
+  /// Publish the object owner's exact current handle-table population. The
+  /// initial value is one because process creation installs exactly the
+  /// bootstrap channel. Once the termination close-handles effect has
+  /// committed, no later stale publication may resurrect a positive count.
+  @discardableResult
+  public mutating func publishHandleCount(_ count: UInt32) -> Bool {
+    guard !informationHandlesClosed else { return false }
+    publishedHandleCount = count
+    return true
+  }
+
+  /// Publish the memory owner's exact current resident and mapped bytes.
+  /// These are independent level-state terms: this execution owner does not
+  /// invent a relation between physical residency and virtual mappings. Once
+  /// the release-memory effect has committed, no later stale publication may
+  /// resurrect memory for the dead process.
+  @discardableResult
+  public mutating func publishMemoryUse(residentBytes: UInt64, mappedBytes: UInt64) -> Bool {
+    guard !informationMemoryReleased else { return false }
+    publishedResidentBytes = residentBytes
+    publishedMappedBytes = mappedBytes
+    return true
+  }
+
   /// Admit a suspended additional thread. The operation is atomic across
   /// three owners represented here: the job policy ceiling is validated, the
   /// process membership count is incremented, and the fixed execution slot is
@@ -292,6 +510,9 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     qos: UInt8 = 2
   ) -> ProcessExecutionAdmissionOutcome {
     guard termination.canCreateThread else { return .processTerminated }
+    guard contract.isa == launch.isa, runtime.isa == launch.isa else {
+      return .inconsistentMachineState
+    }
     let activeWidth = activeThreadCount >= Int(UInt32.max) ? UInt32.max : UInt32(activeThreadCount)
     guard jobs.canCreateThread(in: job, existingThreadsInProcess: activeWidth) else {
       return .jobLimitExceeded
@@ -322,10 +543,10 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// proof is composed before the runnable edge exactly as in the underlying
   /// execution registry; death first means no new user execution can begin.
   public mutating func startThread(
-    _ token: ThreadExecutionToken, process: ProcessLaunchContract
+    _ token: ThreadExecutionToken
   ) -> ProcessExecutionStartOutcome {
     guard !termination.isTerminated else { return .processTerminated }
-    switch threads.start(token, process: process) {
+    switch threads.start(token, process: launch) {
     case .started(let restore):
       startedUserThread = true
       // Starting is the lifetime transition, not permission to bypass the
@@ -345,10 +566,10 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// state remain independent vetoes in their own owners; clearing process
   /// suspension never erases them.
   public func restoreContract(
-    for token: ThreadExecutionToken, process: ProcessLaunchContract
+    for token: ThreadExecutionToken
   ) -> MachineContextRestoreContract? {
     guard !isSuspended else { return nil }
-    return threads.restoreContract(for: token, process: process)
+    return threads.restoreContract(for: token, process: launch)
   }
 
   /// Diagnostic snapshot of one exact generationed execution token.
@@ -411,7 +632,111 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// stopping/end boundary.
   @discardableResult
   public mutating func setThreadRequestedQoS(_ qos: UInt8, of token: ThreadExecutionToken) -> Bool {
-    threads.setRequestedQoS(qos, of: token)
+    // A deadline reservation owns the scheduling class until its execution
+    // generation ends. There is no partial transition in which the thread
+    // keeps reserved bandwidth while an independent QoS mutation erases the
+    // deadline class; refusing here keeps reservation and scheduler domain in
+    // one ownership edge.
+    guard threadSnapshot(of: token)?.realtime == nil else { return false }
+    return threads.setRequestedQoS(qos, of: token)
+  }
+
+  /// Install or replace the exact deadline reservation of one thread. The
+  /// scheduler still owns cluster admission and budget enforcement; this
+  /// composition owns the job-side reservation and its execution lifetime.
+  /// Validation and mutation are one serialized edge: entitlement and the
+  /// public realtime shape are proved first, the generation must be suspended
+  /// or running, and the job ancestry charge is replaced atomically before
+  /// the registry installs the contract. A failure leaves both ledgers
+  /// unchanged. Successful installation puts the generation in deadline QoS
+  /// in the same edge, because deadline scheduling is the meaning of holding
+  /// that reservation rather than an independently divergent information bit.
+  public mutating func setThreadRealtime(
+    of token: ThreadExecutionToken,
+    period: UInt64,
+    computation: UInt64,
+    constraint: UInt64,
+    realtimeEntitled: Bool,
+    jobs: inout JobTable
+  ) -> ProcessRealtimePolicyOutcome {
+    guard let contract = ThreadRealtimeContract(
+      period: period, computation: computation, constraint: constraint)
+    else { return .invalidPolicy }
+    guard realtimeEntitled else { return .notEntitled }
+    guard !termination.isTerminated else { return .processTerminated }
+    guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
+    guard threads.canInstallRealtime(contract, of: token) else { return .badState }
+    guard jobs.contains(job) else { return .inconsistentJobMembership }
+    let old = snapshot.realtime?.reservationPpb
+    let accepted: Bool
+    if let old {
+      accepted = jobs.replaceRealtime(in: job, old: old, with: contract.reservationPpb)
+    } else {
+      accepted = jobs.reserveRealtime(in: job, request: contract.reservationPpb)
+    }
+    guard accepted else { return .jobLimitExceeded }
+    guard threads.installRealtime(contract, of: token) else {
+      // The prevalidation above is serialized with installation, so this is
+      // impossible in a correct composition. If memory corruption or a
+      // contract violation still reaches it, reverse the job-side edge before
+      // reporting corruption; do not leave one ledger charged for state the
+      // other ledger rejected.
+      if let old {
+        _ = jobs.replaceRealtime(in: job, old: contract.reservationPpb, with: old)
+      } else {
+        _ = jobs.releaseRealtime(in: job, request: contract.reservationPpb)
+      }
+      return .inconsistentRealtimeAccounting
+    }
+    return .installed(contract)
+  }
+
+  /// Revoke one member's deadline reservation under thermal pressure.
+  /// LibTessera permits the system to withdraw realtime admission when the
+  /// machine is thermally constrained; the thread drops to `UserInteractive`
+  /// and object information must report exactly that. The power/thermal owner
+  /// selects which threads lose admission; this composition owns the exact
+  /// edge itself. Validation and mutation are serialized like installation:
+  /// the registry removes the generationed contract, moves the thread out of
+  /// deadline QoS and returns the exact charge, and the job ancestry debit
+  /// commits in the same edge, so no interleaving can observe reserved
+  /// bandwidth whose execution state is already ordinary QoS or the reverse.
+  /// Revocation is idempotent only in effect: a thread without a reservation
+  /// reports `noReservation` rather than success, because repeating a thermal
+  /// decision is not new evidence. The thread may later reinstall realtime
+  /// through the ordinary entitled admission path; nothing about revocation
+  /// is a permanent denial.
+  @discardableResult
+  public mutating func revokeThreadRealtime(
+    of token: ThreadExecutionToken,
+    jobs: inout JobTable
+  ) -> ProcessRealtimeRevocationOutcome {
+    guard jobs.contains(job) else { return .inconsistentJobMembership }
+    switch threads.revokeRealtime(of: token) {
+    case .revoked(let reservationPpb):
+      // The exact charge being released was admitted through this same
+      // composition, so a refusal here is ledger divergence rather than a
+      // user-visible refusal. The registry edge has already committed; report
+      // machine-integrity evidence instead of pretending revocation failed.
+      guard jobs.releaseRealtime(in: job, request: reservationPpb) else {
+        return .inconsistentRealtimeAccounting
+      }
+      return .revoked(reservationPpb: reservationPpb)
+    case .invalidToken: return .invalidToken
+    case .noReservation: return .noReservation
+    case .badState: return .badState
+    }
+  }
+
+  /// Debit every realtime reservation whose generation ended in the current
+  /// serialized execution mutation. Ending execution and releasing its
+  /// reservation are adjacent halves of one lifecycle edge; keeping the total
+  /// inside the registry lets a process-wide condemnation sweep release an
+  /// exact aggregate without rescanning slots or touching unrelated jobs.
+  private mutating func releaseEndedRealtimeReservations(jobs: inout JobTable) -> Bool {
+    let amount = threads.takePendingRealtimeReleasePpb()
+    guard amount != 0 else { return true }
+    return jobs.releaseRealtime(in: job, request: amount)
   }
 
   /// Charge scheduler-measured CPU nanoseconds to one exact generation. A
@@ -440,8 +765,12 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     processEmpty: Bool,
     processAlreadyTerminated: Bool,
     exitCode: Int64,
-    resources: ProcessResourceSummary
+    resources: ProcessResourceSummary,
+    jobs: inout JobTable
   ) -> ProcessExecutionThreadEndOutcome {
+    guard releaseEndedRealtimeReservations(jobs: &jobs) else {
+      return .inconsistentRealtimeAccounting
+    }
     if processAlreadyTerminated {
       return .ended(processEmpty: processEmpty, termination: nil)
     }
@@ -469,7 +798,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// its code is not recorded; the safe-point completion owed by that kill
   /// remains the only end edge.
   public mutating func threadExited(
-    _ token: ThreadExecutionToken, code: Int64, resources: ProcessResourceSummary
+    _ token: ThreadExecutionToken, code: Int64, resources: ProcessResourceSummary,
+    jobs: inout JobTable
   ) -> ProcessExecutionThreadEndOutcome {
     let alreadyTerminated = termination.isTerminated
     switch threads.threadExited(token, code: code) {
@@ -478,7 +808,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
         exitCode: code,
-        resources: resources)
+        resources: resources,
+        jobs: &jobs)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
     case .alreadyStopping: return .alreadyStopping
@@ -494,7 +825,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// the ordinary `.lastThreadExited` consequence; if process death was
   /// already claimed, it is only quiescence evidence.
   public mutating func endThreadAtException(
-    _ token: ThreadExecutionToken, resources: ProcessResourceSummary
+    _ token: ThreadExecutionToken, resources: ProcessResourceSummary,
+    jobs: inout JobTable
   ) -> ProcessExecutionThreadEndOutcome {
     let alreadyTerminated = termination.isTerminated
     switch threads.endAtException(token) {
@@ -503,7 +835,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
         exitCode: 0,
-        resources: resources)
+        resources: resources,
+        jobs: &jobs)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
     case .alreadyStopping: return .alreadyStopping
@@ -518,6 +851,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   public mutating func requestThreadStop(
     _ token: ThreadExecutionToken,
     resources: ProcessResourceSummary,
+    jobs: inout JobTable,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExecutionStopRequestOutcome {
     let alreadyTerminated = termination.isTerminated
@@ -529,12 +863,15 @@ public struct ProcessExecutionLifecycle: ~Copyable {
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
         exitCode: 0,
-        resources: resources)
+        resources: resources,
+        jobs: &jobs)
       {
       case .ended(let empty, let termination):
         return .stoppedBeforeStart(processEmpty: empty, termination: termination)
       case .inconsistentThreadAccounting:
         return .inconsistentThreadAccounting
+      case .inconsistentRealtimeAccounting:
+        return .inconsistentRealtimeAccounting
       case .invalidToken, .badState, .alreadyStopping, .alreadyEnded:
         return .inconsistentThreadAccounting
       }
@@ -543,12 +880,15 @@ public struct ProcessExecutionLifecycle: ~Copyable {
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
         exitCode: 0,
-        resources: resources)
+        resources: resources,
+        jobs: &jobs)
       {
       case .ended(let empty, let termination):
         return .stoppedAtSafePoint(processEmpty: empty, termination: termination)
       case .inconsistentThreadAccounting:
         return .inconsistentThreadAccounting
+      case .inconsistentRealtimeAccounting:
+        return .inconsistentRealtimeAccounting
       case .invalidToken, .badState, .alreadyStopping, .alreadyEnded:
         return .inconsistentThreadAccounting
       }
@@ -565,7 +905,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// or process condemnation. This is the edge at which the thread actually
   /// leaves live membership; the earlier request was only authority to stop.
   public mutating func completeThreadStop(
-    _ token: ThreadExecutionToken, resources: ProcessResourceSummary
+    _ token: ThreadExecutionToken, resources: ProcessResourceSummary,
+    jobs: inout JobTable
   ) -> ProcessExecutionThreadEndOutcome {
     let alreadyTerminated = termination.isTerminated
     switch threads.completeStop(token) {
@@ -574,7 +915,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
         processEmpty: processEmpty,
         processAlreadyTerminated: alreadyTerminated,
         exitCode: 0,
-        resources: resources)
+        resources: resources,
+        jobs: &jobs)
     case .invalidToken: return .invalidToken
     case .badState: return .badState
     case .alreadyStopping: return .alreadyStopping
@@ -587,11 +929,16 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// count is decremented without manufacturing a process termination even
   /// when it was the last member, because an unpublished process or thread has
   /// no observable lifetime edge. A thread that has started is refused.
-  public mutating func discardBeforeStart(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
+  public mutating func discardBeforeStart(
+    _ token: ThreadExecutionToken, jobs: inout JobTable
+  ) -> ProcessExecutionThreadEndOutcome {
     switch threads.discardBeforeStart(token) {
     case .ended(let processEmpty):
+      guard releaseEndedRealtimeReservations(jobs: &jobs) else {
+        return .inconsistentRealtimeAccounting
+      }
       _ = termination.threadCreationRolledBack()
-      return .ended(processEmpty: processEmpty)
+      return .ended(processEmpty: processEmpty, termination: nil)
     case .invalidToken:
       return .invalidToken
     case .badState:
@@ -619,6 +966,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     terminationCode: Int64,
     authorizedWithManage: Bool = true,
     resources: ProcessResourceSummary,
+    jobs: inout JobTable,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExecutionTerminationClaim {
     guard !termination.isTerminated else { return .alreadyTerminated }
@@ -643,6 +991,9 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     // condemns its members. Thread lanes are erased by each member's end edge.
     processExceptionChannel = 0
     let sweep = threads.requestStopAll(alreadyAtSafePoint: alreadyAtSafePoint)
+    guard releaseEndedRealtimeReservations(jobs: &jobs) else {
+      return .inconsistentRealtimeAccounting
+    }
     return .claimed(effects: effects, sweep: sweep)
   }
 
@@ -661,12 +1012,31 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     guard activeThreadCount == 0 else {
       return .awaitingThreadStop(activeThreads: activeThreadCount)
     }
-    switch termination.commitTermination(
+    let result = termination.commitTermination(
       closeHandles: closeHandles,
       releaseMemory: releaseMemory,
       notifyObservers: notifyObservers,
       updateJobAccounting: updateJobAccounting)
-    {
+    // Keep information exact at the same effect-commit boundary even when the
+    // object or memory owner treats successful closure/release as the edge
+    // itself and therefore has no later publication. A pending result names
+    // the first uncommitted step, so every earlier resource is already gone.
+    let closeDidCommit: Bool
+    let memoryDidRelease: Bool
+    switch result {
+    case .complete:
+      closeDidCommit = true
+      memoryDidRelease = true
+    case .pending(let step):
+      closeDidCommit = step != .closeHandles
+      memoryDidRelease = step == .notifyObservers || step == .updateJobAccounting
+    case .notTerminated:
+      closeDidCommit = false
+      memoryDidRelease = false
+    }
+    if closeDidCommit { informationHandlesClosed = true }
+    if memoryDidRelease { informationMemoryReleased = true }
+    switch result {
     case .notTerminated:
       return .notTerminated
     case .pending(let step):

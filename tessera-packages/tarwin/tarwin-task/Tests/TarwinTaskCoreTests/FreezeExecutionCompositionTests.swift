@@ -74,8 +74,12 @@ private func withFreezeComposition<T>(
       try freezeStorage.withUnsafeMutableBufferPointer { freezeBuffer in
         guard var lifecycle = ProcessExecutionLifecycle(
           threadStorage: threadBuffer,
-          process: 44,
+          launch: freezeTestLaunch(),
           job: 2,
+          isMain: false,
+          startTime: 0,
+          initialResidentBytes: 0,
+          initialMappedBytes: 0,
           mainThreadID: 1,
           mainThreadContract: freezeTestThread(id: 1),
           mainThreadRuntime: freezeTestRuntime(id: 1))
@@ -95,7 +99,7 @@ private func withFreezeComposition<T>(
 private func startFreezeTestThread(
   _ lifecycle: inout ProcessExecutionLifecycle, _ token: ThreadExecutionToken
 ) -> Bool {
-  if case .started = lifecycle.startThread(token, process: freezeTestLaunch()) { return true }
+  if case .started = lifecycle.startThread(token) { return true }
   return false
 }
 
@@ -182,7 +186,7 @@ private func startFreezeTestThread(
     let frozen = freeze.freeze(2, in: &jobs)
     #expect(entered)
     #expect(frozen)
-    let stopRequest = lifecycle.requestThreadStop(lifecycle.mainThread, resources: freezeTestResources())
+    let stopRequest = lifecycle.requestThreadStop(lifecycle.mainThread, resources: freezeTestResources(), jobs: &jobs)
     #expect(stopRequest == .stopRequested)
     let outcome = lifecycle.returnToUserWithFreeze(
       lifecycle.mainThread, resources: freezeTestResources(),
@@ -216,7 +220,7 @@ private func startFreezeTestThread(
     #expect(returnOutcome == .stoppedByFreeze)
 
     let killOutcome = lifecycle.requestThreadStopWithFreeze(
-      lifecycle.mainThread, resources: freezeTestResources(), freeze: &freeze)
+      lifecycle.mainThread, resources: freezeTestResources(), jobs: &jobs, freeze: &freeze)
     guard case .stoppedAtSafePoint(let processEmpty, let termination) = killOutcome else {
       Issue.record("direct kill did not use the frozen user-return safe point")
       return
@@ -263,7 +267,7 @@ private func startFreezeTestThread(
     #expect(outcome == .stoppedByFreeze)
 
     guard case .claimed(let effects, let sweep) = lifecycle.terminateWithFreeze(
-      .killedWithManage, terminationCode: 0, resources: freezeTestResources(), freeze: &freeze)
+      .killedWithManage, terminationCode: 0, resources: freezeTestResources(), jobs: &jobs, freeze: &freeze)
     else {
       Issue.record("freeze-aware process termination was not claimed")
       return
@@ -275,7 +279,7 @@ private func startFreezeTestThread(
     #expect(sweep.stopRequests == 1)
     #expect(activeAfterSweep == 1)
 
-    let completion = lifecycle.completeThreadStop(second, resources: freezeTestResources())
+    let completion = lifecycle.completeThreadStop(second, resources: freezeTestResources(), jobs: &jobs)
     let activeAfterCompletion = lifecycle.activeThreadCount
     #expect(completion == .ended(processEmpty: true, termination: nil))
     #expect(activeAfterCompletion == 0)
@@ -299,18 +303,19 @@ private func startFreezeTestThread(
   try withFreezeComposition(
     threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
   ) { lifecycle, jobs, freeze in
-    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs) == true)
     #expect(startFreezeTestThread(&lifecycle, lifecycle.mainThread))
-    #expect(freeze.enterKernel(1, in: jobs))
+    let enteredKernel = freeze.enterKernel(1, in: jobs)
+    #expect(enteredKernel)
     #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
-    #expect(freeze.freeze(2, in: &jobs))
+    #expect(freeze.freeze(2, in: &jobs) == true)
 
     let held = lifecycle.returnToUserWithFreeze(
       lifecycle.mainThread, resources: freezeTestResources(),
       freeze: &freeze, jobs: &jobs, installStop: { _ in true })
     #expect(held == .heldByProcessSuspension)
     #expect(freeze.location(of: 1) == .insideKernel)
-    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: freezeTestLaunch()) == nil)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread) == nil)
 
     #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
     let frozen = lifecycle.returnToUserWithFreeze(
@@ -325,10 +330,11 @@ private func startFreezeTestThread(
   try withFreezeComposition(
     threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
   ) { lifecycle, jobs, freeze in
-    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs) == true)
     #expect(startFreezeTestThread(&lifecycle, lifecycle.mainThread))
-    #expect(freeze.enterKernel(1, in: jobs))
-    #expect(freeze.freeze(2, in: &jobs))
+    let enteredKernel = freeze.enterKernel(1, in: jobs)
+    #expect(enteredKernel)
+    #expect(freeze.freeze(2, in: &jobs) == true)
     #expect(lifecycle.returnToUserWithFreeze(
       lifecycle.mainThread, resources: freezeTestResources(),
       freeze: &freeze, jobs: &jobs, installStop: { _ in true }
@@ -341,23 +347,25 @@ private func startFreezeTestThread(
       freeze: &freeze, jobs: &jobs, installStop: { _ in true }
     ) == .heldByProcessSuspension)
     #expect(freeze.location(of: 1) == .outsideKernel)
-    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: freezeTestLaunch()) == nil)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread) == nil)
 
     #expect(lifecycle.resume(authorizedWithManage: true) == .resumed)
     #expect(lifecycle.returnToUserWithFreeze(
       lifecycle.mainThread, resources: freezeTestResources(),
       freeze: &freeze, jobs: &jobs, installStop: { _ in true }
     ) == .resumed)
-    #expect(lifecycle.restoreContract(for: lifecycle.mainThread, process: freezeTestLaunch()) != nil)
+    #expect(lifecycle.restoreContract(for: lifecycle.mainThread) != nil)
   }
 
   try withFreezeComposition(
     threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
   ) { lifecycle, jobs, freeze in
-    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs) == true)
     #expect(startFreezeTestThread(&lifecycle, lifecycle.mainThread))
-    #expect(freeze.enterKernel(1, in: jobs))
-    #expect(jobs.kill(2) == .changed)
+    let enteredKernel = freeze.enterKernel(1, in: jobs)
+    #expect(enteredKernel)
+    let terminalKill = jobs.kill(2)
+    #expect(terminalKill == .changed)
     #expect(lifecycle.suspend(authorizedWithManage: true) == .suspended)
 
     let outcome = lifecycle.returnToUserWithFreeze(
@@ -385,7 +393,7 @@ private func startFreezeTestThread(
     #expect(outcome == .stoppedByTermination && stoppedLocation == .stoppedAtTerminalUserReturn)
 
     guard case .claimed(let effects, let sweep) = lifecycle.terminateWithFreeze(
-      .jobKilled, terminationCode: 0, resources: freezeTestResources(), freeze: &freeze)
+      .jobKilled, terminationCode: 0, resources: freezeTestResources(), jobs: &jobs, freeze: &freeze)
     else {
       Issue.record("job-kill termination was not claimed")
       return
@@ -445,7 +453,7 @@ private func startFreezeTestThread(
         }
         #expect(stopFailures == 0)
         guard case .claimed(_, let sweep) = lifecycle.terminateWithFreeze(
-          .processExit, terminationCode: 77, resources: freezeTestResources(), freeze: &freeze)
+          .processExit, terminationCode: 77, resources: freezeTestResources(), jobs: &jobs, freeze: &freeze)
         else {
           Issue.record("scale freeze termination was refused")
           return

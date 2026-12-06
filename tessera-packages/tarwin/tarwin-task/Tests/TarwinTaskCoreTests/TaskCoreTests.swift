@@ -617,9 +617,9 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
 @Test func zeroProcessJobPolicyIsValidAndAdmitsNoProcess() throws {
   try withJobTable { table in
-    #expect(table.createRoot(id: 1, policy: policy()))
-    #expect(table.createJob(parent: 1, id: 2, policy: policy(processes: 0)))
-    #expect(!table.addProcess(to: 2, initialFootprint: 0))
+    #expect(table.createRoot(id: 1, policy: policy()) == true)
+    #expect(table.createJob(parent: 1, id: 2, policy: policy(processes: 0)) == true)
+    #expect(table.addProcess(to: 2, initialFootprint: 0) == false)
     #expect(table.jobInformation(of: 2)?.processCount == 0)
     #expect(table.jobInformation(of: 2)?.state == .active)
   }
@@ -648,7 +648,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(additive == .tightened)
     #expect(admittedBeforeLaunchDenial)
     #expect(!refusedByLaunchDenial)
-    #expect(!table.allowsProcessLaunch(in: 2))
+    #expect(table.allowsProcessLaunch(in: 2) == false)
     #expect(table.denialFilteredEntitlements(
       in: 2, requesting: 0x3f, networkMask: 0x30, dynamicCodeBit: 0x1) == 0x0e)
   }
@@ -656,12 +656,12 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
 @Test func jobInformationUsesDirectCountsAndRecursiveResources() throws {
   try withJobTable { table in
-    #expect(table.createRoot(id: 1, policy: policy()))
-    #expect(table.createJob(parent: 1, id: 2, policy: policy()))
-    #expect(table.createJob(parent: 2, id: 3, policy: policy()))
-    #expect(table.addProcess(to: 2, initialFootprint: 100))
-    #expect(table.addProcess(to: 3, initialFootprint: 200))
-    #expect(table.consumeCPU(in: 3, runtime: 30, now: 10))
+    #expect(table.createRoot(id: 1, policy: policy()) == true)
+    #expect(table.createJob(parent: 1, id: 2, policy: policy()) == true)
+    #expect(table.createJob(parent: 2, id: 3, policy: policy()) == true)
+    #expect(table.addProcess(to: 2, initialFootprint: 100) == true)
+    #expect(table.addProcess(to: 3, initialFootprint: 200) == true)
+    #expect(table.consumeCPU(in: 3, runtime: 30, now: 10) == true)
 
     let root = table.jobInformation(of: 1)
     let child = table.jobInformation(of: 2)
@@ -680,7 +680,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
     #expect(table.kill(3) == .changed)
     #expect(table.jobInformation(of: 3)?.state == .killing)
-    #expect(table.removeProcess(from: 3, finalFootprint: 200))
+    #expect(table.removeProcess(from: 3, finalFootprint: 200) == true)
     #expect(table.jobInformation(of: 3)?.state == .dead)
     #expect(table.jobInformation(of: 3)?.processCount == 0)
     #expect(table.jobInformation(of: 2)?.residentBytes == 100)
@@ -690,30 +690,30 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
 @Test func kernelMemorySharesJobCeilingAndSurvivesProcessTeardown() throws {
   try withJobTable { table in
-    #expect(table.createRoot(id: 1, policy: policy(memory: 1_000)))
-    #expect(table.createJob(parent: 1, id: 2, policy: policy(memory: 1_000)))
-    #expect(table.addProcess(to: 2, initialFootprint: 100))
+    #expect(table.createRoot(id: 1, policy: policy(memory: 1_000)) == true)
+    #expect(table.createJob(parent: 1, id: 2, policy: policy(memory: 1_000)) == true)
+    #expect(table.addProcess(to: 2, initialFootprint: 100) == true)
 
     // Process footprint cannot satisfy a kernel-object debit: the two kinds
     // share the ceiling but their ownership edges are distinct.
-    #expect(!table.unchargeKernelMemory(in: 2, bytes: 1))
-    #expect(table.chargeKernelMemory(in: 2, bytes: 850))
+    #expect(table.unchargeKernelMemory(in: 2, bytes: 1) == false)
+    #expect(table.chargeKernelMemory(in: 2, bytes: 850) == true)
     #expect(table.jobInformation(of: 2)?.residentBytes == 950)
     #expect(table.jobInformation(of: 1)?.residentBytes == 950)
-    #expect(!table.chargeKernelMemory(in: 2, bytes: 100))
-    #expect(!table.shrinkFootprint(of: 2, by: 101))
-    #expect(!table.removeProcess(from: 2, finalFootprint: 101))
+    #expect(table.chargeKernelMemory(in: 2, bytes: 100) == false)
+    #expect(table.shrinkFootprint(of: 2, by: 101) == false)
+    #expect(table.removeProcess(from: 2, finalFootprint: 101) == false)
 
     // Object memory is not process footprint. Process teardown removes only
     // its own final footprint, while the object charge remains resident and
     // keeps consuming job memory until its exact destruction edge.
-    #expect(table.removeProcess(from: 2, finalFootprint: 100))
+    #expect(table.removeProcess(from: 2, finalFootprint: 100) == true)
     #expect(table.jobInformation(of: 2)?.residentBytes == 850)
     #expect(table.kill(2) == .changed)
     #expect(table.jobInformation(of: 2)?.state == .dead)
-    #expect(!table.chargeKernelMemory(in: 2, bytes: 1))
-    #expect(!table.unchargeKernelMemory(in: 2, bytes: 851))
-    #expect(table.unchargeKernelMemory(in: 2, bytes: 850))
+    #expect(table.chargeKernelMemory(in: 2, bytes: 1) == false)
+    #expect(table.unchargeKernelMemory(in: 2, bytes: 851) == false)
+    #expect(table.unchargeKernelMemory(in: 2, bytes: 850) == true)
     #expect(table.jobInformation(of: 2)?.residentBytes == 0)
     #expect(table.jobInformation(of: 1)?.residentBytes == 0)
   }
@@ -721,14 +721,14 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
 
 @Test func jobInformationChildCountTracksRemovalAndIndexedSlotReuse() throws {
   try withJobTable { table in
-    #expect(table.createRoot(id: 1, policy: policy()))
-    #expect(table.createJob(parent: 1, id: 2, policy: policy()))
-    #expect(table.createJob(parent: 2, id: 3, policy: policy()))
+    #expect(table.createRoot(id: 1, policy: policy()) == true)
+    #expect(table.createJob(parent: 1, id: 2, policy: policy()) == true)
+    #expect(table.createJob(parent: 2, id: 3, policy: policy()) == true)
     #expect(table.jobInformation(of: 2)?.childJobCount == 1)
     #expect(table.closeHandle(to: 3) == .closedWithoutKill)
-    #expect(table.removeJob(3))
+    #expect(table.removeJob(3) == true)
     #expect(table.jobInformation(of: 2)?.childJobCount == 0)
-    #expect(table.createJob(parent: 2, id: 4, policy: policy()))
+    #expect(table.createJob(parent: 2, id: 4, policy: policy()) == true)
     #expect(table.jobInformation(of: 2)?.childJobCount == 1)
     #expect(table.jobInformation(of: 4)?.parentJobId == 2)
     #expect(table.jobInformation(of: 4)?.childJobCount == 0)
@@ -777,8 +777,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(table.cpuTime(of: 99) == nil)
 
     let halfWord = UInt64.max / 2
-    #expect(table.consumeCPU(in: 1, runtime: halfWord, now: 10))
-    #expect(table.consumeCPU(in: 1, runtime: halfWord, now: 1_010))
+    #expect(table.consumeCPU(in: 1, runtime: halfWord, now: 10) == true)
+    #expect(table.consumeCPU(in: 1, runtime: halfWord, now: 1_010) == true)
     #expect(table.cpuTime(of: 1) == UInt64.max - 1)
     #expect(table.cpuUsedInCurrentWindow(of: 1, now: 1_010) == halfWord)
 
@@ -786,14 +786,14 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     // The cumulative object-information account does not: two nanoseconds
     // would wrap it, so the whole charge is refused and neither accumulator
     // mutates.
-    #expect(!table.consumeCPU(in: 1, runtime: 2, now: 2_010))
+    #expect(table.consumeCPU(in: 1, runtime: 2, now: 2_010) == false)
     #expect(table.cpuTime(of: 1) == UInt64.max - 1)
     #expect(table.cpuUsedInCurrentWindow(of: 1, now: 2_010) == 0)
 
     // A one-nanosecond charge is still exact, filling the word without wrap.
-    #expect(table.consumeCPU(in: 1, runtime: 1, now: 2_010))
+    #expect(table.consumeCPU(in: 1, runtime: 1, now: 2_010) == true)
     #expect(table.cpuTime(of: 1) == UInt64.max)
-    #expect(!table.consumeCPU(in: 1, runtime: 1, now: 3_010))
+    #expect(table.consumeCPU(in: 1, runtime: 1, now: 3_010) == false)
     #expect(table.cpuTime(of: 1) == UInt64.max)
   }
 }
@@ -1000,6 +1000,15 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(!overRelease)
     #expect(released)
     #expect(table.realtimeUsedPpb(for: 1) == 300_000_000)
+    #expect(table.realtimeUsedPpb(for: 2) == 0)
+
+    #expect(table.reserveRealtime(in: 2, request: 100_000_000) == true)
+    #expect(table.kill(2) == .changed)
+    #expect(table.reserveRealtime(in: 2, request: 1) == false)
+    #expect(table.replaceRealtime(in: 2, old: 100_000_000, with: 150_000_000) == false)
+    #expect(table.realtimeUsedPpb(for: 2) == 100_000_000)
+    #expect(table.replaceRealtime(in: 2, old: 100_000_000, with: 50_000_000) == true)
+    #expect(table.releaseRealtime(in: 2, request: 50_000_000) == true)
     #expect(table.realtimeUsedPpb(for: 2) == 0)
   }
 }

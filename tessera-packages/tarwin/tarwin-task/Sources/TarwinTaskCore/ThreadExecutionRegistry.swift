@@ -94,6 +94,18 @@ public enum ThreadEndOutcome: Equatable, Sendable {
   case alreadyEnded
 }
 
+/// Thermal-pressure revocation of one generation's deadline reservation.
+/// `noReservation` and `badState` are distinct because their callers differ:
+/// the first means the thread is simply not a realtime thread, the second
+/// means kill/end authority has already ended its future scheduling domain
+/// and the execution-end edge owns the release.
+public enum ThreadRealtimeRevocationOutcome: Equatable, Sendable {
+  case revoked(reservationPpb: UInt64)
+  case invalidToken
+  case noReservation
+  case badState
+}
+
 /// Observable state of one exact token. This is a snapshot for diagnostics
 /// and tests; the registry remains authoritative and the token plus generation
 /// must be validated again by every mutation.
@@ -120,12 +132,19 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
   /// cumulative, monotonic and fail-closed on overflow; the scheduler must
   /// charge an execution boundary before the generation ends.
   public let cpuTime: UInt64
+  /// Deadline reservation currently owned by this exact execution generation,
+  /// or nil when it is running only under QoS. Reservation accounting is
+  /// released by the same execution-end edge that makes the thread unable to
+  /// consume the budget; observing nil on an ended generation therefore means
+  /// no live reservation remains, not that none ever existed.
+  public let realtime: ThreadRealtimeContract?
 
   public init(
     token: ThreadExecutionToken, phase: ThreadExecutionPhase,
     endCause: ThreadExecutionEndCause?, isa: TaskISA, threadPointer: UInt64,
     exitCode: Int64, visibleState: ThreadExecutionVisibleState,
-    requestedQoS: UInt8, cpuTime: UInt64
+    requestedQoS: UInt8, cpuTime: UInt64,
+    realtime: ThreadRealtimeContract? = nil
   ) {
     self.token = token
     self.phase = phase
@@ -136,6 +155,7 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
     self.visibleState = visibleState
     self.requestedQoS = requestedQoS
     self.cpuTime = cpuTime
+    self.realtime = realtime
   }
 }
 
@@ -181,6 +201,11 @@ public struct ThreadExecutionSlot {
   fileprivate var blocked = false
   fileprivate var requestedQoS: UInt8 = 2
   fileprivate var cpuTime: UInt64 = 0
+  /// Deadline reservation owned by this generation. This is execution
+  /// lifetime state rather than scheduler placement: the end edge moves its
+  /// exact charge into the registry's pending-release total before the slot
+  /// can retire or be reused.
+  fileprivate var realtime: ThreadRealtimeContract?
   fileprivate var contract: ThreadCreateContract?
   fileprivate var runtime: ThreadRuntimeState?
   /// Channel object identifier of this thread's first synchronous-exception
@@ -228,6 +253,14 @@ public struct ProcessThreadRegistry: ~Copyable {
   public private(set) var activeCount = 0
   public private(set) var occupiedCount = 0
   public private(set) var endedCount = 0
+  /// Aggregate reservation still owned by live or stopping generations plus
+  /// aggregate reservation whose generations ended but whose job-side debit
+  /// has not yet been composed. Their sum is the registry's exact realtime
+  /// liability; keeping both fixed totals lets end edges release without
+  /// scanning slots and makes arithmetic overflow impossible to introduce
+  /// after admission validation.
+  private var outstandingRealtimePpb: UInt64 = 0
+  private var pendingRealtimeReleasePpb: UInt64 = 0
 
   @unsafe public init(storage: UnsafeMutableBufferPointer<ThreadExecutionSlot>) {
     slots = storage
@@ -447,6 +480,7 @@ public struct ProcessThreadRegistry: ~Copyable {
     slots[slot].blocked = false
     slots[slot].requestedQoS = qos
     slots[slot].cpuTime = 0
+    slots[slot].realtime = nil
     // Admission is the birth edge of a new execution generation. Even though
     // normal retirement zeroes the slot, lane identity must be initialized
     // here rather than inherited as an accidental consequence of teardown.
@@ -502,7 +536,7 @@ public struct ProcessThreadRegistry: ~Copyable {
       token: token, phase: slots[slot].phase, endCause: slots[slot].endCause,
       isa: contract.isa, threadPointer: contract.tcb, exitCode: slots[slot].exitCode,
       visibleState: visibleState, requestedQoS: slots[slot].requestedQoS,
-      cpuTime: slots[slot].cpuTime)
+      cpuTime: slots[slot].cpuTime, realtime: slots[slot].realtime)
   }
 
   /// Mark the exact generation blocked or runnable at a scheduler wait/wake
@@ -532,6 +566,80 @@ public struct ProcessThreadRegistry: ~Copyable {
     else { return false }
     slots[slot].requestedQoS = qos
     return true
+  }
+
+  /// Whether this exact generation can accept `contract` as its realtime
+  /// execution state. A suspended or running thread can receive a reservation;
+  /// stopping and ended generations cannot because kill/end authority has
+  /// already ended their future scheduling domain. The arithmetic check uses
+  /// the registry's total liability after excluding any reservation being
+  /// replaced, so the later install cannot produce unsigned overflow even for
+  /// adversarially large caller-pinned backing.
+  func canInstallRealtime(_ contract: ThreadRealtimeContract, of token: ThreadExecutionToken) -> Bool {
+    guard let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running
+    else { return false }
+    let replacing = slots[slot].realtime?.reservationPpb ?? 0
+    let outstandingWithoutReplacement = outstandingRealtimePpb - replacing
+    let liabilityWithoutReplacement = pendingRealtimeReleasePpb + outstandingWithoutReplacement
+    return contract.reservationPpb <= UInt64.max - liabilityWithoutReplacement
+  }
+
+  /// Install or replace realtime execution state after the job-side admission
+  /// ledger has accepted the corresponding charge. This method deliberately
+  /// performs no job accounting itself: the lifecycle composition serializes
+  /// the two owners and is the only public installation path. Successful
+  /// installation also puts the thread in LibTessera's deadline QoS class in
+  /// the same edge, so object information cannot report ordinary QoS for a
+  /// thread whose scheduler admission is deadline-class state.
+  @discardableResult
+  mutating func installRealtime(_ contract: ThreadRealtimeContract, of token: ThreadExecutionToken) -> Bool {
+    guard canInstallRealtime(contract, of: token), let slot = exactIndex(of: token)
+    else { return false }
+    if let old = slots[slot].realtime {
+      outstandingRealtimePpb -= old.reservationPpb
+    }
+    outstandingRealtimePpb += contract.reservationPpb
+    slots[slot].realtime = contract
+    slots[slot].requestedQoS = 5
+    return true
+  }
+
+  /// Revoke this exact generation's deadline reservation under thermal
+  /// pressure. Revocation is not an execution-end edge: the thread keeps its
+  /// generation, its machine state and its right to run, but LibTessera
+  /// requires that it drop to `UserInteractive` and that object information
+  /// report exactly that drop. Removal, the QoS transition and the return of
+  /// the exact charge are therefore one serialized edge. The registry
+  /// performs no job accounting itself; it subtracts the charge from its
+  /// fixed outstanding aggregate and returns it so the lifecycle composition
+  /// can debit the job ancestry in the same edge. A stopping or ended
+  /// generation is refused because kill/end authority has already ended its
+  /// scheduling domain and the end edge owns the release there; a generation
+  /// without a reservation has nothing to revoke, which callers must
+  /// distinguish from a stale token.
+  mutating func revokeRealtime(of token: ThreadExecutionToken) -> ThreadRealtimeRevocationOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    guard slots[slot].phase == .suspended || slots[slot].phase == .running
+    else { return .badState }
+    guard let contract = slots[slot].realtime else { return .noReservation }
+    outstandingRealtimePpb -= contract.reservationPpb
+    slots[slot].realtime = nil
+    // LibTessera's thermal revocation drops the thread to UserInteractive,
+    // the highest class that carries no reserved bandwidth. Leaving the
+    // deadline class in place would let object information report realtime
+    // scheduling that the job and scheduler ledgers no longer admit.
+    slots[slot].requestedQoS = 4
+    return .revoked(reservationPpb: contract.reservationPpb)
+  }
+
+  /// Take the aggregate reservation whose owning generations have ended since
+  /// the previous drain. The lifecycle must debit exactly this total from the
+  /// process's job in the same serialized end or termination composition.
+  mutating func takePendingRealtimeReleasePpb() -> UInt64 {
+    let amount = pendingRealtimeReleasePpb
+    pendingRealtimeReleasePpb = 0
+    return amount
   }
 
   /// Charge CPU nanoseconds to this exact execution generation. Charging is
@@ -620,6 +728,15 @@ public struct ProcessThreadRegistry: ~Copyable {
     // retaining the object identifier until slot retirement would let a route
     // started after death treat the thread as a valid handler owner.
     slots[slot].exceptionChannel = 0
+    if let realtime = slots[slot].realtime {
+      // Shift this generation's exact charge from outstanding to pending
+      // release. Their sum is invariant, so this cannot overflow; the job
+      // debit itself is composed by ProcessExecutionLifecycle before the
+      // ended slot can retire or its generation be reused.
+      outstandingRealtimePpb -= realtime.reservationPpb
+      pendingRealtimeReleasePpb += realtime.reservationPpb
+      slots[slot].realtime = nil
+    }
     unlinkActive(slot)
     linkEnded(slot)
     activeCount -= 1

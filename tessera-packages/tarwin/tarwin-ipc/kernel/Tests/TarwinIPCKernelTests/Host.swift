@@ -617,6 +617,8 @@ struct Memory: ChannelUserInput, ChannelUserOutput {
   }
 }
 
+typealias HostUserMemory = Memory
+
 extension CallProvider {
   mutating func call(_ number: UInt64, _ arguments: [UInt64]) -> CallResult {
     arguments.withUnsafeBufferPointer { invoke(number: number, words: $0) }

@@ -248,6 +248,60 @@ final class ServiceWireCodecTests: XCTestCase {
     XCTAssertFalse(rejected)
   }
 
+  func testOrdinalDerivationMatchesTheWireContractsWorkedNames() {
+    func ordinal(_ service: String, _ method: String) -> UInt64 {
+      Array(service.utf8).withUnsafeBytes { serviceBytes in
+        Array(method.utf8).withUnsafeBytes { methodBytes in
+          unsafe serviceWireOrdinal(service: serviceBytes, method: methodBytes)
+        }
+      }
+    }
+    XCTAssertEqual(ordinal("", ""), 0xaf63_a24c_8601_89fe)
+    XCTAssertEqual(ordinal("a", "b"), 0xe620_c319_0468_cf61)
+    XCTAssertEqual(ordinal("tessera.resolver", "resolve"), 0x83b6_bd0c_75f9_51a5)
+    XCTAssertEqual(ordinal("tessera.resolver", "addressesChanged"), 0x25e5_f356_5bf8_5acb)
+    // The separator is part of the wire spelling: different declarations do
+    // not share an ordinal merely because their service and method names have
+    // the same total length.
+    XCTAssertNotEqual(ordinal("a", "bc"), ordinal("ab", "c"))
+  }
+
+  func testProtocolVersionCompositionUsesCanonicalCalVerShape() {
+    XCTAssertEqual(serviceWireProtocolVersion(year: 2026, month: 10), 202610)
+    XCTAssertEqual(serviceWireProtocolVersion(year: 2026, month: 1), 202601)
+    XCTAssertNil(serviceWireProtocolVersion(year: 2026, month: 0))
+    XCTAssertNil(serviceWireProtocolVersion(year: 2026, month: 13))
+    XCTAssertEqual(serviceWireProtocolVersionParts(202610)?.year, 2026)
+    XCTAssertEqual(serviceWireProtocolVersionParts(202610)?.month, 10)
+    XCTAssertNil(serviceWireProtocolVersionParts(202600))
+    XCTAssertNil(serviceWireProtocolVersionParts(202613))
+  }
+
+  func testSignedScalarsRoundTripInTwoComplementWireOrder() {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    let encoded = bytes.withUnsafeMutableBytes { output -> (Bool, Int?) in
+      var writer = unsafe ServiceWireWriter(into: output)
+      let ok = writer.writeInt32(-0x1234_5678)
+        && writer.writeInt64(-0x0102_0304_0506_0708)
+      return (ok, writer.finish())
+    }
+    XCTAssertEqual(encoded.0, true)
+    XCTAssertEqual(encoded.1, 16)
+    XCTAssertEqual(Array(bytes[0..<16]), [
+      0x88, 0xa9, 0xcb, 0xed, 0, 0, 0, 0,
+      0xf8, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    ])
+    let decoded = bytes[0..<16].withUnsafeBytes { input -> (Int32, Int64, Bool)? in
+      var reader = unsafe ServiceWireReader(reading: input)
+      guard let word = reader.readInt32(), let wide = reader.readInt64()
+      else { return nil }
+      return (word, wide, reader.finish())
+    }
+    XCTAssertEqual(decoded?.0, -0x1234_5678)
+    XCTAssertEqual(decoded?.1, -0x0102_0304_0506_0708)
+    XCTAssertEqual(decoded?.2, true)
+  }
+
   func testStructuredErrorBodyRoundTripsOnlyWhenExact() {
     let exact = ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0)
     var bytes = [UInt8](repeating: 0, count: 16)
@@ -276,8 +330,15 @@ final class ServiceWireCodecTests: XCTestCase {
     defer { storage.deallocate() }
     var checksum: UInt64 = 0
     var failures: UInt64 = 0
+    let serviceName = Array("tessera.resolver".utf8)
+    let methodName = Array("resolve".utf8)
     let start = Self.nanoseconds()
     for operation in 0..<operations {
+      let derivedOrdinal = serviceName.withUnsafeBytes { serviceBytes in
+        methodName.withUnsafeBytes { methodBytes in
+          unsafe serviceWireOrdinal(service: serviceBytes, method: methodBytes)
+        }
+      }
       var writer = unsafe ServiceWireWriter(into: storage)
       let ordinal = UInt64(truncatingIfNeeded: operation)
       let encoded = writer.writeUInt32(UInt32(truncatingIfNeeded: operation))
@@ -293,7 +354,7 @@ final class ServiceWireCodecTests: XCTestCase {
       if !encoded || word != UInt32(truncatingIfNeeded: operation) || wide != ordinal
         || boolean != (operation & 1 == 0) || absent != false
       { failures &+= 1 }
-      checksum &+= UInt64(word ?? 0) &+ (wide ?? 0)
+      checksum &+= UInt64(word ?? 0) &+ (wide ?? 0) &+ (derivedOrdinal & 1)
     }
     let elapsed = Self.nanoseconds() - start
     XCTAssertEqual(failures, 0)
