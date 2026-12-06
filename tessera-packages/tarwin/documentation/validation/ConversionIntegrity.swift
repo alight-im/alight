@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,664 ordered nonheading content lines, 119 first headings represented exactly as page titles and 349 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,664 ordered nonheading content lines, 119 exact first-heading page titles and 349 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -48,6 +48,20 @@ enum OperatorGuideConversionIntegrity {
 
         DocText(#"""
         At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,532 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
+        """#)
+
+        DocText("Executable verification").docHeading(1).tocID("executable-verification")
+
+        DocText(#"""
+        The audit is executable, not only a prose claim. The Swift package in `validation/verification` builds the `verify-tarwin-documentation-index` host tool. Run it from that package directory with `swift run verify-tarwin-documentation-index` or pass any checkout's Tarwin root with `--tarwin-root <path-to-tessera-packages/tarwin>`; the tool otherwise discovers the root by walking upward from the invocation directory and contains no machine-specific path.
+        """#)
+
+        DocText(#"""
+        The verifier parses the source-pair map below, reconstructs every markdown source as an ordered stream of typed headings and nonblank content lines, reconstructs every DocKit page in the same event form and requires the complete source stream to be the exact prefix of the page stream. It checks each first heading against the `@DocPage` title, each ledger path against the annotation path, every per-source carried-line and typed-heading count, and the aggregate counts in this page and the central index. It also scans the Tarwin tree for markdown documents missing from the central conversion ledger, checks that every landed non-decision DocKit page and every decision root or gateway page is catalogued in `TarwinDocumentationIndex.swift`, and compares the additive decision-row shard counts and the rendered page-unit counts recorded in both ledgers with the files present in the documentation tree.
+        """#)
+
+        DocText(#"""
+        A failure means the conversion or central index is not merely imprecise but out of contract: either source content has been dropped or reordered, a count is stale, a markdown document is untracked, or another documentation lane has landed a page without integrating it in the central catalogue. Additional DocKit prose after a complete converted source remains allowed; additive material before or inside the source stream is not.
         """#)
 
         DocText("Source-pair map").docHeading(1).tocID("source-pair-map")

@@ -15,6 +15,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "21645-22336")
+            .docAttribute("audit-source-sha256", "e744b395de947d8a6d2fa6187e306f4c36075b93cbb603d0a222ab37de71c3c7")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

@@ -15,6 +15,7 @@ enum SpecAudit16InterProcessCommunication {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "20021-20985")
+            .docAttribute("audit-source-sha256", "566a2971814f66a16fa2c2ac71f8dbeb957da730568aa32573a7e7ab32da7239")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

@@ -15,6 +15,7 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "12042-12689")
+            .docAttribute("audit-source-sha256", "dd6be70e238e5add99a04d958dd5919ca2293e25c80d133c602bd0d0f621ef03")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

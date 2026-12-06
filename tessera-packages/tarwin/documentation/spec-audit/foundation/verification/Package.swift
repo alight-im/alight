@@ -13,6 +13,14 @@ let package = Package(
     .executable(name: "verify-foundation-spec-audit", targets: ["FoundationSpecAuditVerification"]),
   ],
   targets: [
-    .executableTarget(name: "FoundationSpecAuditVerification"),
+    .target(name: "FoundationSpecAuditVerificationCore"),
+    .executableTarget(
+      name: "FoundationSpecAuditVerification",
+      dependencies: ["FoundationSpecAuditVerificationCore"]
+    ),
+    .testTarget(
+      name: "FoundationSpecAuditVerificationTests",
+      dependencies: ["FoundationSpecAuditVerificationCore"]
+    ),
   ]
 )

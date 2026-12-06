@@ -15,6 +15,7 @@ enum SpecAudit13VirtualMemory {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "18264-19129")
+            .docAttribute("audit-source-sha256", "656eeeb4ca3eb5d47f6300046d6860ec9456dd68623dad7e0cbeb4349470b82c")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
