@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,661 ordered nonheading content lines, 119 first headings represented exactly as page titles and 349 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,664 ordered nonheading content lines, 119 first headings represented exactly as page titles and 349 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -455,7 +455,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-boot/decisions.md` — 63 carried lines, page `tarwin/boot/package-decision-proposals`, `package-owned/TarwinBootPackageDecisionProposals.swift`.
+        `tarwin-boot/decisions.md` — 64 carried lines, page `tarwin/boot/package-decision-proposals`, `package-owned/TarwinBootPackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""
@@ -491,7 +491,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-probe/decisions.md` — 73 carried lines, page `tarwin/probe/package-decision-proposals`, `package-owned/TarwinProbePackageDecisionProposals.swift`.
+        `tarwin-probe/decisions.md` — 75 carried lines, page `tarwin/probe/package-decision-proposals`, `package-owned/TarwinProbePackageDecisionProposals.swift`.
         """#)
 
         DocText(#"""

@@ -11,7 +11,7 @@ enum SpecAudit12Scheduling {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 17352–18263. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. A parent bullet continuation that resumes after nested rows is a separate unlisted node whose zero-based parent level is carried in `audit-continuation-level` metadata; its minimum continuation indentation is structural and removed, while every other continuation indentation remains exact. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 17352–18263. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "17352-18263")
@@ -1317,14 +1317,20 @@ enum SpecAudit12Scheduling {
         DocMarkdown(#"""
         Each switch is traced (`traceContextSwitch`, `:229`) and each
               timer interrupt too (`:267`, `:271`; section 28).
-            The gaps of 5274 stand as written: one processor, one class, no
-            user thread, no idle state chosen, the plain interrupt mask, no
-            lazy vector state, and a thread that cannot end.
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
             .docAttribute("audit-node-index", "70")
-            .docAttribute("audit-node-source-lines", "18178-18182")
+            .docAttribute("audit-node-source-lines", "18178-18179")
+
+        DocMarkdown(#"""
+        The gaps of 5274 stand as written: one processor, one class, no
+        user thread, no idle state chosen, the plain interrupt mask, no
+        lazy vector state, and a thread that cannot end.
+        """#)
+            .docAttribute("audit-continuation-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "18180-18182")
 
         DocMarkdown(#"""
         Folded at 13119 (IM-048, the change of 13099; read, not booted), §12.7's
@@ -1343,7 +1349,7 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-index", "72")
             .docAttribute("audit-node-source-lines", "18184-18196")
 
         DocMarkdown(#"""
@@ -1363,7 +1369,7 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-index", "73")
             .docAttribute("audit-node-source-lines", "18198-18210")
 
         DocMarkdown(#"""
@@ -1385,7 +1391,7 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-index", "74")
             .docAttribute("audit-node-source-lines", "18212-18226")
 
         DocMarkdown(#"""
@@ -1409,7 +1415,7 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-index", "75")
             .docAttribute("audit-node-source-lines", "18227-18243")
 
         DocMarkdown(#"""
@@ -1435,7 +1441,7 @@ enum SpecAudit12Scheduling {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-index", "76")
             .docAttribute("audit-node-source-lines", "18245-18263")
     }
 }

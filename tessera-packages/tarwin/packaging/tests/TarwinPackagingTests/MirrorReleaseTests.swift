@@ -229,6 +229,15 @@ private func mirrorReleaseSources(
   [TrainMirrorReleaseSource(releasePrefix: prefix, packagePath: fixture.archive)]
 }
 
+private func mirrorReleaseEvidenceOptions() -> TrainPublicationValidationOptions {
+  TrainPublicationValidationOptions(
+    trustedRoots: [
+      TrustedSigningRoot(der: [1, 2, 3, 4], signerClass: .tesseraRelease)
+    ],
+    trust: .certified, bootDrivers: ["drivers/test"], revocations: nil,
+    now: 1_800_000_000, securityFloor: 0)
+}
+
 private func mutateMirrorReleaseFile(_ url: URL, offset: UInt64 = 0) throws {
   let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: url.path))
   defer { try? handle.close() }
@@ -256,6 +265,12 @@ final class MirrorReleaseTests: XCTestCase {
     XCTAssertEqual(validated.trains, staged.trains)
     XCTAssertEqual(validated.publicationBytes, staged.publicationBytes)
     XCTAssertEqual(validated.metadataBytes, staged.metadataBytes)
+    XCTAssertEqual(validated.treeBytes, staged.treeBytes)
+    XCTAssertEqual(validated.treeDigest, staged.treeDigest)
+    XCTAssertNotEqual(staged.treeDigest, .zero)
+    XCTAssertEqual(
+      staged.treeBytes,
+      staged.publicationBytes + staged.metadataBytes + staged.catalogBytes)
     XCTAssertTrue(
       FileManager.default.fileExists(
         atPath: output.appendingPathComponent(trainReleaseCatalogObjectName).path))
@@ -265,6 +280,68 @@ final class MirrorReleaseTests: XCTestCase {
     XCTAssertTrue(
       FileManager.default.fileExists(
         atPath: output.appendingPathComponent("trains/aarch64/objects/IMAGE-A.TDL").path))
+  }
+
+  func testMirrorReleaseTreeDigestBindsNamespaceAndObjectBytes() throws {
+    let fixture = try prepareMirrorReleasePackage()
+    let largerFixture = try prepareMirrorReleasePackage(imageSectors: 3)
+    defer {
+      removeMirrorReleaseFixture(fixture)
+      removeMirrorReleaseFixture(largerFixture)
+    }
+    let baseOutput = mirrorReleaseOutput()
+    let renamedOutput = mirrorReleaseOutput()
+    let largerOutput = mirrorReleaseOutput()
+    defer {
+      try? FileManager.default.removeItem(at: baseOutput.deletingLastPathComponent())
+      try? FileManager.default.removeItem(at: renamedOutput.deletingLastPathComponent())
+      try? FileManager.default.removeItem(at: largerOutput.deletingLastPathComponent())
+    }
+
+    let base = try stageTrainMirrorRelease(
+      sources: mirrorReleaseSources(fixture), output: baseOutput.path,
+      authority: fixture.authority)
+    let renamed = try stageTrainMirrorRelease(
+      sources: mirrorReleaseSources(fixture, prefix: "/mirror/aarch64/"),
+      output: renamedOutput.path, authority: fixture.authority)
+    let larger = try stageTrainMirrorRelease(
+      sources: mirrorReleaseSources(largerFixture), output: largerOutput.path,
+      authority: largerFixture.authority)
+
+    XCTAssertNotEqual(renamed.treeDigest, base.treeDigest)
+    XCTAssertNotEqual(larger.treeDigest, base.treeDigest)
+    XCTAssertGreaterThan(larger.treeBytes, base.treeBytes)
+  }
+
+  func testMirrorReleaseValidationEvidenceReproducesFromRepeatValidation() throws {
+    let fixture = try prepareMirrorReleasePackage()
+    defer { removeMirrorReleaseFixture(fixture) }
+    let output = mirrorReleaseOutput()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let sources = mirrorReleaseSources(fixture)
+    _ = try stageTrainMirrorRelease(sources: sources, output: output.path, authority: fixture.authority)
+    let options = mirrorReleaseEvidenceOptions()
+
+    let first = try validateTrainMirrorRelease(
+      sources: sources, mirror: output.path, authority: fixture.authority)
+    let second = try validateTrainMirrorRelease(
+      sources: sources, mirror: output.path, authority: fixture.authority)
+    let firstEvidence = try makeTrainMirrorReleaseValidationEvidence(
+      report: first, options: options)
+    let secondEvidence = try makeTrainMirrorReleaseValidationEvidence(
+      report: second, options: options)
+    XCTAssertEqual(secondEvidence, firstEvidence)
+    XCTAssertEqual(firstEvidence.trainPopulation?.count, 1)
+
+    let evidencePath = output.deletingLastPathComponent()
+      .appendingPathComponent("validation.tvv").path
+    try emitTrainValidationEvidence(firstEvidence, output: evidencePath)
+    XCTAssertEqual(
+      try checkTrainValidationEvidence(path: evidencePath, expected: secondEvidence),
+      firstEvidence)
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: evidencePath)?.count,
+      trainValidationEvidenceV2Bytes)
   }
 
   func testMirrorReleaseStagesMultipleArchitecturesInCanonicalCatalogOrder() throws {
@@ -295,6 +372,11 @@ final class MirrorReleaseTests: XCTestCase {
     XCTAssertEqual(
       staged.catalog.entries.map(\.kernelArchitecture), [.aarch64, .x64])
     XCTAssertEqual(validated.catalog, staged.catalog)
+    XCTAssertEqual(validated.treeDigest, staged.treeDigest)
+    let evidence = try makeTrainMirrorReleaseValidationEvidence(
+      report: validated, options: mirrorReleaseEvidenceOptions())
+    XCTAssertEqual(evidence.trainPopulation?.count, 2)
+    XCTAssertNotEqual(try XCTUnwrap(evidence.trainPopulation).digest, .zero)
     XCTAssertTrue(
       FileManager.default.fileExists(
         atPath: output.appendingPathComponent("trains/x64/objects/IMAGE-A.TDL").path))

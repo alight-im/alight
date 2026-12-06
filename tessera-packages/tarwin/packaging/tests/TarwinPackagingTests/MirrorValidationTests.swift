@@ -568,6 +568,7 @@ final class MirrorValidationTests: XCTestCase {
     // the whole-image edition and the one delta edition.
     XCTAssertEqual(report.objects, 16)
     XCTAssertEqual(report.bytes, fixture.objectBytes)
+    XCTAssertNotEqual(report.treeDigest, .zero)
   }
 
   func testTamperedObjectFailsAtTheDifferingByte() throws {

@@ -4,8 +4,9 @@ import Foundation
 ///
 /// This is the Swift reference implementation of the ledger check,
 /// node-boundary check, list-structure scan, node-provenance scan, provenance
-/// scan, shard-index scan, list-level metadata census, typed-list census and
-/// flat-node census documented in `FoundationSpecAuditConversionVerification`.
+/// scan, shard-index scan, list-level metadata census, continuation census,
+/// typed-list census and flat-node census documented in
+/// `FoundationSpecAuditConversionVerification`.
 struct FoundationSpecAuditVerifier {
   struct Failure {
     var check: String
@@ -14,6 +15,7 @@ struct FoundationSpecAuditVerifier {
 
   struct MarkdownNode {
     var level: Int?
+    var continuationLevel: Int?
     var lines: [String]
     var sourceStart: Int
     var sourceEnd: Int
@@ -21,6 +23,7 @@ struct FoundationSpecAuditVerifier {
 
   struct PayloadBlock {
     var level: Int?
+    var continuationLevel: Int?
     var typedLevel: Int?
     var nodeIndex: Int?
     var nodeSourceStart: Int?
@@ -43,6 +46,12 @@ struct FoundationSpecAuditVerifier {
     var topLevelEntries: Int
     var payloadLines: Int
     var payloadNodes: Int
+  }
+
+  struct OpenBullet {
+    var id: Int
+    var level: Int
+    var continuationIndent: Int
   }
 
   struct RegularExpression: @unchecked Sendable {
@@ -103,6 +112,7 @@ struct FoundationSpecAuditVerifier {
     dotMatchesLineSeparators: true
   )
   static let listLevelExpression = RegularExpression(#"docAttribute\("audit-list-level", "([0-9])"\)"#)
+  static let continuationLevelExpression = RegularExpression(#"docAttribute\("audit-continuation-level", "([0-9])"\)"#)
   static let typedListExpression = RegularExpression(#"docListItem\(level: ([0-9]+)\)"#)
   static let nodeIndexExpression = RegularExpression(#"docAttribute\("audit-node-index", "([0-9]+)"\)"#)
   static let nodeSourceExpression = RegularExpression(#"docAttribute\("audit-node-source-lines", "([0-9]+)-([0-9]+)"\)"#)
@@ -115,6 +125,9 @@ struct FoundationSpecAuditVerifier {
   )
   static let documentedNodePairsExpression = RegularExpression(
     #"exactly ([0-9]+) `audit-node-index`/`audit-node-source-lines` pairs"#
+  )
+  static let documentedContinuationCensusExpression = RegularExpression(
+    #"exactly ([0-9]+) `audit-continuation-level` attributes"#
   )
   static let documentedPayloadTotalsExpression = RegularExpression(
     #"([0-9]+) payload nodes and ([0-9,]+) nonblank transformed payload lines"#
@@ -362,20 +375,50 @@ struct FoundationSpecAuditVerifier {
     return (indent, String(line[textStart...]))
   }
 
+  static func continuationIndent(_ level: Int) -> Int {
+    level * 2 + 2
+  }
+
+  static func stripContinuation(_ line: String, level: Int) -> String {
+    let indent = continuationIndent(level)
+    let prefix = String(repeating: " ", count: indent)
+    guard line.hasPrefix(prefix) else {
+      return line
+    }
+    return String(line.dropFirst(indent))
+  }
+
+  static func leadingSpaceCount(_ line: String) -> Int {
+    var count = 0
+    for character in line {
+      guard character == " " else {
+        break
+      }
+      count += 1
+    }
+    return count
+  }
+
   /// Transform markdown section body lines into payload nodes.
   ///
   /// The transformation is the contract documented on the verification page:
-  /// list indentation and the dash marker are structural, continuation lines
-  /// are otherwise exact, blank lines are layout and every node carries its
-  /// one-based inclusive markdown bounding span.
+  /// list indentation and the dash marker are structural. Continuation lines
+  /// of uninterrupted bullets are otherwise exact. A parent bullet that
+  /// resumes after nested rows starts an unlisted continuation node whose
+  /// minimum indentation is structural metadata. Blank lines are layout and
+  /// every node carries its one-based inclusive markdown bounding span.
   static func transformBody(_ bodyLines: [String], firstLineNumber: Int) -> [MarkdownNode] {
     struct WorkingNode {
       var level: Int?
+      var continuationLevel: Int?
       var lines: [(text: String, number: Int)]
+      var bullet: Int?
     }
 
     var nodes: [MarkdownNode] = []
     var current: WorkingNode?
+    var stack: [OpenBullet] = []
+    var nextBulletID = 0
 
     func flush() {
       guard var node = current else {
@@ -388,6 +431,7 @@ struct FoundationSpecAuditVerifier {
         nodes.append(
           MarkdownNode(
             level: node.level,
+            continuationLevel: node.continuationLevel,
             lines: node.lines.map { $0.text }.filter { !isBlank($0) },
             sourceStart: first.number,
             sourceEnd: last.number
@@ -395,6 +439,21 @@ struct FoundationSpecAuditVerifier {
         )
       }
       current = nil
+    }
+
+    func startNode(
+      level: Int?,
+      continuationLevel: Int?,
+      lines: [(text: String, number: Int)],
+      bullet: Int?
+    ) {
+      flush()
+      current = WorkingNode(
+        level: level,
+        continuationLevel: continuationLevel,
+        lines: lines,
+        bullet: bullet
+      )
     }
 
     for (offset, line) in bodyLines.enumerated() {
@@ -407,18 +466,70 @@ struct FoundationSpecAuditVerifier {
       }
 
       if let bullet = parseDashBullet(line), bullet.indent % 2 == 0 && bulletLevels.contains(bullet.indent / 2) {
-        flush()
-        current = WorkingNode(
-          level: bullet.indent / 2,
-          lines: [(text: bullet.text, number: lineNumber)]
+        let level = bullet.indent / 2
+        while let last = stack.last, last.level >= level {
+          stack.removeLast()
+        }
+        let openBullet = OpenBullet(
+          id: nextBulletID,
+          level: level,
+          continuationIndent: bullet.indent + 2
+        )
+        nextBulletID += 1
+        stack.append(openBullet)
+        startNode(
+          level: level,
+          continuationLevel: nil,
+          lines: [(text: bullet.text, number: lineNumber)],
+          bullet: openBullet.id
         )
         continue
       }
 
-      if current == nil {
-        current = WorkingNode(level: nil, lines: [(text: line, number: lineNumber)])
+      let indent = leadingSpaceCount(line)
+      var targetIndex: Int?
+      if !stack.isEmpty {
+        var index = stack.count - 1
+        while index >= 0 {
+          if stack[index].continuationIndent <= indent {
+            targetIndex = index
+            break
+          }
+          index -= 1
+        }
+      }
+
+      guard let targetIndex else {
+        if current == nil {
+          startNode(
+            level: nil,
+            continuationLevel: nil,
+            lines: [(text: line, number: lineNumber)],
+            bullet: nil
+          )
+        } else {
+          current?.lines.append((text: line, number: lineNumber))
+        }
+        continue
+      }
+
+      let target = stack[targetIndex]
+      if targetIndex + 1 < stack.count {
+        stack.removeSubrange((targetIndex + 1)..<stack.count)
+      }
+      if let existing = current, existing.bullet == target.id {
+        if existing.continuationLevel != nil {
+          current?.lines.append((text: stripContinuation(line, level: target.level), number: lineNumber))
+        } else {
+          current?.lines.append((text: line, number: lineNumber))
+        }
       } else {
-        current?.lines.append((text: line, number: lineNumber))
+        startNode(
+          level: nil,
+          continuationLevel: target.level,
+          lines: [(text: stripContinuation(line, level: target.level), number: lineNumber)],
+          bullet: target.id
+        )
       }
     }
     flush()
@@ -461,6 +572,7 @@ struct FoundationSpecAuditVerifier {
       }
       return PayloadBlock(
         level: integerCapture(listLevelExpression, in: modifiers),
+        continuationLevel: integerCapture(continuationLevelExpression, in: modifiers),
         typedLevel: integerCapture(typedListExpression, in: modifiers),
         nodeIndex: integerCapture(nodeIndexExpression, in: modifiers),
         nodeSourceStart: integerCapture(nodeSourceExpression, in: modifiers, index: 1),
@@ -516,6 +628,12 @@ struct FoundationSpecAuditVerifier {
           fail(
             "node-boundary",
             "§\(number) node \(index): markdown list level \(String(describing: markdownNode.level)) != swift audit list level \(String(describing: block.level))"
+          )
+        }
+        if markdownNode.continuationLevel != block.continuationLevel {
+          fail(
+            "node-boundary",
+            "§\(number) node \(index): markdown continuation level \(String(describing: markdownNode.continuationLevel)) != swift audit continuation level \(String(describing: block.continuationLevel))"
           )
         }
         let wantedTypedLevel = markdownNode.level.map { $0 + 1 }
@@ -736,6 +854,7 @@ struct FoundationSpecAuditVerifier {
     var levelCensus = [0: 0, 1: 0, 2: 0]
     var totalNodes = 0
     var totalLines = 0
+    var totalContinuationNodes = 0
     var perSection: [Int: SectionCensus] = [:]
     var pageMetadata: [Int: PageMetadata] = [:]
 
@@ -766,6 +885,9 @@ struct FoundationSpecAuditVerifier {
         if let level = node.level {
           levelCensus[level, default: 0] += 1
         }
+        if node.continuationLevel != nil {
+          totalContinuationNodes += 1
+        }
       }
     }
 
@@ -773,13 +895,15 @@ struct FoundationSpecAuditVerifier {
     checkAttributeCensuses(
       shardDirectory: shardDirectory,
       levelCensus: levelCensus,
-      totalNodes: totalNodes
+      totalNodes: totalNodes,
+      totalContinuationNodes: totalContinuationNodes
     )
     checkVerificationPage(
       shardDirectory: shardDirectory,
       levelCensus: levelCensus,
       totalNodes: totalNodes,
       totalLines: totalLines,
+      totalContinuationNodes: totalContinuationNodes,
       perSection: perSection
     )
     checkFlatNodeCensus(shardDirectory: shardDirectory)
@@ -795,6 +919,7 @@ struct FoundationSpecAuditVerifier {
     print(
       "all checks pass: \(totalNodes) payload nodes, \(totalLines) nonblank payload lines, "
         + "list-level census \(levelZero)/\(levelOne)/\(levelTwo), "
+        + "continuation census \(totalContinuationNodes), "
         + "typed list census \(typedCensusSummary[1] ?? 0)/\(typedCensusSummary[2] ?? 0)/\(typedCensusSummary[3] ?? 0), "
         + "node-provenance census \(nodeIndexSummaryCount)/\(nodeSourceSummaryCount), "
         + "flat-node census \(flatPages) pages/\(flatNodes) nodes"
@@ -847,10 +972,12 @@ struct FoundationSpecAuditVerifier {
   mutating func checkAttributeCensuses(
     shardDirectory: String,
     levelCensus: [Int: Int],
-    totalNodes: Int
+    totalNodes: Int,
+    totalContinuationNodes: Int
   ) {
     var attributeCensus = [0: 0, 1: 0, 2: 0]
     var typedCensus = [1: 0, 2: 0, 3: 0]
+    var continuationCount = 0
     var nodeIndexCount = 0
     var nodeSourceCount = 0
 
@@ -872,6 +999,7 @@ struct FoundationSpecAuditVerifier {
           typedCensus[value, default: 0] += 1
         }
       }
+      continuationCount += Self.continuationLevelExpression.matches(in: text).count
       nodeIndexCount += Self.nodeIndexCountExpression.matches(in: text).count
       nodeSourceCount += Self.nodeSourceCountExpression.matches(in: text).count
     }
@@ -880,6 +1008,12 @@ struct FoundationSpecAuditVerifier {
     nodeIndexSummaryCount = nodeIndexCount
     nodeSourceSummaryCount = nodeSourceCount
 
+    if continuationCount != totalContinuationNodes {
+      fail(
+        "continuation-census",
+        "\(continuationCount) audit-continuation-level attributes != \(totalContinuationNodes) parent continuation nodes"
+      )
+    }
     if nodeIndexCount != totalNodes {
       fail("node-provenance-census", "\(nodeIndexCount) audit-node-index attributes != \(totalNodes) payload nodes")
     }
@@ -909,6 +1043,7 @@ struct FoundationSpecAuditVerifier {
     levelCensus: [Int: Int],
     totalNodes: Int,
     totalLines: Int,
+    totalContinuationNodes: Int,
     perSection: [Int: SectionCensus]
   ) {
     let verificationPath = (shardDirectory as NSString).appendingPathComponent(
@@ -945,6 +1080,17 @@ struct FoundationSpecAuditVerifier {
       }
     } else {
       fail("verification-census", "node-provenance census sentence missing from verification page")
+    }
+
+    if let documentedContinuations = Self.integerCapture(Self.documentedContinuationCensusExpression, in: verificationText) {
+      if documentedContinuations != totalContinuationNodes {
+        fail(
+          "verification-census",
+          "documented continuation attributes \(documentedContinuations) != actual \(totalContinuationNodes)"
+        )
+      }
+    } else {
+      fail("verification-census", "continuation census sentence missing from verification page")
     }
 
     if let match = Self.documentedPayloadTotalsExpression.firstMatch(in: verificationText) {

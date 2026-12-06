@@ -136,6 +136,10 @@ final class MirrorSiteTests: XCTestCase {
       UInt64(older.encodedMetadata.count + newer.encodedMetadata.count))
     XCTAssertEqual(report.releases[0].metadata, newer.metadata)
     XCTAssertEqual(report.releases[1].metadata, older.metadata)
+    XCTAssertEqual(report.trains.count, inputs.count)
+    XCTAssertNotEqual(report.treeDigest, .zero)
+    XCTAssertNotEqual(report.releases[0].treeDigest, .zero)
+    XCTAssertGreaterThan(report.treeBytes, report.objectBytes)
   }
 
   func testOverlappingReleasePrefixesRefuseBeforeTouchingPackages() throws {
