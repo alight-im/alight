@@ -21,6 +21,11 @@ public enum Rv64SStatus {
   public static let xsMask: UInt64 = 3 << 15
   public static let sum: UInt64 = 1 << 18
   public static let mxr: UInt64 = 1 << 19
+  /// Zicfilp expected-landing-pad state recorded in sstatus. A trap return
+  /// restores this state, so native-probe recovery clears a stale expectation
+  /// belonging to the trapping instruction stream before resuming the fixed
+  /// recovery pad.
+  public static let spelp: UInt64 = 1 << 23
   public static let uxl32: UInt64 = 1 << 32
   public static let uxl64: UInt64 = 2 << 32
 }

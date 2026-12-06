@@ -32,31 +32,13 @@ enum TesseraImplementationDecisionLog {
         DocText("Decision pages").docHeading(1).tocID("decision-pages")
 
         DocText(#"""
-        The nine links below are navigation to the additive row pages. Their labels are only the ledger identifiers; the full decision and reason text lives on the linked page and is not summarised here. The TJ shard page exposes the same row list through the shard-navigation shape used by the larger Tarwin ledger.
+        Row navigation belongs to the TJ shard page. Its labels are only the ledger identifiers; the full decision and reason text lives on each linked row page and is not summarised in either navigation page. Keeping the row sequence only in the shard means a later TJ row is a new row page plus one edit to its small shard navigation, never an edit to this stable context.
         """#)
 
         DocLink(title: "TJ shard navigation", destination: "doc:tarwin/decisions/shards/tj").docListItem()
 
-        DocLink(title: "TJ-001", destination: "doc:tarwin/decisions/tj/tj-001-trfs-journal-rejects-a-volume-geometry-smaller-than-18dceb6d").docListItem()
-
-        DocLink(title: "TJ-002", destination: "doc:tarwin/decisions/tj/tj-002-a-trfs-journal-mount-incarnation-token-is-a-f975609c").docListItem()
-
-        DocLink(title: "TJ-003", destination: "doc:tarwin/decisions/tj/tj-003-a-failed-appended-sector-write-abandons-the-whole-817df6d0").docListItem()
-
-        DocLink(title: "TJ-004", destination: "doc:tarwin/decisions/tj/tj-004-swiftq-executes-jobs-by-fork-exec-of-the-3c457f56").docListItem()
-
-        DocLink(title: "TJ-005", destination: "doc:tarwin/decisions/tj/tj-005-swiftqd-is-a-single-threaded-poll-event-loop-48b7e136").docListItem()
-
-        DocLink(title: "TJ-006", destination: "doc:tarwin/decisions/tj/tj-006-when-swiftqd-dies-queued-state-is-cleanly-lost-ac1d0762").docListItem()
-
-        DocLink(title: "TJ-007", destination: "doc:tarwin/decisions/tj/tj-007-the-swiftq-socket-lives-in-the-user-runtime-e8eaf746").docListItem()
-
-        DocLink(title: "TJ-008", destination: "doc:tarwin/decisions/tj/tj-008-a-trfs-journal-mutation-epoch-is-the-mount-81d54c99").docListItem()
-
-        DocLink(title: "TJ-009", destination: "doc:tarwin/decisions/tj/tj-009-capacity-is-diagnosed-at-sector-or-extent-allocation-aa5c9600").docListItem()
-
         DocText(#"""
-        Every linked page carries its source line provenance. The eight hexadecimal digits immediately before `.swift` in each filename are the leading eight digits of the SHA-256 digest of the markdown row text excluding its line terminator, so a later source edit is distinguishable from the row that was converted.
+        Every row page carries its source line provenance. The eight hexadecimal digits immediately before `.swift` in each filename are the leading eight digits of the SHA-256 digest of the raw markdown row bytes excluding the line terminator, so a later source edit is distinguishable from the row that was converted.
         """#)
     }
 }

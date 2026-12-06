@@ -84,6 +84,23 @@ private func rvInitialTestTranslation(rootPhysical: UInt64 = 0x100000) -> RvUser
     #expect(words[offset / 8] == 0)
   }
   #expect(words[Rv64PerCPULayout.kernelSSP / 8] == kernelSSP)
+  // The default boot-hart dense processor is explicit evidence in the block,
+  // and native-probe publication begins absent rather than inheriting stale
+  // bytes from prior ownership of the pinned allocation.
+  #expect(words[Rv64PerCPULayout.processor / 8] == 0)
+  #expect(words[Rv64PerCPULayout.probeFrameTable / 8] == 0)
+  #expect(words[Rv64PerCPULayout.probeFrameSlots / 8] == 0)
+  #expect(words[Rv64PerCPULayout.probeFrameSlot / 8] == 0)
+  #expect(initializeRv64PerCPUControlBlock(
+    words, exceptionStackTop: stackTop, kernelSSP: kernelSSP, processor: 113))
+  #expect(words[Rv64PerCPULayout.processor / 8] == 113)
+  #expect(!initializeRv64PerCPUControlBlock(
+    words, exceptionStackTop: stackTop, kernelSSP: kernelSSP,
+    processor: RvLogicalProcessor.limit))
+  // Refusal is prevalidation, not a partially published control block.
+  #expect(words[Rv64PerCPULayout.exceptionStackTop / 8] == stackTop)
+  #expect(words[Rv64PerCPULayout.kernelSSP / 8] == kernelSSP)
+  #expect(words[Rv64PerCPULayout.processor / 8] == 113)
   #expect(!initializeRv64PerCPUControlBlock(
     words, exceptionStackTop: stackTop + 8, kernelSSP: kernelSSP))
   #expect(!initializeRv64PerCPUControlBlock(

@@ -45,7 +45,11 @@ public enum Rv64MachineContextLayout {
   }
 }
 
-/// Per-CPU fields used by the trap path before a general register frame exists.
+/// Per-CPU architecture control fields. The trap path uses the leading words
+/// before a general register frame exists; dense logical-processor and
+/// native-probe publication words share the same pinned hart-local block so
+/// hot architectural helpers can read them through tp without a dependency on
+/// higher-level kernel packages.
 public enum Rv64PerCPULayout {
   public static let exceptionStackTop = 0
   public static let exceptionNesting = 8
@@ -63,7 +67,22 @@ public enum Rv64PerCPULayout {
   public static let threadStackTop = 80
   /// This hart's `RvEntrySpeculationControl` word (Tarwin section 25.8).
   public static let speculation = 88
-  public static let minimumSize = 96
+  /// The composition's zero-based dense logical processor number. It is not
+  /// the architectural hart ID: the number indexes fixed kernel tables such
+  /// as the native-probe helper-frame slots.
+  public static let processor = 96
+  /// Base of the native-probe helper-frame slot table this hart uses, or
+  /// zero before native probes are published. Entries are pointer-sized and
+  /// indexed by `processor`.
+  public static let probeFrameTable = 104
+  /// Number of pointer-sized entries in `probeFrameTable`, or zero when no
+  /// table is published.
+  public static let probeFrameSlots = 112
+  /// This hart's precomputed helper-frame slot address, or zero before
+  /// native probes are published. Publication validates it once so the hot
+  /// helper lookup does not repeat table arithmetic.
+  public static let probeFrameSlot = 120
+  public static let minimumSize = 128
   public static let alignment = 16
 
   /// The block is kernel-private, pinned, aligned and large enough for every
@@ -74,7 +93,7 @@ public enum Rv64PerCPULayout {
   }
 }
 
-/// Initialize every trap-entry-owned word in one validated per-CPU control
+/// Initialize every architecture-owned word in one validated per-CPU control
 /// block before stvec or user execution is published. Scratch and user-save
 /// slots start at zero because no trap frame is active. `kernelSSP` is the
 /// supervisor shadow-stack pointer belonging to the exception stack; its
@@ -82,6 +101,13 @@ public enum Rv64PerCPULayout {
 /// obligations rather than facts this memory write can prove. The speculation
 /// word is the one `rvSpeculationAdmission` resolved for this hart; until the
 /// composition has it, the default is the form that assumes the most.
+///
+/// `processor` is the composition's dense logical-processor number, not the
+/// platform hart ID. It is written once with the rest of boot admission, and
+/// the native-probe publication words start zero: a dispatcher frame table is
+/// valid evidence only after `rvPublishProbeFrameTable` validates and installs
+/// it on the running hart. Validation is all-or-nothing, so a refused block
+/// retains its prior bytes rather than publishing a partial machine shape.
 // Invariant: The guard proved the block holds `Rv64PerCPULayout.minimumSize /
 // 8` words at a non-nil base, and every index written is an
 // `Rv64PerCPULayout` offset below that size. The caller of this `@unsafe`
@@ -90,7 +116,8 @@ public enum Rv64PerCPULayout {
 @unsafe public func initializeRv64PerCPUControlBlock(
   _ words: UnsafeMutableBufferPointer<UInt64>,
   exceptionStackTop: UInt64, kernelSSP: UInt64,
-  speculation: RvEntrySpeculationControl = .unidentified, sv57: Bool = false
+  speculation: RvEntrySpeculationControl = .unidentified, sv57: Bool = false,
+  processor: UInt64 = 0
 ) -> Bool {
   guard words.count >= Rv64PerCPULayout.minimumSize / 8,
     let base = words.baseAddress,
@@ -99,7 +126,8 @@ public enum Rv64PerCPULayout {
     exceptionStackTop & UInt64(Rv64KernelStack.alignment - 1) == 0,
     kernelSSP & 7 == 0,
     rvCanonicalKernelAddress(exceptionStackTop, sv57: sv57),
-    rvCanonicalKernelAddress(kernelSSP, sv57: sv57)
+    rvCanonicalKernelAddress(kernelSSP, sv57: sv57),
+    RvLogicalProcessor.valid(processor)
   else { return false }
   unsafe words[Rv64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
   unsafe words[Rv64PerCPULayout.exceptionNesting / 8] = 0
@@ -113,6 +141,10 @@ public enum Rv64PerCPULayout {
   unsafe words[Rv64PerCPULayout.threadWork / 8] = 0
   unsafe words[Rv64PerCPULayout.threadStackTop / 8] = 0
   unsafe words[Rv64PerCPULayout.speculation / 8] = speculation.rawValue
+  unsafe words[Rv64PerCPULayout.processor / 8] = processor
+  unsafe words[Rv64PerCPULayout.probeFrameTable / 8] = 0
+  unsafe words[Rv64PerCPULayout.probeFrameSlots / 8] = 0
+  unsafe words[Rv64PerCPULayout.probeFrameSlot / 8] = 0
   return true
 }
 

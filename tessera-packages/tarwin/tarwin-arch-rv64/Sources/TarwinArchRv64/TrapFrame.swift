@@ -136,6 +136,43 @@ public struct Rv64TrapFrame: ~Copyable {
     return true
   }
 
+  /// Apply dispatcher-proved native-probe recovery to this kernel trap frame.
+  /// The recovery value already proved its landing pad canonical and aligned
+  /// for the machine's translation mode when it was constructed; this
+  /// operation still proves the frame's kernel origin and then performs
+  /// exactly the PR-045 mutation.
+  ///
+  /// `sepc` and a0 are the only general frame words replaced. The exception
+  /// may have arrived after an indirect branch set sstatus.SPELP but before
+  /// its destination retired that expectation. The recovery pad is not that
+  /// dynamic destination, so the sret must not resurrect the stale forward-edge
+  /// state against it. Every other interrupted integer, stack, syndrome,
+  /// floating-point, vector and control-flow state remains as delivery
+  /// recorded it. Whether the target is the probe package's fixed pad and
+  /// carries a Zicfilp LPAD is composition evidence outside this frame.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func resumeKernelTrap(_ recovery: RvProbeTrapRecovery) -> Bool {
+    guard !isUser else { return false }
+    storeWord(Rv64TrapLayout.sepc, recovery.programCounter)
+    storeWord(Rv64TrapLayout.a0, recovery.argument)
+    storeWord(Rv64TrapLayout.sstatus, loadWord(Rv64TrapLayout.sstatus) & ~Rv64SStatus.spelp)
+    return true
+  }
+
+  /// Validate and apply native-probe recovery in one operation. Nil-shaped
+  /// evidence and user-origin frames both fail without mutating the frame.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func resumeKernelTrap(
+    programCounter: UInt64, argument: UInt64, sv57: Bool = false
+  ) -> Bool {
+    guard let recovery = RvProbeTrapRecovery(
+      programCounter: programCounter, argument: argument, sv57: sv57)
+    else { return false }
+    return resumeKernelTrap(recovery)
+  }
+
   /// Write one stopped integer register for the kernel debugger. `number` is
   /// the architectural x-register number; x0 is hard-wired zero and absent
   /// from the frame, so writing it is refused rather than silently dropped.

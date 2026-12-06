@@ -15,17 +15,20 @@ public enum RvUserExceptionKind: UInt8, Equatable, Sendable {
   case unknown = 8
 }
 
-/// The architecture half of rv64 exception dispatch. `copyFixup` is the only
-/// recoverable kernel-fault outcome: the exact sepc match proves a load/store
-/// page fault came from a §10.3 user-permission copy access. Every other
-/// kernel synchronous fault is a panic candidate. Interrupt routing, RAS
-/// analysis, syscall decoding and user exception-channel delivery remain
-/// composition responsibilities above this classification.
+/// The architecture half of rv64 exception dispatch. The only recoverable
+/// kernel-fault outcomes are native-probe recovery and copy fixup: a
+/// dispatcher-proved native-probe trap resumes the hit's fixed recovery pad,
+/// and the exact sepc match proves a load/store page fault came from a §10.3
+/// user-permission copy access. Every other kernel synchronous fault is a
+/// panic candidate. Interrupt routing, RAS analysis, syscall decoding and
+/// user exception-channel delivery remain composition responsibilities above
+/// this classification.
 public enum RvExceptionDisposition: Equatable, Sendable {
   case systemCall
   case interrupt
   case machineCheck
   case copyFixup(UInt64)
+  case nativeProbeTrap(RvProbeTrapRecovery)
   case userFault(RvUserExceptionKind)
   case kernelPanic
 }
@@ -70,6 +73,7 @@ public func rvExceptionDisposition(
   trapValue: UInt64,
   exceptionPC: UInt64,
   fromUser: Bool,
+  probeRecovery: RvProbeTrapRecovery? = nil,
   copyFaults: RvExpectedUserCopyFaults
 ) -> RvExceptionDisposition {
   if cause.isInterrupt { return .interrupt }
@@ -82,6 +86,11 @@ public func rvExceptionDisposition(
   }
 
   if !fromUser {
+    // Probe-trap ownership is established by the dispatcher before exception
+    // classification. It precedes every other kernel-fault outcome, including
+    // copy fixup, because a program counter in the current probe image is a
+    // failed hit by PR-042/PR-045 rather than kernel text.
+    if let probeRecovery { return .nativeProbeTrap(probeRecovery) }
     if (cause.isLoadPageFault || cause.isStorePageFault),
       let fixup = copyFaults.fixup(for: exceptionPC)
     {

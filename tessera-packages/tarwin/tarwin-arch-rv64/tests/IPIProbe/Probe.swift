@@ -154,8 +154,8 @@ struct ProbePerCPU {
 func probePerCPU() -> ProbePerCPU {
   guard var section = RvPerCPUSection(), let owner = section.declare(UInt64.self),
     let interruptsTaken = section.declare(UInt64.self),
-    // Boot.S reserves 128 bytes for each hart's block.
-    let stride = section.blockStride, stride <= 128
+    // Boot.S reserves 256 bytes for each hart's block.
+    let stride = section.blockStride, stride <= 256
   else { fail(0x04) }
   return ProbePerCPU(section: section, owner: owner, interruptsTaken: interruptsTaken)
 }
@@ -173,7 +173,7 @@ func makeControlBlock(_ hart: UInt64) -> Bool {
       base: block,
       control: RvPerCPUControl(
         exceptionStackTop: exceptionStackTop(hart), kernelSSP: shadowStackPointer(2 + hart),
-        speculation: .unidentified)),
+        speculation: .unidentified, processor: hart)),
     let owner = unsafe perCPU.owner.slot(inBlockBase: block, section: perCPU.section.layout)
   else { return false }
   unsafe owner.pointee = hart + 1

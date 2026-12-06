@@ -221,7 +221,7 @@ probe_device_address:
 .globl probe_percpu_address
 probe_percpu_address:
     lla t0, probe_percpu
-    slli a0, a0, 7
+    slli a0, a0, 8
     add a0, a0, t0
     ret
 
@@ -230,7 +230,7 @@ probe_percpu_address:
 probe_this_hart:
     lla t0, probe_percpu
     sub a0, tp, t0
-    srli a0, a0, 7
+    srli a0, a0, 8
     ret
 
 /* uint64_t probe_thread_stack_top(hart), probe_exception_stack_top(hart) */
@@ -279,8 +279,8 @@ boot_gigabytes: .zero 4096
 probe_stacks: .zero 2 * STACK_BYTES
 probe_exception_stacks: .zero 2 * STACK_BYTES
 probe_shadow_stacks: .zero 4 * SHADOW_BYTES
-.balign 128
-probe_percpu: .zero 2 * 128
+.balign 256
+probe_percpu: .zero 2 * 256
 .balign 64
 probe_boot_block: .zero 64
 probe_words: .zero 128
