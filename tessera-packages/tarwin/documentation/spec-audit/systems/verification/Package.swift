@@ -13,6 +13,14 @@ let package = Package(
     .executable(name: "verify-systems-spec-audit", targets: ["SystemsSpecAuditVerification"]),
   ],
   targets: [
-    .executableTarget(name: "SystemsSpecAuditVerification"),
+    .target(name: "SystemsSpecAuditVerificationCore"),
+    .executableTarget(
+      name: "SystemsSpecAuditVerification",
+      dependencies: ["SystemsSpecAuditVerificationCore"]
+    ),
+    .testTarget(
+      name: "SystemsSpecAuditVerificationTests",
+      dependencies: ["SystemsSpecAuditVerificationCore"]
+    ),
   ]
 )

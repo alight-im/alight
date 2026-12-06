@@ -24,7 +24,7 @@ enum CoverageEvidenceClasses {
         DocMarkdown("Index completeness").docHeading(1).tocID("index-completeness")
 
         DocMarkdown(#"""
-        At this conversion the index carries 123 verbatim classification-sentence instances from the thirty-five sequence supplements. When a new supplement lands, its terminal classification sentences are indexed here in the same request; when a supplement is corrected, the affected sentence is corrected here in the same request. The count is an audit fact, not a cap.
+        At this conversion the index carries 126 verbatim classification-sentence instances from the thirty-five sequence supplements. When a new supplement lands, its terminal classification sentences are indexed here in the same request; when a supplement is corrected, the affected sentence is corrected here in the same request. The count is an audit fact, not a cap.
         """#)
 
         DocMarkdown("Development evidence class statements").docHeading(1).tocID("development-evidence-class-statements")
@@ -364,6 +364,14 @@ enum CoverageEvidenceClasses {
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18540-18572").docAttribute("tarwin.coverage.evidence-bullet", "4").docAttribute("tarwin.coverage.evidence-bullet-lines", "1445-1453")
 
         DocMarkdown(#"""
+        The operation is measured level from 16 to 4,096 machine CPUs when only the same small cluster is driven; no x64 or rv64 platform kernel composition pins this composition yet. (sequences 18487–18509).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18487-18509").docAttribute("tarwin.coverage.evidence-bullet", "5").docAttribute("tarwin.coverage.evidence-bullet-lines", "1643-1659")
+
+        DocMarkdown(#"""
+        None of this is yet a complete signed guest application userland. (sequences 18102–18264).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18102-18264").docAttribute("tarwin.coverage.evidence-bullet", "3").docAttribute("tarwin.coverage.evidence-bullet-lines", "2039-2053")
+
+        DocMarkdown(#"""
         The per-train image cache has direct identity, eviction, saturation, stale-release and scale evidence; this strengthens section 7.2 mechanism evidence but does not prove a signed kernel boot to user space. (sequences 18102–18264).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18102-18264").docAttribute("tarwin.coverage.evidence-bullet", "6").docAttribute("tarwin.coverage.evidence-bullet-lines", "2080-2095")
 
@@ -556,6 +564,10 @@ enum CoverageEvidenceClasses {
         DocMarkdown(#"""
         LibTessera target-probe dispatch was reshaped to avoid a coroutine access allocation and unbalanced mutating-access chain; this restores allocation-free embedded compilation evidence without changing call ownership semantics. (sequences 18293–18364).
         """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18293-18364").docAttribute("tarwin.coverage.evidence-bullet", "2").docAttribute("tarwin.coverage.evidence-bullet-lines", "1842-1858")
+
+        DocMarkdown(#"""
+        The UFS qtest provisioning mode requires bounded UNMAP and WRITE SAME support, transports NDOB zeroing and a private-list UNMAP through the production completion path, compares exact command-page bytes and QEMU SCSI traces and checks adjacent backing bytes; QEMU 11.1 decodes WRITE SAME but its NDOB transfer length is zero, so its scsi-hd model completes the command without writing media and backend zeroing is explicitly not claimed there. (sequences 18293–18364).
+        """#).docListItem().docAttribute("tarwin.coverage.evidence-sequence", "18293-18364").docAttribute("tarwin.coverage.evidence-bullet", "4").docAttribute("tarwin.coverage.evidence-bullet-lines", "1875-1897")
 
         DocMarkdown(#"""
         The platform gate now boots the x64 processor-admission probe beside the other embedded probes, the x64 user control-flow probe executes real CET state across the syscall-entry and IRET user-return objects in QEMU with incapable emulators reported as explicit non-evidence, and the tarwin-power nested packages normalized their test layout to lowercase `tests` directories with no behavior change. (sequences 17900–17942).

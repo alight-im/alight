@@ -62,6 +62,17 @@ public struct LockClass: Equatable, Sendable {
   public static var eventState: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(11) }
   }
+  /// The registration and generation state of a `KernelPhaser` composition.
+  /// It is outside the embedded wait queue's leaf state so exact nesting is
+  /// visible.
+  public static var phaserState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(12) }
+  }
+  /// The activity-count state of a `KernelWorkGroup` composition. It is
+  /// outside the embedded wait queue's leaf state so exact nesting is visible.
+  public static var workGroupState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(13) }
+  }
 }
 
 /// The debug image's lock-order validation (Tarwin §15.1). An image compiled

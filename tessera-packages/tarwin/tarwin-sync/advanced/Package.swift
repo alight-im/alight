@@ -4,7 +4,8 @@ import PackageDescription
 // Advanced synchronization semantics of Tarwin section 15: starvation-bounded
 // sequence-lock reads, race-exact thread parking, two-phase wait-queue edge
 // handling, mutex/condition-variable composition, fixed-storage counting
-// semaphores, reusable fixed-party barriers, countdown latches, resettable
+// semaphores, reusable fixed-party barriers, dynamically registered phase
+// barriers, countdown latches, dynamically counted work groups, resettable
 // events, exactly-once initialization, fixed lock-free word rings, requeue
 // classification and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
