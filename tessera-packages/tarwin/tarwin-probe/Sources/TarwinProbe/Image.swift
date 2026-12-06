@@ -297,6 +297,36 @@ public func parseProbeELFImage(
     manifestOffset: manifestOffset, manifestLength: manifestLength)
 }
 
+/// Extract the target architecture and train from one complete canonical
+/// signed probe image. The image's ELF machine number selects the target;
+/// both the canonical ELF container and the complete canonical manifest must
+/// validate for that target. The returned train is structural evidence only:
+/// callers may use it for admission policy only after the exact image bytes
+/// have been cryptographically authenticated, and attachment still performs
+/// the full target, hardening and train comparison itself.
+///
+/// Nil means the bytes are not a canonical probe image whose train fact can
+/// be relied upon. This function is deliberately allocation-free and reads
+/// through the caller's immutable indexed byte accessor.
+public func probeSignedImageTrain(
+  length: UInt64, read: (UInt64) -> UInt8
+) -> (architecture: ProbeArchitecture, train: ProbeTrainVersion)? {
+  guard length >= 64 else { return nil }
+  let architecture: ProbeArchitecture
+  switch probeELF16(read, 18) {
+  case 183: architecture = .aarch64
+  case 62: architecture = .x64
+  case 243: architecture = .rv64
+  default: return nil
+  }
+  guard let layout = parseProbeELFImage(length: length, architecture: architecture, read: read),
+    let manifest = parseSignedProbeManifest(
+      layout.manifestLength, { read(layout.manifestOffset + $0) },
+      architecture: architecture)
+  else { return nil }
+  return (architecture, manifest.train)
+}
+
 /// Validate the ELF container and parse the manifest in one immutable read
 /// path. This is the shape kernel attachment should consume: there is no
 /// separate caller-supplied manifest copy whose bytes can diverge from the

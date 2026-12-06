@@ -28,6 +28,7 @@ enum SpecAudit15Synchronization {
           ordering. These are mechanism and compile checks; no target lockup or
           contention suite accepted the synchronization subsystem. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the changes of 15720 and 15777, SY-034; read, not
@@ -43,6 +44,7 @@ enum SpecAudit15Synchronization {
           linked-kernel sleeping lock or queue uses the advanced package is
           unchanged. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15774, SY-035; read, not run),
@@ -54,6 +56,7 @@ enum SpecAudit15Synchronization {
           (`tarwin-sync/advanced/Sources/TarwinSyncAdvanced/BoundedSeqLock.swift`).
           Host tests only; no linked-kernel caller. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15622; read, not run). kcore gains
@@ -64,6 +67,7 @@ enum SpecAudit15Synchronization {
           the KC-031 decision — its decisions.md row is among those lost on
           main, this round's header). Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15580 (the change of 15559; read, not run), §15.1. The
@@ -72,6 +76,7 @@ enum SpecAudit15Synchronization {
           The standing gap — no kernel image records an order, nothing outside
           tests installs the validator — is unchanged. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15439, 15475 and 15520; read, not
@@ -93,6 +98,7 @@ enum SpecAudit15Synchronization {
           standing sleeping-lock backend gap below is unchanged. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15340; read, not run), §15.1. kcore
@@ -103,6 +109,7 @@ enum SpecAudit15Synchronization {
           adds no synchronization composition or linked-kernel caller. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15199; read, not run), §15.2 evidence.
@@ -116,6 +123,7 @@ enum SpecAudit15Synchronization {
           no kernel composition; the §15 sleeping locks and queues still have no
           linked-kernel caller. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the change of 14923, KC-029; read, not run): kcore's
@@ -129,6 +137,7 @@ enum SpecAudit15Synchronization {
           composition names the lock table's sleeping locks is unchanged. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §15.1: `kcore/Sources/KCore/{Locks,RwLock,SeqLock,SleepLocks,InterruptLocks}.swift`;
@@ -138,10 +147,12 @@ enum SpecAudit15Synchronization {
           (SY-017), deferred reclamation `EpochReclaim.swift`, and the epoch entry of
           §9.3.4's handle lookup `TarwinSyncObjects/HandleEpoch.swift:8`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §15.2: `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:17`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2443, no new gap in the mechanism: adaptive spinning and owner
@@ -151,6 +162,7 @@ enum SpecAudit15Synchronization {
           shared physical page is pinned `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:11`,
           `:19`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2501. Gap, §15.1 ("Debug images build the kernel with
@@ -184,6 +196,7 @@ enum SpecAudit15Synchronization {
           internal state locks; every lock of the other packages is class 0,
           which is not validated; and the kcore validator still has no caller.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §15.1 (`Mutex`, `RwLock`, `WaitQueue`, `Completion` as
@@ -197,6 +210,7 @@ enum SpecAudit15Synchronization {
           block and priority inheritance through them reaches no scheduler (see
           "Boundary protocols", row `kcore`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2904, caller by caller: each primitive of the §15.1 table
@@ -205,6 +219,7 @@ enum SpecAudit15Synchronization {
           table exists twice, in kcore and in `tarwin-sync`, and the two families
           share no code.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `SpinLock`: `tarwin-sync`'s `KernelSpinLock` is the lock the composed
@@ -225,6 +240,7 @@ enum SpecAudit15Synchronization {
             `tarwin-object/Sources/TarwinObject/ObjectHeader.swift:149` (the name
             lock; `tarwin-object` is below `tarwin-sync`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §15.1 ("variants that also mask interrupts"): both families
@@ -243,6 +259,7 @@ enum SpecAudit15Synchronization {
             `tarwin-syscall/providers/Sources/TarwinCallKernel/CallMachine.swift`),
             which has no conformer outside tests and probes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §15.1 (`Mutex`, `RwLock`, `SeqLock`, `WaitQueue`,
@@ -260,6 +277,7 @@ enum SpecAudit15Synchronization {
             (`tarwin-sched/Sources/TarwinSched/WaitPropagation.swift:3`), also
             reached only by tests and the conformance guest.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `Epoch`: in use. The call kernel, `TarwinIPCKernel`,
@@ -283,6 +301,7 @@ enum SpecAudit15Synchronization {
             (`TarwinSyncObjects/HandleEpoch.swift:9`) has no caller either; the
             spaces enter the domain themselves.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `tarwin-sync` also carries a `TranslationShootdown`
@@ -290,6 +309,7 @@ enum SpecAudit15Synchronization {
             nothing imports; `tarwin-mm` has its own type of the same name
             (`tarwin-mm/Sources/TarwinMM/TranslationShootdown.swift`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Lock-order validation: unchanged since 2654. `TARWIN_LOCK_ORDER` is
@@ -298,6 +318,7 @@ enum SpecAudit15Synchronization {
             `build-kernel.sh` does not pass it and `LockOrderDebug.install` is
             called by two test files only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.2 ("queue waiters on a hash of the physical page and offset"):
@@ -311,6 +332,7 @@ enum SpecAudit15Synchronization {
             under the bucket lock, and a wake takes only the address, so a
             64-bit waiter is woken through the same key.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.2 ("the waiter's scheduling context is propagated to the
@@ -351,6 +373,7 @@ enum SpecAudit15Synchronization {
             §15.2 does not say who they lend to once the word names a new
             owner, and no code re-reads the word.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `Sync.requeue` (LibTessera section 7.4, call 105) is implemented in
@@ -360,6 +383,7 @@ enum SpecAudit15Synchronization {
             three calls and no rule for a moved waiter; TW-039 states the rule
             the code follows (see Corrections).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • The entry the change of 3115 wrote above (§15.2, `TarwinWaitDonation`,
@@ -374,12 +398,14 @@ enum SpecAudit15Synchronization {
           word lend to once the word names a new owner) is a question about
           §15.2's text; it is listed as open question 24.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 6174 the section was re-read clause by clause, caller by caller
           (last re-read at 2904). Read; `tarwin-sync`'s `LockOrder`,
           `KernelLockTests` and `SpinLockTests` run, 37 passed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §15.1, table row "Spin lock ... interrupts disabled where the lock
@@ -395,6 +421,7 @@ enum SpecAudit15Synchronization {
             `tarwin-sync`'s own `KernelSpinLock.lockInterrupts`
             (`KernelLocks.swift:74`) still has no caller outside its tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.1, rows "Mutex", "Reader-writer lock", "Sequence lock", "Wait
@@ -405,11 +432,13 @@ enum SpecAudit15Synchronization {
             `tarwin-sync`, its tests and the hosted kernel's
             `KernelSupportTests`. No kernel thread blocks on any of them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.1, row "Epoch reclamation": unchanged; kcore's
             `KernelEpochDomain` has no user.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.1 "Debug images build the kernel with lock-order validation":
@@ -420,6 +449,7 @@ enum SpecAudit15Synchronization {
             built with validation. `LockOrderDebug.install` and
             `KernelLockOrderContext` have no caller outside tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.2, wait on address: the conformance guest builds an
@@ -429,6 +459,7 @@ enum SpecAudit15Synchronization {
             `tarwin-syscall/providers/Sources/TarwinSyncCalls/WaitCalls.swift:32`,
             used at `:141`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.2, the hosted kernel
@@ -446,6 +477,7 @@ enum SpecAudit15Synchronization {
             has, which agrees with section 10's entry that this composition no
             longer compiles.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.2, donation: the statement above that `WaitDonation` is named
@@ -458,11 +490,13 @@ enum SpecAudit15Synchronization {
             a thread blocked in `Thread.wait` on a priority-inheritance word
             in the linked kernel lends nothing.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 12358 the section was re-read clause by clause, caller by caller
           (last re-read at 6174). Read; no test was run this round.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The kernel image's build script now lives at
@@ -479,6 +513,7 @@ enum SpecAudit15Synchronization {
             an address through the linked kernel's own paths; every clause
             below is package, host-harness or guest evidence as before.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.2, the native call context: `KernelCallContext` now conforms
@@ -495,6 +530,7 @@ enum SpecAudit15Synchronization {
             (`:220`), and its owner lookup still answers zero
             (`owner(of:ifEqualTo:)`, `:246`), so no hosted wait donates.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.1, row "Mutex": narrowed. kcore's `KernelMutex` now has
@@ -513,6 +549,7 @@ enum SpecAudit15Synchronization {
             still named by no source outside the defining packages and their
             tests (searched again at 12358).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §15.1, the interrupt-masking variants, the debug lock-order
@@ -523,5 +560,6 @@ enum SpecAudit15Synchronization {
             test files only; kcore's `KernelEpochDomain` has no user; grace
             periods are still driven only on demand.
         """#)
+            .docAttribute("audit-list-level", "1")
     }
 }

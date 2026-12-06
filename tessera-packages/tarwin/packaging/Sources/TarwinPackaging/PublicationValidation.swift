@@ -65,6 +65,16 @@ public struct TrainPublicationReport: Equatable {
   public var securityVersion: UInt64
   public var kernelDigest: Digest256
   public var wholeImageBytes: UInt64
+  /// Whether the signed train records a kernel or system-call-table change
+  /// from its previous train (section 29.2).
+  public var kernelChanged: Bool
+  /// Whether the signed train updates platform firmware (section 29.3).
+  public var firmwareChanged: Bool
+  /// Whether the signed train updates tarboot (section 29.3).
+  public var tarbootChanged: Bool
+  /// The signed trains whose boot-information blocks this train accepts
+  /// (section 33.4), ending at this train.
+  public var trainWindow: TrainWindow
   /// The base roots of validated delta editions, in directory-name order.
   public var deltaBases: [Digest256]
   /// The kernel architecture both slot artifacts verified as, when artifact
@@ -74,14 +84,19 @@ public struct TrainPublicationReport: Equatable {
 
   public init(
     train: TarwinTrainVersion, systemRoot: Digest256, securityVersion: UInt64,
-    kernelDigest: Digest256, wholeImageBytes: UInt64, deltaBases: [Digest256],
-    kernelArchitecture: KernelImageArchitecture? = nil
+    kernelDigest: Digest256, wholeImageBytes: UInt64, kernelChanged: Bool,
+    firmwareChanged: Bool, tarbootChanged: Bool, trainWindow: TrainWindow,
+    deltaBases: [Digest256], kernelArchitecture: KernelImageArchitecture? = nil
   ) {
     self.train = train
     self.systemRoot = systemRoot
     self.securityVersion = securityVersion
     self.kernelDigest = kernelDigest
     self.wholeImageBytes = wholeImageBytes
+    self.kernelChanged = kernelChanged
+    self.firmwareChanged = firmwareChanged
+    self.tarbootChanged = tarbootChanged
+    self.trainWindow = trainWindow
     self.deltaBases = deltaBases
     self.kernelArchitecture = kernelArchitecture
   }
@@ -466,7 +481,7 @@ private func validatePublicationNamespace(_ root: URL) throws {
       continue
     }
     if name.hasPrefix("FROM-") {
-      guard digestFromHex(String(name.dropFirst(5))) != nil,
+      guard let base = digestFromHex(String(name.dropFirst(5))), !base.isZero,
         publicationDirectoryNotLink(url)
       else { throw publicationError(.malformedEditionDirectory(name)) }
       guard let editionNames = try? FileManager.default.contentsOfDirectory(atPath: url.path)
@@ -548,7 +563,7 @@ func validateTrainPublication(
   }
   for name in editionNames.sorted() {
     let hex = String(name.dropFirst(5))
-    guard let base = digestFromHex(hex) else {
+    guard let base = digestFromHex(hex), !base.isZero else {
       throw publicationError(.malformedEditionDirectory(name))
     }
     var isDirectory = ObjCBool(false)
@@ -559,10 +574,14 @@ func validateTrainPublication(
     let edition = try checkEdition(
       root, prefix: name + "/", expectedBase: base, bootSets: bootSets, authority: authority)
     guard edition.manifest.train == whole.manifest.train,
+      edition.manifest.window == whole.manifest.window,
       edition.manifest.targetRoot == whole.manifest.targetRoot,
       edition.manifest.securityVersion == whole.manifest.securityVersion,
       edition.manifest.kernelDigest == whole.manifest.kernelDigest,
-      edition.manifest.systemCallTable == whole.manifest.systemCallTable
+      edition.manifest.systemCallTable == whole.manifest.systemCallTable,
+      edition.manifest.kernelChanged == whole.manifest.kernelChanged,
+      edition.manifest.firmwareChanged == whole.manifest.firmwareChanged,
+      edition.manifest.tarbootChanged == whole.manifest.tarbootChanged
     else { throw publicationError(.manifestMismatch(name + " is not the root train")) }
     deltaBases.append(base)
   }
@@ -572,6 +591,8 @@ func validateTrainPublication(
   return TrainPublicationReport(
     train: whole.manifest.train, systemRoot: whole.manifest.targetRoot,
     securityVersion: whole.manifest.securityVersion, kernelDigest: kernel,
-    wholeImageBytes: whole.wholeImageBytes, deltaBases: deltaBases,
-    kernelArchitecture: kernelArchitecture)
+    wholeImageBytes: whole.wholeImageBytes, kernelChanged: whole.manifest.kernelChanged,
+    firmwareChanged: whole.manifest.firmwareChanged,
+    tarbootChanged: whole.manifest.tarbootChanged, trainWindow: whole.manifest.window,
+    deltaBases: deltaBases, kernelArchitecture: kernelArchitecture)
 }

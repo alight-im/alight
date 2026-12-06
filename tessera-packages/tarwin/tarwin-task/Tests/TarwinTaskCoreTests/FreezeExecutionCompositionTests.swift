@@ -18,6 +18,8 @@ private func freezeTestLaunch() -> ProcessLaunchContract {
       application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false),
     entitlements: 0, entitlementCeiling: 0, keys: freezeTestKeys(),
     memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: ProcessShadowStackConfiguration(
+      isa: .aarch64, hardwareShadowStackPresent: true)!,
     syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
     bootstrapChannel: 9, startupHandles: 0, launchResource: 10,
     addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14)!

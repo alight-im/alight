@@ -29,6 +29,7 @@ enum SpecAudit16InterProcessCommunication {
           serialization failure is internal failure rather than locking memory below
           IPC locks. Host composition evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15913, 15927, 15935, 15985, 15997, 15998 and
@@ -42,6 +43,7 @@ enum SpecAudit16InterProcessCommunication {
           capture hazards in the mechanism. No booted channel population or
           cross-service throughput gate changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15744; read, not run), §16.1 and
@@ -54,6 +56,7 @@ enum SpecAudit16InterProcessCommunication {
           This is stronger mechanism evidence, but it remains hosted execution,
           not a target conformance pass. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15765, IP-100; read, not run),
@@ -67,6 +70,7 @@ enum SpecAudit16InterProcessCommunication {
           (`tarwin-ipc/large/Sources/TarwinIPCLarge/Precapture.swift`). Host
           tests only; no linked-kernel IPC composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15636, 15666 and 15692; read, not
@@ -82,6 +86,7 @@ enum SpecAudit16InterProcessCommunication {
           and the hosted conformance adds IPC and time cases (the §34 entry).
           Host evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the changes of 15582 and 15595; read, not run),
@@ -100,6 +105,7 @@ enum SpecAudit16InterProcessCommunication {
           (`tarwin-ipc/services/Sources/TarwinIPCServices/BootServiceNames.swift:36`).
           Host evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15557 (the change of 15547; read, not run), §16. Early
@@ -110,6 +116,7 @@ enum SpecAudit16InterProcessCommunication {
           (`BootServiceDeath.swift`) and cycle-exact wiring validation.
           Host-tested composition only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15425, 15451 and 15503; read, not
@@ -125,6 +132,7 @@ enum SpecAudit16InterProcessCommunication {
           measurement evidence, not new mechanism. Host tests only. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15284, IP-095 to IP-097; read, not
@@ -137,6 +145,7 @@ enum SpecAudit16InterProcessCommunication {
           mechanism with benchmarks, but nothing in the linked kernel creates the
           table or boots services through it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15176; read, not run). The portable IPC
@@ -150,6 +159,7 @@ enum SpecAudit16InterProcessCommunication {
           new IPC semantics and no composition beyond the existing host/kernel
           providers. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14593 (the change of 14579; the focused ring-object test run
@@ -162,6 +172,7 @@ enum SpecAudit16InterProcessCommunication {
           path only; the change is a test, and no linked-kernel port or event-pair
           composition changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14096 (the changes of 14006 and 14096; the observer storage
@@ -178,6 +189,7 @@ enum SpecAudit16InterProcessCommunication {
           host-package negative evidence, not a continuous three-architecture run
           and not a composed-kernel channel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13693 (the changes of 13671 and 13677; read, not run):
@@ -186,6 +198,7 @@ enum SpecAudit16InterProcessCommunication {
           donation, queueing or completion semantics of §16.3/§16.4 and supplies no
           linked-kernel composition evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13442, 13469, 13499, 13524 and 13552;
@@ -196,6 +209,7 @@ enum SpecAudit16InterProcessCommunication {
           safety hazard in the mechanisms of §16.3 and §16.4; they add no composed
           port, service or direct-switch path to either kernel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (the change of 13036; read, not run), §16.4 rule 3's
@@ -210,15 +224,18 @@ enum SpecAudit16InterProcessCommunication {
           round trip and not proof that the composed kernel's control pages are
           already wired end to end.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §16.1: queue limit `tarwin-ipc/Sources/TarwinIPCChannels/ChannelQueue.swift:46`;
           copy-on-write transfer from 16 KiB `ChannelTransfers.swift:51`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §16.3: `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:9`.
@@ -226,6 +243,7 @@ enum SpecAudit16InterProcessCommunication {
           asynchronous calls to its class (§12.2 rule 3) through
           `tarwin-ipc/Sources/TarwinIPCChannels/PortCompletionWaits.swift` (IP-051).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
@@ -281,6 +299,7 @@ enum SpecAudit16InterProcessCommunication {
           against `BlockingChannelCalls` in
           `libtessera/Tests/LibTesseraNativeTests/BlockingCallTests.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §16.5: `tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift:32`; the
@@ -289,6 +308,7 @@ enum SpecAudit16InterProcessCommunication {
           runs random histories of replies, deadlines, cancellations and closes
           against a direct statement of "ends exactly once" (host evidence).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2557. Present: §16.1 the 64 KiB and
@@ -301,6 +321,7 @@ enum SpecAudit16InterProcessCommunication {
           of `tarwin-sched`
           (`tarwin-ipc/Sources/TarwinIPCChannels/SchedulerBridge.swift:9`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §16.1 ("for messages of 16 KiB or more whose buffers are
@@ -333,6 +354,7 @@ enum SpecAudit16InterProcessCommunication {
           only conformer of `revokeWritableTranslations` outside tests is the
           protocol's default, which revokes nothing.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §16.1 ("default 1,024 messages"): `ChannelQueue.defaultMessages`
@@ -343,6 +365,7 @@ enum SpecAudit16InterProcessCommunication {
           (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:150`). No
           kernel composition creates a channel (`ChannelCreateContext`, §10).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2593 (IP-057, landed at 2582): `tarwin-ipc/kernel` holds the native
@@ -358,6 +381,7 @@ enum SpecAudit16InterProcessCommunication {
           Appendix A.4: indices wrap as TW-033 defines (IP-059, which withdraws
           IP-044; see §37).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2642 (IP-058, landed at 2597; lines of 2642), §16.3: `tarwin-ipc/kernel` now also
@@ -366,6 +390,7 @@ enum SpecAudit16InterProcessCommunication {
           joined to the port call providers by `KernelPortContext`
           (`KernelPortContext.swift:135`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ "Any thread may wait on a port; waiting threads form a work pool,
@@ -382,6 +407,7 @@ enum SpecAudit16InterProcessCommunication {
             `:282`); the cost per port does not grow with the number open
             (`PortSpaceBenchmarkTests.swift:63`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "optionally with rings (section 10.5)": at 2604 the context had no
@@ -389,6 +415,7 @@ enum SpecAudit16InterProcessCommunication {
             (IP-058). Closed at 2631 (IP-060): `KernelPortContext.createRingPort`
             (`KernelPortContext.swift:255`); see §10.5 for what remains.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap (composition): the port space, context and waiter are
@@ -396,12 +423,14 @@ enum SpecAudit16InterProcessCommunication {
             (`kernel/Tests/TarwinIPCKernelTests/Host.swift`); nothing under
             `tessera/build/tarwin-kernel` names them, so no kernel has a port.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `KernelPortContext.swift:392`'s comment and IP-058's rationale cite
             "§16.2" for ports; §16.2 is "Events" and ports are §16.3. The
             citation is in files this audit does not own.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 3525 (IP-070 with the revised IP-063, the change of 3064;
@@ -420,6 +449,7 @@ enum SpecAudit16InterProcessCommunication {
           neighbours search. The composition gap above stands: the service
           space is constructed only in the package's tests.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 4400 (last at 2557).
@@ -430,6 +460,7 @@ enum SpecAudit16InterProcessCommunication {
           `ChannelTransfers.swift:53`. The mechanisms are as recorded. What the
           re-read adds is who runs them.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap (composition), all of §16: the linked kernel
@@ -452,12 +483,14 @@ enum SpecAudit16InterProcessCommunication {
             guest runs the portable state machines on QEMU machines without a
             system call.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.1 ("moves the handles, with their rights, out of the sender's
             table"): `moveForChannel`, called from the queue's send and from the
             direct path (`DirectServiceCall.swift:40`). Present.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.1 ("default 1,024 messages"): unchanged. The hosted kernel still
@@ -469,6 +502,7 @@ enum SpecAudit16InterProcessCommunication {
             `defaultMessages` is read only by
             `conformance/guest/Sources/GuestCases/Limits.swift:269`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.1 (copy-on-write from 16 KiB): unchanged since 2656. Every
@@ -483,6 +517,7 @@ enum SpecAudit16InterProcessCommunication {
             that takes the channel path is therefore always copied, whatever its
             size and alignment.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.2: `Event.create` and `EventPair.create` are `EventCalls`
@@ -493,6 +528,7 @@ enum SpecAudit16InterProcessCommunication {
             the survivor is `EventEndpoints.swift:176`, from `closeEnd` (`:162`).
             Present as mechanism; the composition gap above applies.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.4 rule 1 ("A `Service` object is bound to the server end of a
@@ -508,6 +544,7 @@ enum SpecAudit16InterProcessCommunication {
             call that binds it, so this is recorded as a choice (IP-062) and
             not as a gap; open question 28.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.4 rule 3 ("travel in registers and a per-thread message area,
@@ -529,12 +566,14 @@ enum SpecAudit16InterProcessCommunication {
             purpose, and how a thread names it, the specification does not say
             (open question 28).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.4 rule 4: no measurement on a reference device, as before; the
             host figures are `DirectSwitchBenchmarkTests` and
             `ServiceContextBenchmarkTests`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §16.4 rule 5 ("LibTessera's RIDL channel transport chooses
@@ -547,6 +586,7 @@ enum SpecAudit16InterProcessCommunication {
             and no package under `tessera-packages/` generates a RIDL client, so
             nothing chooses it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.5: the call table (`tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift`:
@@ -556,6 +596,7 @@ enum SpecAudit16InterProcessCommunication {
             a blocked caller is `ServiceCallMachine.onCPU(deadline:)`, which no
             machine implements (above).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §10.5 rule 2 with §9.6 and §17.2 at 4942 (IP-074, folded at 4943;
@@ -590,6 +631,7 @@ enum SpecAudit16InterProcessCommunication {
           Cancellation when the name an observer was armed through closes is
           still listed as not covered (IP-072).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §10.5 rule 2 with §16.1 at 5955 (IP-076, landed at 5905; read,
@@ -630,6 +672,7 @@ enum SpecAudit16InterProcessCommunication {
           16,384 other channels, ports and pending operations). Gaps that
           stand:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ No source outside `tarwin-ipc/kernel` and its tests names
@@ -642,6 +685,7 @@ enum SpecAudit16InterProcessCommunication {
             and `PortCallMachine` is conformed to by tests and the libtessera
             target probe alone (`libtessera/Tests/TargetProbe/Kernel.swift:282`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `Channel.call` records (`PortSubmissions.swift:84`, completion
@@ -650,6 +694,7 @@ enum SpecAudit16InterProcessCommunication {
             `tarwin-ipc/kernel/Sources` implements `callChannel`. §10.5 rule
             2's "channel operations" are, natively, the write and the read.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "or continuously when the port belongs to a process with a
@@ -671,6 +716,7 @@ enum SpecAudit16InterProcessCommunication {
             supplies user memory that reaches a service's address space from the
             polling thread.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ A parked operation cancelled through `Port.cancel`, by the close of
@@ -681,6 +727,7 @@ enum SpecAudit16InterProcessCommunication {
             drain; on the queue alone by
             `PortDeferredWorkTests.testCancelledWorkIsNotCarriedOut`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 6370 (IP-077, the change of 6201; read, `CallSpaceTests`
@@ -704,6 +751,7 @@ enum SpecAudit16InterProcessCommunication {
           peer's closure" is therefore still not something a thread of a kernel
           does.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 7069 (IP-078, the change of 6986; read, tests not run),
@@ -714,6 +762,7 @@ enum SpecAudit16InterProcessCommunication {
           implements `callChannel` over it, no timer path calls `expire`") is
           closed in the package.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `KernelCallRouting`
@@ -730,6 +779,7 @@ enum SpecAudit16InterProcessCommunication {
             path calls when `ChannelCallMachine.callDeadlineChanged` (`:21`)
             told it of an earlier deadline.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Tests: `AsyncCallTests` (16 tests: reply, wake of a sleeper,
@@ -740,6 +790,7 @@ enum SpecAudit16InterProcessCommunication {
             others are outstanding). They are in the registry's `ipc.kernel`
             entry through its filter.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ IP-078 decides what the specification leaves open: which thread
@@ -752,6 +803,7 @@ enum SpecAudit16InterProcessCommunication {
             asynchronous form are §10.5's and §16.5's. Not a defect of the
             specification; the row's citation is its writer's.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `ChannelCallMachine` has one conformer, in
@@ -762,6 +814,7 @@ enum SpecAudit16InterProcessCommunication {
             nor in the conformance guest's, so §16.5 is still not something a
             thread of a kernel does.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7724 (IP-079, the change of 7622; read, tests not run),
@@ -780,6 +833,7 @@ enum SpecAudit16InterProcessCommunication {
           `tests/TarwinIPCTests/ChannelBufferAccountTests.swift`, 6 in
           `kernel/Tests/TarwinIPCKernelTests/ChannelBufferTests.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Standing: `KernelChannelSpace.accounts` is optional and
@@ -789,6 +843,7 @@ enum SpecAudit16InterProcessCommunication {
             the memory manager's footprint"; no composition does, so no
             footprint a kernel reports includes these bytes yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The account is per process; §14.5's charge is to the job. It
@@ -798,6 +853,7 @@ enum SpecAudit16InterProcessCommunication {
             specification permits: §14.5 does not say an allocation fails at
             a job's limit.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 8240 (IP-080, the change of 8221; read, tests run), §16.4
@@ -807,6 +863,7 @@ enum SpecAudit16InterProcessCommunication {
           message that carried a handle through the channel's queue (IP-065),
           so the handle half of rule 3 was not met there.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `ServiceArea.transit`
@@ -823,6 +880,7 @@ enum SpecAudit16InterProcessCommunication {
             `KernelServiceContext.swift:743`), and a reply's handles are
             installed the same way by the caller (`:527` to `:540`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not in the specification, chosen by IP-080 and recorded here: what
@@ -840,6 +898,7 @@ enum SpecAudit16InterProcessCommunication {
             handles (`:605` to `:609`), and `KernelServiceAreas.discard(slot:retire:)`
             (`:147`) closes what a thread that ended left.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Run here: `ServiceTransitTests` (3 passed),
@@ -849,6 +908,7 @@ enum SpecAudit16InterProcessCommunication {
             passed: the round trip with and without a handle, 16 against 8,192
             bound services). `check-embedded.sh` was not run.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Standing: no source outside `tarwin-ipc` names
@@ -859,12 +919,14 @@ enum SpecAudit16InterProcessCommunication {
             rule is met by the mechanism, in no booted kernel. The section
             stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9032 (AC-043, the change of 8665, and IP-081, the change
           of 8848; read), §16.1 and §16.4 rule 4 ("Round trip of a 64-byte call and reply
           between two processes on one CPU").
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ AC-043: the conformance guest's System calls suite now composes
@@ -878,6 +940,7 @@ enum SpecAudit16InterProcessCommunication {
             `Service.reply` stay `not-composed`, because the case's
             one-processor recording machine has no direct switch.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ IP-081: `TarwinIPCRoundTrip`
@@ -889,6 +952,7 @@ enum SpecAudit16InterProcessCommunication {
             A trial with a wrong answer has no value. Section 34 has what
             this does and does not gate.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (IP-082, the change of 9241; read), §16.4 rules 1 and
@@ -904,6 +968,7 @@ enum SpecAudit16InterProcessCommunication {
           scheduler leave the server parked as a receiver of the same service,
           so the next call switches to it without the server having run.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by IP-082: the form itself. §16.4
@@ -916,6 +981,7 @@ enum SpecAudit16InterProcessCommunication {
             bit 63 and the packed capacities); no text of Tarwin.md was
             changed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. The only `replyAndWait` that parks the
@@ -928,6 +994,7 @@ enum SpecAudit16InterProcessCommunication {
             under `libtessera/Sources` or `tessera-packages/libtessera/app/Backend/Tarwin`
             names it). The status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 10157 (LT-043, the change of 10086; read;
@@ -949,6 +1016,7 @@ enum SpecAudit16InterProcessCommunication {
           9247 (only the tests' harness parks the server) is as it was. The
           status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 11170 (IP-085; `ServiceWaiterTests` run here, 3 passed),
@@ -969,6 +1037,7 @@ enum SpecAudit16InterProcessCommunication {
           no production server loop outside the package tests and benchmark is
           yet shown calling LibTessera's waiting reply form.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11782 (IP-086, the change of 11465; read;
@@ -977,6 +1046,7 @@ enum SpecAudit16InterProcessCommunication {
           one passed each), §16.1's copy-on-write transfer with §16.4 rule 3's
           "Larger messages use the channel path".
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The portable service path is transfer-aware. `ServiceMessage` now
@@ -997,6 +1067,7 @@ enum SpecAudit16InterProcessCommunication {
             to `:248`, `:409` to `:455`, `:565` to `:586`, `:678` to `:732`,
             `:956` to `:987`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The two tests prove the queue-token behaviour in both directions
@@ -1008,6 +1079,7 @@ enum SpecAudit16InterProcessCommunication {
             (`:22` to `:50`); it is evidence for the IPC state machine, not for
             `tarwin-mm`'s snapshot owner and not on a target.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Narrowed, not closed (composition): nothing outside
@@ -1020,6 +1092,7 @@ enum SpecAudit16InterProcessCommunication {
             to `:21`). No booted kernel therefore transfers a synchronous service
             message copy-on-write.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap against §16.1's alternative ("or ... transfers the pages
@@ -1041,6 +1114,7 @@ enum SpecAudit16InterProcessCommunication {
             copying the whole payload for capture; §16.1's copy-on-write
             alternative is still not implemented for synchronous service messages.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 12129 (IP-088, the change of 12110; `KernelDirectSchedulerBridgeTests`
@@ -1059,12 +1133,14 @@ enum SpecAudit16InterProcessCommunication {
           immediately above is unchanged. The round-trip budget remains
           unproven on target.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 12537 (last full
           re-read 4400; `TarwinIPCKernelTests.ServiceContextTests` run here, 21
           passed, including the IP-087 snapshot test). §16 remains Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §16.1: the 64 KiB/64-handle wire limits, bounded queues, `ShouldWait`
@@ -1081,6 +1157,7 @@ enum SpecAudit16InterProcessCommunication {
             kernel and the native space take creator-chosen depths. No kernel
             composition creates a process channel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.1 copy-on-write: the precapture defect recorded after IP-086
@@ -1098,11 +1175,13 @@ enum SpecAudit16InterProcessCommunication {
             guest has no memory manager under its user block and copies every
             message. The transfer is therefore mechanism evidence only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.2: event and event-pair signal mechanism stands; composition is
             still absent outside the object/call providers and their harnesses.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.3: the conformance guest now also constructs `KernelPortSpace`,
@@ -1117,6 +1196,7 @@ enum SpecAudit16InterProcessCommunication {
             linked kernel's `Sources` imports any IPC module, and nothing in a
             product kernel registers the port or timer providers.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.4: `KernelServiceSpace`, `KernelServiceContext`, direct handle
@@ -1134,6 +1214,7 @@ enum SpecAudit16InterProcessCommunication {
             it (its only non-test caller found is the benchmark), and
             `channelRequest` still has no caller outside LibTessera tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.4 rule 4: the Linux comparator and workload exist as recorded,
@@ -1141,6 +1222,7 @@ enum SpecAudit16InterProcessCommunication {
             RIDL use remains absent because no generated RIDL client or service
             package calls the transport.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §16.5: reply/deadline/close state machines and asynchronous call
@@ -1151,6 +1233,7 @@ enum SpecAudit16InterProcessCommunication {
             tests, but they mean the package is not yet clean under the kernel
             profile's first rule.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 13119 (the change of 13114; read, benchmark not run), §16.4.4's
@@ -1168,6 +1251,7 @@ enum SpecAudit16InterProcessCommunication {
           proof; no run was performed here; and the benchmark measures the IPC and
           scheduler-boundary state machines, not a linked-kernel syscall round trip.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13173 and 13190 (both read). The 13173 benchmark extension is
@@ -1188,6 +1272,7 @@ enum SpecAudit16InterProcessCommunication {
           or deadline cancellation under a target kernel is still untested.
           Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13234 and 13286 (both read, neither run), test evidence for
@@ -1206,5 +1291,6 @@ enum SpecAudit16InterProcessCommunication {
           claimed by the direct-switch mechanism. The linked-kernel composition and
           reference-device latency gaps stand. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

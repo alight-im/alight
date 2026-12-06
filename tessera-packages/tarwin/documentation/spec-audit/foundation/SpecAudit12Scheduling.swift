@@ -27,6 +27,7 @@ enum SpecAudit12Scheduling {
           the kernel scheduler composition but does not yet satisfy the section's
           target performance gates. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15910, 15957, 15978, 16010 and 16147; read,
@@ -43,6 +44,7 @@ enum SpecAudit12Scheduling {
           through deep deadline centres. No SMP target acceptance or frequency hardware
           evidence is claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15794, TS-169; read, not run), §12.6
@@ -59,6 +61,7 @@ enum SpecAudit12Scheduling {
           Host tests only; no kernel composition programs a frequency through
           it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15580 (the change of 15570; read, not run), §12.6 evidence.
@@ -67,6 +70,7 @@ enum SpecAudit12Scheduling {
           (`tarwin-sched/energy/Tests/TarwinSchedEnergyTests/EnergyCoordinatorTests.swift`).
           Test evidence only; no mechanism changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15557 (the change of 15549; read, not run), §12.6 with
@@ -80,6 +84,7 @@ enum SpecAudit12Scheduling {
           composition is still not reached from the linked kernel image's idle
           boot processor. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15413 and 15513; read, not run),
@@ -98,6 +103,7 @@ enum SpecAudit12Scheduling {
           Host-tested composition only; no scheduler of the linked kernel calls
           it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15390; read, not run), §12.10 and
@@ -110,6 +116,7 @@ enum SpecAudit12Scheduling {
           registering live clocks with `FixedCPUAccountingBinding`. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the change of 14935, TS-158; read, not run):
@@ -123,6 +130,7 @@ enum SpecAudit12Scheduling {
           its teardown half; the standing gap that no kernel composition runs the
           scheduler is unchanged. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the change of 13734; read, not run), §12.11's
@@ -136,6 +144,7 @@ enum SpecAudit12Scheduling {
           measurement surface; it is still host benchmark evidence, not a QEMU or
           reference-device pass. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13367, 13418, 13439, 13452, 13492, 13536
@@ -156,6 +165,7 @@ enum SpecAudit12Scheduling {
           the evidence is host tests, embedded instantiation and probes. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • TS-136, TS-137, §12.7, §12.8, §17.2 (composition): `tarwin-sched/sched-kernel`
@@ -174,6 +184,7 @@ enum SpecAudit12Scheduling {
           caller of `timerTolerance(forSchedulingClass:)` (open question 19; the
           system-call waits that take no slack do not call it yet).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read against its sources at 7531 (the entry above, written by the
@@ -186,6 +197,7 @@ enum SpecAudit12Scheduling {
           conformers of the platform are the two of its tests. What the module
           does not yet do of the sections it cites:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §12.8 ("and periodically within clusters"), closed by TS-140: the
@@ -199,6 +211,7 @@ enum SpecAudit12Scheduling {
             A round moves a thread to a loaded processor only when that
             narrows the difference between the two (TS-142).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.5 and §16.4 (scheduling-context donation, direct switch),
@@ -223,6 +236,7 @@ enum SpecAudit12Scheduling {
             design: `TarwinIPCChannels` keeps its receivers per processor and
             queues a call from another processor.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.2 rule 3 (QoS propagation), closed by TS-145:
@@ -235,6 +249,7 @@ enum SpecAudit12Scheduling {
             owner of a wait in the tree
             (channel, mutex, wait-on-address, port) calls it yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.7 rule 2 (idle governor), closed by TS-139: `idle()` computes
@@ -246,6 +261,7 @@ enum SpecAudit12Scheduling {
             platform in the tree supplies real ones yet (the probes and the
             check instance take the defaults, an empty table).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.7 rule 1 (frequency per cluster), closed by TS-140: the same
@@ -259,6 +275,7 @@ enum SpecAudit12Scheduling {
             What stands: no platform in the tree implements the hooks over a
             real frequency driver, thermal zone or work-interval registry.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.9 ("MUST NOT exceed 20 µs"): this is the first non-test
@@ -279,11 +296,13 @@ enum SpecAudit12Scheduling {
             wait for a lock every processor shares, and nothing measures the
             window in time on reference hardware.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §12.2: fairness and starvation bound
           `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:124`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
@@ -292,6 +311,7 @@ enum SpecAudit12Scheduling {
           budget runs as `UserInteractive` `Dispatch.swift:33`. §12.6 rule 2:
           `Placement.swift:43`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §12.3 rule 3 ("a job's policy can cap the total budget its
@@ -310,6 +330,7 @@ enum SpecAudit12Scheduling {
           `tessera/build/tarwin-hosted/Sources/TarwindKernel/Scheduling.swift:71`.)
           The entitlement's two names are one entitlement since TW-025 (§25.4).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §12.9 ("Preemption is disabled only while a spinlock is held and
@@ -329,6 +350,7 @@ enum SpecAudit12Scheduling {
           yet. The multiprocessor scheduling probe measures its one scheduler
           lock with the monitor directly.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
@@ -402,6 +424,7 @@ enum SpecAudit12Scheduling {
           enough. §12.10:
           `LazyExtendedVector.swift:3`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.8 core scheduling: sibling run queues share
@@ -413,6 +436,7 @@ enum SpecAudit12Scheduling {
           firmware topology and the hardening decision, and settles one core per
           scheduler operation (TS-102).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §8.3 kernel stack: the run queue is initialized and borrowed in place
@@ -420,6 +444,7 @@ enum SpecAudit12Scheduling {
           of the module to a 4 KiB static frame on the three ISAs. It measures
           frames, not the depth of a call chain.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §12.11: the scheduler measures its own side (TS-125). A run queue stamps
@@ -433,6 +458,7 @@ enum SpecAudit12Scheduling {
           Tests: `TargetMeterTests`. The uniprocessor probes run under it and
           print `meter.*` figures over every wake-up of the run.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: §12.11 targets are unmet as far as anyone knows: no run on the
@@ -452,6 +478,7 @@ enum SpecAudit12Scheduling {
           (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
           CPU's `vulnerableToSiblingLeak` to it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2524 against `tarwin-sched/Sources/TarwinSched/`.
@@ -487,6 +514,7 @@ enum SpecAudit12Scheduling {
           above (§12.3 rule 3, §12.9) are now composition gaps only (TS-117,
           TS-118).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2594 (AH-031, landed at 2588), §12.6 rule 1, §12.7 rule 1 and §26.4
@@ -509,6 +537,7 @@ enum SpecAudit12Scheduling {
           and "frequency"), so §12.7 rule 1 cannot yet change a frequency on a
           target.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2636 (TS-121), §12.6 rule 1, §12.7 rule 1 and §26.4 rule 1: the
@@ -533,6 +562,7 @@ enum SpecAudit12Scheduling {
           and the three target ports still have no frequency hardware to conform,
           as the entry above says; nothing derives the ceiling from a thermal zone.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2674 (TS-122), §8.3 against §12.6: the coordinator is some 57 KiB
@@ -550,6 +580,7 @@ enum SpecAudit12Scheduling {
           periodic balance are generic and their specializations are not yet
           measured there.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2718, §8.3: closed. `tests/StackFrames.swift` now also instantiates
@@ -561,6 +592,7 @@ enum SpecAudit12Scheduling {
           the module and these specializations: 2,256 bytes on aarch64 and rv64,
           2,016 on x64. It still measures frames, not the depth of a call chain.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2719 (TS-123), §12.7 rule 1 and §26.4 rule 1: a thermal zone caps a
@@ -581,6 +613,7 @@ enum SpecAudit12Scheduling {
           ports have no frequency hardware; the caps reach the run queues since
           TS-124, below.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • After 2721 (TS-124), §26.4 rule 1 and §12.1: the class caps reach every
@@ -599,6 +632,7 @@ enum SpecAudit12Scheduling {
           no thermal pass, so nothing sends the reschedule interrupt outside the
           tests, and the three target ports have no frequency hardware.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 3778. No gap closed.
@@ -613,6 +647,7 @@ enum SpecAudit12Scheduling {
           `WorkInterval` `WorkInterval.swift:5`, `cpuEligible` `Placement.swift:35`,
           and the hosted kernel's constants `Scheduling.swift:71` and `:77`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The compositions. The linked kernel compiles `TarwinSched` and
@@ -633,6 +668,7 @@ enum SpecAudit12Scheduling {
             requires without defaults (`SchedulerHeart.swift:24`, `:30`, `:49`,
             `:54`; section 10 records the build failure).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.1 and §12.3, the calls. `Thread.setQos` and
@@ -645,6 +681,7 @@ enum SpecAudit12Scheduling {
             `tarwin-syscall/tests/UserTrapProbe/Kernel.swift:174`). So on no
             target does a call change a thread's class or admit a reservation.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ No caller outside `tarwin-sched` for: `SchedulerSMPCoordinator`,
@@ -666,6 +703,7 @@ enum SpecAudit12Scheduling {
             `propagateWorkIntervalBoost`, `applyWorkIntervalBoosts`,
             `workIntervalFrequencyDemand` (§12.4).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.4. The one `WorkInterval` outside the scheduler is the
@@ -674,12 +712,14 @@ enum SpecAudit12Scheduling {
             No call creates a `WorkInterval` or declares an interval (open
             question 26).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.2 rule 2. Creation takes a priority and a slice and refuses
             values out of range; every caller outside tests leaves the defaults
             (0 and 3 ms), and no call sets either (open question 26).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.2 rule 3 and §12.5. `SchedulerHeart.propagateQoS`
@@ -688,6 +728,7 @@ enum SpecAudit12Scheduling {
             `BlockingChannelCall` have no caller outside their own packages
             (sections 15 and 16 record the same from their side).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.10 rule 1 ("Kernel code outside `@KernelFloatingPoint` is
@@ -697,6 +738,7 @@ enum SpecAudit12Scheduling {
             vector registers with no bracket (section 8, the gap of 3778, has
             the evidence). Gap.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.10 rule 3 ("a thread's switch mask contains only units it
@@ -737,6 +779,7 @@ enum SpecAudit12Scheduling {
             no kernel gives a thread its areas or routes the trap, and the
             hosted machine's own mask is as above.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 4111 (AC-036, the change of 4029; read, not run), §12.9:
@@ -754,6 +797,7 @@ enum SpecAudit12Scheduling {
           continuous-integration tracing checks this" has no job that runs the
           script.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §12 in the linked kernel at 5274 (IM-026 to IM-032, the change of
@@ -765,6 +809,7 @@ enum SpecAudit12Scheduling {
           boot processor's run queue after the memory stage (`startScheduler`,
           `:246`, called at `Bootstrap.swift:299`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What runs. One `BootCPU`
@@ -780,6 +825,7 @@ enum SpecAudit12Scheduling {
             the processor's comparator with the decision's slice end and
             switches contexts.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.9 ("The kernel is fully preemptible."), first evidence in a
@@ -797,6 +843,7 @@ enum SpecAudit12Scheduling {
             the stage has run only where a host's KVM offers an accepted
             processor, which the README does not claim to have done.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.7 rule 2 ("The kernel is tickless when a CPU is idle and when it
@@ -807,10 +854,12 @@ enum SpecAudit12Scheduling {
             `BootstrapCPU`'s decision (`sliceCounter` nil), recorded for the
             package in §17; it was not observed on the image here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that remain, all of §12 beyond one processor's queue:
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ The queue is the single-processor bootstrap queue: the README
@@ -822,6 +871,7 @@ enum SpecAudit12Scheduling {
               §12.8) are still called by no kernel composition: the "No caller"
               list of 3778 stands.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ Every thread is created at `SchedClass.normal` (`BootCPU.start`,
@@ -831,12 +881,14 @@ enum SpecAudit12Scheduling {
               classes, §12.2 rule 1's starvation bounds and rule 3's propagation
               are not exercised on the image; and there are no user threads.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ §12.7 rule 2 ("The idle governor chooses CPU idle states"): the
               idle thread executes the wait instruction and nothing else
               (`archWaitForInterrupt`); §26 has the same gap from the power side.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ §12.9's bound ("MUST NOT exceed 20 µs"): the stage masks
@@ -844,12 +896,14 @@ enum SpecAudit12Scheduling {
               plain mask (`archMaskInterrupts`), not `PreemptionAccountedMask`,
               so no window is measured. The gap of §12.9 above stands.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ §12.10: contexts are switched whole by the architecture package's
               switch (`archSwitch`); no lazy vector state is involved and the
               rule 1 and rule 3 gaps of 3778 stand.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ A thread cannot end: an entry that returns is a panic
@@ -857,12 +911,14 @@ enum SpecAudit12Scheduling {
               or thread slot is never freed. With eight slots and no exit this
               is bootstrap storage, not the thread lifecycle of §11.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ Status stays Mechanism: the status word's "no linked kernel runs
             them on a target" is now false for the one-processor queue and
             preemption and true for every other rule of the section.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Read at 9418: the three items above closed by TS-139 to TS-142
@@ -876,6 +932,7 @@ enum SpecAudit12Scheduling {
           outside `tarwin-sched/sched-kernel`, so "no platform in the tree
           supplies real ones" holds. Not run here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 10588 (round 66; last
@@ -891,6 +948,7 @@ enum SpecAudit12Scheduling {
           `check-embedded.sh`, `bootstrap-stack.sh`, the kernel image and the
           conformance guest. The status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The "No caller" list of 3778 stands whole. No source outside
@@ -913,6 +971,7 @@ enum SpecAudit12Scheduling {
             `:77`). So §12.3 to §12.8, the measurement of §12.9, §12.10 rules
             2 and 3 and §12.11 are run by no kernel composition, as before.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `SchedulerMachine`. Its conformers outside tests, probes and
@@ -933,6 +992,7 @@ enum SpecAudit12Scheduling {
             requirements), so the build failure of 3778 stands by reading. The
             hosted kernel was not built here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.1 and §12.3, the calls. `Thread.setQos` and
@@ -950,6 +1010,7 @@ enum SpecAudit12Scheduling {
             is not `canAdmit`. On no target does a call change a thread's
             class in a run queue or admit a reservation.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.2 rule 3 and §12.5. `DonationScheduler`
@@ -964,6 +1025,7 @@ enum SpecAudit12Scheduling {
             kernel composition": `SchedulerHeart.propagateQoS` is still named
             only in the comment at `WaitDonation.swift:18`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.3 rule 3. `JobLimits`
@@ -973,6 +1035,7 @@ enum SpecAudit12Scheduling {
             (`tarwin-task/Sources/TarwinTaskCore/JobContract.swift:21`). The
             gap stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.4 and §12.2 rule 2. The one `WorkInterval` outside the
@@ -982,6 +1045,7 @@ enum SpecAudit12Scheduling {
             call for a work interval, a relative priority or a slice: open
             question 26 stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.9. No source outside `tarwin-sched` and the guest case
@@ -989,6 +1053,7 @@ enum SpecAudit12Scheduling {
             names `PreemptionWindow`, so no trace event carries one and "the
             continuous-integration tracing checks this" still has no subject.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §12.10 rule 1 ("Kernel code outside `@KernelFloatingPoint` is
@@ -1003,6 +1068,7 @@ enum SpecAudit12Scheduling {
             has the finding. On x64 and rv64 the sentence is held by the
             compiler options alone.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The linked kernel (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift`,
@@ -1016,6 +1082,7 @@ enum SpecAudit12Scheduling {
             not the SMP scheduler"). New since 5274, none of it recorded in
             this section before:
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ Timed and untimed sleep of a kernel thread:
@@ -1030,6 +1097,7 @@ enum SpecAudit12Scheduling {
               user is the heap's quarantine thread (`HeapStage.swift:232`,
               `:250`, `:269`, `:273`; IM-034; section 14).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ A second standing thread: the startup thread creates the
@@ -1037,6 +1105,7 @@ enum SpecAudit12Scheduling {
               probe's thread that is three of eight slots besides the idle
               thread, all of one class.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ Each switch is traced (`traceContextSwitch`, `:229`) and each
@@ -1045,6 +1114,7 @@ enum SpecAudit12Scheduling {
             user thread, no idle state chosen, the plain interrupt mask, no
             lazy vector state, and a thread that cannot end.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
         • Folded at 13119 (IM-048, the change of 13099; read, not booted), §12.7's
@@ -1061,6 +1131,7 @@ enum SpecAudit12Scheduling {
           run in this round. §12 stays Mechanism for scheduling generally, but its
           idle-policy targets remain unproven.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13161 (TS-152, the change of 13161; read, tests not run),
@@ -1077,6 +1148,7 @@ enum SpecAudit12Scheduling {
           the §12.11 targets remain unmeasured on reference devices. Status
           unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13202 (LT-056, the change of 13202; read, tests not run),
@@ -1095,6 +1167,7 @@ enum SpecAudit12Scheduling {
           of open question 26 remains without a call. The methods are train-private
           implementation surface; `LibTessera.md` was not amended in this interval.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13267 (TS-153, the change of 13267; read and the x64 probe run
@@ -1115,6 +1188,7 @@ enum SpecAudit12Scheduling {
           section's ≤50 µs and ≤20 µs targets. No reference-device run and no
           production kernel composition exists. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (TS-157, the change of 14598; read, tests not run),
@@ -1137,5 +1211,6 @@ enum SpecAudit12Scheduling {
           linked-kernel lazy-vector/composition gaps of the section stand.
           Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

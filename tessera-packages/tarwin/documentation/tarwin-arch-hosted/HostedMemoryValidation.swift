@@ -59,8 +59,22 @@ enum HostedMemoryValidation {
         These tests are strong development evidence for the hosted model and for tarwin-mm composition. They are not native hardware or QEMU acceptance. They do not prove a reference-ISA TLB's replacement policy, table-walk cache behavior, broadcast ordering or permission-bit timing. Their role is narrower and still important: they make missing shootdowns, incorrect widening and incomplete inter-processor completion deterministic failures in host-side development, before the same production memory code is exercised on reference machines.
         """#)
 
+        DocText("Production page-table composition").docHeading(1).tocID("production-page-table-composition")
+
         DocText(#"""
-        The remaining architectural gap is a full hosted translation-table format port: mapping the production `UserPageTable` format onto hosted tables so table edits and cache evidence come from the same production object in one test. Until that exists, the hosted invalidator validates the shootdown boundary and composes with table memory, while `HostedTranslationUnit`'s own table model supplies the cache evidence.
+        `HostedTranslationFormat` is the hosted machine's user-table format. It deliberately keeps the geometry of the host-page profile — x64's 4 KiB or aarch64's 16 KiB four-level 47-bit shape — while giving the hosted machine an explicit validation encoding. The reference ISAs' bit-level encoders remain in `tarwin-mm/ports`; this port does not counterfeit one of those encoders. Its job is to make the production radix logic executable against hosted cache behavior.
+        """#)
+
+        DocText(#"""
+        `HostedUserTableMemory` composes production `DirectMapTableMemory` with a reachability mirror. A child table written before its parent entry is linked is only shadow state; linking publishes the subtree in `HostedTranslationTable`, unlinking withdraws it, and teardown cannot leave translations behind merely because interior leaves were never zeroed. Grouped large-page hints are incomplete independent translations until the whole contiguous uniform group exists, when they become one hosted large translation. Hosted CPU access marks flow back through table-memory loads so the production aging scan sees a page used after the prior scan as hot. The mirror therefore preserves the ordering that matters to a walker, the cache granularity that section 13.2 requires and the access evidence section 13.6 ages.
+        """#)
+
+        DocText(#"""
+        The behavioral tests publish, write-protect, remove, promote, split and destroy translations only through production `UserPageTable` operations. They then read and write through the hosted machine's own user-copy translation path. Cache hits, faults after invalidation, large-page counts, allocation-tag mismatches and final zero live-table state all come from the hosted machine or production table memory, never from a parallel oracle. A scale benchmark publishes eight times as many resident translations and checks that cost per page stays flat, because a correct edit pays for the entry and path it changes rather than scanning the address space.
+        """#)
+
+        DocText(#"""
+        The remaining limitation is the host-memory model itself: leaf physical addresses must name memory inside the validation direct map, and cache-policy bits are carried through the format but do not change host cache behavior. Tagged large translations are represented as individually tagged pages because the hosted machine checks allocation tags by the page; the tests register that caller-owned memory and prove matching and mismatching pointer tags through the production table. Those are deliberate simulation boundaries. They do not weaken the ordering, reachability, invalidation, allocation-tag or untagged large-page evidence this port exists to provide.
         """#)
     }
 }

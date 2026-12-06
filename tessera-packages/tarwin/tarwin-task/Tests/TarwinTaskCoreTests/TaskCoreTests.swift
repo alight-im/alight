@@ -7,15 +7,26 @@ private func keys() -> ProcessKeySet {
   ProcessKeySet(ia: key(11), ib: key(21), da: key(31), db: key(41), ga: key(51))
 }
 
+private func shadowConfig(
+  _ isa: TaskISA, hardwarePresent: Bool = true
+) -> ProcessShadowStackConfiguration {
+  ProcessShadowStackConfiguration(isa: isa, hardwareShadowStackPresent: hardwarePresent)!
+}
+
 private func identity() -> ProcessIdentity {
   ProcessIdentity(application: 7, process: 8, team: 9, signingSource: .tessera, developerMode: false)
 }
 
-private func launchContract(_ isa: TaskISA, channel: UInt64 = 55, features: UInt64 = 0) -> ProcessLaunchContract {
+private func launchContract(
+  _ isa: TaskISA, channel: UInt64 = 55, features: UInt64 = 0,
+  shadowHardwarePresent: Bool = true
+) -> ProcessLaunchContract {
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   return ProcessLaunchContract(
     isa: isa, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(isa, hardwarePresent: shadowHardwarePresent),
+    syscallRange: range,
     bootstrapChannel: channel, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64, requiredIsaFeatures: features)!
@@ -163,17 +174,85 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(ProcessKeySet.generate { UInt64(1) } == nil)
 }
 
+@Test func processShadowStackConfigurationIsMachineEvidenceNotAPreference() {
+  #expect(ProcessShadowStackConfiguration(isa: .x64, hardwareShadowStackPresent: false) == nil)
+  #expect(ProcessShadowStackConfiguration(isa: .rv64, hardwareShadowStackPresent: false) == nil)
+  #expect(shadowConfig(.x64).userShadowStackActive)
+  #expect(shadowConfig(.rv64).userShadowStackActive)
+  #expect(!shadowConfig(.aarch64, hardwarePresent: false).userShadowStackActive)
+  #expect(shadowConfig(.aarch64, hardwarePresent: true).userShadowStackActive)
+
+  let range = SyscallRange(lowerBound: 1, upperBound: 200)!
+  #expect(ProcessLaunchContract(
+    isa: .x64, identity: identity(), entitlements: 0, entitlementCeiling: 0,
+    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(.aarch64), syscallRange: range,
+    bootstrapChannel: 55, startupHandles: 0,
+    launchResource: 77, addressSpace: 61, handleTable: 62,
+    processHandle: 63, launcherChannel: 64) == nil)
+}
+
+@Test func firstEntryShadowActivationIsBoundToProcessConfiguration() {
+  let image = entryImage(.aarch64)
+  let thread = threadContract(.aarch64)
+  let withoutGCS = launchContract(.aarch64, shadowHardwarePresent: false)
+  let inactive = image.withUnsafeBytes {
+    ProcessLaunchValidation.aarch64Frame(
+      contract: withoutGCS, executableRX: $0, executableBase: 0x1f_fff0,
+      entryOffset: 16, entryAddress: 0x20_0000, mainThread: thread,
+      channelInHandleTable: withoutGCS.bootstrapChannel,
+      startupMessagePresent: true, handlesInMessage: withoutGCS.startupHandles,
+      processKeysInstalled: true, guardedControlStack: false)
+  }
+  #expect(inactive?.guardedControlStack == false)
+  let forgedActive = image.withUnsafeBytes {
+    ProcessLaunchValidation.aarch64Frame(
+      contract: withoutGCS, executableRX: $0, executableBase: 0x1f_fff0,
+      entryOffset: 16, entryAddress: 0x20_0000, mainThread: thread,
+      channelInHandleTable: withoutGCS.bootstrapChannel,
+      startupMessagePresent: true, handlesInMessage: withoutGCS.startupHandles,
+      processKeysInstalled: true, guardedControlStack: true)
+  }
+  #expect(forgedActive == nil)
+
+  let withGCS = launchContract(.aarch64, shadowHardwarePresent: true)
+  let missingActive = image.withUnsafeBytes {
+    ProcessLaunchValidation.aarch64Frame(
+      contract: withGCS, executableRX: $0, executableBase: 0x1f_fff0,
+      entryOffset: 16, entryAddress: 0x20_0000, mainThread: thread,
+      channelInHandleTable: withGCS.bootstrapChannel,
+      startupMessagePresent: true, handlesInMessage: withGCS.startupHandles,
+      processKeysInstalled: true, guardedControlStack: false)
+  }
+  #expect(missingActive == nil)
+
+  let x64Image = entryImage(.x64)
+  let x64Thread = threadContract(.x64)
+  let x64Process = launchContract(.x64)
+  let x64Inactive = x64Image.withUnsafeBytes {
+    ProcessLaunchValidation.x64Frame(
+      contract: x64Process, executableRX: $0, executableBase: 0x1f_fff0,
+      entryOffset: 16, entryAddress: 0x20_0000, mainThread: x64Thread,
+      channelInHandleTable: x64Process.bootstrapChannel,
+      startupMessagePresent: true, handlesInMessage: x64Process.startupHandles,
+      ibtActive: true, shadowStackActive: false)
+  }
+  #expect(x64Inactive == nil)
+}
+
 @Test func launchRequiresLaunchResourceAndFreshKernelObjects() {
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   #expect(ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(.x64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 0, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
   #expect(ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(.x64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 0, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
@@ -182,7 +261,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let zeroKeys = ProcessKeySet(ia: zero, ib: zero, da: zero, db: zero, ga: zero)
   #expect(ProcessLaunchContract(
     isa: .aarch64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: zeroKeys, memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    keys: zeroKeys, memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(.aarch64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
@@ -190,7 +270,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let copiedKeys = ProcessKeySet(ia: copied, ib: copied, da: copied, db: copied, ga: copied)
   #expect(ProcessLaunchContract(
     isa: .aarch64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: copiedKeys, memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    keys: copiedKeys, memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(.aarch64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 2,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64) == nil)
@@ -286,7 +367,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let range = SyscallRange(lowerBound: 1, upperBound: 200)!
   let empty = ProcessLaunchContract(
     isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
-    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    keys: keys(), memoryTagging: .disabled, vscale: 0,
+    shadowStackConfiguration: shadowConfig(.x64), syscallRange: range,
     bootstrapChannel: 55, startupHandles: 0,
     launchResource: 77, addressSpace: 61, handleTable: 62,
     processHandle: 63, launcherChannel: 64)!
@@ -875,6 +957,38 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func killOnCloseTerminalizesSubtreeInTheSameCloseEdge() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy(kill: false))
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy(kill: true))
+    let grandchildCreated = table.createJob(parent: 2, id: 3, policy: policy(kill: true))
+    let processAdded = table.addProcess(to: 3, initialFootprint: 1)
+    let duplicated = table.duplicateHandle(to: 2)
+
+    var condemnedDuringOpenClose: [UInt64] = []
+    let openClose = table.closeHandle(to: 2) { condemnedDuringOpenClose.append($0) }
+    let stillRunnable = !table.isTerminal(2) && !table.isTerminal(3)
+    var condemned: [UInt64] = []
+    let lastClose = table.closeHandle(to: 2) { condemned.append($0) }
+    let terminalChild = table.isTerminal(2)
+    let terminalGrandchild = table.isTerminal(3)
+    let admissionAfterClose = table.addProcess(to: 3, initialFootprint: 1)
+    let threadAfterClose = table.canCreateThread(in: 3, existingThreadsInProcess: 0)
+    let pendingBeforeTeardown = table.pendingDeadJobCount
+
+    let removed = table.removeProcess(from: 3, finalFootprint: 1)
+    var published: [UInt64] = []
+    let drain = table.drainDeadJobPublications(maximum: 8) { published.append($0) }
+
+    #expect(rootCreated && childCreated && grandchildCreated && processAdded && duplicated)
+    #expect(openClose == .open && condemnedDuringOpenClose.isEmpty && stillRunnable)
+    #expect(lastClose == .killProcesses && condemned == [2, 3])
+    #expect(terminalChild && terminalGrandchild && !admissionAfterClose && !threadAfterClose)
+    #expect(pendingBeforeTeardown == 0)
+    #expect(removed && drain.published == 2 && !drain.remaining && published == [3, 2])
+  }
+}
+
 @Test func jobKillCondemnsSubtreeTerminallyAndBlocksNewAdmission() throws {
   try withJobTable { table in
     let rootCreated = table.createRoot(id: 1, policy: policy())
@@ -1315,6 +1429,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
         signingSource: .tessera, developerMode: false),
       entitlements: 0x33, entitlementCeiling: 0xff,
       keys: keys(), memoryTagging: .disabled, vscale: 0,
+      shadowStackConfiguration: shadowConfig(isa),
       syscallRange: range ?? SyscallRange(lowerBound: 1, upperBound: 200)!,
       bootstrapChannel: 55, startupHandles: 2,
       launchResource: 77, addressSpace: 61, handleTable: 62,
@@ -1331,6 +1446,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(restore?.accessControl.keys == process.keys)
   #expect(restore?.accessControl.memoryTagging == process.memoryTagging)
   #expect(restore?.accessControl.vscale == process.vscale)
+  #expect(restore?.accessControl.shadowStackConfiguration == process.shadowStackConfiguration)
   #expect(restore?.accessControl.syscallRange == process.syscallRange)
   #expect(restore?.userShadowStack == thread.userShadowStack)
   #expect(restore?.userShadowStackBytes == thread.shadowStackBytes)

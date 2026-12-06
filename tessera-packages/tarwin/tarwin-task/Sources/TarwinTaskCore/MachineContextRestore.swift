@@ -14,6 +14,7 @@ public struct ProcessAccessControlState: Equatable, Sendable {
   public let keys: ProcessKeySet
   public let memoryTagging: MemoryTaggingMode
   public let vscale: UInt16
+  public let shadowStackConfiguration: ProcessShadowStackConfiguration
   public let syscallRange: SyscallRange
 
   public init(contract: ProcessLaunchContract) {
@@ -22,12 +23,14 @@ public struct ProcessAccessControlState: Equatable, Sendable {
     keys = contract.keys
     memoryTagging = contract.memoryTagging
     vscale = contract.vscale
+    shadowStackConfiguration = contract.shadowStackConfiguration
     syscallRange = contract.syscallRange
   }
 
   fileprivate func isSameProcessState(as other: Self) -> Bool {
     process == other.process && isa == other.isa && keys == other.keys
       && memoryTagging == other.memoryTagging && vscale == other.vscale
+      && shadowStackConfiguration == other.shadowStackConfiguration
       && syscallRange == other.syscallRange
   }
 }

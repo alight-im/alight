@@ -206,6 +206,14 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   /// that interrupted the copy would run kernel vector code over units
   /// that are saved nowhere; it is refused instead.
   private var kernelFPUnitsInFlight = false
+  /// Completed-idle history of this CPU lane. It is serialized with the run
+  /// queue and never shared: interrupt pressure and timer ownership are
+  /// lane-local evidence.
+  public private(set) var idlePredictor = SchedulerIdlePredictor()
+  /// Start of the currently open idle residency, in the same monotonic time
+  /// base as dispatch. Nil while a thread runs or while the initial idle
+  /// context has not yet been entered through a scheduler transition.
+  private var idleEnteredAt: UInt64?
 
   @_semantics("tarwin.context.any")
   public init(now: UInt64, identity: UInt64, machine: consuming Machine) {
@@ -318,6 +326,14 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func armIdleState(_ state: Int?) {
     pendingIdleState = state
+  }
+
+  /// Predict this CPU's next idle interval from its completed residencies,
+  /// capped by the next already programmed wake. Before the first completed
+  /// residency this is exactly the programmed-wake horizon.
+  @_semantics("tarwin.context.any")
+  public func predictedIdleDuration(now: UInt64, nextWakeAt: UInt64?) -> UInt64 {
+    idlePredictor.predictedIdleDuration(now: now, nextWakeAt: nextWakeAt)
   }
 
   /// Fixed nesting depth of the portable kernel-FP bracket. Eight frames
@@ -478,8 +494,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
       if units != 0 { machine.saveExtendedVectors(thread: old, mask: units) }
     }
     if next == 0 {
+      idleEnteredAt = now
       machine.enterIdle(state: idleState)
       return .enteredIdle(from: old)
+    }
+    if old == 0 {
+      if let entered = idleEnteredAt, now >= entered {
+        idlePredictor.recordIdleResidency(now - entered)
+      }
+      idleEnteredAt = nil
     }
     machine.restore(thread: next)
     machine.restoreExtendedVectors(thread: next, mask: cpu.extendedVectorSaveMask(of: next) ?? 0)

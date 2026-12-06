@@ -35,7 +35,7 @@ enum FoundationSpecAuditIndex {
         """#)
 
         DocText(#"""
-        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose.
+        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Every ledger bullet node also carries `audit-list-level` metadata recording its zero-based markdown nesting depth: `0` for a top-level audit entry, `1` for a first-level nested row and `2` for a second-level nested row. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose, and the list-level attribute keeps nesting recoverable even when a downstream extraction pipeline normalises indentation.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")

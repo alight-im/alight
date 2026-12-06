@@ -29,11 +29,13 @@ enum SpecAudit01StatusScopeAndRules {
           `TRFSBlock` pass it. `tarwin-device/Sources/TarwinFirmware` (AML and
           device-tree interpretation, DV-092) allocates and is outside the gate.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §1.4 rule 3 ("A section is implemented when its conformance tests (section
           34) pass on aarch64, x64 and rv64"): not met by any section.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §1.4 rule 1 (choices recorded in Appendix B format): met,
@@ -41,6 +43,7 @@ enum SpecAudit01StatusScopeAndRules {
           recorded only in package files and four identifiers are used twice
           (section 38).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §1.4 rule 2, in the linked image: `tessera/build/tarwin-kernel/build-kernel.sh`
@@ -48,10 +51,12 @@ enum SpecAudit01StatusScopeAndRules {
           -no-allocations` and fails on `TarwinNet` unless
           `TARWIN_KERNEL_PARTIAL=1` (its README, "What is not composed yet").
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Packages not named in §36.1's table: see §36.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2583, with the rules numbered as the section numbers them
@@ -64,18 +69,21 @@ enum SpecAudit01StatusScopeAndRules {
           `tarwin-arch-*/Sources/*Asm/Entry.S` (`build-kernel.sh:189`), so none of
           the four is in it today.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `trfs/Sources/TRFSAesAsm/{Aarch64,Rv64,X64}.S` (ST-051): the AES
             instructions of §20.3. It is not entry, exception or context-switch
             code and not in a `tarwin-arch-*` package.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `tarwin-update/trampoline/{aarch64,rv64,x64}.S` (UP-021): the
             soft-reboot trampoline of §29.3 step 3. It is entry code, outside the
             `tarwin-arch-*` packages.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `tarboot/soc/aarch64/Entry.S`, `tarboot/soc/qemu/kernel/Entry.S` and
@@ -84,6 +92,7 @@ enum SpecAudit01StatusScopeAndRules {
             of its own, so the rule's "isolated in the `tarwin-arch-*` packages"
             cannot hold for it as written (open question 13).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `tarwin-task/Sources/CTarwinTaskGate/Policy.c` and `Entry.S`: C over
@@ -91,5 +100,6 @@ enum SpecAudit01StatusScopeAndRules {
             (`tarwin-task/Package.swift:22`). It is not kernel code, but it is
             another language in a kernel package.
         """#)
+            .docAttribute("audit-list-level", "1")
     }
 }

@@ -19,6 +19,12 @@ enum JobTerminationLifecycleGuide {
         The kill transition distinguishes `changed`, `latent`, `unchanged` and `missing`. Only `changed` invokes the caller's per-job condemnation closure once for every live job in the newly terminal subtree. The job table does not own process objects, so it does not pretend to know their identities; the closure is the exact composition boundary at which the process owner applies `.jobKilled` to the members it tracks. The closure is invoked in the same serialized tree mutation after terminal standing is already visible, which prevents a racing admission or user return from treating the job as runnable.
         """#)
 
+        DocText("Kill on close").docHeading(1).tocID("kill-on-close")
+
+        DocText(#"""
+        Kill-on-close uses the same terminal machinery as explicit `Job.kill`; it is not a weaker advisory close result. When the final handle of a protected job closes, the close mutation installs the irreversible kill bit before returning `.killProcesses`. The same serialized edge runs the exactly-once subtree condemnation callback, closes later process, thread, handle and realtime admission, and makes vacant terminal jobs eligible for death publication. A close that leaves another handle open changes no terminal state. Separating the bit from the close would leave an observable window in which the job had no handles but still admitted or resumed work, so there is no close-first/kill-later representation.
+        """#)
+
         DocText("User-return execution gate").docHeading(1).tocID("user-return-execution-gate")
 
         DocText(#"""

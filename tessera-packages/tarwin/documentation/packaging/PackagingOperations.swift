@@ -48,7 +48,7 @@ enum PackagingOperationsGuide {
         """#)
 
         DocText(#"""
-        Operation-level benchmarks are part of the package's evidence. `LargePublicationBenchmarkTests` covers publication validation throughput, `TrainPackageArchiveTests` large packing throughput, `MirrorValidationTests` staging and layout validation duration, `MirrorReleaseTests` complete mirror trees and parallel multi-train work, `MirrorSiteTests` complete served-site validation, `TrainReleaseCatalogTests` the maximum catalog population, and `RecoveryMediaTests` recovery media, disk image, release layout, macOS transport and release-bundle staging and validation. The benchmarks print operation durations for release CI; they are development performance signals, not W12 exit evidence.
+        Operation-level benchmarks are part of the package's evidence. `LargePublicationBenchmarkTests` covers publication validation throughput, `TrainPackageArchiveTests` large packing throughput, `TrainReleaseMetadataTests` maximum-edition metadata emission, decoding and update planning, `MirrorValidationTests` staging and layout validation duration, `MirrorReleaseTests` complete mirror trees and parallel multi-train work, `MirrorSiteTests` complete served-site validation, `TrainReleaseCatalogTests` the maximum catalog population, and `RecoveryMediaTests` recovery media, disk image, release layout, macOS transport and release-bundle staging and validation. The benchmarks print operation durations for release CI; they are development performance signals, not W12 exit evidence.
         """#)
 
         DocText("Library surface").docHeading(1).tocID("library-surface")
@@ -58,7 +58,7 @@ enum PackagingOperationsGuide {
         """#)
 
         DocText(#"""
-        The reproducible archive surface is `packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage`. Metadata discovery uses `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec. Catalog discovery uses `makeTrainReleaseCatalog`, `emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`, `checkTrainReleaseCatalog` and the `encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec.
+        The reproducible archive surface is `packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage`. Metadata discovery uses `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec. Update discovery planning uses `updatePath(release:running:)` for the metadata form of the signed section 29 update-path decision, `planTrainReleaseDownload(release:holding:volumeReplaceable:)` for the exact delta-or-whole-image edition question before object transfer, and `planTrainReleaseUpdate(release:running:holding:)` for the composed newer-train, target-slot, replaceability, update-path and edition decision. Catalog discovery uses `makeTrainReleaseCatalog`, `emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`, `checkTrainReleaseCatalog` and the `encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec.
         """#)
 
         DocText(#"""

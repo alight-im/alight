@@ -19,19 +19,19 @@ enum CoverageConversionIntegrity {
         DocText("Transformation contract").docHeading(1).tocID("transformation-contract")
 
         DocText(#"""
-        Requirement table: the source table's columns are `Requirement`, `Available evidence` and `Required before marking implemented`. Each requirement cell becomes a heading in `tarwin/coverage`; the evidence and required-before-implemented cells become adjacent labelled text nodes in the same order. The three nodes of each row carry `tarwin.coverage.table=requirements`, the source row ordinal in `tarwin.coverage.row` and their column identity in `tarwin.coverage.column` (`requirement`, `available-evidence` or `required-before-implemented`), so the flattened matrix remains machine-reconstructable rather than merely visual prose. All seventeen rows are present. No row is marked implemented by the conversion.
+        Requirement table: the source table's columns are `Requirement`, `Available evidence` and `Required before marking implemented`. Each requirement cell becomes a heading in `tarwin/coverage`; the evidence and required-before-implemented cells become adjacent labelled text nodes in the same order. The three nodes of each row carry `tarwin.coverage.table=requirements`, the source row ordinal in `tarwin.coverage.row` and their column identity in `tarwin.coverage.column` (`requirement`, `available-evidence` or `required-before-implemented`), so the flattened matrix remains machine-reconstructable rather than merely visual prose. Every flattened cell also carries `tarwin.coverage.source-lines` naming its single source-table line, and the release-status paragraph carries `tarwin.coverage.item=release-status` with `tarwin.coverage.source-lines=3`. All seventeen rows are present. No row is marked implemented by the conversion.
         """#)
 
         DocText(#"""
-        Sequence supplements: each `Landed evidence supplement` section becomes one page under `tarwin/coverage/sequences-*`. The pages and their contents keep the source's newest-first order. Introductory paragraphs come first, then every bullet in source order. Each bullet is a `.docListItem()` node whose text is the bullet's content exactly, without the markdown `- ` marker: the marker is list syntax rather than content, and the node carries the list structure instead. No bullet is reworded into a claim about the evidence.
+        Sequence supplements: each `Landed evidence supplement` section becomes one page under `tarwin/coverage/sequences-*`. The pages and their contents keep the source's newest-first order. Introductory paragraphs come first, then every bullet in source order. Each bullet is a `.docListItem()` node whose text is the bullet's content exactly, without the markdown `- ` marker: the marker is list syntax rather than content, and the node carries the list structure instead. No bullet is reworded into a claim about the evidence. Every heading, introduction and bullet node carries `tarwin.coverage.sequence` in hyphenated path form (`19105-19160`, for example), `tarwin.coverage.item` (`heading`, `introduction` or `evidence-bullet-N`) and `tarwin.coverage.source-lines` with the exact hard-wrapped source span.
         """#)
 
         DocText(#"""
-        Hosted QEMU matrix: the source table's columns are `Hosted QEMU (arm64, x64, rv64)`, `Demonstrated` and `Still unverified`. Each device cell becomes a heading in `tarwin/coverage/evidence-open-gates`; its demonstrated and still-unverified cells become adjacent labelled text nodes. Their nodes carry `tarwin.coverage.table=hosted-qemu`, the source row ordinal and the column identities `device`, `demonstrated` and `still-unverified` under the same namespaced attribute scheme. All three rows are present.
+        Hosted QEMU matrix: the source table's columns are `Hosted QEMU (arm64, x64, rv64)`, `Demonstrated` and `Still unverified`. Each device cell becomes a heading in `tarwin/coverage/evidence-open-gates`; its demonstrated and still-unverified cells become adjacent labelled text nodes. Their nodes carry `tarwin.coverage.table=hosted-qemu`, the source row ordinal and the column identities `device`, `demonstrated` and `still-unverified` under the same namespaced attribute scheme, plus `tarwin.coverage.source-lines` naming the single source-table line. The unfolded matrix heading carries `tarwin.coverage.section=hosted-qemu-matrix`, `tarwin.coverage.item=table-heading` and `tarwin.coverage.source-lines=3047` because it is the structural form of the source table header. All three rows are present.
         """#)
 
         DocText(#"""
-        Closing evidence sections: `I/O evidence and open gates`, `How to repeat host tests` and `Required composition inputs` are carried in `tarwin/coverage/evidence-open-gates` in source order. Their caveats, equipment boundaries, missing-evidence rules, open gates and repetition commands are preserved as evidence distinctions, not summarised into broader claims.
+        Closing evidence sections: `I/O evidence and open gates`, `How to repeat host tests` and `Required composition inputs` are carried in `tarwin/coverage/evidence-open-gates` in source order. Their caveats, equipment boundaries, missing-evidence rules, open gates and repetition commands are preserved as evidence distinctions, not summarised into broader claims. Their headings and paragraphs carry `tarwin.coverage.section`, `tarwin.coverage.item` and `tarwin.coverage.source-lines`, so each direct source node can be checked against the granular key below without relying on visual order alone.
         """#)
 
         DocText(#"""
@@ -501,15 +501,15 @@ enum CoverageConversionIntegrity {
         """#)
 
         DocText(#"""
-        Parse the requirement table and confirm that all seventeen rows are present in source order, each requirement cell is a heading, the available-evidence and required-before-implemented text beside it is byte-identical after the labels are added, and every flattened cell carries the correct table, row and column attribute triple.
+        Parse the requirement table and confirm that all seventeen rows are present in source order, each requirement cell is a heading, the available-evidence and required-before-implemented text beside it is byte-identical after the labels are added, and every flattened cell carries the correct table, row, column and source-line attributes.
         """#).docListItem()
 
         DocText(#"""
-        Join hard-wrapped source lines with single spaces, then compare every supplement's introductory paragraph and every bullet in order with its sequence page. The bullet count in the source-line map, the number of markdown bullet markers and the number of list-item nodes in the page must agree.
+        Join hard-wrapped source lines with single spaces, then compare every supplement's introductory paragraph and every bullet in order with its sequence page. The bullet count in the source-line map, the number of markdown bullet markers and the number of list-item nodes in the page must agree. Every heading, introduction and bullet node must also carry the sequence, item ordinal or role, and exact source-line span named by the granular key.
         """#).docListItem()
 
         DocText(#"""
-        Unfold the three hosted-QEMU rows and compare their demonstrated and still-unverified cells exactly, verify their table, row and column attribute triples, then compare the closing evidence paragraphs in source order. Repetition commands, equipment boundaries and negative results are evidence text and must not be paraphrased.
+        Unfold the three hosted-QEMU rows and compare their demonstrated and still-unverified cells exactly, verify their table, row, column and source-line attributes, then compare the closing evidence paragraphs in source order. Closing headings and paragraphs must carry the section, item and exact source-line span named by the granular key. Repetition commands, equipment boundaries and negative results are evidence text and must not be paraphrased.
         """#).docListItem()
 
         DocText(#"""
@@ -517,7 +517,7 @@ enum CoverageConversionIntegrity {
         """#).docListItem()
 
         DocText(#"""
-        Replay the granular source-line key as well as the section-level map: seventeen requirement rows, thirty-five introductory paragraphs, two hundred eleven supplement bullets, three hosted-QEMU rows and eleven closing paragraphs. Every keyed span must cover the source text used for the node it names, in source order, without a content gap or overlap inside its structure; blank markdown separator lines are not content.
+        Replay the granular source-line key as well as the section-level map: seventeen requirement rows, thirty-five introductory paragraphs, two hundred eleven supplement bullets, three hosted-QEMU rows and eleven closing paragraphs. Every keyed span must cover the source text used for the node it names, in source order, without a content gap or overlap inside its structure; blank markdown separator lines are not content. The `tarwin.coverage.source-lines` attributes are a machine-readable copy of this key, never a substitute for comparing the evidence text itself.
         """#).docListItem()
 
         DocText(#"""

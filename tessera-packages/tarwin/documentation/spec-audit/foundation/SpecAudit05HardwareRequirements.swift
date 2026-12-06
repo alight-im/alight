@@ -31,6 +31,7 @@ enum SpecAudit05HardwareRequirements {
           implementation, not physical-cache, multiprocessor or complete loader
           acceptance evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the change of 16183; read, not run), §5.2's hosted
@@ -41,6 +42,7 @@ enum SpecAudit05HardwareRequirements {
           target machine's hardware entropy source or of boot randomness composition.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15922, 15932, 15934, 15993 and 16002; read,
@@ -57,6 +59,7 @@ enum SpecAudit05HardwareRequirements {
           harness mechanisms; no new physical-processor admission evidence is claimed.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15854, AA-085; read, not run), the
@@ -74,6 +77,7 @@ enum SpecAudit05HardwareRequirements {
           `armSynchronizeInstructionCache`, so neither a loader nor the debug
           stub yet uses the primitive. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15760, AR-076; read, not run), §5.1
@@ -90,6 +94,7 @@ enum SpecAudit05HardwareRequirements {
           newer emulator; this is fail-closed admission evidence, not a run of
           the protected kernel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the changes of 15329, 15341 and 15357; read, not
@@ -108,6 +113,7 @@ enum SpecAudit05HardwareRequirements {
           linked-kernel enforcement, still not physical heterogeneous-fleet
           evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15241; read, not run), §5.1 x64. The
@@ -127,6 +133,7 @@ enum SpecAudit05HardwareRequirements {
           hypervisor composition to refuse mixed VMX/SVM execution rather than
           treating hardware admission as a uniform interface. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15184, with the decision-number repair
@@ -142,6 +149,7 @@ enum SpecAudit05HardwareRequirements {
           element, no real boot chain and no linked target kernel composition is
           shown. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the change of 13748, AA-077; read, not run): aarch64
@@ -155,12 +163,14 @@ enum SpecAudit05HardwareRequirements {
           evidence only; it does not change which kernel composition consumes RAS
           evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Feature discovery exists per architecture (`tarwin-arch-aarch64`,
           `tarwin-arch-x64`, `tarwin-arch-rv64`: PAuth, BTI, MTE, GCS, CET, LA57,
           Sv48, Zicfiss and others appear in source).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §5.1 ("A system whose CPUs do not all meet the mandatory column is not
@@ -185,6 +195,7 @@ enum SpecAudit05HardwareRequirements {
           only (Overall 1). The aarch64 composition starts one processor, so the
           set it checks has one member.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2604. This entry said until then that
@@ -193,6 +204,7 @@ enum SpecAudit05HardwareRequirements {
           apart from the kernel's `supportsTarwin`, and both aarch64 payloads run
           it before anything is loaded:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §5.1, every CPU from its own registers:
@@ -211,6 +223,7 @@ enum SpecAudit05HardwareRequirements {
             `admitAArch64SecondaryCPUHold`. A refusal prints `TARWIN-B0004` with
             the reason (`uefi/aarch64/Main.swift:128`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.2, every row: `admitsPlatform` (`Platform.swift:52`) refuses
@@ -227,6 +240,7 @@ enum SpecAudit05HardwareRequirements {
             coverage from DMAR, IVRS or IORT,
             `tarboot/Sources/Tarboot/FirmwareTables.swift:263`, BO-056).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.1 rv64: the raw payload admits every hart through
@@ -245,6 +259,7 @@ enum SpecAudit05HardwareRequirements {
             is read from RIMT (`rimtCoversAllDevices`,
             `tarboot/Sources/Tarboot/FirmwareIOMMU.swift`, BO-071).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.1 x64: the x64 application (`tarboot/uefi/x64`, BO-069) admits
@@ -260,6 +275,7 @@ enum SpecAudit05HardwareRequirements {
             (`X64ProcessorAdmission.swift`) but the read of AVIC evidence has
             never run on AMD hardware.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"), BO-072: tarboot's rv64
@@ -277,6 +293,7 @@ enum SpecAudit05HardwareRequirements {
             Gap: the kernel side is unchanged (`RvProcessorSetFeatures` takes
             the extension bit only).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §5.2 SoC path: on the SoC payload the IOMMU, verified-boot
@@ -290,6 +307,7 @@ enum SpecAudit05HardwareRequirements {
             although `tarwin-boot/Sources/TarwinBoot/Dice.swift` exists. (The
             root-of-trust half is closed by BO-080; see the re-read below.)
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §5.2 ("A device not behind an IOMMU is never given to a driver"), read
@@ -301,6 +319,7 @@ enum SpecAudit05HardwareRequirements {
           `DriverRestart.swift:45`, has no user outside the trace catalogue; see
           §35).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §5.3 ("Tarwin exposes the hardware facts that policy reads
@@ -310,10 +329,12 @@ enum SpecAudit05HardwareRequirements {
           tests and LibTessera's target probe. No kernel source fills the six
           topics from the admitted hardware, so nothing exposes the facts.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: no run on a reference device (§5.2, §5.3).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4111 (AH-045, the change of 3886; read, tests not run),
@@ -326,6 +347,7 @@ enum SpecAudit05HardwareRequirements {
           measures into it and it is not evidence for a root of trust on a
           target. The gaps above stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4254 (AH-046, the change of 4236; read, tests not run),
@@ -338,6 +360,7 @@ enum SpecAudit05HardwareRequirements {
           `HostedResetDomain` (`Reset.swift:55`) and driven only by its tests:
           nothing seals a key of section 32 into it, and the gaps above stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4581 (AH-048, the change of 4542; read, tests not run):
@@ -352,12 +375,14 @@ enum SpecAudit05HardwareRequirements {
           package constructs a `HostedSerialPort`, and no kernel package has a
           16550A driver for it to run. The gaps above stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 5363 (last at 2604). What the entries
           above say of the mandatory column and of §5.2 was found again, with
           these changes and additions:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Moved, not changed: the SoC payloads' platform admission is now
@@ -366,6 +391,7 @@ enum SpecAudit05HardwareRequirements {
             platform does not meet section 5.2" (`:225`). No DICE secure
             element is accepted there; the gap stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Root of trust, closed in code by BO-080: the payload opens a TPM
@@ -380,6 +406,7 @@ enum SpecAudit05HardwareRequirements {
             is compiled for aarch64 and rv64 only. The declared IOMMU,
             verified-boot and storage rows are unchanged.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.1, kernel side: unchanged. `supportsTarwin` of a processor set
@@ -387,6 +414,7 @@ enum SpecAudit05HardwareRequirements {
             `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:65`.
             The linked x64 and rv64 kernels still refuse no machine on it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.1, the column "Used when present", read feature by feature
@@ -394,6 +422,7 @@ enum SpecAudit05HardwareRequirements {
             the decoder acts on it; none of what follows runs in a linked
             kernel except where section 8's entry says so.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ aarch64. Used by architecture code: MTE2 and MTE3
@@ -415,6 +444,7 @@ enum SpecAudit05HardwareRequirements {
               names them: there is no nested virtualization on aarch64 and no
               Arm CCA realm support.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ x64. Used: LA57 (`CPUStart.swift`, `InitialState.swift`), PKS
@@ -470,6 +500,7 @@ enum SpecAudit05HardwareRequirements {
               is not probe-booted as itself; and no linked-kernel composition was
               built here. FRED, TDX, SEV-SNP and the other feature gaps stand.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ rv64. Used: Sv57 (`AddressSpaceID.swift`, `InitialState.swift`).
@@ -477,6 +508,7 @@ enum SpecAudit05HardwareRequirements {
               used by nothing; "confidential-computing extensions" and "later
               profile extensions" have no source.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ §5.1 ("except where section 12.8 allows otherwise"): section 12.8
@@ -490,6 +522,7 @@ enum SpecAudit05HardwareRequirements {
             eligibility of §12.6 is the scheduler's `cpuEligible`
             (`tarwin-sched/Sources/TarwinSched/Placement.swift:35`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.2 ("A device not behind an IOMMU is never given to a driver"):
@@ -501,6 +534,7 @@ enum SpecAudit05HardwareRequirements {
             (`tarwin-trace/observe/Sources/TarwinObserveSites/Diagnostics.swift:39`)
             and nothing raises it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §5.3 (`System.info`): the gap above is narrowed. The hosted kernel
@@ -513,10 +547,12 @@ enum SpecAudit05HardwareRequirements {
             set admitted, so the facts a tier policy would read (CPU features,
             memory, storage) reach `System.info` on no target.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 5363 (AH-051, the change of 5338; read, tests not run),
@@ -534,6 +570,7 @@ enum SpecAudit05HardwareRequirements {
           ("an empty extension in a higher package") has not been written and
           no boot path measures into the hosted TPM.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5495 (AH-052, the change of 5432; read, tests not run),
@@ -563,6 +600,7 @@ enum SpecAudit05HardwareRequirements {
           block (Appendix A.1, offset 96), and the admission of §5.2's row
           (`admitsPlatform`, above) is the one place the source is asked for.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Worked on for aarch64 (AA-065; `HardwareEntropyTests` run here, 18
@@ -577,6 +615,7 @@ enum SpecAudit05HardwareRequirements {
           entropy remains the boot information block's seed; x64, rv64 and the
           hosted machine have no such fill.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 7724 (AH-060, the change of 7551; `FirmwareACPITests`
@@ -589,6 +628,7 @@ enum SpecAudit05HardwareRequirements {
           console, MCFG, and a DSDT with one processor device per CPU carrying
           `_LPI` and one device per board device.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The tests read the tables back with a reader of their own
@@ -597,6 +637,7 @@ enum SpecAudit05HardwareRequirements {
             written from ACPI 6.4 and independent of the writer. That shows
             the bytes are well formed; it is not a kernel reading them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Standing: `acpiTables` has no caller outside its tests. No
@@ -605,6 +646,7 @@ enum SpecAudit05HardwareRequirements {
             them, so this closes nothing of the section's gaps. AH-060 states
             that operating points and thermal zones are not written.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7912 (AH-061, the change of 7856; read, tests run), §5.2
@@ -617,6 +659,7 @@ enum SpecAudit05HardwareRequirements {
           installed by `HostedResetDomain.installSecureElement` (`:613`) and
           reached through `HostedSecureElementMailbox` (`:636`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ It keeps the compound device identifier inside the part and
@@ -629,12 +672,14 @@ enum SpecAudit05HardwareRequirements {
             slots outlive every machine of the domain; a soft reboot restarts
             nothing.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Run here: `SecureElementTests` (15 passed). Its benchmark is
             `testSecureElementCommandsDoNotGrowWithWhatThePartHolds`
             (`Tests/TarwinArchHostedMachineTests/Benchmarks.swift:1936`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AH-061 and recorded here: the
@@ -646,6 +691,7 @@ enum SpecAudit05HardwareRequirements {
             different readings of "attestation" on a DICE platform and
             nothing joins them yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Standing: the only code that speaks to the mailbox is the
@@ -658,6 +704,7 @@ enum SpecAudit05HardwareRequirements {
             changed is that a part a hosted kernel would speak to now exists.
             It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9959 (AX-061; read; `EagerAPXStateTests` run here, 5
@@ -690,6 +737,7 @@ enum SpecAudit05HardwareRequirements {
           which is sound only while every kernel image is built without APX
           (AX-061 point 2), and nothing checks that of an image.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 9959 (AA-065; `HardwareEntropyTests` run here, 17
@@ -703,6 +751,7 @@ enum SpecAudit05HardwareRequirements {
           `platform-tests.sh:18`). Its gap is as it says: no source outside
           the package's tests and probe calls the fill.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11326 (AH-075, the change of 11275; read, tests not run),
@@ -717,6 +766,7 @@ enum SpecAudit05HardwareRequirements {
           Nothing boots through it, no boot path measures into the hosted TPM,
           and the target-root gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11387 (AH-077, the change of 11383; read, tests not run),
@@ -734,6 +784,7 @@ enum SpecAudit05HardwareRequirements {
           this is host-machine mechanism only. The target hardware admission and
           composition gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (BO-088, the change of 12077; read, tests not run),
@@ -751,6 +802,7 @@ enum SpecAudit05HardwareRequirements {
           host-test evidence, with no target boot run here. The heterogeneous
           core and composition gaps of the section stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12537 (IM-044, the change of 12471; read, no image run),
@@ -771,6 +823,7 @@ enum SpecAudit05HardwareRequirements {
           while the boot harness now requires 8.1 (QE-019), so the path was not
           executed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13157 (AX-068, the change of 13157; read, tests not run),
@@ -787,6 +840,7 @@ enum SpecAudit05HardwareRequirements {
           kernel's boot and mapping randomness still have no
           composed hardware entropy fill. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13247 (AR-068, the change of 13247; read, tests and probe not
@@ -805,5 +859,6 @@ enum SpecAudit05HardwareRequirements {
           the raw CSR boundary. rv64 boot and mapping randomness still have no
           composed entropy fill. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

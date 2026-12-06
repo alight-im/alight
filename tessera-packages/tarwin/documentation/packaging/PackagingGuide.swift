@@ -27,11 +27,11 @@ enum PackagingGuide {
         """#)
 
         DocText(#"""
-        Every `TRAIN-A.MAN` and `TRAIN-B.MAN` is exactly one signed manifest. Its signature fits the update transport's capacity, and the manifest names the boot-set archive and detached signature beside it by size and SHA-256. The manifests, authenticated boot-set claims, kernel digest, security version and target system root agree across both slots and every edition.
+        Every `TRAIN-A.MAN` and `TRAIN-B.MAN` is exactly one signed manifest. Its signature fits the update transport's capacity, and the manifest names the boot-set archive and detached signature beside it by size and SHA-256. The manifests, authenticated boot-set claims, kernel digest, security version, target system root, signed kernel/firmware/tarboot change facts and 52-train window agree across both slots and every edition. Update behavior is therefore a property of the train, never of whichever delta spelling release distribution happened to choose.
         """#)
 
         DocText(#"""
-        Each `IMAGE-A.TDL` and `IMAGE-B.TDL` pair is byte-identical, has exactly the size and SHA-256 its manifests name, is a well-formed system delta stream and carries the target head record whose SHA-256 is the target root. Every `FROM-<base root>` edition directory names the base root of the manifests it contains. Root editions are whole images from the empty volume.
+        Each `IMAGE-A.TDL` and `IMAGE-B.TDL` pair is byte-identical, has exactly the size and SHA-256 its manifests name, is a well-formed system delta stream and carries the target head record whose SHA-256 is the target root. Every `FROM-<base root>` edition directory names the nonzero base root of the manifests it contains; the zero root is not a delta edition because the whole image already lives at the publication root. Root editions are whole images from the empty volume.
         """#)
 
         DocText(#"""
@@ -52,7 +52,7 @@ enum PackagingGuide {
         """#, language: "sh")
 
         DocText(#"""
-        At least one enrolled root and one boot-driver member are required. The boot drivers are installation policy in load order, exactly as `tarboot` requires. When `--revocations` is absent the check uses an empty revocation list of the train being validated; supplying the train's signed revocation member is the production configuration. `standard` admits user-platform train signers in addition to Tessera release signers; `certified` admits only release signers. The command exits nonzero and names the first contract violation. On success it prints the train, target system root, security version and validated edition count.
+        At least one enrolled root and one boot-driver member are required. The boot drivers are installation policy in load order, exactly as `tarboot` requires. When `--revocations` is absent the check uses an empty revocation list of the train being validated; supplying the train's signed revocation member is the production configuration. `standard` admits user-platform train signers in addition to Tessera release signers; `certified` admits only release signers. The command exits nonzero and names the first contract violation. On success it prints the train, target system root, security version, signed update-path facts, train-window count and validated edition count.
         """#)
 
         DocText("Train package archives").docHeading(1).tocID("train-package-archives")

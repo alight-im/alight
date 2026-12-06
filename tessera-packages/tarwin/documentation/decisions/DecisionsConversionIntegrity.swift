@@ -72,5 +72,13 @@ enum DecisionsConversionIntegrity {
         DocText(#"""
         Structural verification found no duplicate Swift enum names, no duplicate `@DocPage` paths and no duplicate page titles across the 3,103 Swift files in this decisions tree, and every decision page sits in the shard directory named by its decision-identifier prefix. The positional-heading audit found 3,029 decision pages with a separate Reason section exactly matching the rows with separate headed reason text and 71 pages with the combined decision-and-rationale section, with no page repeating a heading or table-of-contents identifier. A digest comparison at main sequence 20227 found all 3,091 Tarwin row digests and all 9 Tessera row digests unchanged byte-for-byte. All 3,103 files were parsed cleanly as Swift under `swiftc -parse` after those audits at main sequence 20227.
         """#)
+
+        DocText(#"""
+        The complete markdown sources verified here have SHA-256 digests `1f01de92b6724461bbbfa4e92cf7a6dea4fe53f519a547d31a4d3b035754fc1b` for `tessera-packages/tarwin/docs/decisions.md` and `4b69e28d5f8c509cfc48392154836cddab93f2b23ef7e482ec2478ee5f5b2cb1` for `docs/decisions.md`. A repeat reverse cell-coverage audit at those digests removed every source-derived decision, reason and additional-cell section from its named row in source order and found no uncovered non-table text in any of the 3,100 decision pages. The unheaded physical line 2897 was also found exactly in the quoted stray-suffix section of the OB-093 page after whitespace normalisation.
+        """#)
+
+        DocText(#"""
+        Extraction and catalog compilation through the portable DocKit page pipeline were verified with the same zero-dependency `DocPageExtractor`, `DocumentationSectionProjection` and `DocCatalogCompiler` sources used by the `dockit` executable. All 3,103 Swift files in this tree produced 3,103 documentation units, 18,732 flat nodes and 9,354 projected sections. Every unit path and every unit title was unique, extraction emitted zero diagnostics and catalog compilation emitted zero diagnostics.
+        """#)
     }
 }

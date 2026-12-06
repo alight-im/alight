@@ -14,6 +14,13 @@ import TarwinDeviceKit
 public enum ThermalLimits {
   public static let devicesPerTripPoint = 64
   public static let fanStates = 64
+  /// Entries of one `_ART` or `_TRT` table. ACPI leaves the package
+  /// variable-length; this bound keeps malformed firmware from turning one
+  /// zone evaluation into unbounded driver memory.
+  public static let relationshipEntries = 256
+  /// Entries of `_TZD`, likewise bounded because ACPI leaves it
+  /// variable-length.
+  public static let zoneDevices = 256
 }
 
 public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
@@ -60,11 +67,12 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
 
   // MARK: Reading firmware
 
-  private static func devices(_ methods: any ACPIDeviceMethods, _ method: String)
-    throws(DriverError) -> [String]
-  {
+  private static func devices(
+    _ methods: any ACPIDeviceMethods, _ method: String,
+    limit: Int = ThermalLimits.devicesPerTripPoint
+  ) throws(DriverError) -> [String] {
     let elements = try methods.package(method)
-    guard elements.count <= ThermalLimits.devicesPerTripPoint else {
+    guard elements.count <= limit else {
       throw ThermalRefusal.shape(method)
     }
     var paths: [String] = []
@@ -75,12 +83,154 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
     return paths
   }
 
+  /// An integer object exactly as ACPI returned it. Width conversion is
+  /// never applied here because `_TRT` fields are architectural integers,
+  /// not necessarily 32-bit values.
+  private static func integer(_ object: ACPIObject, _ method: String) throws(DriverError) -> UInt64 {
+    guard case .integer(let value) = object else { throw ThermalRefusal.shape(method) }
+    return value
+  }
+
+  /// One namespace reference object exactly as firmware returned it.
+  private static func reference(_ methods: any ACPIDeviceMethods, _ method: String) throws(DriverError)
+    -> String
+  {
+    switch methods.evaluate(method, []) {
+    case .success(.reference(let path)): return path
+    case .success: throw ThermalRefusal.shape(method)
+    case .failure(let error): throw error
+    }
+  }
+
+  /// The name `_STR` gives the zone. ACPI strings are byte strings, usually
+  /// NUL-terminated in the namespace; invalid UTF-8 is malformed evidence,
+  /// not text with replacement characters.
+  private static func name(_ methods: any ACPIDeviceMethods) throws(DriverError) -> String? {
+    guard methods.defines("_STR") else { return nil }
+    switch methods.evaluate("_STR", []) {
+    case .success(.text(let bytes)):
+      let end = bytes.firstIndex(of: 0) ?? bytes.endIndex
+      guard let name = String(bytes: bytes[..<end], encoding: .utf8) else {
+        throw ThermalRefusal.shape("_STR")
+      }
+      return name
+    case .success: throw ThermalRefusal.shape("_STR")
+    case .failure(let error): throw error
+    }
+  }
+
+  /// A temperature interface's answer converted to absolute millidegrees
+  /// Celsius. With `_RTV` nonzero ACPI makes the critical trip point the
+  /// zero point and every other temperature a signed offset below it in
+  /// tenths of a degree. `_CRT` itself is the reference and is therefore
+  /// read as the absolute value that defines that zero point; without it a
+  /// relative zone has no representable temperature scale.
+  private static func temperature(
+    _ object: ACPIObject, _ method: String, relative: Bool, criticalTenths: UInt64?
+  ) throws(DriverError) -> Int {
+    guard relative else { return try millidegrees(object, method) }
+    guard case .integer(let raw) = object, let criticalTenths,
+      criticalTenths <= UInt64(Int64.max)
+    else { throw ThermalRefusal.shape(method) }
+    // Positive values are tenths below critical. A two's-complement
+    // negative value is the only representation of a temperature above it.
+    let tenths = Int64(criticalTenths) - Int64(bitPattern: raw)
+    guard tenths >= 0, tenths <= Int64(UInt32.max) else { throw ThermalRefusal.shape(method) }
+    return Int(tenths) * 100 - 273_150
+  }
+
+  /// One `_ART` table. Every entry is validated; unlike a lenient parser,
+  /// a bad entry is never dropped because dropping it would silently change
+  /// the platform's cooling policy.
+  private static func activeRelationships(_ methods: any ACPIDeviceMethods) throws(DriverError)
+    -> ThermalActiveRelationshipTable?
+  {
+    guard methods.defines("_ART") else { return nil }
+    let objects = try methods.package("_ART")
+    guard let first = objects.first, case .integer(let revision) = first, revision == 0,
+      objects.count - 1 <= ThermalLimits.relationshipEntries
+    else { throw ThermalRefusal.shape("_ART") }
+    var entries: [ThermalActiveRelationship] = []
+    for object in objects.dropFirst() {
+      guard case .package(let fields) = object, fields.count == 13,
+        case .reference(let fan) = fields[0], case .reference(let target) = fields[1]
+      else { throw ThermalRefusal.shape("_ART") }
+      let weight = try integer(fields[2], "_ART")
+      guard weight <= 100 else { throw ThermalRefusal.shape("_ART") }
+      var levels: [UInt32?] = []
+      for fieldObject in fields[3...12] {
+        let level = try field(fieldObject, "_ART")
+        guard level.map({ $0 <= 100 }) ?? true else { throw ThermalRefusal.shape("_ART") }
+        levels.append(level)
+      }
+      guard
+        let entry = ThermalActiveRelationship(
+          fan: fan, target: target, weightPercent: UInt32(weight), maximumLevels: levels)
+      else { throw ThermalRefusal.shape("_ART") }
+      entries.append(entry)
+    }
+    return ThermalActiveRelationshipTable(revision: revision, entries: entries)
+  }
+
+  /// One `_TRT` table. Reserved words are preserved exactly but never
+  /// interpreted.
+  private static func thermalRelationships(_ methods: any ACPIDeviceMethods) throws(DriverError)
+    -> [ThermalRelationship]
+  {
+    guard methods.defines("_TRT") else { return [] }
+    let objects = try methods.package("_TRT")
+    guard objects.count <= ThermalLimits.relationshipEntries else {
+      throw ThermalRefusal.shape("_TRT")
+    }
+    var entries: [ThermalRelationship] = []
+    for object in objects {
+      guard case .package(let fields) = object, fields.count == 8,
+        case .reference(let source) = fields[0], case .reference(let target) = fields[1]
+      else { throw ThermalRefusal.shape("_TRT") }
+      entries.append(
+        ThermalRelationship(
+          source: source, target: target,
+          influenceTenthsKelvinPerWatt: try integer(fields[2], "_TRT"),
+          samplingTenthsOfSecond: try integer(fields[3], "_TRT"),
+          reserved1: try integer(fields[4], "_TRT"),
+          reserved2: try integer(fields[5], "_TRT"),
+          reserved3: try integer(fields[6], "_TRT"),
+          reserved4: try integer(fields[7], "_TRT")))
+    }
+    return entries
+  }
+
+  /// The zone's static firmware evidence and its polling period. `_ART`
+  /// makes every `_ALx` irrelevant by specification, so those lists are
+  /// neither evaluated nor exposed when a relationship table exists.
   private static func trips(_ methods: any ACPIDeviceMethods) throws(DriverError)
     -> (ThermalTrips, UInt32)
   {
-    func trip(_ method: String) throws(DriverError) -> Int? {
-      methods.defines(method) ? try methods.temperature(method) : nil
+    func integerIfDefined(_ method: String) throws(DriverError) -> UInt64? {
+      methods.defines(method) ? try methods.integer(method) : nil
     }
+    let relative = try integerIfDefined("_RTV").map { $0 != 0 } ?? false
+    func critical() throws(DriverError) -> (millidegrees: Int, tenths: UInt64)? {
+      guard methods.defines("_CRT") else { return nil }
+      switch methods.evaluate("_CRT", []) {
+      case .success(.integer(let tenths)) where tenths <= UInt64(UInt32.max):
+        return (try millidegrees(.integer(tenths), "_CRT"), tenths)
+      case .success: throw ThermalRefusal.shape("_CRT")
+      case .failure(let error): throw error
+      }
+    }
+    let criticalTrip = try critical()
+    if relative, criticalTrip == nil { throw ThermalRefusal.shape("_RTV") }
+    func trip(_ method: String) throws(DriverError) -> Int? {
+      guard methods.defines(method) else { return nil }
+      switch methods.evaluate(method, []) {
+      case .success(let object):
+        return try temperature(
+          object, method, relative: relative, criticalTenths: criticalTrip?.tenths)
+      case .failure(let error): throw error
+      }
+    }
+    let relationships = try activeRelationships(methods)
     var active: [ThermalActiveTrip] = []
     for number in UInt8(0)..<10 {
       guard let millidegrees = try trip("_AC\(number)") else { continue }
@@ -88,8 +238,17 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
       active.append(
         ThermalActiveTrip(
           number: number, millidegrees: millidegrees,
-          devices: methods.defines(list) ? try devices(methods, list) : []))
+          devices: relationships == nil && methods.defines(list) ? try devices(methods, list) : []))
     }
+    let minimumThrottle = try integerIfDefined("_MTL")
+    guard minimumThrottle.map({ $0 <= 100 }) ?? true else { throw ThermalRefusal.shape("_MTL") }
+    let passiveCooling = ThermalPassiveCooling(
+      processors: methods.defines("_PSL") ? try devices(methods, "_PSL") : [],
+      thermalConstant1: try integerIfDefined("_TC1"),
+      thermalConstant2: try integerIfDefined("_TC2"),
+      fastSamplingMilliseconds: try integerIfDefined("_TFP"),
+      samplingTenthsOfSecond: try integerIfDefined("_TSP"),
+      minimumThrottlePercent: minimumThrottle)
     var polling: UInt32 = 0
     if methods.defines("_TZP") {
       // Tenths of a second.
@@ -99,8 +258,14 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
     }
     return (
       ThermalTrips(
-        critical: try trip("_CRT"), hot: try trip("_HOT"), passive: try trip("_PSV"),
-        active: active), polling
+        critical: criticalTrip?.millidegrees, hot: try trip("_HOT"), passive: try trip("_PSV"),
+        active: active, warm: try trip("_CR3"), passiveCooling: passiveCooling,
+        activeRelationships: relationships,
+        thermalRelationships: try thermalRelationships(methods),
+        zoneDevices: methods.defines("_TZD")
+          ? try devices(methods, "_TZD", limit: ThermalLimits.zoneDevices) : [],
+        sensorDevice: methods.defines("_TSN") ? try reference(methods, "_TSN") : nil,
+        name: try name(methods), relativeTemperatures: relative), polling
     )
   }
 
@@ -117,7 +282,13 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
         (state.trips, state.polling) = try Self.trips(state.methods)
         state.stale = false
       }
-      temperature = try state.methods.temperature("_TMP")
+      switch state.methods.evaluate("_TMP", []) {
+      case .success(let object):
+        temperature = try Self.temperature(
+          object, "_TMP", relative: state.trips.relativeTemperatures,
+          criticalTenths: state.trips.critical.map { UInt64(($0 + 273_150) / 100) })
+      case .failure(let error): throw error
+      }
     } catch {
       failure = error
       state.stale = true
@@ -245,6 +416,39 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
     finish(outcome)
     if let failure = outcome.failure { return .failure(failure) }
     return reading()
+  }
+
+  /// Evaluates `_SCP` and then re-reads the trip points and relationship
+  /// tables, because firmware is expressly allowed to reassign them from
+  /// the policy. The write is never made while the zone is asleep or after
+  /// removal; limits are unrepresentable outside ACPI's one-through-five
+  /// range because `ThermalCoolingPolicy` is failable.
+  public func setCoolingPolicy(_ policy: ThermalCoolingPolicy) -> Result<Void, DriverError> {
+    let access = running.withLock { running -> Result<any ACPIDeviceMethods, DriverError> in
+      guard let state = running else { return .failure(.deviceRemoved) }
+      if state.phase == .running { return .success(state.methods) }
+      if state.phase == .suspended { return .failure(ThermalRefusal.suspended) }
+      return .failure(.deviceRemoved)
+    }
+    let methods: any ACPIDeviceMethods
+    switch access {
+    case .success(let value): methods = value
+    case .failure(let error): return .failure(error)
+    }
+    guard methods.defines("_SCP") else {
+      return .failure(.unsupported("the thermal zone has no cooling-policy method"))
+    }
+    switch methods.evaluate(
+      "_SCP", [policy.mode.rawValue, policy.acousticLimit, policy.powerLimit])
+    {
+    case .success(.none): break
+    case .success: return .failure(ThermalRefusal.shape("_SCP"))
+    case .failure(let error): return .failure(error)
+    }
+    let outcome = read(everything: true, rearm: false)
+    finish(outcome)
+    if let failure = outcome.failure { return .failure(failure) }
+    return .success(())
   }
 
   public func stop(reason: StopReason) async -> Result<Void, DriverError> {

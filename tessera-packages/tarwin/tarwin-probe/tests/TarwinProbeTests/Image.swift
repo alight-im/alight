@@ -129,7 +129,34 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
     #expect(manifest?.hook == .tracepoint)
     #expect(manifest?.hookIdentifier == 44)
     #expect(manifest?.worstCaseCost == 19)
+
+    let signedTrain = probeSignedImageTrain(length: UInt64(bytes.count)) { bytes[Int($0)] }
+    #expect(signedTrain?.architecture == architecture)
+    #expect(signedTrain?.train == ProbeTrainVersion(year: 26, month: 11, week: 1))
   }
+}
+
+@Test func signedImageTrainExtractionRequiresTheWholeCanonicalManifest() {
+  let bytes = makeProbeELF(architecture: .x64)
+  #expect(probeSignedImageTrain(length: UInt64(bytes.count)) { bytes[Int($0)] } != nil)
+
+  // The train fact is extracted only from the complete canonical manifest,
+  // never from the three bytes alone. Corrupting the hardening word therefore
+  // makes the fact unavailable even though the train bytes still read as the
+  // fixture train.
+  var hardeningDamaged = bytes
+  hardeningDamaged[0x1010 + 12] = 0xff
+  #expect(probeSignedImageTrain(length: UInt64(hardeningDamaged.count)) {
+    hardeningDamaged[Int($0)]
+  } == nil)
+
+  var malformed = bytes
+  malformed[0x1010] = 0
+  #expect(probeSignedImageTrain(length: UInt64(malformed.count)) { malformed[Int($0)] } == nil)
+
+  var unknownTarget = bytes
+  put16(&unknownTarget, 18, 1)
+  #expect(probeSignedImageTrain(length: UInt64(unknownTarget.count)) { unknownTarget[Int($0)] } == nil)
 }
 
 @Test func probeELFImageRejectsWrongContainerTargetAndEntryOutsideCode() {

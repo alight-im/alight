@@ -35,6 +35,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           root platform gate in this interval; no physical IOAPIC or VT-d routing
           acceptance is claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the change of 16203; read, not run), §18.4. The x64 FRED
@@ -44,6 +45,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           IDT/SYSCALL evidence remains separate, and no physical FRED machine or full
           nested-event conformance claim is made. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the change of 16155; read, not run), §18. The hosted
@@ -54,6 +56,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           real interrupt controllers, trap admission and target exception suites of the
           section remain incomplete. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15321, AA-085; read, not run), §18.3.
@@ -68,6 +71,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           Cross-core shootdown coordination remains composition work; the audit
           did not run the claimed target probe. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the changes of 15178 and 15214; read, not run),
@@ -86,6 +90,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           visible to the profile checker but changes no behavior. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the change of 14913; read, not run): the kernel call
@@ -95,6 +100,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           only in this round; the entry is refined when section 18 is next
           re-read. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13382, AA-075; read, not run), §18.1's
@@ -107,6 +113,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           serialization, multi-ITS membership, table memory and vCPU residency
           remain composition policy with no production caller. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (AX-067 and AA-073, the changes of 13009 and 13057;
@@ -127,6 +134,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           and direct injection itself remain uncomposed, and QEMU here still does
           not model it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §18.1: pseudo-NMI plan
@@ -143,6 +151,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           verify: a device raising its own MSI through GITS_TRANSLATER, and GICv4.1
           direct injection, which QEMU 6.2 does not model.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §18.2 rule 1: the acknowledge-and-mask, post, complete-and-unmask state
@@ -169,6 +178,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           remapping. Gap: none of them is called outside `tarwin-arch-hosted`,
           so it is not yet the `allocate` closure above.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
@@ -239,6 +249,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           other hart has left, with SFENCE.VMA and, on a QEMU with Svinval, with
           SINVAL.VMA. Gap: nothing in a linked kernel sends a shootdown.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
@@ -256,6 +267,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           value. Gap: nothing consumes `terminateUserMappings` to end a process
           or to write that crash report.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2460: the hosted machine has §18.4 and §18.5 as a machine model:
@@ -272,6 +284,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           the hosted kernel (`tessera/build/tarwin-hosted`) installs no exception
           handler and resolves no memory error, so the gap above stands there too.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §18.2 rule 1 has run against one emulated interrupt controller:
@@ -284,6 +297,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           unmeasured, and no message-signalled interrupt has been delivered to a
           driver on a target.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2594 (AH-030, landed at 2585), §18.3: the hosted port has translation
@@ -303,12 +317,14 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           that can go stale, hosted or real, and the gap above (no scheduler
           calls a switch, nothing advances or acknowledges an epoch) stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 2750 (every search below
           is over the sources, not the tests, of `tessera-packages/tarwin` and
           `tessera-packages/tessera/build`). What the earlier entries did not say:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §18.1, x64 row ("Interrupt remapping is mandatory: devices cannot
@@ -344,6 +360,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             and the RISC-V IOMMU install no interrupt tables, and nothing has
             run against an emulated or physical unit.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
@@ -355,6 +372,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             anything but its tests; the interrupt files are driven on a target
             only by the IPI probe (AR-054, below).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.1, aarch64 row ("pseudo-NMI for the watchdog and profiling"):
@@ -368,6 +386,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             pseudo-NMI in the linked kernel. GICv4.1 is on the hypervisor's side
             (`tarwin-hv/Sources/TarwinHV/GICv4.swift`, see §23).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.3 ("`invlpgb` and `tlbsync` on x64 CPUs that support them,
@@ -385,6 +404,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             architecture package, so `tarwin-mm` revokes through none of them,
             and "IPIs otherwise" has run only in the probes above.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.4 had no entry for the three targets. "Exception entry saves the
@@ -420,6 +440,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             dispositions halt as well: no handler of §18.2 or §18.5 is behind
             them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.5 ("Correctable memory errors are counted per page; a page whose
@@ -434,6 +455,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             architecture classifiers above produce actions no source reads. So no
             page of a running kernel is counted or retired.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.5 ("the crash handler records a crash report for it (section
@@ -451,6 +473,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             (`tarwin-trace/Sources/TarwinTrace/Diagnostics.swift:50`), reached
             by no machine-check handler (gap (c) of §18.4).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 5046 (searches as at
@@ -459,6 +482,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           test was run in this round. What changed since 2750, and what did
           not:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §18.4 ("Kernel faults are either expected faults in copy routines
@@ -483,6 +507,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             started by this composition"), so the stop IPI of §18.3 has no
             caller there either.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.2 rule 1, in the native device space (DV-099, the change
@@ -508,6 +533,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             interrupt has posted a packet to a port through this path. (3)
             Rule 2 (5 µs) is unmeasured, as before.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.2 rule 1, two mechanisms. The older one is still on main:
@@ -533,6 +559,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             aarch64) exercises the mechanism the rule no longer describes; the
             mechanism it describes has host tests only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.2 rule 3 ("allocated per `DeviceSlot`, routed to the CPUs on
@@ -560,6 +587,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `:124`, `:138`) are still called by nothing outside
             `tarwin-arch-hosted`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.1, x64 row, and rule 3's remapping: unchanged.
@@ -570,6 +598,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             admission predicate
             (`tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:53`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.1, rv64 and aarch64 rows: unchanged. `RvWiredMSI`
@@ -581,6 +610,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `GICPriority.swift:73`, `:144`; the `:63` cited above was the line
             at 2180).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.3: unchanged. The live-edit sequences
@@ -601,6 +631,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             without a flush have run in the probes cited above and in no
             kernel, as section 12 records for the scheduler itself.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.5: unchanged. `MonitoredPageArena`
@@ -624,6 +655,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             kernel memory it panics" has a cause for: nothing reads the error
             record to tell a memory error from another machine check.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 11796 (AA-068, the change of 11752; read,
@@ -647,6 +679,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           termination, retirement or the `uncorrectableMemoryError` panic. The
           §18.5 composition gaps above are unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
@@ -654,6 +687,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           that supplies its interrupt hardware"; for the processor's own timer
           it now has one.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ aarch64: the GICv3 distributor and redistributors are found in the
@@ -671,6 +705,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             interrupt enabled in `sie` (`ArchRv64.swift:155`); a hart's timer
             does not pass through the IMSIC, so no AIA code is involved.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps (§18.1): the timer is the one interrupt each composition
@@ -682,6 +717,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             that raises one (§30's watchdog gap). The remapping gap of 2750 and
             5046 stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap (§5.2, "ACPI 6.4 or later on UEFI systems; device tree ...
@@ -693,6 +729,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             walk also takes a controller only at depth one below the root, the
             place QEMU's `virt` puts it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.2 to §18.5: unchanged. No `Interrupt` object exists in the
@@ -700,6 +737,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             of §18.2 rule 1 (TW-045) still runs on no target; §18.3: one
             processor, no IPI.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §18.4 ("Exception entry saves the interrupted context ... and
@@ -709,6 +747,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             calls `runThreadWork`), the first preemption point of a linked
             kernel (§12).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 8116 (DV-113 and DV-114, the changes of 7945 and 8057;
@@ -739,6 +778,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           with host evidence only. No table is exercised against an emulated or
           real IOMMU.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9418 (AA-064, the change of 9294; read), §18.1 ("aarch64
@@ -753,6 +793,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           timers' interrupts and the first non-secure watchdog. What it cannot
           read it refuses; it maps and writes nothing.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification: where the kernel learns the
@@ -761,6 +802,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             by the row: lookups by interrupt-parent phandle, GICv2m frames and
             memory-mapped timer blocks.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands, stated by the row itself. No source outside
@@ -771,6 +813,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             `:200`), so an aarch64 machine described by ACPI alone still takes
             no interrupt in it, which §5.2 requires of UEFI systems.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9418 (AX-059, the change of 9323; read, the probe not
@@ -795,6 +838,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           monitor and takes three of them on vector 18; `platform-tests.sh:35`
           runs it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AX-059: the registers, the
@@ -806,6 +850,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             ending the kernel, which §10.3 and §18.4 already allow. No text
             was changed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside the file, its tests and
@@ -819,6 +864,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             The change adds nothing for aarch64 or rv64. `MachineCheckTests`
             was run here (see the header); the QEMU probe was not.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 13150 (AA-074, the change of 13150; read, tests not run),
@@ -835,5 +881,6 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
           invalidation composition calls it. This is a more exact primitive, not a
           running §18.3/§23.1 path. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

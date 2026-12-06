@@ -229,6 +229,14 @@ func printMetadata(_ metadata: TrainReleaseMetadata) {
   print("system call table \(hex(metadata.systemCallTable))")
   print("package digest \(hex(metadata.packageDigest))")
   print("package bytes \(metadata.packageBytes)")
+  print("kernel or system-call table changed: \(metadata.kernelChanged ? "yes" : "no")")
+  print("firmware changed: \(metadata.firmwareChanged ? "yes" : "no")")
+  print("tarboot changed: \(metadata.tarbootChanged ? "yes" : "no")")
+  print("signed train window \(metadata.trainWindow.count)")
+  for index in 0..<metadata.trainWindow.count {
+    let windowTrain = metadata.trainWindow[index]
+    print("window train \(windowTrain.year).\(windowTrain.month).\(windowTrain.week)")
+  }
   print("editions \(metadata.editions.count)")
   for edition in metadata.editions {
     print("\(hex(edition.baseRoot))\t\(edition.imageSize)\t\(hex(edition.imageDigest))")
@@ -424,6 +432,14 @@ func printReport(_ report: TrainPublicationReport) {
   print("train \(report.train.year).\(report.train.month).\(report.train.week)")
   print("system root \(hex(report.systemRoot))")
   print("security version \(report.securityVersion)")
+  print("kernel or system-call table changed: \(report.kernelChanged ? "yes" : "no")")
+  print("firmware changed: \(report.firmwareChanged ? "yes" : "no")")
+  print("tarboot changed: \(report.tarbootChanged ? "yes" : "no")")
+  print("signed train window \(report.trainWindow.count)")
+  for index in 0..<report.trainWindow.count {
+    let windowTrain = report.trainWindow[index]
+    print("window train \(windowTrain.year).\(windowTrain.month).\(windowTrain.week)")
+  }
   print("whole image \(report.wholeImageBytes) bytes")
   print("delta editions \(report.deltaBases.count)")
 }

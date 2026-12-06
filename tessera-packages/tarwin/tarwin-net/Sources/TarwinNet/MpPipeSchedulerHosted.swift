@@ -111,6 +111,14 @@ struct MpPipeScheduler {
     core.subflowAcknowledged(id, bytes: bytes, memory.storage)
   }
 
+  /// Append contiguous connection-level data, all of it or none. This is
+  /// the composition primitive: exactly one copy into the fixed send ring,
+  /// with no collection adaptation or temporary allocation.
+  @discardableResult
+  mutating func write(_ data: PacketBytes) -> Bool {
+    core.write(data, memory.storage)
+  }
+
   /// Append connection-level data, all of it or none. The endpoint copy
   /// into kernel memory remains hosted here; the fixed ring is the state
   /// that no longer grows behind the admission budget. Already contiguous

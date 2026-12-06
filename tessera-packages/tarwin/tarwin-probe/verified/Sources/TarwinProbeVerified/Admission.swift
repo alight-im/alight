@@ -40,6 +40,12 @@ public enum ProbeWireAdmission: Equatable, Sendable {
   case imageRevoked(ProbeBuildIdentifier)
   /// Either half of the hybrid signature does not verify over the exact bytes.
   case signatureInvalid
+  /// The trust source has no installed train fact to compare the signed
+  /// manifest against.
+  case trainUnavailable
+  /// The signed manifest's train is not exactly the trust source's current
+  /// train, or no canonical train fact can be extracted from the image.
+  case trainMismatch
   /// The bytes are authentic, but the ELF half is not the compile service's
   /// canonical probe image for this architecture.
   case malformedImage
@@ -79,6 +85,8 @@ public func admitVerifiedProbeAttachWire<Trust: ProbeVerificationTrust>(
   case .signerRevoked: return .signerRevoked
   case .imageRevoked(let revoked): return .imageRevoked(revoked)
   case .signatureInvalid: return .signatureInvalid
+  case .trainUnavailable: return .trainUnavailable
+  case .trainMismatch: return .trainMismatch
   }
 
   switch inspectCanonicalProbeImage(

@@ -338,6 +338,37 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
   }
 
+  func testDirectMemoryWriteAndReadAreThePipeBytePrimitives() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+
+    let roomBefore = pipe.sendBufferRemaining
+    let written: [UInt8] = [1, 2, 3, 4, 5]
+    written.withUnsafeBytes { raw in
+      XCTAssertTrue(pipe.write(PacketBytes(raw)))
+    }
+    XCTAssertEqual(pipe.sendBufferRemaining, roomBefore - written.count)
+
+    let payload: [UInt8] = [9, 8, 7, 6, 5, 4]
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: payload, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    var first = [UInt8](repeating: 0, count: 3)
+    let peeked = first.withUnsafeMutableBytes { pipe.peek(upTo: 6, into: $0) }
+    XCTAssertEqual(peeked, 3)
+    XCTAssertEqual(first, Array(payload.prefix(3)))
+    XCTAssertEqual(pipe.readableBytes, payload.count)
+    let read = first.withUnsafeMutableBytes { pipe.read(upTo: 6, into: $0) }
+    XCTAssertEqual(read, 3)
+    XCTAssertEqual(first, Array(payload.prefix(3)))
+    XCTAssertEqual(pipe.readableBytes, payload.count - 3)
+    var second = [UInt8](repeating: 0, count: 3)
+    let rest = second.withUnsafeMutableBytes { pipe.read(upTo: 3, into: $0) }
+    XCTAssertEqual(rest, 3)
+    XCTAssertEqual(second, Array(payload.suffix(3)))
+    XCTAssertEqual(pipe.readableBytes, 0)
+  }
+
   func testAdoptReceiveBufferBeyondCreationMemoryIsRefused() {
     var pipe = MpPipe(
       session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1),
@@ -550,6 +581,17 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(pipe.fastClosed)
     XCTAssertEqual(pipe.drainControl(), [.fastClose])
     XCTAssertFalse(pipe.write([1][...]))
+  }
+
+  func testTakeControlDrainsTheFixedMemoryControlPrimitive() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpFastClose(receiverKey: clientKey).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.takeControl(), .fastClose)
+    XCTAssertNil(pipe.takeControl())
+    XCTAssertTrue(pipe.drainControl().isEmpty)
   }
 
   func testInboundFastcloseResetsAllSubflowsAndRetriesBackpressure() {

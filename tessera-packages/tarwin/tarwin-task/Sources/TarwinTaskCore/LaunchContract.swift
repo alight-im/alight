@@ -58,6 +58,31 @@ public struct SyscallRange: Equatable, Sendable {
   }
 }
 
+/// Immutable user shadow-stack configuration recorded at process creation.
+///
+/// This is machine capability evidence, not a per-process security preference:
+/// x64 CET user shadow stacks and rv64 Zicfiss are part of the admitted baseline
+/// and must always be active; aarch64 GCS is the specification's optional
+/// supplement to pointer-authenticated returns, so it is active exactly when the
+/// machine evidence says the hardware mechanism exists. There is deliberately
+/// no initializer that can turn an available mechanism off for one process.
+public struct ProcessShadowStackConfiguration: Equatable, Sendable {
+  public let isa: TaskISA
+  public let userShadowStackActive: Bool
+
+  public init?(isa: TaskISA, hardwareShadowStackPresent: Bool) {
+    switch isa {
+    case .aarch64:
+      self.isa = isa
+      userShadowStackActive = hardwareShadowStackPresent
+    case .x64, .rv64:
+      guard hardwareShadowStackPresent else { return nil }
+      self.isa = isa
+      userShadowStackActive = true
+    }
+  }
+}
+
 public struct ProcessKey128: Equatable, Sendable {
   public let low, high: UInt64
 
@@ -120,6 +145,7 @@ public struct ProcessLaunchContract: Equatable, Sendable {
   public let keys: ProcessKeySet
   public let memoryTagging: MemoryTaggingMode
   public let vscale: UInt16
+  public let shadowStackConfiguration: ProcessShadowStackConfiguration
   public let syscallRange: SyscallRange
   public let bootstrapChannel: UInt64
   public let startupHandles: UInt32
@@ -141,6 +167,7 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     keys: ProcessKeySet,
     memoryTagging: MemoryTaggingMode,
     vscale: UInt16,
+    shadowStackConfiguration: ProcessShadowStackConfiguration,
     syscallRange: SyscallRange,
     bootstrapChannel: UInt64,
     startupHandles: UInt32,
@@ -152,7 +179,8 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     requiredIsaFeatures: UInt64 = 0
   ) {
     guard identity.process != 0, bootstrapChannel != 0, launchResource != 0, addressSpace != 0, handleTable != 0, processHandle != 0, launcherChannel != 0,
-      keys.independent, entitlements & ~entitlementCeiling == 0
+      keys.independent, entitlements & ~entitlementCeiling == 0,
+      shadowStackConfiguration.isa == isa
     else { return nil }
     if memoryTagging != .disabled {
       guard isa == .aarch64 else { return nil }
@@ -163,6 +191,7 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     self.keys = keys
     self.memoryTagging = memoryTagging
     self.vscale = vscale
+    self.shadowStackConfiguration = shadowStackConfiguration
     self.syscallRange = syscallRange
     self.bootstrapChannel = bootstrapChannel
     self.startupHandles = startupHandles

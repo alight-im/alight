@@ -26,7 +26,10 @@ func probeIdentifierBytes(_ identifier: ProbeBuildIdentifier) -> [UInt8] {
 private func probeRevocationWire(
   identifiers: [[UInt8]], deviceSerials: [[UInt8]]
 ) -> [UInt8] {
-  var bytes: [UInt8] = [0x54, 0x52, 0x56, 0x31, 26, 11, 1, 0]
+  var bytes: [UInt8] = [
+    0x54, 0x52, 0x56, 0x31, verifiedTestTrain.year, verifiedTestTrain.month,
+    verifiedTestTrain.week, 0,
+  ]
   appendLe32(UInt32(identifiers.count), into: &bytes)
   appendLe32(UInt32(deviceSerials.count), into: &bytes)
   appendLe32(0, into: &bytes)

@@ -31,6 +31,7 @@ enum SpecAudit13VirtualMemory {
           outside the memory lock rather than spinning inside it. Host mechanism and
           scale evidence only; no linked-kernel pressure loop ran. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the changes of 16165 and 16192; read, not run), §13.8 and
@@ -43,6 +44,7 @@ enum SpecAudit13VirtualMemory {
           rotating class. Both are host mechanisms; native tagged memory and target
           reclamation evidence remain open. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15938, 15981, 15984, 16052, 16128, 16140 and
@@ -59,6 +61,7 @@ enum SpecAudit13VirtualMemory {
           Host scale tests only; no linked kernel pressure thread or page-table
           composition completed end to end. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15723, RC-020; read, not run),
@@ -72,6 +75,7 @@ enum SpecAudit13VirtualMemory {
           Host tests only; no kernel reclaim policy invokes the pass. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15746, RC-021 and RC-022; read, not
@@ -89,6 +93,7 @@ enum SpecAudit13VirtualMemory {
           memory. Host tests only; no linked-kernel reclaim loop. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15771, MM-244; read, not run),
@@ -106,6 +111,7 @@ enum SpecAudit13VirtualMemory {
           (`tarwin-mm/virt/Sources/TarwinMMVirt/VirtFaultDirector.swift`,
           `VirtHandoffLedger.swift`). Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15632, 15669 and 15694; read, not
@@ -121,6 +127,7 @@ enum SpecAudit13VirtualMemory {
           only; the fault director remains uncomposed into the linked kernel.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the change of 15593, MM-240 and MM-241; read, not
@@ -144,6 +151,7 @@ enum SpecAudit13VirtualMemory {
           only; the fault director is still uncomposed into the linked kernel.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15433, 15483, 15504, 15450 and 15496;
@@ -166,6 +174,7 @@ enum SpecAudit13VirtualMemory {
           tests only; nothing of it is called from the linked kernel. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15293, RC-014 to RC-016; read, not
@@ -179,6 +188,7 @@ enum SpecAudit13VirtualMemory {
           colder-first/frozen-first compression ordering. It remains uncomposed:
           no pressure thread calls the executor outside tests. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the changes of 15138 and 15177, RC-001 to RC-013;
@@ -202,6 +212,7 @@ enum SpecAudit13VirtualMemory {
           defect: central RC-004 still states the superseded age-4/age-7 and
           half-threshold rule; see §38. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14781 (the change of 14724, AA-083; filtered host tests run
@@ -219,6 +230,7 @@ enum SpecAudit13VirtualMemory {
           the aarch64 kernel composition defect of section 6 remains independently
           open. Section 19 has the device-register half. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13392, MM-232; `SharedVirtualTests` run
@@ -235,6 +247,7 @@ enum SpecAudit13VirtualMemory {
           layer's PASID admission still does not bind a device to this space outside
           tests, so no driver or linked kernel reaches the path. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Since MM-221 a native composition exists for Memory objects and the
@@ -255,6 +268,7 @@ enum SpecAudit13VirtualMemory {
           supplies file backing, the pressure thread or reclamation waits
           through it; one lock serializes every Memory call and every fault.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Since MM-222 that composition publishes, settles and revokes user
@@ -280,6 +294,7 @@ enum SpecAudit13VirtualMemory {
           object's handle at either end, and an unmap of one interior page splitting
           it back into base pages.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Corrected at 2524 (TW-032): §13.3 and §25.4 now state that creating a
@@ -289,6 +304,7 @@ enum SpecAudit13VirtualMemory {
           (MM-068), and what 16-libtessera.md requires of `Memory.create` and
           `Memory.setCachePolicy`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.1: address-space identifiers across `tarwin-mm` and the arch packages.
@@ -303,6 +319,7 @@ enum SpecAudit13VirtualMemory {
           The image region these 28 bits must fit was corrected by TW-030; see
           Appendix A; `userRegion` follows it (MM-192).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.5: the fault entry is `UserAddressSpace.handlePageFault`
@@ -313,6 +330,7 @@ enum SpecAudit13VirtualMemory {
           retired extent by `KernelStackTable.diagnoseFault`
           (`tarwin-mm/Sources/TarwinMM/KernelStacks.swift`, MM-187).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.2 ("use large pages transparently when a mapping is aligned and fully
@@ -322,6 +340,7 @@ enum SpecAudit13VirtualMemory {
           `PageFaultEntry.swift` `largePagePlacement`, MM-188). Covered by
           `faultsIntoAFragmentedPoolStillCompleteALargePage` on all three ISAs.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The seven Memory suite keys (`memory.cow`, `.file`, `.compression-swap`,
@@ -335,6 +354,7 @@ enum SpecAudit13VirtualMemory {
           translation, so they are not evidence for the installed translation, the
           hardware tag fault or an IOMMU.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • aarch64 has the decoding (AA-053): `armMemoryFault`
@@ -355,6 +375,7 @@ enum SpecAudit13VirtualMemory {
           `handlePageFault` or the stack diagnosis in a running kernel: the linked
           kernel has no user address space and its exception dispatch halts.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The step after the fault entry exists since this request (MM-208 to
@@ -376,6 +397,7 @@ enum SpecAudit13VirtualMemory {
           `revokeWritableTranslations` and the pressure thread's reclaim step still
           reach no table, and nothing has run on a machine with translation on.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
@@ -398,11 +420,13 @@ enum SpecAudit13VirtualMemory {
           `MemoryTags.swift:11` (`userTagCheckMode`),
           `tarwin-arch-aarch64/Sources/TarwinArchAarch64/MemoryTagging.swift:9`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.4 rule 1 as corrected at 2443 (TW-026): a Write and Execute request
           returns `NotEntitled` for every caller, `MemoryCalls.swift:1390`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.10 rule 2 ("The kernel signals pressure levels `Warning` and
@@ -415,6 +439,7 @@ enum SpecAudit13VirtualMemory {
           Gap: nothing conforms to `MemoryPressureMachine` outside the tests,
           so no kernel source writes the event to a process's System channel.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.7 ("written to an encrypted swap file on TRFS"): `Swap.swift` encrypts
@@ -425,6 +450,7 @@ enum SpecAudit13VirtualMemory {
           (`trfs/tests/BlockGuest`, ST-056). Gap: no kernel composition opens
           the swap file at boot or calls these from the reclaim path.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2541, clause by clause, looking for the caller of each rule
@@ -437,6 +463,7 @@ enum SpecAudit13VirtualMemory {
           `MemoryCalls.swift:1758`; §13.14 code page tables read-only after boot
           `KernelAddressSpace.swift:264` (`finishBoot`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.9 and §13.4 ("Stacks 30", "Heap regions (allocator spans) 30";
@@ -472,6 +499,7 @@ enum SpecAudit13VirtualMemory {
           kernel composition or driver route calls it yet, so no address space on a
           target sits at a drawn position.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
@@ -494,6 +522,7 @@ enum SpecAudit13VirtualMemory {
           (`AddressSpace.swift:39`, `kernelAddressWidth`) are installed by no
           composition.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.1 aarch64: the translation control fixes both halves at 48 bits
@@ -503,6 +532,7 @@ enum SpecAudit13VirtualMemory {
           the range user mappings may take (`validUserAddressWidth`
           `AddressSpace.swift:19`, `userRegion`). Consistent.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §13.11 ("synchronous for system processes, drivers and
@@ -527,6 +557,7 @@ enum SpecAudit13VirtualMemory {
           Gap: no source outside `tarwin-arch-hosted` uses it; tarwin-mm's tag
           policy, pagers and heap are not yet run against it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.13, the memory terms: `KernelMemorySpace` keeps each address
@@ -550,6 +581,7 @@ enum SpecAudit13VirtualMemory {
           per-device-class limit "set by system policy" has no source:
           `setFootprintLimit` has no caller.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §13.14 ("maps its code read-execute with BTI or IBT landing pads"),
@@ -571,6 +603,7 @@ enum SpecAudit13VirtualMemory {
           the build refuses an image with a NOTRACK branch (`build-kernel.sh:217`).
           What remains:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ rv64 asks for its own pads but nothing checks the answer. Each hart's
@@ -586,6 +619,7 @@ enum SpecAudit13VirtualMemory {
             without pads; and §5.1's SBI 2.0 baseline does not contain the
             extension: open question 12.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ x64 enforcement has not run: the emulator the boot check uses does
@@ -593,12 +627,14 @@ enum SpecAudit13VirtualMemory {
             without it although §5.1 makes indirect-branch tracking in supervisor
             mode required.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The link check sees code addresses stored in data. An address formed
             relative to the program counter in hand-written assembly has no
             relocation and is not checked.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Re-read at 4824, clause by clause, caller by caller (last re-read at
@@ -611,6 +647,7 @@ enum SpecAudit13VirtualMemory {
           `tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift`, and the
           lines given here are those of 4824. Status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Who composes what. Three compositions use `tarwin-mm`. The W1
@@ -624,6 +661,7 @@ enum SpecAudit13VirtualMemory {
             (`Sources/TarwindKernel/MemoryObjects.swift:132`) and constructs
             `MemorySyncCalls` (`Calls.swift:542`, dispatched at `:631`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.3, §13.4 in the hosted kernel: the calls decide over records and
@@ -649,6 +687,7 @@ enum SpecAudit13VirtualMemory {
             mapped. `MemoryComposition` is built with no backing provider
             (`Kernel.swift:138`, `:145`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.3 entitlement in the hosted kernel: `callerEntitlements`
@@ -662,6 +701,7 @@ enum SpecAudit13VirtualMemory {
             `NotEntitled`" does not hold; which launches leave the set nil was
             not traced here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.9: `placeDynamically` (`MemoryCalls.swift:583`) takes a nonzero
@@ -681,6 +721,7 @@ enum SpecAudit13VirtualMemory {
             linked kernel (`Bootstrap.swift:181`, the stream "Tarwin 1.0
             kernel startup ranges").
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.5: `handlePageFault`
@@ -697,6 +738,7 @@ enum SpecAudit13VirtualMemory {
             resolver still has no production caller. `readAheadPages` (`:66`)
             is called at `MemoryObject.swift:2560`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.6, §13.7: the hosted kernel creates no compressed page and no
@@ -709,6 +751,7 @@ enum SpecAudit13VirtualMemory {
             `BootSwapKey`, `trfsSwapOut` and `TrfsSwapStore` have no caller
             outside tests. Gap that stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.10 in the hosted kernel. `serviceMemoryPressure`
@@ -747,6 +790,7 @@ enum SpecAudit13VirtualMemory {
             `criticalPressureAction` (`:311`) still have no caller outside
             tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.13 in the hosted kernel: the footprint is computed by the
@@ -764,6 +808,7 @@ enum SpecAudit13VirtualMemory {
             process after a system call that mutates; its cost follows the
             number of processes and objects, not the call.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.11, §13.12: unchanged. `userTagCheckMode`, `userCopyTagsValid`
@@ -772,6 +817,7 @@ enum SpecAudit13VirtualMemory {
             `armMTEWriteUserTagCheckMode` has none at all. The hosted copy
             routines check no tag.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.14 in the linked kernel. Present: the direct map of every
@@ -790,6 +836,7 @@ enum SpecAudit13VirtualMemory {
             `kernelDirectMapBlockLength` (`:308`) still have no caller: the
             linked kernel chooses its direct-map leaves itself.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Outside §13 but found on the way:
@@ -799,6 +846,7 @@ enum SpecAudit13VirtualMemory {
             hard-coded paths forbids ("A hard-coded fallback behind an
             environment variable is still a hard-coded path").
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 5259 (MM-202 to MM-205, the change of 5177; read, tests not
@@ -823,6 +871,7 @@ enum SpecAudit13VirtualMemory {
           writer of section 25.2.1" as MM-202 intends. What the entries above say of §13.2
           to §13.5 on the hosted machine's tables is unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded with MM-212 to MM-214 (hosted tests and the aarch64 probe run).
@@ -855,6 +904,7 @@ enum SpecAudit13VirtualMemory {
           CPU, so the inner-shareable invalidation was never observed to reach
           a second one.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 8116 (MM-217, the changes of 7913 and 8086; read, probes
@@ -874,6 +924,7 @@ enum SpecAudit13VirtualMemory {
           (`tessera/build/tarwin-kernel` has no call). The two new probes are in
           no entry of the host-suite registry (section 34).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9032 (AH-066, the change of 8950; read), §13.6 ("the kernel
@@ -895,6 +946,7 @@ enum SpecAudit13VirtualMemory {
           lacks, the case of RVA23S64 with Svade only and of aarch64 without
           hardware management.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AH-066: a large page has one
@@ -902,6 +954,7 @@ enum SpecAudit13VirtualMemory {
             the union. The specification says nothing of marks; no
             contradiction was found.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands. `collectMarks`, `setMarks` and
@@ -910,6 +963,7 @@ enum SpecAudit13VirtualMemory {
             compression, swap and reclamation choose cold pages without
             reading these marks. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Read at 10241 (MM-221 and MM-222, the change of 10233, whose author
@@ -935,6 +989,7 @@ enum SpecAudit13VirtualMemory {
           `tarwin-ipc/ring-memory/.../PortRingPins.swift:393`) call
           `MemoryComposition`'s. The status word stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Finding, citations (the rows are their writer's to correct).
@@ -949,6 +1004,7 @@ enum SpecAudit13VirtualMemory {
             is therefore a choice where section 13.5 is silent, which is what
             a row is for, but not a requirement the section states.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Finding: a test of the change fails here, about every second
@@ -987,6 +1043,7 @@ enum SpecAudit13VirtualMemory {
             and the four-thread serialization test) passes after the change.
             `MemorySpaceBenchmarkTests` and `check-embedded.sh` were not run.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 11326 (MM-225, the change of 11310; read, tests not run),
@@ -1008,6 +1065,7 @@ enum SpecAudit13VirtualMemory {
           (event delivery, termination, footprint publication and the rule 5
           panic), and no target runs compression or swap. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13130 (MM-231, the change of 13130; read, tests not run) and
@@ -1033,5 +1091,6 @@ enum SpecAudit13VirtualMemory {
           virtual addressing at all. The clause remains package mechanism plus
           conformance-guest evidence, not a running kernel path. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

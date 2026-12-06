@@ -100,6 +100,43 @@ final class IdleGovernorTests: XCTestCase {
     }
   }
 
+  func testCompletedIdleResidenciesShapeLaterStateSelection() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    XCTAssertEqual(heart.blockRunning(now: 10), .enteredIdle(from: 7))
+    XCTAssertEqual(heart.wake(7, now: 110), .leftIdle(to: 7))
+    XCTAssertEqual(heart.idlePredictor.completedIntervals, 1)
+    XCTAssertEqual(heart.blockRunning(now: 120), .enteredIdle(from: 7))
+
+    let states = [
+      IdleState(power: 2, entryLatency: 1, exitLatency: 10, targetResidency: 0),
+      IdleState(power: 1, entryLatency: 1, exitLatency: 10, targetResidency: 500),
+    ]
+    states.withUnsafeBufferPointer { buffer in
+      let learned = prepareIdleGovernor(
+        heart: &heart, now: 120, nextWakeAt: 1_120, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(learned.predictedIdleNS, 100)
+      XCTAssertEqual(learned.state, 0)
+
+      let capped = prepareIdleGovernor(
+        heart: &heart, now: 120, nextWakeAt: 150, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(capped.predictedIdleNS, 30)
+    }
+
+    XCTAssertEqual(heart.wake(7, now: 130), .leftIdle(to: 7))
+    XCTAssertEqual(heart.blockRunning(now: 140), .enteredIdle(from: 7))
+    states.withUnsafeBufferPointer { buffer in
+      let shortened = prepareIdleGovernor(
+        heart: &heart, now: 140, nextWakeAt: nil, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertLessThan(shortened.predictedIdleNS, 100)
+      XCTAssertEqual(shortened.state, 0)
+    }
+  }
+
   func testStatefulMachineReceivesArmedStateOnlyOnce() {
     let machine = StatefulIdleMachine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)

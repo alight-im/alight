@@ -108,6 +108,26 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertNotEqual(observed, 0)
   }
 
+  /// Idle-residency learning is on every transition out of idle. It must stay
+  /// constant-time after a long history: the predictor keeps one fixed EWMA
+  /// and no interval log whose length could enter the dispatch critical path.
+  func testIdlePredictionBenchmarkAfterLongHistory() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+
+    var now = UInt64(0)
+    measureOperations {
+      for step in 0..<2_048 {
+        now += 10
+        XCTAssertEqual(heart.blockRunning(now: now), .enteredIdle(from: 1))
+        now += UInt64(10 + step % 17)
+        XCTAssertEqual(heart.wake(1, now: now), .leftIdle(to: 1))
+      }
+    }
+    XCTAssertGreaterThanOrEqual(heart.idlePredictor.completedIntervals, 2_048)
+  }
+
   /// Tickless timer composition runs immediately after selection on a real
   /// CPU. At a full resident set it must use the same indexed ready ordering
   /// rather than scanning every slot merely to find the strongest competitor.

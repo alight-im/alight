@@ -26,6 +26,7 @@ enum SpecAudit14KernelMemoryAllocation {
           error rather than an occasion to substitute a fixed tag. This is hosted
           composition evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (the change of 12998; read, not run), the evidence side
@@ -38,17 +39,20 @@ enum SpecAudit14KernelMemoryAllocation {
           evidence accounting only; it adds no allocator mechanism and is not an
           observed target pass.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
           §14.3: quarantine and retagging `AllocatorStructure.swift:22`, `:193`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
           4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
           fallback to another CPU is indexed, not a walk of every CPU (MM-184).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.4 ("the page allocator is a buddy allocator"): the memory-object
@@ -56,6 +60,7 @@ enum SpecAudit14KernelMemoryAllocation {
           (MM-188); `frameAllocationAndReleaseCostFollowsBuddyOrdersNotPoolSize`
           holds each allocation and release to one list operation per order.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Since MM-236 the boot-reserve half of the page allocator is not limited
@@ -78,6 +83,7 @@ enum SpecAudit14KernelMemoryAllocation {
           `allocateContiguous`, so the reserve exists at boot but no linked
           device or heap operation consumes it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.2 ("Virtual address ranges given to a zone are never reused by another
@@ -88,11 +94,13 @@ enum SpecAudit14KernelMemoryAllocation {
           `smallZonesNeverChangeTypeAndNeverDrainOnExhaustion` and
           `perCPUBuddyReserveAndLargeGuardedAllocations`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.1, §14.5: the object table's pointer index and the job ledger cost
           the load factor however many objects and jobs have been freed (MM-185).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2443. §14.1: all ten entry points exist by name
@@ -102,6 +110,7 @@ enum SpecAudit14KernelMemoryAllocation {
           `:297`. §14.5 charging: every live allocation carries a job charge
           (`AllocatorEntries.swift:85`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.5 ("jetsam (section 13.10) runs in its own kernel thread"): the
@@ -121,12 +130,14 @@ enum SpecAudit14KernelMemoryAllocation {
           the panic), and nothing calls `kick` when free memory crosses a
           threshold or a period elapses.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap, §14.1 ("The Swift kernel profile's allocation operations lower to
           these entry points"): the linked image is compiled with `-no-allocations`
           (Overall 1), so no Swift allocation in it reaches these entries yet.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2501. §14.1 "`type` … never zero": a zero type identifier is
@@ -139,6 +150,7 @@ enum SpecAudit14KernelMemoryAllocation {
           kcore's `KernelAllocator` (`KernelAllocator.swift:108`,
           `kcore/Sources/KCore/Allocator.swift:37`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14.5 ("`Sleepable` allocations wait for reclamation"): the wait is
@@ -156,6 +168,7 @@ enum SpecAudit14KernelMemoryAllocation {
           no linked kernel makes one, so none sleeps in it; a page fault that
           finds no free frame does not wait through it either.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §14 as a whole, the heap a kernel starts (MM-215, MM-216):
@@ -184,6 +197,7 @@ enum SpecAudit14KernelMemoryAllocation {
           contention; the record tables cost about as much memory as the small
           storage they describe at the default sizing (MM-216).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Read against its sources at 7724 (tests not run here); it
@@ -243,6 +257,7 @@ enum SpecAudit14KernelMemoryAllocation {
             serialized with every allocation; MM-216 states the lock, not
             this consequence.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 2604 (IM-017, landed at 2604), §14.4 ("the page allocator is a buddy
@@ -267,12 +282,14 @@ enum SpecAudit14KernelMemoryAllocation {
           allocator; §13.2 is "Large pages", and the allocator is §14.4. The
           citation is in files this audit does not own.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2904, caller by caller. The citations above were rechecked
           and stand (`AllocatorEntries.swift:331` to `:590`,
           `KernelAllocator.swift:108`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, §14.1 ("The Swift kernel profile's allocation operations
@@ -301,6 +318,7 @@ enum SpecAudit14KernelMemoryAllocation {
             entries by calling them through a `KernelHeapHandle`, not through a
             lowering of `swift_allocObject`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §14.1 ("`type` is the build's 64-bit type identifier of the
@@ -310,6 +328,7 @@ enum SpecAudit14KernelMemoryAllocation {
             refusal of zero (`AllocatorEntries.swift:251`) is all that holds the
             clause.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §14.3 ("On CPUs with MTE, the kernel heap is tagged with
@@ -358,12 +377,14 @@ enum SpecAudit14KernelMemoryAllocation {
             so nothing calls these two functions outside the probe; the
             conformance guest runs with the MMU off and cannot enforce tags.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.2, §14.4, §14.5: no change. The page allocator is still the only
             part a linked kernel starts (IM-017), for one processor and with no
             contiguous reserve.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 6174 the section was re-read clause by clause, caller by caller
@@ -371,6 +392,7 @@ enum SpecAudit14KernelMemoryAllocation {
           had built no image after 25 minutes queued behind other agents'
           compiles, so the on-target cases below are read, not run, this round.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Line numbers moved. The entries are `AllocatorEntries.swift:376`
@@ -383,6 +405,7 @@ enum SpecAudit14KernelMemoryAllocation {
             `TarwinKernelAllocator` is `KernelAllocator.swift:127` and its
             kcore protocol entries are `:307` to `:548`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.1 "`type` is the build's 64-bit type identifier of the
@@ -390,6 +413,7 @@ enum SpecAudit14KernelMemoryAllocation {
             produces a type identifier; every identifier in the tree is a
             constant a test or a guest case writes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.1, callers: unchanged. `TarwinKernelAllocator(` is constructed
@@ -398,6 +422,7 @@ enum SpecAudit14KernelMemoryAllocation {
             `-no-allocations` (`tessera/build/tarwin-kernel/build-kernel.sh:104`),
             so no kernel object in it is allocated through §14 at all.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.2 "zones keyed by size class and type bucket": the complete
@@ -413,6 +438,7 @@ enum SpecAudit14KernelMemoryAllocation {
             They exercise `HeapArena`, the mechanism below the entries, in a
             guest image; they are not the linked kernel allocating.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.3 "On CPUs with MTE ... checked synchronously": unchanged. The
@@ -424,6 +450,7 @@ enum SpecAudit14KernelMemoryAllocation {
             machine. `armHeapTagPlatform` and `armStartKernelHeapTagging` are
             still called by the probe only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.4 "per-CPU page lists; contiguous allocations come from
@@ -436,6 +463,7 @@ enum SpecAudit14KernelMemoryAllocation {
             (size or alignment above 65536), observed on target by
             `allocator.failure`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.5 "`Sleepable` allocations wait for reclamation":
@@ -450,6 +478,7 @@ enum SpecAudit14KernelMemoryAllocation {
             (section 13's entry). The linked kernel still creates no such
             thread.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.5 "Kernel memory is charged to the job on whose behalf it is
@@ -475,6 +504,7 @@ enum SpecAudit14KernelMemoryAllocation {
             none passes a `kernelJob` or a provider that answers zero in an
             interrupt handler.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9032 (IM-033 to IM-035, the change of 8870; read, the
@@ -484,6 +514,7 @@ enum SpecAudit14KernelMemoryAllocation {
           `KernelHeap`" or "`TarwinKernelAllocator(` is constructed by ... the
           tests and by nothing else" is of before 8870.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `establishKernelHeap` (`tessera/build/tarwin-kernel/Sources/TarwinKernel/HeapStage.swift:117`), called by the
@@ -495,6 +526,7 @@ enum SpecAudit14KernelMemoryAllocation {
             (IM-033). Sizes come from the machine's usable memory, so these regions are sized at boot,
             as §14.4 has it for the contiguous reserves.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.3 ("freed memory is held in a quarantine before reuse"): one
@@ -505,6 +537,7 @@ enum SpecAudit14KernelMemoryAllocation {
             (`withKernelAllocator(freeing:)`, `:221`). The interval is the
             composition's (IM-034); the specification gives none.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.5 ("`Sleepable` allocations wait for reclamation"):
@@ -515,6 +548,7 @@ enum SpecAudit14KernelMemoryAllocation {
             and jetsam (§13.10) are not composed, and `ReclamationWaitMachine`
             still has no conformer in the image.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §14.1: the `descriptor` argument of `allocateCounted` and
@@ -525,6 +559,7 @@ enum SpecAudit14KernelMemoryAllocation {
             job exists (`kernelOwnJob`, `:40`). That is a recorded choice for
             open question 39, which is updated.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `kernelHeapBehaves` (`:328`, called at `Scheduler.swift:386`; a
@@ -534,6 +569,7 @@ enum SpecAudit14KernelMemoryAllocation {
             and an exact charge. `boot-check.sh` is written to pass on
             the `heap` stage.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. (1) §14.1 "The Swift kernel profile's
@@ -554,6 +590,7 @@ enum SpecAudit14KernelMemoryAllocation {
             masked; no per-CPU cache serves a second processor and no
             contiguous reserve is assigned. The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Read at 9418: the sentences above on MM-220 (written by the change
@@ -572,6 +609,7 @@ enum SpecAudit14KernelMemoryAllocation {
           kernel's own) and differ in where it is said. Open question 39 stays
           resolved.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12537 (IM-044, the change of 12471; read, no image run),
@@ -593,6 +631,7 @@ enum SpecAudit14KernelMemoryAllocation {
           aarch64-specific there; the quarantine, guard-page and per-CPU-cache
           composition gaps of §14.4 are unaffected. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12654 (the change of 12632; read, no image run), the IM-044
@@ -609,5 +648,6 @@ enum SpecAudit14KernelMemoryAllocation {
           machine execution here, and no evidence for physical hardware beyond
           QEMU probes.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

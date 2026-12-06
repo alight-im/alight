@@ -675,10 +675,15 @@ the code it would run on hardware in its host tests:
   a user instruction's load or store, which faults on a mismatch or, for
   an asymmetric write, goes ahead and is reported by
   `takeAsynchronousTagFault`; `HostedUserCopy` refuses a mismatching
-  pointer like any bad address. `userStoreTags` and `userLoadTag` are the
-  user's tag instructions, `randomTag` the generator. `kernelAccess`
-  checks the kernel's own tagged pointers once `setKernelTagChecking` is
-  on; `takeTagFault` says what failed.
+  pointer like any bad address. `HostedTaggedMemory` can also adopt
+  caller-owned memory, which is how validation direct maps carry tags;
+  overlapping registrations are refused. Kernel-managed
+  `HostedTranslationTable` copies resolve tagged pointers without their
+  top byte and apply the same matching, synchronous and asymmetric rules.
+  `userStoreTags` and `userLoadTag` are the user's tag instructions,
+  `randomTag` the generator. `kernelAccess` checks the kernel's own tagged
+  pointers once `setKernelTagChecking` is on; `takeTagFault` says what
+  failed.
 - Virtualization (section 23): a `HostedVirtualizationUnit` runs guests.
   A `HostedGuestSpace` is a virtual machine's stage-two tables (`map`,
   `unmap`, `protect`) with the hardware's dirty marks (`collectDirty`).
@@ -1131,8 +1136,17 @@ runs against the hosted model (decision AH-074):
   address-space identifier, never to a smaller operation. On a machine
   without broadcast invalidation the port completes through the machine's
   waited remote-call interrupt instead of pretending that a local flush
-  reached other CPUs. The port composes directly as the invalidation half
-  of tarwin-mm's production `DirectMapTableMemory`.
+  reached other CPUs. `HostedTranslationFormat` gives tarwin-mm's production
+  radix `UserPageTable` the host-page profile's four-level 47-bit geometry
+  in an explicit hosted encoding, and `HostedUserTableMemory` composes the
+  production `DirectMapTableMemory` with a reachability mirror that turns
+  those radix writes into hosted table mappings. Child-table contents are
+  invisible until linked, subtree withdrawal and teardown remove what they
+  cover. A complete contiguous uniform hinted group becomes one hosted large
+  translation, and hosted CPU access marks flow back through table loads for
+  the production aging scan, so publication, protection, promotion, split,
+  removal, access aging and cache evidence all come from the same production
+  table object.
 - `TarwinArchHostedDevice`: `HostedPCIConfigurationAccess` as tarwin-device's
   `PciEnumerationAccess`, `HostedPCIEnumeration`, which runs tarwin-device's
   own ECAM walk, function probe and isolation-group input over the hosted PCI

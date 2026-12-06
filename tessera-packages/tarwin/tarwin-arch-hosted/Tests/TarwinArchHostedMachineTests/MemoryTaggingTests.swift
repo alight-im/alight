@@ -204,6 +204,76 @@ final class MemoryTaggingTests: XCTestCase {
     XCTAssertEqual(space.unmap(userBase, pageCount: 2), 2)
   }
 
+  /// Caller-owned memory can carry allocation tags without being owned by
+  /// `HostedTaggedMemory`; overlapping registration is refused because a
+  /// granule must have exactly one tag byte.
+  func testCallerOwnedTaggedMemoryRegistersOnce() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let page = hostPageBytes()
+    let memory = try XCTUnwrap(hostAllocatePages(bytes: page))
+    defer { hostReleasePages(memory, bytes: page) }
+    let adopted = try XCTUnwrap(
+      HostedTaggedMemory(machine: machine, memory: memory, byteCount: page))
+    XCTAssertNil(HostedTaggedMemory(machine: machine, memory: memory, byteCount: page))
+    XCTAssertNil(
+      HostedTaggedMemory(machine: machine, memory: memory + 16, byteCount: page - 16))
+    XCTAssertTrue(adopted.setTags(4, at: 0, byteCount: 16))
+    XCTAssertEqual(adopted.tag(at: 0), 4)
+  }
+
+  /// The kernel-managed translation cache uses the same tag evidence as
+  /// the machine-managed address space: tagged copies translate without
+  /// their top byte, matching tags copy, synchronous mismatches refuse the
+  /// access and an asymmetric write happens but is reported later.
+  func testKernelManagedCopiesCheckCallerOwnedTags() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let unit = try XCTUnwrap(HostedTranslationUnit(machine: machine))
+    let table = unit.makeTable()
+    let page = unit.pageBytes
+    let memory = try XCTUnwrap(hostAllocatePages(bytes: page))
+    defer { hostReleasePages(memory, bytes: page) }
+    let user = UInt64(userBase)
+    XCTAssertFalse(table.map(user, host: memory, pageCount: 1, access: [.read, .write, .tagged]))
+    let taggedMemory = try XCTUnwrap(
+      HostedTaggedMemory(machine: machine, memory: memory, byteCount: page))
+    XCTAssertTrue(table.map(user, host: memory, pageCount: 1, access: [.read, .write, .tagged]))
+    XCTAssertTrue(taggedMemory.setTags(6, at: 0, byteCount: page))
+
+    machine.run(cpu: 0) {
+      XCTAssertTrue(unit.install(table, identifier: 1))
+      machine.setUserTagChecking(.synchronous)
+      let correct = tagged(user, 6)
+      var written: UInt8 = 0x5c
+      XCTAssertTrue(withUnsafeBytes(of: &written) { unit.copyOut($0, to: correct) })
+      var read: UInt8 = 0
+      XCTAssertTrue(withUnsafeMutableBytes(of: &read) { unit.copyIn(from: correct, to: $0) })
+      XCTAssertEqual(read, 0x5c)
+
+      let wrong = tagged(user, 7)
+      read = 0
+      XCTAssertFalse(withUnsafeMutableBytes(of: &read) { unit.copyIn(from: wrong, to: $0) })
+      XCTAssertEqual(
+        machine.takeTagFault(),
+        HostedTagFault(
+          address: wrong, access: .read, pointerTag: 7, memoryTag: 6, origin: .kernel,
+          synchronous: true))
+      written = 0x71
+      XCTAssertFalse(withUnsafeBytes(of: &written) { unit.copyOut($0, to: wrong) })
+      XCTAssertEqual(memory.load(as: UInt8.self), 0x5c)
+      let writeFault = machine.takeTagFault()
+      XCTAssertEqual(writeFault?.access, .write)
+      XCTAssertEqual(writeFault?.synchronous, true)
+
+      machine.setUserTagChecking(.asymmetric)
+      XCTAssertTrue(withUnsafeBytes(of: &written) { unit.copyOut($0, to: wrong) })
+      XCTAssertEqual(memory.load(as: UInt8.self), 0x71)
+      XCTAssertEqual(machine.takeTagFault()?.synchronous, false)
+      XCTAssertTrue(machine.takeAsynchronousTagFault())
+    }
+    XCTAssertEqual(table.unmap(user, pageCount: 1), 1)
+    XCTAssertEqual(taggedMemory.tag(at: 0), 6)
+  }
+
   func testUserTagInstructions() throws {
     let (machine, memory, space) = try fixture(pages: 3)
     defer { _ = space.unmap(userBase, pageCount: 3) }

@@ -710,10 +710,22 @@ composition owner's back. `MpPipeLayout` itself is in the kernel-profile
 compiled set, so the measurement and slicing contract cannot regress to
 allocation even though the pipe value remains hosted.
 
+The pipe endpoint surface has since been split along the same ownership
+line. Kernel composition can append contiguous caller memory with
+`write(_: PacketBytes)`, copy ordered reassembly directly into caller
+memory with `read(upTo:into:)` or `peek(upTo:into:)`, and drain control
+facts as fixed `MpControlEvent` values with `takeControl()`. The
+array-shaped `ControlEvent` rendering, `drainControl`, and array `read` and
+`peek` conveniences are hosted adapters in `MpPipeHosted.swift` over those
+primitives. This removes the endpoint data/control surface as a reason for
+kernel composition to enter hosted forms; it does not convert the pipe's
+subflow-service surface, which still renders wire/control bytes and several
+session queries in array or set shapes.
+
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets) and the MPTCP pipe value's
-hosted control surface. Pipe wire-state memory is owner-supplied and the
-layout is kernel-profile-compiled through NET-130, but the pipe object
-itself and the pump/worker owner graph remain outside the kernel profile.
-They reach converted code through `LegacyArrayForms.swift`.
+remaining hosted service surface. Pipe wire-state memory is owner-supplied
+and the layout is kernel-profile-compiled through NET-130, but the pipe
+object itself and the pump/worker owner graph remain outside the kernel
+profile. They reach converted code through `LegacyArrayForms.swift`.

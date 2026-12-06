@@ -23,6 +23,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
   fileprivate let pageShift: UInt64
   /// Level 0 is single pages, level `n` is `largePageOrders[n - 1]`.
   let shifts: [UInt64]
+  private let tagging: HostedTagState
   private let lock = HostMonitor()
   /// Per level, the entries by `page >> shifts[level]`.
   private var levels: [[UInt64: HostedTranslation]]
@@ -37,10 +38,13 @@ public final class HostedTranslationTable: @unchecked Sendable {
   /// `HostedTranslationUnit.hardwareMarks`).
   public let hardwareMarks: Bool
 
-  fileprivate init(pageBytes: Int, largePageOrders: [Int], hardwareMarks: Bool) {
+  fileprivate init(
+    pageBytes: Int, largePageOrders: [Int], hardwareMarks: Bool, tagging: HostedTagState
+  ) {
     self.hardwareMarks = hardwareMarks
     self.pageBytes = pageBytes
     self.largePageOrders = largePageOrders
+    self.tagging = tagging
     pageShift = UInt64(pageBytes.trailingZeroBitCount)
     shifts = [0] + largePageOrders.map { UInt64($0) }
     levels = [[UInt64: HostedTranslation]](repeating: [:], count: shifts.count)
@@ -145,7 +149,9 @@ public final class HostedTranslationTable: @unchecked Sendable {
 
   /// Maps whole host pages at a user address. Refused, with nothing
   /// mapped, over a page that is already mapped: a live translation is
-  /// never replaced by another, it is unmapped and invalidated first.
+  /// never replaced by another, it is unmapped and invalidated first. A
+  /// tagged mapping is also refused unless the whole host range is
+  /// registered tagged memory of the table's machine.
   @discardableResult
   public func map(
     _ address: UInt64, host: UnsafeMutableRawPointer, pageCount: Int, access: HostedUserAccess
@@ -156,13 +162,20 @@ public final class HostedTranslationTable: @unchecked Sendable {
       hostBase & UInt(pageBytes - 1) == 0,
       UInt(pageCount) <= (UInt.max - hostBase) / UInt(pageBytes)
     else { return false }
+    var tags: UnsafeMutablePointer<UInt8>?
+    if access.contains(.tagged) {
+      tags = tagging.tags(host: hostBase, bytes: UInt(pageCount) << pageShift)
+      if tags == nil { return false }
+    }
     return lock.withLock {
       for offset in 0..<range.count where levels[0][range.first + offset] != nil { return false }
       if reachesLargePage(range) { return false }
       for offset in 0..<range.count {
         insert(
           0, range.first + offset,
-          HostedTranslation(host: hostBase + UInt(offset) * UInt(pageBytes), access: access))
+          HostedTranslation(
+            host: hostBase + UInt(offset) * UInt(pageBytes), access: access, tags: tags))
+        tags = tags.map { $0 + (pageBytes >> 4) }
       }
       return true
     }
@@ -184,15 +197,32 @@ public final class HostedTranslationTable: @unchecked Sendable {
   }
 
   /// Changes the access of every mapped page in a range; false, changing
-  /// nothing, when a page of it is not mapped as a single page.
+  /// nothing, when a page of it is not mapped as a single page. Adding
+  /// `.tagged` requires every page's host memory to be registered tagged
+  /// memory; removing it drops the translations' tag pointers.
   @discardableResult
   public func protect(_ address: UInt64, pageCount: Int, access: HostedUserAccess) -> Bool {
     guard let range = range(address, pageCount), access.isValid, !access.isEmpty else {
       return false
     }
     return lock.withLock {
-      for offset in 0..<range.count where levels[0][range.first + offset] == nil { return false }
-      for offset in 0..<range.count { setAccess(0, range.first + offset, access) }
+      var tags: [UnsafeMutablePointer<UInt8>?] = []
+      tags.reserveCapacity(Int(range.count))
+      for offset in 0..<range.count {
+        guard let translation = levels[0][range.first + offset] else { return false }
+        guard access.contains(.tagged) else {
+          tags.append(nil)
+          continue
+        }
+        guard let pageTags = tagging.tags(host: translation.host, bytes: UInt(pageBytes))
+        else { return false }
+        tags.append(pageTags)
+      }
+      for offset in 0..<range.count {
+        let page = range.first + offset
+        setAccess(0, page, access)
+        levels[0][page]?.tags = tags[Int(offset)]
+      }
       return true
     }
   }
@@ -655,7 +685,8 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   /// A new, empty set of page tables, with the unit's large-page sizes.
   public func makeTable() -> HostedTranslationTable {
     HostedTranslationTable(
-      pageBytes: pageBytes, largePageOrders: largePageOrders, hardwareMarks: hardwareMarks)
+      pageBytes: pageBytes, largePageOrders: largePageOrders, hardwareMarks: hardwareMarks,
+      tagging: machine.tagging)
   }
 
   private func current() -> Processor? {
@@ -758,7 +789,7 @@ public final class HostedTranslationUnit: @unchecked Sendable {
   /// which refuses the access.
   private func translate(
     _ processor: Processor, page: UInt64, need: HostedUserAccess
-  ) -> UInt? {
+  ) -> (host: UInt, translation: HostedTranslation)? {
     var cached: Entry?
     for level in shifts.indices {
       let key = page >> shifts[level]
@@ -778,7 +809,9 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     {
       processor.hits &+= 1
       let shift = shifts[Int(cached.level)]
-      return cached.translation.host + UInt(page - (cached.page << shift)) * UInt(pageBytes)
+      return (
+        cached.translation.host + UInt(page - (cached.page << shift)) * UInt(pageBytes),
+        cached.translation)
     }
     processor.misses &+= 1
     guard let table = processor.table else { return nil }
@@ -788,7 +821,8 @@ public final class HostedTranslationUnit: @unchecked Sendable {
         Entry(
           valid: true, identifier: processor.identifier, level: UInt8(level),
           page: index, translation: translation, table: table)
-      return translation.host + UInt(page - (index << shifts[level])) * UInt(pageBytes)
+      return (
+        translation.host + UInt(page - (index << shifts[level])) * UInt(pageBytes), translation)
     case .unmarked:
       processor.markFaults &+= 1
       return nil
@@ -797,38 +831,78 @@ public final class HostedTranslationUnit: @unchecked Sendable {
     }
   }
 
+  /// Whether a tagged user-copy chunk may happen. A synchronous mismatch
+  /// is recorded even on copy-out's preflight because that copy will never
+  /// reach its writing pass; an asymmetric write is reported only by the
+  /// pass that performs it.
+  private func tagsAllow(
+    pointer: UInt64, translation: HostedTranslation, offset: Int, count: Int,
+    access: HostedFaultAccess, dryRun: Bool
+  ) -> Bool {
+    guard let cpu = machine.current(), cpu.tagging.userMode != .disabled,
+      let tags = translation.tags
+    else { return true }
+    let tag = HostedMemoryTag.tag(of: pointer)
+    guard let memoryTag = cpu.mismatch(tags, offset: offset, count: count, tag: tag)
+    else { return true }
+    let synchronous = cpu.tagging.userMode == .synchronous || access == .read
+    if synchronous || !dryRun {
+      cpu.recordTagFault(
+        HostedTagFault(
+          address: pointer, access: access, pointerTag: tag, memoryTag: memoryTag,
+          origin: .kernel, synchronous: synchronous))
+    }
+    return !synchronous
+  }
+
   private func transfer(
-    _ processor: Processor, _ address: UInt64, _ count: Int, _ need: HostedUserAccess,
+    _ processor: Processor, _ address: UInt64, taggedBase: UInt64, _ count: Int,
+    _ need: HostedUserAccess, faultAccess: HostedFaultAccess, dryRun: Bool = false,
     _ body: (UnsafeMutableRawPointer, Int, Int) -> Void
   ) -> Bool {
     var done = 0
     while done < count {
       let at = address + UInt64(done)
-      guard let host = translate(processor, page: at >> pageShift, need: need) else { return false }
+      guard let resolved = translate(processor, page: at >> pageShift, need: need) else {
+        return false
+      }
       let within = Int(at & UInt64(pageBytes - 1))
       let chunk = min(count - done, pageBytes - within)
-      body(UnsafeMutableRawPointer(bitPattern: host + UInt(within))!, done, chunk)
+      guard tagsAllow(
+        pointer: taggedBase + UInt64(done), translation: resolved.translation,
+        offset: within, count: chunk, access: faultAccess, dryRun: dryRun)
+      else { return false }
+      body(UnsafeMutableRawPointer(bitPattern: resolved.host + UInt(within))!, done, chunk)
       done += chunk
     }
     return true
   }
 
   private func access(
-    _ address: UInt64, _ count: Int, _ body: (Processor) -> Bool
+    _ address: UInt64, _ count: Int, _ body: (Processor, UInt64) -> Bool
   ) -> Bool {
     guard let processor = current() else { return false }
     guard count > 0 else { return true }
+    var untagged = address
+    if address >> HostedMemoryTag.shift != 0 {
+      guard let cpu = machine.current(), cpu.tagging.userMode != .disabled else { return false }
+      untagged = HostedMemoryTag.address(of: address)
+    }
     let limit = UInt64(HostedAddressSpace.userLimit)
-    guard address < limit, UInt64(count) <= limit - address else { return false }
-    return processor.lock.withLock { body(processor) }
+    guard untagged < limit, UInt64(count) <= limit - untagged else { return false }
+    return processor.lock.withLock { body(processor, untagged) }
   }
 
   /// Copies user memory into a kernel buffer through the calling CPU's
   /// translation. False when any byte is unreadable; the buffer's
-  /// contents are then unspecified.
+  /// contents are then unspecified. When user tag checking is enabled, a
+  /// tagged pointer is translated without its top byte and checked against
+  /// the allocation tags of tagged pages exactly as a user read would be.
   public func copyIn(from address: UInt64, to buffer: UnsafeMutableRawBufferPointer) -> Bool {
-    access(address, buffer.count) { processor in
-      transfer(processor, address, buffer.count, .read) { user, offset, count in
+    access(address, buffer.count) { processor, untagged in
+      transfer(
+        processor, untagged, taggedBase: address, buffer.count, .read, faultAccess: .read)
+      { user, offset, count in
         buffer.baseAddress?.advanced(by: offset).copyMemory(from: user, byteCount: count)
       }
     }
@@ -836,11 +910,18 @@ public final class HostedTranslationUnit: @unchecked Sendable {
 
   /// Copies a kernel buffer into user memory through the calling CPU's
   /// translation. False when any byte is unwritable; nothing is written
-  /// then.
+  /// then. Tag mismatches follow the calling CPU's user mode: synchronous
+  /// mismatches refuse the copy before it writes, while an asymmetric write
+  /// happens and is reported for later delivery.
   public func copyOut(_ buffer: UnsafeRawBufferPointer, to address: UInt64) -> Bool {
-    access(address, buffer.count) { processor in
-      guard transfer(processor, address, buffer.count, .write, { _, _, _ in }) else { return false }
-      return transfer(processor, address, buffer.count, .write) { user, offset, count in
+    access(address, buffer.count) { processor, untagged in
+      guard transfer(
+        processor, untagged, taggedBase: address, buffer.count, .write,
+        faultAccess: .write, dryRun: true, { _, _, _ in })
+      else { return false }
+      return transfer(
+        processor, untagged, taggedBase: address, buffer.count, .write, faultAccess: .write)
+      { user, offset, count in
         if let source = buffer.baseAddress { user.copyMemory(from: source + offset, byteCount: count) }
       }
     }
@@ -853,10 +934,11 @@ public final class HostedTranslationUnit: @unchecked Sendable {
       return nil
     }
     return processor.lock.withLock {
-      guard let host = translate(processor, page: address >> pageShift, need: need) else {
+      guard let resolved = translate(processor, page: address >> pageShift, need: need) else {
         return nil
       }
-      return UnsafeMutableRawPointer(bitPattern: host + UInt(address & UInt64(pageBytes - 1)))
+      return UnsafeMutableRawPointer(
+        bitPattern: resolved.host + UInt(address & UInt64(pageBytes - 1)))
     }
   }
 

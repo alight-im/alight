@@ -31,6 +31,7 @@ enum SpecAudit17TimeAndTimers {
           rendezvous, but no architectural multi-CPU clock correction ran here. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the changes of 16175 and 16179; read, not run), §17.2.
@@ -40,6 +41,7 @@ enum SpecAudit17TimeAndTimers {
           is host-tested and the machine-code check is a compile gate; neither is a
           booted multi-CPU timer acceptance run. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15897, 16079 and 16147; read, not run),
@@ -53,6 +55,7 @@ enum SpecAudit17TimeAndTimers {
           tests and embedded composition evidence only; no architectural timer hardware
           ran the complete scheduler. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15654, 15688 and 15693; read, not
@@ -70,6 +73,7 @@ enum SpecAudit17TimeAndTimers {
           `check-embedded.sh`). Host and embedded-check evidence; nothing of it
           is composed in the linked kernel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15580 (the change of 15576; read, not run), §17.1. The
@@ -78,6 +82,7 @@ enum SpecAudit17TimeAndTimers {
           binding the lane mechanism to the per-architecture timer hardware
           shapes. Host-tested mechanism. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the change of 15507; read, not run), §17.1. The
@@ -89,6 +94,7 @@ enum SpecAudit17TimeAndTimers {
           serve only the boot processor's scheduler stage is unchanged. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15347; read, not run), §17.2. The
@@ -103,6 +109,7 @@ enum SpecAudit17TimeAndTimers {
           owner outside the package/tests was found, so timer objects, scheduler
           sleep queues and idle entry do not yet use it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15310, TS-160; read, not run), §17.1.
@@ -114,6 +121,7 @@ enum SpecAudit17TimeAndTimers {
           bootstrap machinery rather than target clock-service end-to-end
           evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13714; read, not run): the timer table's
@@ -124,6 +132,7 @@ enum SpecAudit17TimeAndTimers {
           shown calling `systemSlept`, reading `nextWakeBoot` or programming the
           architectural comparator from this table. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the change of 13618; read, not run): the native
@@ -139,11 +148,13 @@ enum SpecAudit17TimeAndTimers {
           than a production kernel composition or reference-device timing proof. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
           limit `SystemClocks.swift:94`; `LeapSmear.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §17.2: slack and wake timers `OneShotTimers.swift:53`, `:235`.
@@ -155,6 +166,7 @@ enum SpecAudit17TimeAndTimers {
           the invariant-TSC bit; the strict image is shown to refuse there and has
           not run to completion on a host that reports an invariant TSC.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2443, no new gap in the mechanism: the five clocks
@@ -165,6 +177,7 @@ enum SpecAudit17TimeAndTimers {
           `Counters.swift:70`, `OneShotTimers.swift:623`; no tick for a lone thread
           `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:2330`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 2839. The citations
@@ -175,6 +188,7 @@ enum SpecAudit17TimeAndTimers {
           step and the slew `:91` and `:103`. The mechanism of `tarwin-time` is
           as recorded. What the re-read adds is who uses it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, §17.2 rule 1 ("Timer objects fire at a deadline on a clock"):
@@ -198,6 +212,7 @@ enum SpecAudit17TimeAndTimers {
             for thread sleeps in the hosted kernel (`Kernel.swift:38`) and in
             the conformance guest (`conformance/guest/Sources/GuestCases/PowerWake.swift:306`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §17.2 rule 1 ("a slack the caller states or the thread's QoS
@@ -211,6 +226,7 @@ enum SpecAudit17TimeAndTimers {
             meaning "precise", so the call has no way to leave the slack to the
             class.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §17.2 rule 1 ("coalesces timers within their slack"): `TimerTable`
@@ -220,6 +236,7 @@ enum SpecAudit17TimeAndTimers {
             tests; the hosted kernel calls `fireDue` on its own turns
             (`Kernel.swift:225`) and programs nothing from the table.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §17.2 rule 2 ("Timers marked as wake sources wake the system
@@ -231,6 +248,7 @@ enum SpecAudit17TimeAndTimers {
             `OneShotTimers`, which holds no timer object. The entitlement
             itself is `tessera.power.wake`, now in §25.4 (TW-038, see §25).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §17.2 rule 2 ("others are deferred while the system sleeps"):
@@ -238,6 +256,7 @@ enum SpecAudit17TimeAndTimers {
             `OneShotTimers` also refuses a sleep that a Monotonic wake source
             could not end (`TimerSleepAdmission`, `OneShotTimers.swift:29`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §17.1 (`Monotonic` "not advancing during system sleep",
@@ -250,6 +269,7 @@ enum SpecAudit17TimeAndTimers {
             (`tarwin-power/Sources/TarwinPower/SystemSleep.swift`,
             `TarwinPowerHosted/HostedSuspendPlatform.swift:154`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §17.1 ("set only by the time service through the `Clock`
@@ -265,6 +285,7 @@ enum SpecAudit17TimeAndTimers {
             takes the two resources). UTC is therefore absent on every kernel:
             the hosted kernel starts its clocks without one (`Kernel.swift:100`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §17.1 ("calibrated at boot against the firmware-reported
@@ -274,6 +295,7 @@ enum SpecAudit17TimeAndTimers {
             (`tessera/build/tarwin-kernel`) constructs no `SystemClocks`, and
             the hosted kernel's counter is the host's clock in nanoseconds.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §17.1 ("Every process maps the kernel time page"): the
@@ -282,6 +304,7 @@ enum SpecAudit17TimeAndTimers {
             page. LibTessera's reader (`libtessera/Sources/LibTesseraNative/Time.swift:43`)
             has nothing to be given. See §10.4.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `ThreadCpu`, `ProcessCpu`: `Time.read` takes the five selectors
@@ -291,11 +314,13 @@ enum SpecAudit17TimeAndTimers {
             kernel only; `TimeDetailsSource` (`Time.resolution`,
             `Time.realtimeDetails`) by no source.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Status changed from Mechanism to Partial: rule 1's class slack and
             rule 2's wake timers are not behind the timer calls in any form.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §17.1 at 3575 (AH-044, folded at 3607; read, tests not run). The
@@ -312,6 +337,7 @@ enum SpecAudit17TimeAndTimers {
           still not run against them, and the calibration gap above stands as
           written.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §17.1, §17.2 at 3636 (IP-071, folded at 3717; `TimerClockTests` run
@@ -329,6 +355,7 @@ enum SpecAudit17TimeAndTimers {
           `monotonicWakeSources` (`:101`) counts those a sleep cannot carry
           (TS-088). Gaps that remain:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ No source outside the tests calls `systemSlept`, reads
@@ -344,6 +371,7 @@ enum SpecAudit17TimeAndTimers {
             `OneShotTimers`, which holds no timer object, and `tarwin-power`'s
             suspend path names neither table of `tarwin-ipc`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Two clocks only. A timer object is Monotonic or Boot, as
@@ -351,6 +379,7 @@ enum SpecAudit17TimeAndTimers {
             clock" is met for those two and the table has no UTC or CPU-time
             timer, which no call asks for.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The class slack of rule 1 (open question 19) and the gaps of §17.1
@@ -358,6 +387,7 @@ enum SpecAudit17TimeAndTimers {
             time page are unchanged: this change gives the timer table its own
             count of the time slept and does not tell the clocks.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §17.2 at 4299 (IP-073, folded at 4400; `TimerSpaceTests` run here,
@@ -386,6 +416,7 @@ enum SpecAudit17TimeAndTimers {
           `tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:56`).
           Gaps that remain:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ No source outside the tests constructs a `KernelTimerSpace` or
@@ -396,17 +427,20 @@ enum SpecAudit17TimeAndTimers {
             `nextWakeBoot`: the first gap of the 3636 entry stands, now with the
             native space as the thing that is not driven.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ IP-073 states one itself: timers armed through a port's submission
             ring arrive under the port lock, before the shard lock, and are not
             covered natively.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The class slack of rule 1 (open question 19) is unchanged: the
             context passes the caller's slack word.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §17.1 at 4470 (TS-126 to TS-129; `TarwinTimeHostedTests` run here, 16
@@ -415,6 +449,7 @@ enum SpecAudit17TimeAndTimers {
           time hardware of AH-044 now has a user, the nested package
           `tarwin-time/hosted` (`TarwinTimeHosted`):
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ "calibrated at boot against the firmware-reported frequency and,
@@ -427,6 +462,7 @@ enum SpecAudit17TimeAndTimers {
             the reported frequency alone where there is no reference, and
             refuses a machine whose report is absent or contradicted.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ One `Monotonic` on every CPU: `CounterExchange`
@@ -435,12 +471,14 @@ enum SpecAudit17TimeAndTimers {
             (`hosted/Sources/TarwinTimeHosted/Timekeeper.swift`), finds a CPU
             whose counter is skewed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `Monotonic` "not advancing during system sleep", `Boot` "including
             sleep": `HostedTimekeeper.sleep` publishes the suspend and the
             resume around a park and is tested over the machine's wake alarm.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ UTC "set only by the time service through the `Clock` resource":
@@ -454,6 +492,7 @@ enum SpecAudit17TimeAndTimers {
           `sleep`, and no system call carries the time service's `Clock`
           operations (open question 20). The native kernel calibrates nothing.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §17.2 rule 2 at 4518 (TS-130; `TimerObjectSleepTests` run here, 3
@@ -488,6 +527,7 @@ enum SpecAudit17TimeAndTimers {
           two words are the same over every shard. Class slack (open question
           19) and the `Clock` calls (open question 20) are unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §17.1 at 5293 (TS-131; `BootCalibrationTests` run here, 12 tests and
@@ -506,6 +546,7 @@ enum SpecAudit17TimeAndTimers {
           (`ArchX64.swift`) reads the CPUID leaves itself, takes leaf 16H's
           nominal frequency as the counter's and reads no second reference.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 5284, last re-read at
@@ -514,6 +555,7 @@ enum SpecAudit17TimeAndTimers {
           `tessera/build`, outside tests, fuzz targets and benchmarks. No test
           was run and the image was not rebuilt to completion here (Overall 1).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §17.1 ("Sources are the architectural counters ... calibrated at
@@ -529,6 +571,7 @@ enum SpecAudit17TimeAndTimers {
             linked kernel ... constructs no `SystemClocks`" of 2839.
             Gaps:
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ No second reference. The calibration procedure of the kernel
@@ -541,6 +584,7 @@ enum SpecAudit17TimeAndTimers {
               leaf is refused, where the procedure could have measured the
               rate.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ On aarch64 the counter read is `CNTPCT_EL0`
@@ -555,11 +599,13 @@ enum SpecAudit17TimeAndTimers {
               zero; nothing in the composition sets or checks that yet, and it
               has no process to see it. To settle when the time page is mapped.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ The clock is the boot processor's alone: no `CounterExchange`
               with another processor, since none is started.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ §17.1 (`Monotonic`, `Boot`, `UTC`): the composition's clock is
@@ -576,6 +622,7 @@ enum SpecAudit17TimeAndTimers {
             Open question 20 (no call carries the `Clock` operations) is
             unchanged.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §17.1 ("Every process maps the kernel time page"): unchanged.
@@ -586,6 +633,7 @@ enum SpecAudit17TimeAndTimers {
             maps the page into no process. The linked kernel writes no time
             page.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `ThreadCpu`, `ProcessCpu`: unchanged. `TimeCallClock` has the hosted
@@ -593,6 +641,7 @@ enum SpecAudit17TimeAndTimers {
             (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:26`)
             and `TimeDetailsSource` none.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §17.2 rule 3 ("Deadline timers are programmed on the per-CPU
@@ -609,6 +658,7 @@ enum SpecAudit17TimeAndTimers {
             and stopped when the interrupt is taken; there is no periodic tick
             (IM-028). Gaps:
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ Only the slice end is ever programmed: `reschedule` passes
@@ -620,6 +670,7 @@ enum SpecAudit17TimeAndTimers {
               is not among the image's modules. So no timer object fires on a
               target, as at 4400.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ The rv64 composition enables the comparator with no check of its
@@ -631,12 +682,14 @@ enum SpecAudit17TimeAndTimers {
               the rv64 entry assembly refuses a hart without Sstc was not
               traced here.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ §17.2 rule 1 (class slack): unchanged. `timerTolerance(forSchedulingClass:)`
             (`tarwin-sched/Sources/TarwinSched/TimerPolicy.swift:9`) still has
             no caller; open question 19 stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §17.2 rule 2 (wake sources): the fold exists in three places
@@ -647,10 +700,12 @@ enum SpecAudit17TimeAndTimers {
             the timer tables still have no reader outside `tarwin-ipc` and the
             tests. No native sleep path exists.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §17.1 at 5319 (TS-132; `AcpiReferenceTimerLookupTests`,
@@ -679,6 +734,7 @@ enum SpecAudit17TimeAndTimers {
           hypervisor timing leaf, no `tsc_freq_khz`), so the measurement was
           checked against the second timer and not against a host statement.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 8572 (EX-164 to EX-166, the change of 8462; read,
@@ -690,6 +746,7 @@ enum SpecAudit17TimeAndTimers {
           above are superseded: "`TimeDetailsSource` … by no source" and
           "no system call carries the time service's `Clock` operations".
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `KernelClockSpace`
@@ -702,6 +759,7 @@ enum SpecAudit17TimeAndTimers {
             while UTC is unset, and the two CPU clocks come from the task
             accounting (`TimeCallMachine`, `:18`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "set only by the time service through the `Clock` resource":
@@ -714,6 +772,7 @@ enum SpecAudit17TimeAndTimers {
             `Clock.slew` and `Clock.leap` reach `PublishedClocks.update` with
             `.stepUTC`, `.slewUTC` and `.leap`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Read against the second sentence: the 500 ppm bound is the
@@ -723,6 +782,7 @@ enum SpecAudit17TimeAndTimers {
             one (EX-164 says so). No contradiction: the sentence's subject is
             the time service.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `KernelClockSpace` and `KernelTimeContext`
@@ -736,6 +796,7 @@ enum SpecAudit17TimeAndTimers {
             conformer in a package source. EX-164 to EX-166 are rows of
             `tarwin-syscall/decisions.md` only. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (AH-068, the change of 9247; read), §17.1 ("calibrated
@@ -756,6 +817,7 @@ enum SpecAudit17TimeAndTimers {
           timer in the tables and reads it through registers can be run
           against it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AH-068: the comparators raise
@@ -765,6 +827,7 @@ enum SpecAudit17TimeAndTimers {
             for a reference to calibrate against and for no second source of
             deadlines.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands. `tarwin-arch-hosted` does not depend on
@@ -779,6 +842,7 @@ enum SpecAudit17TimeAndTimers {
             above on its calibration). Host evidence only
             (`EventTimerTests.swift`, 9 tests). The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9418 (LT-041 and AC-044, the changes of 9268 and 9295;
@@ -788,6 +852,7 @@ enum SpecAudit17TimeAndTimers {
           only at boot or by explicit administrative action") with §9.4 and
           §10.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ LibTessera has the three calls as typed methods (`clockStep`,
@@ -798,6 +863,7 @@ enum SpecAudit17TimeAndTimers {
             `ClockKernelTests` (8 tests) runs them through `dispatchCall` into
             `ClockCalls` over `KernelTimeContext` and `KernelClockSpace`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The conformance guest's System calls suite composes `TimeCalls`,
@@ -809,6 +875,7 @@ enum SpecAudit17TimeAndTimers {
             image, "No system call reaches them" in the gap above: the calls
             reach `stepUTC`, `slewUTC` and `scheduleLeap` there.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not in the specification, chosen by AC-044: a scenario's process
@@ -818,6 +885,7 @@ enum SpecAudit17TimeAndTimers {
             updates, "since the power path's calls are not composed". Both
             are stand-ins the row names as such.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No time service exists: no source outside
@@ -829,6 +897,7 @@ enum SpecAudit17TimeAndTimers {
             administrative action" are therefore checked at the provider and
             by no caller. The guest image was not built or run here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 12129 (LT-049, the change of 12055; read and filtered test run here,
@@ -842,6 +911,7 @@ enum SpecAudit17TimeAndTimers {
           of this section stand; this is the client half of the rule, not a
           kernel that maps or maintains the page in every process.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 12750, narrowly, §17.2 rule 1's slack path after 12279
@@ -868,5 +938,6 @@ enum SpecAudit17TimeAndTimers {
           QoS implies" does not say whether zero means "use the class default"
           or "precise". The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
     }
 }

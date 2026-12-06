@@ -15,7 +15,7 @@ enum ProbeVerificationAndTrust {
         """#)
 
         DocText(#"""
-        `ProbeSignatureVerifier` owns one fixed verification workspace per kernel composition. It computes the BLAKE3-256 build identifier before either cryptographic primitive, checks device-key revocation and exact-image revocation, proves the image, signature, public keys, canonicalization scratch and ML-DSA work area disjoint, and only then invokes Ed25519 and ML-DSA-65 verification. A workspace already in use answers busy rather than sleeping in the attach path.
+        `ProbeSignatureVerifier` owns one fixed verification workspace per kernel composition. `ProbeVerificationStorageLayout` computes that workspace as one page-rounded boot extent: canonical-signing-input scratch followed by the exposed ML-DSA work lanes, with the verifier object proved disjoint from both before initialization. The verifier computes the BLAKE3-256 build identifier before either cryptographic primitive, checks device-key revocation and exact-image revocation, proves the image, signature, public keys, canonicalization scratch and ML-DSA work area disjoint, and only then invokes Ed25519 and ML-DSA-65 verification. A workspace already in use answers busy rather than sleeping in the attach path.
         """#)
 
         DocText("Train trust").docHeading(1).tocID("train-trust")
@@ -25,7 +25,7 @@ enum ProbeVerificationAndTrust {
         """#)
 
         DocText(#"""
-        `ProbeTrainVerificationTrust` joins that directory to pinned probe-role public-key halves, the exact device-key certificate serial and externally established device locality. The train admitted for probe verification follows the installed revocation train. Copying key halves through `copyProbeDeviceVerificationKeys` is the boundary at which keyring-held key material becomes immutable public verification evidence; private halves never leave the keyring.
+        `ProbeTrainVerificationTrust` joins that directory to pinned probe-role public-key halves, the exact device-key certificate serial and externally established device locality. The train admitted for probe verification follows the installed revocation train. Once both signature halves verify, the verifier extracts the target and train from the complete canonical manifest in those authenticated bytes and requires exact equality with the trust fact. A validly signed old-train image is therefore a train mismatch, not an admitted probe and not an image-revocation false positive; publishing the newer train immediately makes that answer fail closed. Copying key halves through `copyProbeDeviceVerificationKeys` is the boundary at which keyring-held key material becomes immutable public verification evidence; private halves never leave the keyring.
         """#)
 
         DocText("Backing protection").docHeading(1).tocID("backing-protection")

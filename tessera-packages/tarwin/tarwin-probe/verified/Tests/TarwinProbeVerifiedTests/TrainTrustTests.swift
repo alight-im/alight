@@ -182,6 +182,20 @@ final class LiveTrainDirectoryFixture {
       return
     }
     #expect(!trust.probeImageRevoked(identifier))
+
+    // Publishing a newer validated train immediately retires probes signed
+    // for the old train, even though every byte of the image and hybrid
+    // signature is unchanged. This is the exact train-private hook-layout
+    // rule; it is not a revocation-list false positive.
+    let newer = trainWire(year: 26, month: 1, week: 2, identifiers: [], deviceSerials: [])
+    #expect(fixture.install(newer) == .installed(TarwinTrainVersion(year: 26, month: 1, week: 2)!))
+    #expect(trust.probeAdmissionTrain() == ProbeTrainVersion(year: 26, month: 1, week: 2))
+    let afterUpdate = signed.withUnsafeBytes {
+      admitVerifiedProbeAttachWire(
+        $0, verifier: verifier, architecture: .x64,
+        hardening: verifiedTestHardening, train: verifiedTestTrain)
+    }
+    #expect(afterUpdate == .trainMismatch)
   }
 }
 
