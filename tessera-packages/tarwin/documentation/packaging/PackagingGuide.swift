@@ -95,7 +95,7 @@ enum PackagingGuide {
         """#)
 
         DocCode(#"""
-        tarwin-package-pack validate --package <archive> \
+        tarwin-package-pack validate --package <archive> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \

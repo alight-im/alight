@@ -94,6 +94,13 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   private var threads: ProcessThreadRegistry
   private var termination: ProcessTerminationContract
 
+  /// Process-wide synchronous-exception lane, zero when absent. Rights and
+  /// endpoint lifetime belong to the object and IPC owners; this lifecycle
+  /// owns only the lane's attachment to the live process. The lane is erased
+  /// by the same first-death-claim edge that condemns the process, so a route
+  /// after termination cannot treat the dead process as a handler owner.
+  public private(set) var processExceptionChannel: UInt64 = 0
+
   /// Immutable process/job membership used by policy admission. Job-tree
   /// object lifetime and ancestor accounting remain in `JobTable`; this value
   /// is only the exact job identity whose per-process width limits thread
@@ -217,6 +224,37 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     threads.snapshot(of: token)
   }
 
+  /// Install or clear the process-wide exception lane. Zero clears it. A
+  /// terminated process is no longer a possible handler owner, so mutation is
+  /// refused after the first death claim even while fixed execution backing
+  /// remains present for teardown.
+  @discardableResult
+  public mutating func setProcessExceptionChannel(to channel: UInt64) -> Bool {
+    guard !termination.isTerminated else { return false }
+    processExceptionChannel = channel
+    return true
+  }
+
+  /// Install or clear the thread-specific first exception lane for one exact
+  /// live generation. Zero clears it. The execution registry refuses stale
+  /// tokens and ended threads; this composition additionally refuses mutation
+  /// after process death because the whole process has already left the
+  /// exception-routing domain.
+  @discardableResult
+  public mutating func setThreadExceptionChannel(
+    of token: ThreadExecutionToken, to channel: UInt64
+  ) -> Bool {
+    guard !termination.isTerminated else { return false }
+    return threads.setExceptionChannel(of: token, to: channel)
+  }
+
+  /// The exact thread generation's first exception lane, zero when none is
+  /// bound. nil means stale or ended execution identity rather than a live
+  /// thread with no lane.
+  public func threadExceptionChannel(of token: ThreadExecutionToken) -> UInt64? {
+    threads.exceptionChannel(of: token)
+  }
+
   /// Record lazy extended-unit first use through the execution registry.
   /// Death and end-state exclusion remain the registry's machine-state rules.
   public mutating func firstUse(
@@ -243,6 +281,11 @@ public struct ProcessExecutionLifecycle: ~Copyable {
         ? .inconsistentThreadAccounting
         : .ended(processEmpty: false, termination: nil)
     case .terminated(let effects):
+      // Last-thread-exit is a first process-death claim even though it is
+      // derived rather than externally requested. The process lane leaves
+      // exception routing in the same edge, exactly as it does for exit,
+      // kill, job kill, crash and jetsam claims made through `terminate`.
+      processExceptionChannel = 0
       return processEmpty
         ? .ended(processEmpty: true, termination: effects)
         : .inconsistentThreadAccounting
@@ -259,6 +302,30 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   ) -> ProcessExecutionThreadEndOutcome {
     let alreadyTerminated = termination.isTerminated
     switch threads.threadExited(token) {
+    case .ended(let processEmpty):
+      return accountForEndedThread(
+        processEmpty: processEmpty,
+        processAlreadyTerminated: alreadyTerminated,
+        resources: resources)
+    case .invalidToken: return .invalidToken
+    case .badState: return .badState
+    case .alreadyStopping: return .alreadyStopping
+    case .alreadyEnded: return .alreadyEnded
+    }
+  }
+
+  /// End the faulting thread after an exception handler chose thread
+  /// termination. The trap boundary is already the required execution safe
+  /// point, so unlike `Thread.kill` there is no future safe-point completion.
+  /// The end still passes through the one membership-accounting edge: if it
+  /// removes the last live member before any external claim, process death is
+  /// the ordinary `.lastThreadExited` consequence; if process death was
+  /// already claimed, it is only quiescence evidence.
+  public mutating func endThreadAtException(
+    _ token: ThreadExecutionToken, resources: ProcessResourceSummary
+  ) -> ProcessExecutionThreadEndOutcome {
+    let alreadyTerminated = termination.isTerminated
+    switch threads.endAtException(token) {
     case .ended(let processEmpty):
       return accountForEndedThread(
         processEmpty: processEmpty,
@@ -391,6 +458,9 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return .invalidCause
     }
     guard let effects else { return .invalidCause }
+    // Death removes the process from exception routing in the same claim that
+    // condemns its members. Thread lanes are erased by each member's end edge.
+    processExceptionChannel = 0
     let sweep = threads.requestStopAll(alreadyAtSafePoint: alreadyAtSafePoint)
     return .claimed(effects: effects, sweep: sweep)
   }

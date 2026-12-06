@@ -108,6 +108,9 @@ public final class PL022Bus: SPIController {
     guard target.chipSelect == Self.chipSelect else {
       return .failure(.unsupported("the PL022 has only chip select zero"))
     }
+    guard target.chipSelectPolarity == .activeLow else {
+      return .failure(.unsupported("the PL022 drives chip select active low"))
+    }
     guard additionalReadFrames >= 0 else {
       return .failure(.invalidRequest("negative read frame count"))
     }

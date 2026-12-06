@@ -10,7 +10,7 @@ enum DecisionShardE2E {
         DocText("E2E decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 4 Tarwin implementation decision pages whose identifier prefix is E2E.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is E2E.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

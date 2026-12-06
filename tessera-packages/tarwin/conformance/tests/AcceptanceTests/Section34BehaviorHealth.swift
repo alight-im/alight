@@ -20,6 +20,15 @@ private let section34BehaviorSuites = [
     names: securityBehaviorNames, rowKind: "security-behavior",
     health: "tarwin-security-health"),
   Section34BehaviorSuite(
+    names: platformBehaviorNames, rowKind: "platform-behavior",
+    health: "tarwin-platform-health"),
+  Section34BehaviorSuite(
+    names: trainBehaviorNames, rowKind: "train-behavior",
+    health: "tarwin-train-health"),
+  Section34BehaviorSuite(
+    names: traceBehaviorNames, rowKind: "trace-behavior",
+    health: "tarwin-trace-health"),
+  Section34BehaviorSuite(
     names: deviceBehaviorNames, rowKind: "device-behavior",
     health: "tarwin-device-health"),
   Section34BehaviorSuite(
@@ -175,8 +184,10 @@ private func writeSection34Capture(
   }
   let requiredFunctionalKeys = Set(
     Array(objectIPCBehaviorNames.keys) + Array(schedulingBehaviorNames.keys)
-      + Array(securityBehaviorNames.keys) + Array(deviceBehaviorNames.keys)
-      + Array(gpuBehaviorNames.keys) + Array(networkBehaviorNames.keys)
+      + Array(securityBehaviorNames.keys) + Array(platformBehaviorNames.keys)
+      + Array(trainBehaviorNames.keys) + Array(traceBehaviorNames.keys)
+      + Array(deviceBehaviorNames.keys) + Array(gpuBehaviorNames.keys)
+      + Array(networkBehaviorNames.keys)
       + Array(powerBehaviorNames.keys) + Array(probeBehaviorNames.keys)
       + Array(tvmmBehaviorNames.keys) + Array(androidBehaviorNames.keys))
   for key in requiredFunctionalKeys {
@@ -191,4 +202,8 @@ private func writeSection34Capture(
   let catalog = Set(cases())
   #expect(Set(tvmmBehaviorNames.keys) == catalog.filter { $0.hasPrefix("tvmm.") })
   #expect(Set(androidBehaviorNames.keys) == catalog.filter { $0.hasPrefix("android.") })
+  #expect(Set(platformBehaviorNames.keys) == catalog.filter { $0.hasPrefix("platform.") })
+  #expect(Set(trainBehaviorNames.keys) == catalog.filter { $0.hasPrefix("train.") })
+  #expect(Set(traceBehaviorNames.keys) == catalog.filter { $0.hasPrefix("trace.") })
+  #expect(catalog.filter { $0.hasPrefix("storage.") }.allSatisfy { storageBehaviorName($0) != nil })
 }

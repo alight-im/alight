@@ -93,6 +93,11 @@ final class TrainPackageArchiveTests: XCTestCase {
     XCTAssertEqual(packed.entries.count, 10)
 
     let verified = try verifyTrainPackage(path: archive)
+    let archiveBytes = try XCTUnwrap(FileManager.default.contents(atPath: archive))
+    let wholeDigest = sha256([UInt8](archiveBytes))
+    XCTAssertEqual(packed.wholePackageDigest, wholeDigest)
+    XCTAssertEqual(verified.wholePackageDigest, wholeDigest)
+    XCTAssertNotEqual(packed.wholePackageDigest, packed.packageDigest)
     XCTAssertEqual(verified.packageDigest, packed.packageDigest)
     XCTAssertEqual(verified, packed)
 

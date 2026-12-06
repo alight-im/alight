@@ -10,7 +10,7 @@ enum DecisionShardMM {
         DocText("MM decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 242 Tarwin implementation decision pages whose identifier prefix is MM.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is MM.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

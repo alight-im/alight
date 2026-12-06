@@ -56,7 +56,7 @@ func checkArchiveHeader(
 private func withValidatedExtractedArchive<R>(
   path: String,
   validate: (URL) throws -> TrainPublicationReport,
-  body: (URL, TrainPublicationReport) throws -> R
+  body: (URL, TrainPublicationReport, TrainPackageContents) throws -> R
 ) throws -> R {
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -67,7 +67,7 @@ private func withValidatedExtractedArchive<R>(
   let contents = try extractTrainPackage(path: path, directory: extraction.path, durable: false)
   let report = try validate(extraction)
   try checkArchiveHeader(contents: contents, report: report)
-  return try body(extraction, report)
+  return try body(extraction, report, contents)
 }
 
 /// Authenticate one already extracted train under explicit installation
@@ -103,7 +103,7 @@ func withValidatedTrainPackage<R>(
       try validateTrainPublication(
         directory: extraction, authority: authority, securityFloor: securityFloor)
     },
-    body: body)
+    body: { extraction, report, _ in try body(extraction, report) })
 }
 
 /// Validate a train package end to end with an already composed train
@@ -129,7 +129,62 @@ func withValidatedTrainPackage<R>(
     validate: { extraction in
       try validateTrainExtraction(extraction: extraction, options: options)
     },
+    body: { extraction, report, _ in try body(extraction, report) })
+}
+
+/// Validate a train package archive end to end under explicit installation
+/// trust, then hand its authenticated extraction, report and verified archive
+/// contents to `body`. The contents carry the package size and whole-object
+/// digest established by the same verified pass that extraction consumed, so
+/// evidence construction does not reopen the mutable input path.
+func withValidatedTrainPackageArtifact<R>(
+  path: String, options: TrainPublicationValidationOptions,
+  body: (URL, TrainPublicationReport, TrainPackageContents) throws -> R
+) throws -> R {
+  try validatedOptions(options)
+  return try withValidatedExtractedArchive(
+    path: path,
+    validate: { extraction in
+      try validateTrainExtraction(extraction: extraction, options: options)
+    },
     body: body)
+}
+
+/// What end-to-end package validation established about the artifact itself
+/// in addition to the train it carries. `packageDigest` is the archive's
+/// metadata identity over the bytes before its trailer; `wholePackageDigest`
+/// is the conventional whole-object SHA-256 including that trailer. Both are
+/// computed in validation's pass over the package.
+public struct TrainPackageArtifactValidationReport: Equatable {
+  public var train: TrainPublicationReport
+  public var packageBytes: UInt64
+  public var packageDigest: Digest256
+  public var wholePackageDigest: Digest256
+
+  public init(
+    train: TrainPublicationReport, packageBytes: UInt64, packageDigest: Digest256,
+    wholePackageDigest: Digest256
+  ) {
+    self.train = train
+    self.packageBytes = packageBytes
+    self.packageDigest = packageDigest
+    self.wholePackageDigest = wholePackageDigest
+  }
+}
+
+/// Validate a train package end to end and return both its authenticated
+/// train report and the artifact binding validation itself verified. This is
+/// the input validation evidence needs: unlike a later second open of the
+/// mutable path, these facts are the bytes whose digests extraction proved.
+public func validateTrainPackageArtifact(
+  path: String, options: TrainPublicationValidationOptions
+) throws -> TrainPackageArtifactValidationReport {
+  try withValidatedTrainPackageArtifact(path: path, options: options) { _, report, contents in
+    TrainPackageArtifactValidationReport(
+      train: report, packageBytes: contents.packageBytes,
+      packageDigest: contents.packageDigest,
+      wholePackageDigest: contents.wholePackageDigest)
+  }
 }
 
 /// Validate a train package archive end to end under explicit installation

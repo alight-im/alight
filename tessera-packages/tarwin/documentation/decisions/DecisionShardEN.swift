@@ -10,7 +10,7 @@ enum DecisionShardEN {
         DocText("EN decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 2 Tarwin implementation decision pages whose identifier prefix is EN.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is EN.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

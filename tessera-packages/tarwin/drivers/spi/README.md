@@ -10,11 +10,13 @@ result preserves that exact frame order.
 
 `SPIBus` defines:
 
-- `SPITarget`: chip-select index, four-to-sixteen-bit frame width,
-  Motorola clock polarity/phase and maximum clock rate.
+- `SPITarget`: chip-select index and assertion polarity,
+  four-to-sixteen-bit frame width, Motorola clock polarity/phase and
+  maximum clock rate.
 - `SPIController`: a serialized whole-transaction interface.
 - `SPIDeviceEndpoint` and `SPIScopedDevice`: the narrowed endpoint a device
-  driver receives, unable to name another chip select, width, mode or rate.
+  driver receives, unable to name another chip select, polarity, width,
+  mode or rate.
 - `SPIFamily`, whose implementation and client types are those controller
   and endpoint protocols.
 
@@ -39,9 +41,11 @@ Transactions are bounded by `SPILimits.framesPerTransfer`.
   the `SPI` family, stop/removal/suspend/resume lifecycle handling and
   diagnostics.
 
-The PL022 has one chip-select output. Board routing that multiplexes more
-devices behind GPIO expanders must be represented by a separate board
-controller rather than by inventing extra chip selects in this driver.
+The PL022 has one chip-select output, driven active low. Board routing
+that multiplexes more devices behind GPIO expanders, or a peripheral whose
+select is active high, must be represented by honest board control logic
+rather than by inventing extra chip selects or silently driving the wrong
+polarity in this driver.
 TI synchronous serial and Microwire frame formats are not Motorola SPI and
 are deliberately not claimed as `SPI` support. Interrupt-driven and DMA
 transfer engines are unnecessary for this synchronous family endpoint and

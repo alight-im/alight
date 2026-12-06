@@ -76,6 +76,19 @@ public enum ExceptionResolution: Equatable, Sendable {
 }
 
 public enum ExceptionRouter {
+  private static func attempt(
+    _ channel: UInt64?,
+    message: ExceptionMessage,
+    deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult
+  ) -> ExceptionResolution? {
+    guard let channel, channel != 0 else { return nil }
+    switch deliver(channel, message) {
+    case .unavailable: return nil
+    case .resumeThread: return .threadResumed(channel: channel)
+    case .terminateThread: return .threadTerminated(channel: channel)
+    }
+  }
+
   /// Ancestors are nearest-first: parent, grandparent and so on to the root job.
   /// A zero channel is absent. Delivery must not reenter the router.
   public static func route(
@@ -86,20 +99,44 @@ public enum ExceptionRouter {
     systemCrashHandler: UInt64?,
     deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult
   ) -> ExceptionResolution {
-    func attempt(_ channel: UInt64?) -> ExceptionResolution? {
-      guard let channel, channel != 0 else { return nil }
-      switch deliver(channel, message) {
-      case .unavailable: return nil
-      case .resumeThread: return .threadResumed(channel: channel)
-      case .terminateThread: return .threadTerminated(channel: channel)
+    if let result = attempt(threadChannel, message: message, deliver: deliver) { return result }
+    if let result = attempt(processChannel, message: message, deliver: deliver) { return result }
+    for index in ancestorJobChannels.indices {
+      if let result = attempt(ancestorJobChannels[index], message: message, deliver: deliver) {
+        return result
       }
     }
-    if let result = attempt(threadChannel) { return result }
-    if let result = attempt(processChannel) { return result }
-    for index in ancestorJobChannels.indices {
-      if let result = attempt(ancestorJobChannels[index]) { return result }
+    if let result = attempt(systemCrashHandler, message: message, deliver: deliver) { return result }
+    return .processTerminated(recordCrashReport: true)
+  }
+
+  /// Route with ancestor job lanes streamed directly from the job table. This
+  /// is the kernel hot path because it never copies a variable-depth ancestry
+  /// into scratch storage and never passes the pinned-message delivery closure
+  /// through another caller-supplied non-escaping closure. The job walk still
+  /// stops at the first lane that handles the fault.
+  static func routeThroughJobTable(
+    _ message: ExceptionMessage,
+    threadChannel: UInt64?,
+    processChannel: UInt64?,
+    jobTable: borrowing JobTable,
+    owningJob: UInt64,
+    systemCrashHandler: UInt64?,
+    deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult
+  ) -> ExceptionResolution {
+    if let result = attempt(threadChannel, message: message, deliver: deliver) { return result }
+    if let result = attempt(processChannel, message: message, deliver: deliver) { return result }
+    var handled: ExceptionResolution?
+    _ = jobTable.forEachExceptionChannel(of: owningJob) { channel in
+      guard handled == nil else { return false }
+      if let result = attempt(channel, message: message, deliver: deliver) {
+        handled = result
+        return false
+      }
+      return true
     }
-    if let result = attempt(systemCrashHandler) { return result }
+    if let handled { return handled }
+    if let result = attempt(systemCrashHandler, message: message, deliver: deliver) { return result }
     return .processTerminated(recordCrashReport: true)
   }
 }

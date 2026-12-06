@@ -34,6 +34,8 @@ enum ConformanceHarness {
 
         DocText(#"""
         A bare `pass` row cannot distinguish an executed on-target case from a copied fixture, a one-off fuzz run from the required continuous fuzzer, a limit probe that merely printed the expected number from one that measured refusal and cleanup, or a benchmark number from an incomparable benchmark method. Each suite therefore owns a small machine-readable health prefix followed by raw observations. The checker validates exact population and binding before interpreting the row. Raw output remains available for audit, but control characters or prose in it cannot alter the evidence structure.
+
+        The finite behavior vocabulary covers integration suites as well as kernel-object suites. Platform composition, train integrity, observability, virtual machines, Android integration and the full storage catalog each owe a completion row for the exact catalogued behavior; native-storage transport behavior names are derived from the machine-enrolled case suffix rather than duplicated into a handwritten table. The on-target trace image emits the same `tarwin-trace-health` rows for implemented cases, so a debug dump, debugger stop or counter/call-chain case cannot become green by printing raw observations without reaching the end of its finite sequence.
         """#)
     }
 }

@@ -10,7 +10,7 @@ enum DecisionShardQE {
         DocText("QE decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 21 Tarwin implementation decision pages whose identifier prefix is QE.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is QE.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

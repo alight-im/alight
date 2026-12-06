@@ -14,7 +14,7 @@ func writeStorageCapture(
   root: URL, ref: Reference, key: String, collection: UUID,
   outcome: String = "completed-passed", result: String = "pass", extraRow: String? = nil
 ) throws {
-  let behavior = try #require(storageBehaviorNames[key])
+  let behavior = try #require(storageBehaviorName(key))
   var lines = [
     "tarwin-storage-health\tv1\t26.11.1",
     "collection\t" + collection.uuidString,
@@ -38,11 +38,12 @@ func writeStorageCapture(
 }
 
 @Test func storageHealthUsesTheSealedCompletionOutcomeForEveryCase() throws {
-  for key in storageBehaviorNames.keys {
+  for key in Array(storageBehaviorNames.keys) + ["storage.native.nvme.bounded-read-bytes"] {
     let (root, ref, collection) = try storageFixture()
     try writeStorageCapture(root: root, ref: ref, key: key, collection: collection)
     #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: collection) == .passed)
   }
+  #expect(storageBehaviorName("storage.native.virtio-blk.revoke-before-reuse") == "virtio-blk-revoke-before-reuse")
 
   let failed = try storageFixture()
   try writeStorageCapture(

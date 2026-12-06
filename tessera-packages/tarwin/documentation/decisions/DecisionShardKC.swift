@@ -10,7 +10,7 @@ enum DecisionShardKC {
         DocText("KC decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 28 Tarwin implementation decision pages whose identifier prefix is KC.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is KC.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

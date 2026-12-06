@@ -10,7 +10,7 @@ enum DecisionShardPW {
         DocText("PW decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 151 Tarwin implementation decision pages whose identifier prefix is PW.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is PW.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

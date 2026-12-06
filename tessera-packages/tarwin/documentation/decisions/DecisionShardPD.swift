@@ -10,7 +10,7 @@ enum DecisionShardPD {
         DocText("PD decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 134 Tarwin implementation decision pages whose identifier prefix is PD.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is PD.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

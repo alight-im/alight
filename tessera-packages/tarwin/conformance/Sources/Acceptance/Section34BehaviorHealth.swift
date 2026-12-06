@@ -139,7 +139,7 @@ let probeBehaviorNames = [
   "probes.hook.audit": "hook-audit-semantics",
 ]
 
-private func singleBehaviorHealth(
+func singleBehaviorHealth(
   root: String, ref: Reference, key: String, collection: UUID,
   names: [String: String], rowKind: String, health: String
 ) -> CoverageHealth? {

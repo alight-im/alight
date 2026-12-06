@@ -35,6 +35,12 @@ public enum ThreadExecutionEndCause: UInt8, Equatable, Sendable {
   case killedBeforeStart
   case processTerminationRequested
   case discardedBeforeStart
+  /// An exception handler chose to terminate the faulting thread while that
+  /// thread was already stopped at its synchronous trap boundary. This is not
+  /// voluntary exit and not process death authority; if it removes the last
+  /// live member, process termination still derives as `.lastThreadExited`.
+  /// The case is appended so existing end-cause raw values remain stable.
+  case exceptionTerminated
 }
 
 public enum ThreadAdmissionOutcome: Equatable, Sendable {
@@ -136,6 +142,12 @@ public struct ThreadExecutionSlot {
   fileprivate var endCause: ThreadExecutionEndCause?
   fileprivate var contract: ThreadCreateContract?
   fileprivate var runtime: ThreadRuntimeState?
+  /// Channel object identifier of this thread's first synchronous-exception
+  /// lane, or zero when no lane is bound. Rights and endpoint lifetime are
+  /// validated by the object system; execution ownership erases the lane in
+  /// the same edge that ends the thread so a later route can never treat an
+  /// ended generation as its fault-handling identity.
+  fileprivate var exceptionChannel: UInt64 = 0
   fileprivate var activePrevious = -1
   fileprivate var activeNext = -1
   fileprivate var endedPrevious = -1
@@ -385,6 +397,10 @@ public struct ProcessThreadRegistry: ~Copyable {
     slots[slot].live = true
     slots[slot].phase = .suspended
     slots[slot].endCause = nil
+    // Admission is the birth edge of a new execution generation. Even though
+    // normal retirement zeroes the slot, lane identity must be initialized
+    // here rather than inherited as an accidental consequence of teardown.
+    slots[slot].exceptionChannel = 0
     slots[slot].contract = contract
     slots[slot].runtime = runtime
     insertIndex(slot, id: id)
@@ -428,6 +444,29 @@ public struct ProcessThreadRegistry: ~Copyable {
       isa: contract.isa, threadPointer: contract.tcb)
   }
 
+  /// Install or clear the first exception lane owned by this exact thread
+  /// generation. A nonzero channel is only an object identifier here: rights,
+  /// endpoint capacity and handler lifetime belong to the object and IPC
+  /// owners. Zero clears the lane. The lane may be changed while the thread is
+  /// suspended, running or stopping because those states all remain the same
+  /// execution generation; once the thread ends this registry erases the lane
+  /// itself and later installation is refused.
+  @discardableResult
+  public mutating func setExceptionChannel(of token: ThreadExecutionToken, to channel: UInt64) -> Bool {
+    guard let slot = exactIndex(of: token), slots[slot].phase != .ended else { return false }
+    slots[slot].exceptionChannel = channel
+    return true
+  }
+
+  /// The thread-owned first exception lane for this exact generation, zero
+  /// when none is bound. nil means the token is stale or names an ended slot,
+  /// which exception routing must distinguish from a live thread that simply
+  /// has no lane.
+  public func exceptionChannel(of token: ThreadExecutionToken) -> UInt64? {
+    guard let slot = exactIndex(of: token), slots[slot].phase != .ended else { return nil }
+    return slots[slot].exceptionChannel
+  }
+
   /// Machine-restore evidence for a dispatch of this exact live thread. A
   /// suspended thread has no dispatch evidence because start is the edge that
   /// makes it runnable; an ended thread must never be restored again.
@@ -462,6 +501,11 @@ public struct ProcessThreadRegistry: ~Copyable {
     guard slots[slot].live, slots[slot].phase != .ended else { return false }
     slots[slot].phase = .ended
     slots[slot].endCause = cause
+    // Exception-lane ownership follows execution lifetime exactly. The same
+    // edge that ends the generation withdraws it as a fault-handling lane;
+    // retaining the object identifier until slot retirement would let a route
+    // started after death treat the thread as a valid handler owner.
+    slots[slot].exceptionChannel = 0
     unlinkActive(slot)
     linkEnded(slot)
     activeCount -= 1
@@ -477,6 +521,27 @@ public struct ProcessThreadRegistry: ~Copyable {
     switch slots[slot].phase {
     case .running:
       return .ended(processEmpty: end(slot, cause: .exited))
+    case .suspended:
+      return .badState
+    case .stopping:
+      return .alreadyStopping
+    case .ended:
+      return .alreadyEnded
+    }
+  }
+
+  /// End the running thread at its synchronous exception boundary after a
+  /// handler chose `terminateThread`. Unlike `requestStop`, no future safe
+  /// point is owed: the thread is already stopped in the kernel trap path and
+  /// cannot execute another user instruction before this mutation. A suspended
+  /// thread cannot have produced such a fault, and a thread already stopping
+  /// keeps its first kill claimant rather than having the exception rewrite
+  /// the end cause.
+  public mutating func endAtException(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
+    guard let slot = exactIndex(of: token) else { return .invalidToken }
+    switch slots[slot].phase {
+    case .running:
+      return .ended(processEmpty: end(slot, cause: .exceptionTerminated))
     case .suspended:
       return .badState
     case .stopping:

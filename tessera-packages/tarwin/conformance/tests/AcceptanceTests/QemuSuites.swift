@@ -98,7 +98,8 @@ import Testing
     for key in memoryBehaviorNames.keys {
       try writeMemoryCapture(root: root, ref: ref, key: key, collection: id)
     }
-    for key in storageBehaviorNames.keys {
+    let requiredKeys = Set(samples(ref).map(\.key))
+    for key in storageBehaviorNames.keys where requiredKeys.contains(key) {
       try writeStorageCapture(root: root, ref: ref, key: key, collection: id)
     }
     for key in securityBehaviorNames.keys {
@@ -108,6 +109,9 @@ import Testing
       (objectIPCBehaviorNames, "object-ipc-behavior", "tarwin-object-ipc-health"),
       (schedulingBehaviorNames, "scheduling-behavior", "tarwin-scheduling-health"),
       (securityBehaviorNames, "security-behavior", "tarwin-security-health"),
+      (platformBehaviorNames, "platform-behavior", "tarwin-platform-health"),
+      (trainBehaviorNames, "train-behavior", "tarwin-train-health"),
+      (traceBehaviorNames, "trace-behavior", "tarwin-trace-health"),
       (deviceBehaviorNames, "device-behavior", "tarwin-device-health"),
       (gpuBehaviorNames, "gpu-behavior", "tarwin-gpu-health"),
       (networkBehaviorNames, "network-behavior", "tarwin-network-health"),

@@ -10,7 +10,7 @@ enum DecisionShardTL {
         DocText("TL decision shard").docHeading(1).tocID("source-title")
 
         DocText(#"""
-        This shard navigation page links all 5 Tarwin implementation decision pages whose identifier prefix is TL.
+        This shard navigation page links the Tarwin implementation decision pages whose identifier prefix is TL.
         """#)
 
         DocText("Navigation shape").docHeading(1).tocID("navigation-shape")

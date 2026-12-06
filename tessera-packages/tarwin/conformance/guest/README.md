@@ -6,7 +6,11 @@ aarch64, x64 and rv64, and it implements the guest half of the
 `tarwin-qemu-suite` contract described in the [conformance README](../README.md):
 it reads the collection, plan and definitions from firmware configuration,
 runs the planned cases it implements in plan order, writes the framed
-transcript to the first serial port and powers the machine off.
+transcript to the first serial port and powers the machine off. Finite behavior
+cases write their strict health prefix before raw observations; the trace
+suite in particular records completion of its ring, monotonicity, counter,
+call-chain, dump and debugger-stop sequences in `tarwin-trace-health` rows,
+so raw evidence can never be mistaken for the machine-readable outcome.
 
 ```sh
 sh conformance/guest/build.sh <build> <image-directory> [aarch64|x64|rv64 ...]
