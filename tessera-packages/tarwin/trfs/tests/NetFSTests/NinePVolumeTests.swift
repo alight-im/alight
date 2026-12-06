@@ -43,10 +43,11 @@ final class NinePWireTests: XCTestCase {
 }
 
 final class NinePVolumeTests: XCTestCase {
-  private func volume(maximumMessageBytes: Int = 64 * 1024) throws
+  private func volume(maximumMessageBytes: Int = 64 * 1024, linux: Bool = false) throws
     -> (NinePVolume, FakeNinePServerTransport)
   {
     let transport = FakeNinePServerTransport()
+    transport.linux = linux
     let client = NinePClient(transport: transport)
     let mounted = try NinePVolume(
       client: client, user: Array("tarwin".utf8), maximumMessageBytes: maximumMessageBytes)
@@ -127,6 +128,50 @@ final class NinePVolumeTests: XCTestCase {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .noSpace)
     }
     XCTAssertEqual(try volume.attributes(file).size, UInt64(input.count))
+  }
+
+  /// Exercises the negotiated 9P2000.L dialect end to end through wire-level
+  /// frames: getattr supplies size/type, readdir supplies enumeration,
+  /// lcreate/lopen write data, setattr resizes, renameat crosses directories,
+  /// statfs answers capacity and fsync completes the A.5 sync request.
+  func testLinuxDialectOperationsAndStatistics() throws {
+    let (volume, _) = try volume(linux: true)
+    let source = try volume.create(parent: volume.root, name: Array("source".utf8), directory: true)
+    let destination = try volume.create(parent: volume.root, name: Array("destination".utf8), directory: true)
+    let file = try volume.create(parent: source, name: Array("file".utf8), directory: false)
+
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("linux".utf8)), 5)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 20), Array("linux".utf8))
+    XCTAssertEqual(try volume.attributes(file).size, 5)
+    XCTAssertEqual(try volume.entry(parent: source, index: 0)?.id, file)
+
+    try volume.resize(file, to: 3)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 20), Array("lin".utf8))
+    try volume.rename(
+      parent: source, name: Array("file".utf8), to: destination, newName: Array("moved".utf8),
+      mode: .replace)
+    XCTAssertEqual(try volume.lookup(parent: destination, name: Array("moved".utf8)), file)
+
+    let statistics = try volume.statistics()
+    XCTAssertEqual(statistics.blockBytes, 4096)
+    XCTAssertEqual(statistics.totalBlocks, 1024)
+    XCTAssertEqual(statistics.maxNameBytes, 255)
+    XCTAssertNoThrow(try volume.sync())
+  }
+
+  func testLinuxErrorsAndDirectoryScale() throws {
+    let (volume, _) = try volume(maximumMessageBytes: 256, linux: true)
+    XCTAssertThrowsError(try volume.lookup(parent: volume.root, name: Array("missing".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
+    let directory = try volume.create(parent: volume.root, name: Array("many".utf8), directory: true)
+    for index in 0..<100 {
+      _ = try volume.create(
+        parent: directory, name: Array(String(format: "n%03d", index).utf8), directory: false)
+    }
+    var count = 0
+    while try volume.entry(parent: directory, index: UInt64(count)) != nil { count += 1 }
+    XCTAssertEqual(count, 100)
   }
 
   func testTransportFailureIsTerminal() throws {

@@ -55,6 +55,20 @@ enum TarwinArchRv64ControlFlowHypervisor {
         Stage-two invalidation is verified live because the important question is not whether an instruction encoding assembles; it is whether a subsequent guest walk observes the invalidation. Host tests cover portable operands and refusal boundaries, while the probe supplies real walker-order evidence.
         """#)
 
+        DocText("Guest interrupt-file state").docHeading(1).tocID("guest-interrupt-file-state")
+
+        DocText(#"""
+        A RISC-V virtual interrupt controller is architectural state, not a device emulation convenience. The AIA IMSIC interrupt file consists of pending bits, enable bits, delivery control and the priority threshold. Identity zero is reserved, files end at a whole 64-identity bitmap word, and IMSIC identity numbers are also priority numbers. Tarwin models those facts directly in fixed maximum storage: posting coalesces repeated MSIs into one pending bit, selection scans at most thirty-two bitmap words, and claiming clears exactly the selected bit rather than consuming a queue entry.
+        """#)
+
+        DocText(#"""
+        Snapshot and restore use one canonical 68-word representation. It records the implemented endpoint, exact zero-or-one delivery encoding, eleven-bit threshold and every pending and enable bitmap word, including zero proof for reserved and unimplemented bits. Validation is all-or-nothing: a malformed endpoint, control value or tail bit produces no file at all rather than a partially restored vCPU. Transport byte order, authentication, migration lifetime and device ownership remain composition responsibilities; this package guarantees only the architectural evidence being restored is complete and exact.
+        """#)
+
+        DocText(#"""
+        The same model implements the rv64 indirect-register access rules used by VS-mode software. Bitmap accesses are even/odd register pairs, odd selectors are invalid, reserved identity zero is read-only zero and writes outside the configured end are ignored in exactly the way implemented hardware bits require. Host tests compare these operations against the architectural priority and TOPEI encodings so integration code can rely on behavior rather than duplicating bit-level IMSIC knowledge.
+        """#)
+
         DocText("Boundary discipline").docHeading(1).tocID("boundary-discipline")
 
         DocText(#"""

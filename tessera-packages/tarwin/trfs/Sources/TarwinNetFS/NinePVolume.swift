@@ -19,13 +19,15 @@ import TarwinReadOnlyFS
 /// it. `create` consumes a cloned directory fid because 9P creates in-place;
 /// the volume then reacquires an unopened fid for the new node.
 ///
-/// The base 9P2000 protocol has no statfs, fsync, hard-link, symlink-create
-/// or extended-attribute transaction. Those A.5 requests therefore remain
-/// unsupported instead of being represented dishonestly. A same-directory
-/// rename is issued as `wstat(name)`, the only atomic name-change primitive
-/// base 9P has; a cross-directory rename is unsupported. Servers using the
-/// common 9P2000.u `DMSYMLINK` bit are reported accurately in attributes,
-/// but base 9P still has no readlink transaction.
+/// When the server negotiates 9P2000.L the volume uses its native getattr,
+/// readdir, setattr, mkdir/lcreate, rename/renameat, fsync and statfs
+/// operations. Base 9P2000 remains a truthful fallback: base has no statfs
+/// or volume-wide fsync, so those requests stay unsupported there. A base
+/// same-directory rename is issued as `wstat(name)`, the only atomic
+/// name-change primitive base 9P has; cross-directory and replacing renames
+/// are unsupported rather than emulated through a copy/remove window. Base
+/// servers using the common 9P2000.u `DMSYMLINK` bit are reported accurately
+/// in attributes, but base 9P still has no readlink transaction.
 public final class NinePVolume: WritableVolume {
   public private(set) var broken = false
   public var wrote = false
@@ -47,6 +49,9 @@ public final class NinePVolume: WritableVolume {
   private var nextFid: UInt32 = 2
   private var nextSyntheticId: UInt64 = 0x8000_0000_0000_0000
   private var directoryCache: [UInt64: [FsEntry]] = [:]
+  private var activeFids: Set<UInt32> = []
+  private var dirtyFiles: Set<UInt64> = []
+  private var dirtyDirectories: Set<UInt64> = []
 
   /// Attaches `tree` as `user` and negotiates the connection version. The
   /// client must not have been used by another attachment.
@@ -54,7 +59,7 @@ public final class NinePVolume: WritableVolume {
     throws
   {
     self.client = client
-    try client.version(maximumBytes: maximumMessageBytes)
+    try client.version(maximumBytes: maximumMessageBytes, preferLinux: true)
     let qid = try client.attach(fid: 1, user: user, tree: tree)
     nodes[root] = Node(fid: 1, parent: 0, name: [], qid: qid)
     if qid.path != 0 { idsByPath[qid.path] = root }
@@ -80,6 +85,18 @@ public final class NinePVolume: WritableVolume {
         }
         if text.contains("space") { return FsFailure(.noSpace) }
         return FsFailure(.io)
+      case .remoteError(let errno):
+        switch errno {
+        case NinePL.enoent: return FsFailure(.notFound)
+        case NinePL.enotdir: return FsFailure(.notDirectory)
+        case NinePL.eexist: return FsFailure(.exists)
+        case NinePL.eperm: return FsFailure(.denied)
+        case NinePL.enotempty: return FsFailure(.notEmpty)
+        case NinePL.enospc: return FsFailure(.noSpace)
+        case NinePL.enotsup: return FsFailure(.unsupported)
+        case NinePL.einval: return FsFailure(.invalid)
+        default: return FsFailure(.io)
+        }
       case .partialWalk: return FsFailure(.notFound)
       case .invalid: return FsFailure(.invalid)
       case .transport, .malformed, .versionMismatch: return FsFailure(.io)
@@ -104,7 +121,7 @@ public final class NinePVolume: WritableVolume {
   }
 
   private func allocateFid() throws -> UInt32 {
-    let used = Set(nodes.values.map(\.fid))
+    let used = Set(nodes.values.map(\.fid)).union(activeFids)
     for _ in 0..<(UInt32.max - 2) {
       let fid = nextFid
       nextFid = nextFid &+ 1
@@ -152,7 +169,12 @@ public final class NinePVolume: WritableVolume {
     let fid = try allocateFid()
     do {
       _ = try client.walk(fid: source.fid, newfid: fid, components: [])
-      let opened = try client.open(fid, mode: mode)
+      let opened: NinePOpened
+      if client.dialect == .linux {
+        opened = try client.lopen(fid, flags: UInt32(mode))
+      } else {
+        opened = try client.open(fid, mode: mode)
+      }
       return (fid, opened)
     } catch {
       try? client.clunk(fid)
@@ -166,6 +188,26 @@ public final class NinePVolume: WritableVolume {
       type = .symlink
     } else { type = .file }
     return FsEntry(id: id, size: stat.length, type: type, name: name)
+  }
+
+  private func entry(for stat: NinePLAttributes, id: UInt64, name: [UInt8]) -> FsEntry? {
+    let type: FsNodeType
+    if stat.mode & NinePL.typeMask == NinePL.typeDirectory { type = .directory }
+    else if stat.mode & NinePL.typeMask == NinePL.typeSymlink
+      || stat.qid.type & NinePL.qidSymlink != 0
+    { type = .symlink } else { type = .file }
+    return FsEntry(id: id, size: stat.size, type: type, name: name)
+  }
+
+  private func directoryTarget(_ id: UInt64, name: [UInt8]) throws -> (UInt64, Bool, UInt64) {
+    if client.dialect == .linux {
+      let stat = try client.getattr(node(id).fid)
+      guard let entry = entry(for: stat, id: id, name: name) else { throw FsFailure(.invalid) }
+      return (stat.size, entry.directory, stat.qid.path)
+    }
+    let stat = try client.stat(node(id).fid)
+    guard let entry = entry(for: stat, id: id, name: name) else { throw FsFailure(.invalid) }
+    return (stat.length, entry.directory, stat.qid.path)
   }
 
   public func lookup(parent: UInt64, name: [UInt8]) throws -> UInt64 {
@@ -189,6 +231,13 @@ public final class NinePVolume: WritableVolume {
   public func attributes(_ id: UInt64) throws -> FsEntry {
     try convert {
       let node = try node(id)
+      if client.dialect == .linux {
+        let stat = try client.getattr(node.fid)
+        guard let entry = entry(for: stat, id: id, name: node.name) else {
+          throw FsFailure(.invalid)
+        }
+        return entry
+      }
       let stat = try client.stat(node.fid)
       guard let entry = entry(for: stat, id: id, name: node.name) else {
         throw FsFailure(.invalid)
@@ -205,33 +254,77 @@ public final class NinePVolume: WritableVolume {
   private func scan(_ id: UInt64) throws -> [FsEntry] {
     if let cached = directoryCache[id] { return cached }
     let directory = try node(id)
-    let stat = try client.stat(directory.fid)
-    guard stat.mode & NineP.dmDir != 0 else { throw FsFailure(.notDirectory) }
-    let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
-    defer { try? client.clunk(fid) }
-    let chunk = max(
-      1, min(client.maximumMessageBytes - 11, opened.ioUnit == 0 ? 8192 : Int(opened.ioUnit)))
-    var offset: UInt64 = 0
     var entries: [FsEntry] = []
-    while true {
-      let bytes = try client.read(fid: fid, offset: offset, count: chunk)
-      if bytes.isEmpty { break }
-      offset += UInt64(bytes.count)
-      var at = 0
-      while at < bytes.count {
-        let (item, used) = try NinePWire.statFromDirectory(bytes, at: at)
-        at += used
-        // 9P servers may export dot entries. They are navigation artifacts,
-        // not A.5 names, so they are omitted rather than surfacing as
-        // malformed entries.
-        if item.name != [46], item.name != [46, 46] {
-          let nodeId = identity(for: item.qid)
-          if let entry = entry(for: item, id: nodeId, name: item.name) {
-            entries.append(entry)
+    if client.dialect == .linux {
+      let attributes = try client.getattr(directory.fid)
+      guard attributes.mode & NinePL.typeMask == NinePL.typeDirectory else {
+        throw FsFailure(.notDirectory)
+      }
+      let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
+      activeFids.insert(fid)
+      defer {
+        activeFids.remove(fid)
+        try? client.clunk(fid)
+      }
+      var offset: UInt64 = 0
+      let chunk = max(1, min(client.maximumMessageBytes - 15, opened.ioUnit == 0 ? 8192 : Int(opened.ioUnit)))
+      while true {
+        let fragment = try client.readdir(fid: fid, offset: offset, count: chunk)
+        if fragment.isEmpty { break }
+        for item in fragment {
+          offset = max(offset, item.nextOffset)
+          if item.name != [46], item.name != [46, 46] {
+            // Treaddir carries type/qid but no length. A zero or stale size
+            // would be wire-visible misinformation, so acquire the child fid
+            // and use the dialect's native getattr for the exact entry. The
+            // acquired unopened fid becomes the volume's normal node fid.
+            let childFid = try allocateFid()
+            do {
+              _ = try client.walk(fid: directory.fid, newfid: childFid, components: [item.name])
+              let stat = try client.getattr(childFid)
+              let nodeId = remember(qid: stat.qid, fid: childFid, parent: id, name: item.name)
+              if let entry = entry(for: stat, id: nodeId, name: item.name) {
+                entries.append(entry)
+              }
+            } catch {
+              try? client.clunk(childFid)
+              throw error
+            }
           }
         }
       }
-      guard at == bytes.count else { throw FsFailure(.io) }
+    } else {
+      let stat = try client.stat(directory.fid)
+      guard stat.mode & NineP.dmDir != 0 else { throw FsFailure(.notDirectory) }
+      let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
+      activeFids.insert(fid)
+      defer {
+        activeFids.remove(fid)
+        try? client.clunk(fid)
+      }
+      let chunk = max(
+        1, min(client.maximumMessageBytes - 11, opened.ioUnit == 0 ? 8192 : Int(opened.ioUnit)))
+      var offset: UInt64 = 0
+      while true {
+        let bytes = try client.read(fid: fid, offset: offset, count: chunk)
+        if bytes.isEmpty { break }
+        offset += UInt64(bytes.count)
+        var at = 0
+        while at < bytes.count {
+          let (item, used) = try NinePWire.statFromDirectory(bytes, at: at)
+          at += used
+          // 9P servers may export dot entries. They are navigation artifacts,
+          // not A.5 names, so they are omitted rather than surfacing as
+          // malformed entries.
+          if item.name != [46], item.name != [46, 46] {
+            let nodeId = identity(for: item.qid)
+            if let entry = entry(for: item, id: nodeId, name: item.name) {
+              entries.append(entry)
+            }
+          }
+        }
+        guard at == bytes.count else { throw FsFailure(.io) }
+      }
     }
     directoryCache[id] = entries
     return entries
@@ -248,12 +341,16 @@ public final class NinePVolume: WritableVolume {
   public func read(_ id: UInt64, offset: UInt64, count: Int) throws -> [UInt8] {
     try convert {
       guard count >= 0 else { throw FsFailure(.invalid) }
-      let stat = try client.stat(node(id).fid)
-      guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
-      if offset >= stat.length { return [] }
-      let wanted = min(UInt64(count), stat.length - offset)
+      let (length, directory, _) = try directoryTarget(id, name: node(id).name)
+      guard !directory else { throw FsFailure(.invalid) }
+      if offset >= length { return [] }
+      let wanted = min(UInt64(count), length - offset)
       let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
-      defer { try? client.clunk(fid) }
+      activeFids.insert(fid)
+      defer {
+        activeFids.remove(fid)
+        try? client.clunk(fid)
+      }
       let messageLimit = UInt64(max(1, client.maximumMessageBytes - 11))
       let ioLimit = opened.ioUnit == 0 ? wanted : UInt64(opened.ioUnit)
       var result: [UInt8] = []
@@ -274,11 +371,11 @@ public final class NinePVolume: WritableVolume {
 
   public func write(_ id: UInt64, offset writeOffset: UInt64, bytes: [UInt8]) throws -> Int {
     try convert {
-      let stat = try client.stat(node(id).fid)
-      guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
+      let (length, directory, _) = try directoryTarget(id, name: node(id).name)
+      guard !directory else { throw FsFailure(.invalid) }
       guard writeOffset == .max || bytes.isEmpty || UInt64(bytes.count - 1) <= .max - writeOffset
       else { throw FsFailure(.invalid) }
-      let at = writeOffset == .max ? stat.length : writeOffset
+      let at = writeOffset == .max ? length : writeOffset
       let (fid, opened) = try cloneForOpen(id, mode: NineP.oWrite)
       defer { try? client.clunk(fid) }
       let room = max(1, client.maximumMessageBytes - 23)
@@ -301,16 +398,28 @@ public final class NinePVolume: WritableVolume {
         if writeOffset == .max { break }
       }
       wrote = wrote || done != 0
+      if done != 0 {
+        dirtyFiles.insert(id)
+        dirtyDirectories.insert(try node(id).parent)
+      }
       return done
     }
   }
 
   public func resize(_ id: UInt64, to size: UInt64) throws {
     try convert {
-      let stat = try client.stat(node(id).fid)
-      guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
-      try client.wstat(node(id).fid, stat: .resizeOnly(to: size))
+      if client.dialect == .linux {
+        let stat = try client.getattr(node(id).fid)
+        guard stat.mode & NinePL.typeMask != NinePL.typeDirectory else { throw FsFailure(.invalid) }
+        try client.setattrSize(node(id).fid, size: size)
+      } else {
+        let stat = try client.stat(node(id).fid)
+        guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
+        try client.wstat(node(id).fid, stat: .resizeOnly(to: size))
+      }
       wrote = true
+      dirtyFiles.insert(id)
+      dirtyDirectories.insert(try node(id).parent)
     }
   }
 
@@ -320,8 +429,8 @@ public final class NinePVolume: WritableVolume {
         !name.contains(0x2f), name != [46], name != [46, 46]
       else { throw FsFailure(.invalid) }
       let base = try node(parent)
-      let baseStat = try client.stat(base.fid)
-      guard baseStat.mode & NineP.dmDir != 0 else { throw FsFailure(.notDirectory) }
+      let (_, baseDirectory, _) = try directoryTarget(parent, name: base.name)
+      guard baseDirectory else { throw FsFailure(.notDirectory) }
       do {
         _ = try lookup(parent: parent, name: name)
         throw FsFailure(.exists)
@@ -332,20 +441,34 @@ public final class NinePVolume: WritableVolume {
       let createFid = try allocateFid()
       do {
         _ = try client.walk(fid: base.fid, newfid: createFid, components: [])
-        let permissions = directory ? NineP.dmDir | 0o755 : 0o644
-        let opened = try client.create(
-          fid: createFid, name: name, permissions: permissions,
-          mode: directory ? NineP.oRead : NineP.oReadWrite)
-        let qid = opened.qid
-        // The create fid is now open. Close it, then acquire the normal
-        // unopened fid representation used throughout this volume.
-        try client.clunk(createFid)
+        let qid: NinePQid
+        if client.dialect == .linux {
+          if directory {
+            qid = try client.mkdir(fid: createFid, name: name, mode: 0o755)
+            try client.clunk(createFid)
+          } else {
+            let opened = try client.lcreate(
+              fid: createFid, name: name, flags: UInt32(NineP.oReadWrite), mode: 0o644)
+            qid = opened.qid
+            try client.clunk(createFid)
+          }
+        } else {
+          let permissions = directory ? NineP.dmDir | 0o755 : 0o644
+          let opened = try client.create(
+            fid: createFid, name: name, permissions: permissions,
+            mode: directory ? NineP.oRead : NineP.oReadWrite)
+          qid = opened.qid
+          // The create fid is now open. Close it, then acquire the normal
+          // unopened fid representation used throughout this volume.
+          try client.clunk(createFid)
+        }
         let fid = try allocateFid()
         do {
           _ = try client.walk(fid: base.fid, newfid: fid, components: [name])
           let id = remember(qid: qid, fid: fid, parent: parent, name: name)
           directoryCache[parent] = nil
           wrote = true
+          dirtyDirectories.insert(parent)
           return id
         } catch {
           try? client.clunk(fid)
@@ -367,6 +490,7 @@ public final class NinePVolume: WritableVolume {
       if target.qid.path != 0 { idsByPath.removeValue(forKey: target.qid.path) }
       directoryCache[parent] = nil
       wrote = true
+      dirtyDirectories.insert(parent)
     }
   }
 
@@ -374,43 +498,91 @@ public final class NinePVolume: WritableVolume {
     parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8], mode: FsRenameMode
   ) throws {
     try convert {
-      guard parent == destination else { throw FsFailure(.unsupported) }
+      if client.dialect != .linux, parent != destination { throw FsFailure(.unsupported) }
       guard !newName.isEmpty, newName.count <= FsEntry.maximumNameBytes, !newName.contains(0),
         !newName.contains(0x2f), newName != [46], newName != [46, 46]
       else { throw FsFailure(.invalid) }
       if mode == .exchange { throw FsFailure(.unsupported) }
+      if client.dialect == .linux, mode == .noReplace {
+        // 9P2000.L renameat has no noreplace flag. A lookup precheck would
+        // still let a concurrent server-side creation be silently replaced.
+        throw FsFailure(.unsupported)
+      }
       let id = try lookup(parent: parent, name: name)
       if let existing = try? lookup(parent: destination, name: newName) {
         if existing == id { return }
         if mode == .noReplace { throw FsFailure(.exists) }
-        // Base 9P wstat refuses an existing final name. Removing it first
-        // would create a client-side window in which neither name referred
-        // to the destination, so replace cannot be emulated atomically.
+        if client.dialect != .linux {
+          // Base 9P wstat refuses an existing final name. Removing it first
+          // would create a client-side window in which neither name referred
+          // to the destination, so replace cannot be emulated atomically.
+          throw FsFailure(.unsupported)
+        }
+      } else if client.dialect != .linux, mode == .replace {
         throw FsFailure(.unsupported)
       }
-      // Base 9P expresses rename as wstat of the final component. The
-      // operation is executed by the file server as one metadata operation;
-      // there is no client-side copy/remove partial-change window.
-      try client.wstat(node(id).fid, stat: .renameOnly(to: newName))
+      if client.dialect == .linux {
+        if parent == destination {
+          try client.rename(fid: node(id).fid, into: node(destination).fid, name: newName)
+        } else {
+          try client.renameat(
+            from: node(parent).fid, name: name, to: node(destination).fid, newName: newName)
+        }
+      } else {
+        // Base 9P expresses rename as wstat of the final component. The
+        // operation is executed by the file server as one metadata operation;
+        // there is no client-side copy/remove partial-change window.
+        try client.wstat(node(id).fid, stat: .renameOnly(to: newName))
+      }
       nodes[id]?.name = newName
       directoryCache[parent] = nil
+      directoryCache[destination] = nil
       wrote = true
+      dirtyDirectories.insert(parent)
+      dirtyDirectories.insert(destination)
     }
   }
 
   public func sync() throws {
-    // 9P's all-no-touch Twstat can commit one associated file, but A.5
-    // flush/sync is a volume operation covering everything written so far.
-    // Base 9P has no volume-wide fsync, and this client keeps no write cache
-    // of its own, so unsupported is the truthful answer.
-    throw FsFailure(.unsupported)
+    try convert {
+      guard client.dialect == .linux else {
+        // Base 9P has no fsync transaction, and this client keeps no write
+        // cache of its own, so unsupported is the truthful answer there.
+        throw FsFailure(.unsupported)
+      }
+      // The client performs no write caching, but the server may. Commit
+      // every file this mount wrote or resized and every directory whose
+      // metadata it changed. Fsync is per-fid in 9P2000.L; a server that
+      // cannot honestly commit one answers Rlerror and nothing is cleared.
+      for id in dirtyFiles {
+        if let target = nodes[id] { try client.fsync(target.fid) }
+      }
+      for id in dirtyDirectories {
+        if let target = nodes[id] { try client.fsync(target.fid) }
+      }
+      dirtyFiles.removeAll()
+      dirtyDirectories.removeAll()
+    }
   }
 
   public func statistics() throws -> FsVolumeStatistics {
-    // Base 9P2000 cannot query capacity or free space. Zero or invented
-    // capacity would violate the A.5 statistics contract, so unsupported is
-    // the truthful answer.
-    throw FsFailure(.unsupported)
+    try convert {
+      guard client.dialect == .linux else {
+        // Base 9P2000 cannot query capacity or free space. Zero or invented
+        // capacity would violate the A.5 statistics contract.
+        throw FsFailure(.unsupported)
+      }
+      let stat = try client.statfs(node(root).fid)
+      let blockBytes = UInt64(stat.blockBytes)
+      guard blockBytes.nonzeroBitCount == 1,
+        let statistics = FsVolumeStatistics(
+          blockBytes: blockBytes, totalBlocks: stat.blocks,
+          freeBlocks: stat.freeBlocks, availableBlocks: stat.availableBlocks,
+          totalNodes: max(1, stat.files), freeNodes: min(max(1, stat.files), stat.freeFiles),
+          flags: 0, maxNameBytes: UInt64(stat.maximumNameBytes))
+      else { throw FsFailure(.io) }
+      return statistics
+    }
   }
 }
 

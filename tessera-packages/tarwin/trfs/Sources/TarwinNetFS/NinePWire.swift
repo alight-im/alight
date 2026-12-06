@@ -5,6 +5,25 @@
 /// independent of sockets: Tarwin's file-system server composes the codec
 /// with the byte transport supplied by its network process.
 public enum NinePMessageType: UInt8, Equatable, Sendable {
+  // 9P2000.L operations occupy the low-numbered extension space.
+  case rLError = 7
+  case tStatfs = 8, rStatfs = 9
+  case tLOpen = 12, rLOpen = 13
+  case tLCreate = 14, rLCreate = 15
+  case tSymlink = 16, rSymlink = 17
+  case tRename = 20, rRename = 21
+  case tReadlink = 22, rReadlink = 23
+  case tGetattr = 24, rGetattr = 25
+  case tSetattr = 26, rSetattr = 27
+  case tXattrWalk = 30, rXattrWalk = 31
+  case tXattrCreate = 32, rXattrCreate = 33
+  case tReaddir = 40, rReaddir = 41
+  case tFsync = 50, rFsync = 51
+  case tLink = 70, rLink = 71
+  case tMkdir = 72, rMkdir = 73
+  case tRenameat = 74, rRenameat = 75
+  case tUnlinkat = 76, rUnlinkat = 77
+
   case tVersion = 100, rVersion = 101
   case tAuth = 102, rAuth = 103
   case tAttach = 104, rAttach = 105
@@ -25,6 +44,7 @@ public enum NineP {
   public static let noTag: UInt16 = 0xffff
   public static let noFid: UInt32 = .max
   public static let version = "9P2000"
+  public static let linuxVersion = "9P2000.L"
   /// 9P open modes.
   public static let oRead: UInt8 = 0
   public static let oWrite: UInt8 = 1

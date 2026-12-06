@@ -36,7 +36,7 @@ enum SoftRebootGuide {
         """#)
 
         DocText(#"""
-        Control-flow integrity is part of the neutrality of that jump. The old kernel's GCS, Zicfiss or CET state must not remain active while the entered shim makes its first calls: those calls would push return state into shadow-stack memory owned by the kernel being replaced. The trampoline therefore clears aarch64 GCSCR/GCSCRE0 when FEAT_GCS is implemented, clears rv64 `senvcfg.LPE` and `senvcfg.SSE`, and clears x64 CR4.CET. BTI or landing pads remain in force only for the branch into the trampoline's own padded entry; the entered kernel enables and proves its own control-flow state as section 6.7 requires.
+        Control-flow integrity is part of the neutrality of that jump. The old kernel's GCS, Zicfiss or CET state must not remain active while the entered shim makes its first calls: those calls would push return state into shadow-stack memory owned by the kernel being replaced. The trampoline therefore clears aarch64 GCSCR/GCSCRE0 when FEAT_GCS is implemented, clears rv64 `senvcfg.LPE` and `senvcfg.SSE`, and clears x64 CR4.CET. BTI or landing pads remain in force only for the branch into the trampoline's own padded entry; the entered kernel enables and proves its own control-flow state as section 6.7 requires. `SoftRebootTrampolineEntryControl` is the shared allocation-free predicate by which entered code tests exactly that neutral state rather than repeating architecture-specific masks.
         """#)
 
         DocText(#"""
@@ -56,7 +56,7 @@ enum SoftRebootGuide {
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Host tests prove ordering, rollback and byte-level handoff construction. The hosted machine proves machine-wide parking, interrupt masking, jump and arrival composition. The QEMU probe executes the copied trampolines on aarch64, x64 and rv64, including kernel admission, placement, measurement replay, slot-try consumption and secondary-processor holding. Those are strong mechanism evidence but not yet production evidence with real devices, real services, hardware TPMs and the three-second services-running budget on reference hardware.
+        Host tests prove ordering, rollback and byte-level handoff construction. The hosted machine proves machine-wide parking, interrupt masking, jump and arrival composition. The QEMU probe executes the copied trampolines on aarch64, x64 and rv64, including kernel admission, placement, measurement replay, slot-try consumption and secondary-processor holding. At entry it records and validates the trampoline's control-flow neutrality through the shared predicates: both GCS controls where FEAT_GCS exists, CR4 CET/PCIDE/PGE on x64 (with supervisor CET enabled first where the processor offers it) and `senvcfg` LPE/SSE on rv64. Those are strong mechanism evidence but not yet production evidence with real devices, real services, hardware TPMs and the three-second services-running budget on reference hardware.
         """#)
     }
 }

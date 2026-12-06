@@ -18,6 +18,10 @@ _start:
     sd t1, 16(t0)
     csrr t1, sstatus
     sd t1, 24(t0)
+    /* The control-flow enables the entered kernel inherited; bits 3 (SSE)
+     * and 2 (LPE) must be clear after the reserved trampoline. */
+    csrr t1, senvcfg
+    sd t1, 32(t0)
     csrw sie, zero
     lla t1, probe_trap
     csrw stvec, t1

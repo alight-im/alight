@@ -225,6 +225,23 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
     self.tables = ProcessImageTables(records: registrations)
   }
 
+  /// Mutate the process's module table for the atomic resolution half of a
+  /// batch closure install.
+  ///
+  /// Batch installation deliberately resolves every module binding before it
+  /// installs memory. That resolver needs mutable access to the same table
+  /// whose handles `adoptInstalledClosure` later commits into entries, while
+  /// ordinary readers must not replace the move-only table wholesale. This
+  /// scoped edge is therefore intentionally narrow: calls run under the
+  /// process's image exclusion, must not outlive the closure and must not
+  /// withdraw bindings that entries already own. Reservation and resolution
+  /// of the not-yet-committed batch are exactly the mutations it is for.
+  public mutating func mutateModulesForBatchResolution<R>(
+    _ body: (inout ImageModuleTable) -> R
+  ) -> R {
+    body(&modules)
+  }
+
   /// The load bias of the image `index`, in load order.
   public func base(of index: Int) -> UInt64? {
     guard index >= 0, index < count else { return nil }
@@ -463,6 +480,161 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
           image: initializing))
     }
     return .done
+  }
+
+  /// Adopt the images of one dependency closure after a placement-first batch
+  /// has already resolved and installed them in the process.
+  ///
+  /// This is the step-4/step-5 edge of the batch form of section 7.2. The
+  /// batch's module bindings and memory installs already exist; this method
+  /// registers every newly installed image's trap/unwind evidence with the
+  /// process, appends the images to the process's load order and seals their
+  /// initializer plans only after every registration has succeeded. It does
+  /// not open, map, bind, close or unmap an image: those remain the batch
+  /// installer's exact ownership operations.
+  ///
+  /// The closure arrays are parallel and indexed as the dependency planner's
+  /// input was indexed. `order` is the planned order over those indexes.
+  /// Images a step marked `reuseExisting` are already process entries and
+  /// must have nil install evidence. Every other step must have install
+  /// evidence, an initializer plan for `context`, export evidence exactly
+  /// when its records carry a module name, and a live module-table binding
+  /// for `handles` at the installed placement base. `orderMarks` is pinned
+  /// scratch parallel to the closure and is unspecified after the call.
+  ///
+  /// Registration is atomic with respect to this set: a refusal withdraws
+  /// the registrations this call made and commits no entries, but the memory
+  /// installation and module bindings handed to it remain the caller's batch
+  /// to roll back. On `.loaded(first:count:)` `first` is the prior process
+  /// image count and `count` the number of newly adopted images, in the same
+  /// form as `load`.
+  public mutating func adoptInstalledClosure(
+    images: UnsafeBufferPointer<Image>,
+    records: UnsafeBufferPointer<ProcessImageRecords>,
+    installed: UnsafeBufferPointer<ProcessImageInstalled?>,
+    handles: UnsafeBufferPointer<ImageModuleHandle?>,
+    order: UnsafeBufferPointer<LoaderImageLoadStep>,
+    orderMarks: UnsafeMutableBufferPointer<UInt32>,
+    context: ImageInitializerContext
+  ) -> ProcessImageSetLoad {
+    let closureCount = images.count
+    guard closureCount != 0, closureCount <= Int(UInt32.max),
+      records.count == closureCount, installed.count == closureCount,
+      handles.count == closureCount, order.count == closureCount,
+      orderMarks.count == closureCount
+    else { return .refused(.invalid) }
+
+    // The scratch write that proves the permutation must not rewrite any
+    // input directing the adoption. Empty buffers share the canonical empty
+    // extent and therefore do not overlap one another in this proof.
+    func extent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
+      guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
+      return relocationExtent(
+        UnsafeRawPointer(buffer.baseAddress), buffer.count * MemoryLayout<T>.stride)
+    }
+    func mutableExtent<T>(_ buffer: UnsafeMutableBufferPointer<T>) -> Range<UInt>? {
+      extent(UnsafeBufferPointer(buffer))
+    }
+    guard
+      let imagesExtent = extent(images), let recordsExtent = extent(records),
+      let installedExtent = extent(installed), let handlesExtent = extent(handles),
+      let orderExtent = extent(order), let marksExtent = mutableExtent(orderMarks),
+      let entriesExtent = mutableExtent(entries),
+      !marksExtent.overlaps(imagesExtent), !marksExtent.overlaps(recordsExtent),
+      !marksExtent.overlaps(installedExtent), !marksExtent.overlaps(handlesExtent),
+      !marksExtent.overlaps(orderExtent), !marksExtent.overlaps(entriesExtent),
+      !entriesExtent.overlaps(imagesExtent), !entriesExtent.overlaps(recordsExtent),
+      !entriesExtent.overlaps(installedExtent), !entriesExtent.overlaps(handlesExtent),
+      !entriesExtent.overlaps(orderExtent)
+    else { return .refused(.invalid) }
+
+    for index in 0..<closureCount { orderMarks[index] = 0 }
+    var additions = 0
+    for step in order {
+      let index = Int(step.image)
+      guard index < closureCount, orderMarks[index] == 0 else { return .refused(.invalid) }
+      orderMarks[index] = 1
+      if step.reuseExisting {
+        guard installed[index] == nil, handles[index] == nil else { return .refused(.invalid) }
+      } else {
+        additions += 1
+      }
+    }
+    guard additions <= entries.count - count,
+      additions <= tables.capacity - tables.count
+    else { return .refused(.full) }
+
+    // Validate every batch handoff before the first registration. In
+    // particular, a nonempty module name is not merely "loaded somewhere":
+    // the exact handle the batch resolution produced must be the live
+    // binding of that name at the base of the memory installation being
+    // adopted. Otherwise a stale handle could survive into `unloadAll` and
+    // withdraw the wrong or no module.
+    for step in order where !step.reuseExisting {
+      let index = Int(step.image)
+      guard let evidence = installed[index],
+        evidence.registration.initializers.context == context
+      else { return .refused(.invalid) }
+      let name = records[index].name
+      let base = evidence.placement.range.lowerBound
+      if name.isEmpty {
+        guard handles[index] == nil, evidence.exports == nil else { return .refused(.misnamed) }
+      } else {
+        guard let handle = handles[index], evidence.exports != nil,
+          modules.isBound(handle, name: name, base: base)
+        else { return .refused(.misnamed) }
+      }
+    }
+
+    // Stage entries beyond the committed count. If registration evidence is
+    // malformed after all (for example an overlapping reservation), withdraw
+    // the registrations this edge made and leave `count` unchanged. The
+    // caller still owns rollback of the batch memory and module bindings.
+    var staged = 0
+    func rollbackRegistrations() {
+      while staged > 0 {
+        staged -= 1
+        if let entry = entries[count + staged] {
+          _ = tables.withdraw(entry.tables)
+        }
+        entries[count + staged] = nil
+      }
+    }
+
+    for step in order {
+      if step.reuseExisting { continue }
+      let index = Int(step.image)
+      guard let evidence = installed[index] else {
+        rollbackRegistrations()
+        return .refused(.invalid)
+      }
+      let handle: ProcessImageHandle
+      switch tables.register(evidence.registration, placement: evidence.placement) {
+      case .registered(let made): handle = made
+      case let other:
+        rollbackRegistrations()
+        return .refused(.registration(other))
+      }
+      entries[count + staged] = ProcessImageEntry(
+        image: images[index], module: handles[index], tables: handle,
+        initializers: evidence.registration.initializers,
+        base: evidence.placement.range.lowerBound)
+      staged += 1
+    }
+
+    // Every image is registered. Only now may its initializers be emitted:
+    // loader writes, RELRO sealing and table registration are all complete.
+    for offset in 0..<staged {
+      guard var entry = entries[count + offset] else {
+        rollbackRegistrations()
+        return .refused(.invalid)
+      }
+      _ = entry.initializers.sealForExecution()
+      entries[count + offset] = entry
+    }
+    let first = count
+    count += staged
+    return .loaded(first: first, count: staged)
   }
 
   /// The process ends, or was never made: every image leaves it, newest

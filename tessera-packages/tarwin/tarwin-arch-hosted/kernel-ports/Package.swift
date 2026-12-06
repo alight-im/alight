@@ -35,7 +35,9 @@ import PackageDescription
 //   ownership (section 18.2). Its doorbell port maps designated register
 //   pages into clients through the machine's write-only user device
 //   mappings, with fixed grant slots and invalidating teardown (section
-//   22.3).
+//   22.3). Its mediated-firmware port keeps trusted enumeration's stable
+//   ACPI/SCMI service tables, exact lease epochs and scalar answer-shape
+//   validation at the final hosted invocation edge (section 19.2).
 // - `TarwinArchHostedSched`: the hosted machine boundary and machine counter
 //   as tarwin-sched's `SchedulerMachine` and `SchedulerCounterSource`
 //   (sections 11.3, 12.10 and 17.1).

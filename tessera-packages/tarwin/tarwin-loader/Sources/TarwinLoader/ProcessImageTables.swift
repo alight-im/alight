@@ -87,6 +87,9 @@ public struct ProcessImageTables: ~Copyable {
   private let records: UnsafeMutableBufferPointer<ProcessImageRecord>
   /// Images registered: `records[0..<count]`, ascending by address.
   public private(set) var count = 0
+  /// How many images the pinned registration storage can hold. Batch
+  /// publication uses it to refuse insufficient capacity before mutation.
+  public var capacity: Int { records.count }
   private var serials: UInt64 = 0
   private var systemCalls: Range<UInt64>? = nil
   private var systemCallSerial: UInt64 = 0

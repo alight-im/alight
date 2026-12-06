@@ -47,6 +47,14 @@ public enum TcpListenerDirective: Equatable, Sendable {
   /// the segment: the half-open entry exists and this is the completing
   /// ACK (or more handshake evidence) of a stateful handshake.
   case feedConnection(key: TcpListenerKey)
+  /// Instantiate a connection immediately for cookie-valid RFC 7413 SYN
+  /// payload and feed it the original SYN. The listener deliberately keeps
+  /// no half-open entry: once promoted, retransmission and the final ACK
+  /// belong entirely to the connection core and the composition's ordinary
+  /// connection demux. `answerCookie` is the fresh cookie to place in the
+  /// SYN/ACK; nil means keying policy could not issue one, not that the
+  /// already validated inbound cookie was invalid.
+  case fastOpenConnection(key: TcpListenerKey, answerCookie: TcpFastOpenCookieValue?)
   /// Emit a stateless SYN/ACK carrying a SYN-cookie initial sequence
   /// number. No connection state exists; if the handshake completes the
   /// cookie comes back as `acknowledgment - 1`.
@@ -111,6 +119,11 @@ public struct TcpHalfOpen: Equatable, Sendable {
   public var peerWindowScale: UInt8?
   public var timestamps = false
   public var selectiveAcknowledgments = false
+  /// Cookie the SYN/ACK must repeat on retransmission when this half-open
+  /// entry answered a Fast Open request or cookie. Nil means no Fast Open
+  /// option is emitted. This is listener-owned wire state because SYN/ACK
+  /// retransmission precedes connection-core ownership.
+  public var fastOpenAnswer: TcpFastOpenCookieValue?
   public var created: UInt64
   public var lastTouched: UInt64
   public var retransmissions = 0
@@ -120,7 +133,7 @@ public struct TcpHalfOpen: Equatable, Sendable {
     key: TcpListenerKey, iss: TcpSequenceNumber, irs: TcpSequenceNumber,
     peerMaximumSegmentSize: UInt16, peerWindowScale: UInt8?,
     timestamps: Bool, selectiveAcknowledgments: Bool, now: UInt64,
-    retransmissionInterval: UInt64
+    retransmissionInterval: UInt64, fastOpenAnswer: TcpFastOpenCookieValue? = nil
   ) {
     self.key = key
     initialSendSequence = iss
@@ -129,6 +142,7 @@ public struct TcpHalfOpen: Equatable, Sendable {
     self.peerWindowScale = peerWindowScale
     self.timestamps = timestamps
     self.selectiveAcknowledgments = selectiveAcknowledgments
+    self.fastOpenAnswer = fastOpenAnswer
     created = now
     lastTouched = now
     nextRetransmission = now &+ retransmissionInterval
@@ -147,6 +161,10 @@ public struct TcpListenerEvents: Equatable, Sendable {
   /// A half-open entry was abandoned (timeout, retransmission budget or
   /// reset) and its composition-side state, if any, is dead.
   public var halfOpenAbandoned = false
+  /// A cookie-valid Fast Open SYN was promoted directly to connection
+  /// ownership. Composition uses this to distinguish immediate pre-accept
+  /// data availability from an ordinary completed handshake.
+  public var fastOpenPromoted = false
   public init() {}
 }
 
@@ -260,7 +278,9 @@ public struct TcpListenerCore {
   /// for the parameters of the SYN/ACK it is directed to emit.
   @discardableResult
   public mutating func input(
-    _ segment: TcpSegmentView, key: TcpListenerKey, now: UInt64
+    _ segment: TcpSegmentView, key: TcpListenerKey, now: UInt64,
+    fastOpenAuthority: TcpFastOpenCookieAuthority? = nil,
+    fastOpenClient: UnsafeBufferPointer<UInt8>? = nil
   ) -> (directives: [TcpListenerDirective], events: TcpListenerEvents) {
     var directives: [TcpListenerDirective] = []
     var events = TcpListenerEvents()
@@ -283,7 +303,9 @@ public struct TcpListenerCore {
     }
 
     if segment.flags.contains(.syn) {
-      return inputSyn(segment, key: key, now: now)
+      return inputSyn(
+        segment, key: key, now: now, fastOpenAuthority: fastOpenAuthority,
+        fastOpenClient: fastOpenClient)
     }
 
     // No SYN: this is potentially the completing ACK of a stateful or
@@ -344,7 +366,9 @@ public struct TcpListenerCore {
   }
 
   private mutating func inputSyn(
-    _ segment: TcpSegmentView, key: TcpListenerKey, now: UInt64
+    _ segment: TcpSegmentView, key: TcpListenerKey, now: UInt64,
+    fastOpenAuthority: TcpFastOpenCookieAuthority?,
+    fastOpenClient: UnsafeBufferPointer<UInt8>?
   ) -> (directives: [TcpListenerDirective], events: TcpListenerEvents) {
     var directives: [TcpListenerDirective] = []
     var events = TcpListenerEvents()
@@ -376,13 +400,40 @@ public struct TcpListenerCore {
       }
     }
 
+    var fastOpenEvidence: TcpFastOpenSynEvidence?
+    var fastOpenAnswer: TcpFastOpenCookieValue?
+    if let fastOpenAuthority, let fastOpenClient {
+      let evidence = TcpFastOpenSynEvidence(
+        segment: segment, authority: fastOpenAuthority,
+        client: fastOpenClient, now: now)
+      fastOpenEvidence = evidence
+      if evidence.optionSeen {
+        fastOpenAnswer = fastOpenAuthority.issue(client: fastOpenClient, at: now)
+      }
+    }
+
+    if fastOpenEvidence?.mayAdmitPayload == true,
+      acceptQueue.count < configuration.acceptCapacity
+    {
+      // Valid-cookie Fast Open is authenticated enough to allocate the real
+      // connection immediately. It must not also occupy half-open state:
+      // the core owns SYN/ACK retransmission, sequence acknowledgment and
+      // fallback behavior from this point. The accept queue remains for
+      // established handshakes; capacity is the admission bound because the
+      // connection may complete before the application catches up.
+      events.fastOpenPromoted = true
+      directives.append(.fastOpenConnection(key: key, answerCookie: fastOpenAnswer))
+      return (directives, events)
+    }
+
     if halfOpen.count < configuration.backlogCapacity {
       let iss = mintInitialSequence(key: key, now: now)
       let entry = TcpHalfOpen(
         key: key, iss: iss, irs: segment.sequence,
         peerMaximumSegmentSize: peerMss, peerWindowScale: windowScale,
         timestamps: timestamps, selectiveAcknowledgments: sack, now: now,
-        retransmissionInterval: configuration.synAckInitialInterval)
+        retransmissionInterval: configuration.synAckInitialInterval,
+        fastOpenAnswer: fastOpenAnswer)
       halfOpen.append(entry)
       events.halfOpenCreated = true
       directives.append(.sendSynAck(key: key))
