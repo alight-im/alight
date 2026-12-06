@@ -94,9 +94,10 @@ private func admitWritableCompositionACPIInventory(
 
 private func fixtureBootSet() -> [UInt8] {
   // The pinned boot-set bytes are write evidence in the overlap proofs:
-  // hostile-overlap tests alias them with scratch a transition can write
-  // before the composition ever runs — a startup controller's admission
-  // write is caller evidence the composition cannot precede. The global
+  // hostile-overlap tests alias them with scratch. Direct-construction
+  // tests exercise the composition's post-construction refusals, while
+  // composition-mediated admission proves the same overlap before any
+  // initialization write. The global
   // verification boot set is shared copy-on-write storage, so every
   // fixture pins its own copy: one test's caller-side writes can never
   // destroy the measurement authority a parallel test is still verifying.
@@ -426,17 +427,40 @@ private func admitCompositionACPIInventory(
   return failure
 }
 
+
+private func successfullyAdmittedController(
+  _ result: Result<CPUStartupController, EarlyBootCompositionFailure>
+) -> CPUStartupController? {
+  guard case .success(let controller) = result else { return nil }
+  return controller
+}
+
+private func compositionCapabilityReduction(
+  _ composition: inout EarlyBootComposition, population: Int,
+  states: UnsafeMutableBufferPointer<UInt8>
+) -> ProcessorCapabilityReduction<BitsetCapabilityEvidence>? {
+  let result: Result<ProcessorCapabilityReduction<BitsetCapabilityEvidence>, EarlyBootCompositionFailure> =
+    composition.admitCapabilityReduction(population: population, states: states)
+  guard case .success(let reduction) = result else { return nil }
+  return reduction
+}
+
 private func startupController(
   _ inventory: [FirmwareProcessor], states: inout [UInt8],
   transport: CPUStartupTransport = .x64InitSipiSipi,
+  admission: ((UnsafeBufferPointer<FirmwareProcessor>, UnsafeMutableBufferPointer<UInt8>)
+    -> CPUStartupController?)? = nil,
   body: (inout CPUStartupController) -> Void
 ) {
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
-      guard var controller = CPUStartupController(
-        family: .x64, transport: transport, processors: processors, states: state,
-        bootHardwareID: 11)
-      else { return }
+      var admitted = admission?(processors, state)
+      if admitted == nil {
+        admitted = CPUStartupController(
+          family: .x64, transport: transport, processors: processors, states: state,
+          bootHardwareID: 11)
+      }
+      guard var controller = admitted else { return }
       body(&controller)
     }
   }
@@ -452,10 +476,16 @@ private func enteredController(
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
       publication.withUnsafeMutableBufferPointer { output in
-        guard var controller = CPUStartupController(
+        var admitted: CPUStartupController?
+        if case .success(let controller) = composition.admitStartupController(
           family: .x64, transport: transport, processors: processors, states: state,
           bootHardwareID: 11)
-        else { return }
+        { admitted = controller }
+        else if let controller = CPUStartupController(
+          family: .x64, transport: transport, processors: processors, states: state,
+          bootHardwareID: 11)
+        { admitted = controller }
+        guard var controller = admitted else { return }
         // Publication of a multi-processor population requires the
         // composition's own drive, so the entries are produced by driving
         // rather than written directly. Where the drive itself refuses —
@@ -528,8 +558,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var capabilityStates = [UInt8](repeating: 0, count: 2)
   let activated: BitsetCapabilityEvidence? = capabilityStates.withUnsafeMutableBufferPointer {
     state in
-    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
-      .admit(population: 2, states: state)
+    guard var reduction = compositionCapabilityReduction(
+      &composition, population: 2, states: state)
     else { return nil }
     var first = MachineFeatureWords()
     first.insert(bit: 3)
@@ -699,7 +729,12 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     // A consumed drive whose issue closure refused leaves the secondary
     // issued but never entered; publication then reaches the controller's
     // own all-or-nothing refusal rather than the missing-drive evidence.
@@ -723,7 +758,12 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     // Even with every secondary state reading kernel-entered — written here
     // the way a raw drive outside the composition would write them —
     // publication refuses because the composition never drove startup.
@@ -751,7 +791,12 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let drivenInventory = compositionInventory()
   var drivenStates = [UInt8](repeating: 0, count: drivenInventory.count)
   var driveCompleted = false
-  startupController(drivenInventory, states: &drivenStates) { controller in
+  startupController(drivenInventory, states: &drivenStates, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .success = compositionDrive(&composition, controller: &controller) {
       driveCompleted = true
     }
@@ -767,7 +812,12 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var replacementStates = [UInt8](repeating: 0, count: replacementInventory.count)
   var publication = blankCompositionPublication(replacementInventory.count)
   var failure: EarlyBootCompositionFailure?
-  startupController(replacementInventory, states: &replacementStates) { controller in
+  startupController(replacementInventory, states: &replacementStates, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     let required = CPUStartupSecurityFeatureSet.required(for: .x64)
     while let request = controller.nextStartup() {
       guard controller.securityFeaturesReady(request, features: required),
@@ -803,9 +853,12 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var failure: EarlyBootCompositionFailure?
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
-      guard var driven = CPUStartupController(
+      var drivenController: CPUStartupController?
+      if case .success(let admitted) = composition.admitStartupController(
         family: .x64, transport: .x64InitSipiSipi,
         processors: processors, states: state, bootHardwareID: 11)
+      { drivenController = admitted }
+      guard var driven = drivenController
       else { Issue.record("driven controller admission refused"); return }
       if case .success = compositionDrive(&composition, controller: &driven) {
         driveCompleted = true
@@ -841,6 +894,117 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(publication.allSatisfy { $0.hardwareID == 0 })
 }
 
+@Test func startupDriveRequiresCompositionMediatedControllerAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var doorbells = 0
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  compositionInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      else { return }
+      if case .failure(let exact) = compositionDrive(
+        &composition, controller: &controller, issued: { _ in doorbells += 1 })
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .composition(.startupControllerNotAdmitted) && doorbells == 0
+      && composition.secondaryStartupReport == nil)
+}
+
+@Test func machineSecurityRequiresCompositionMediatedReductionAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+
+  var directStates = [UInt8](repeating: 0, count: 2)
+  var failure: EarlyBootCompositionFailure?
+  directStates.withUnsafeMutableBufferPointer { state in
+    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
+      .admit(population: 2, states: state)
+    else { return }
+    var features = MachineFeatureWords()
+    features.insert(bit: 3)
+    for index in 0..<2 {
+      guard case .success = reduction.publish(
+        inventoryIndex: index,
+        evidence: BitsetCapabilityEvidence(
+          features: features, physicalAddressBits: 46, virtualAddressBits: 48))
+      else { return }
+    }
+    if case .failure(let exact) = composition.activateMachineSecurity(reduction: reduction) {
+      failure = exact
+    }
+  }
+  #expect(failure == .capabilityReductionNotAdmitted)
+
+  var mediatedStates = [UInt8](repeating: 0, count: 2)
+  var activated = false
+  var postActivationFailure: EarlyBootCompositionFailure?
+  mediatedStates.withUnsafeMutableBufferPointer { state in
+    guard var reduction = compositionCapabilityReduction(
+      &composition, population: 2, states: state)
+    else { return }
+    var features = MachineFeatureWords()
+    features.insert(bit: 3)
+    for index in 0..<2 {
+      guard case .success = reduction.publish(
+        inventoryIndex: index,
+        evidence: BitsetCapabilityEvidence(
+          features: features, physicalAddressBits: 46, virtualAddressBits: 48))
+      else { return }
+    }
+    if case .success = composition.activateMachineSecurity(reduction: reduction) { activated = true }
+    let result: Result<ProcessorCapabilityReduction<BitsetCapabilityEvidence>, EarlyBootCompositionFailure> =
+      composition.admitCapabilityReduction(population: 2, states: state)
+    if case .failure(let exact) = result { postActivationFailure = exact }
+  }
+  #expect(activated && postActivationFailure == .capabilityReductionAlreadyAdmitted)
+  #expect(mediatedStates == [UInt8](repeating: 1, count: 2))
+}
+
+@Test func startupAdmissionCannotBeRenewedAfterTheDrive() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var driven = false
+  var renewalFailure: EarlyBootCompositionFailure?
+  compositionInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard case .success(var controller) = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      else { return }
+      if case .success = compositionDrive(&composition, controller: &controller) { driven = true }
+      if case .failure(let exact) = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      { renewalFailure = exact }
+    }
+  }
+  #expect(driven && renewalFailure == .startupControllerAlreadyAdmitted)
+  #expect(states == [0, 3])
+}
+
 @Test func bootProcessorOnlyPublicationNeedsNoDrive() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
@@ -856,7 +1020,12 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: 1)
   var publication = blankCompositionPublication(1)
   var published = false
-  startupController(inventory, states: &states) { controller in
+  startupController(inventory, states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     publication.withUnsafeMutableBufferPointer { output in
       if case .success = composition.publishProcessorPopulation(
         controller: controller, into: output)
@@ -952,8 +1121,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   try #require(published)
   var capabilityStates = [UInt8](repeating: 0, count: 2)
   let activated = capabilityStates.withUnsafeMutableBufferPointer { state in
-    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
-      .admit(population: 2, states: state)
+    guard var reduction = compositionCapabilityReduction(
+      &composition, population: 2, states: state)
     else { return false }
     var features = MachineFeatureWords()
     features.insert(bit: 3)
@@ -999,8 +1168,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   try #require(published)
   var capabilityStates = [UInt8](repeating: 0, count: 2)
   let activated = capabilityStates.withUnsafeMutableBufferPointer { state in
-    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
-      .admit(population: 2, states: state)
+    guard var reduction = compositionCapabilityReduction(
+      &composition, population: 2, states: state)
     else { return false }
     var features = MachineFeatureWords()
     features.insert(bit: 3)
@@ -1687,9 +1856,16 @@ private func publishARMCompositionPopulation(
   return inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
       publication.withUnsafeMutableBufferPointer { output in
-        guard var controller = CPUStartupController(
+        var admittedController: CPUStartupController?
+        if case .success(let admitted) = composition.admitStartupController(
           family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
           bootHardwareID: 0)
+        { admittedController = admitted }
+        else if let direct = CPUStartupController(
+          family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
+          bootHardwareID: 0)
+        { admittedController = direct }
+        guard var controller = admittedController
         else { return .processorPublication(.secondaryNotEntered(inventoryIndex: 0, hardwareID: 0)) }
         // Publication of a multi-processor population requires the
         // composition's own drive, so the entries are produced by driving
@@ -2253,8 +2429,8 @@ private func prepareCompositionForHeap(
   var capabilityStates = [UInt8](repeating: 0, count: 2)
   var activated = false
   capabilityStates.withUnsafeMutableBufferPointer { state in
-    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
-      .admit(population: 2, states: state)
+    guard var reduction = compositionCapabilityReduction(
+      &composition, population: 2, states: state)
     else { return }
     var features = MachineFeatureWords()
     features.insert(bit: 3)
@@ -2310,7 +2486,12 @@ private func compositionDrive(
   var issuedOrder: [UInt64] = []
   var report: SecondaryCPUStartupDriveReport?
   var published = false
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .success(let completed) = compositionDrive(
       &composition, controller: &controller, issued: { issuedOrder.append($0) })
     { report = completed }
@@ -2331,7 +2512,12 @@ private func compositionDrive(
   var composition = EarlyBootComposition()
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(&composition, controller: &controller) {
       failure = exact
     }
@@ -2345,7 +2531,12 @@ private func compositionDrive(
   try #require(admitComposition(fixture, into: &composition) == nil)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(&composition, controller: &controller) {
       failure = exact
     }
@@ -2361,7 +2552,12 @@ private func compositionDrive(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var doorbells = 0
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(
       &composition, controller: &controller, issued: { _ in doorbells += 1 })
     { failure = exact }
@@ -2381,7 +2577,12 @@ private func compositionDrive(
   var states = [UInt8](repeating: 0, count: wrongInventory.count)
   var doorbells = 0
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
-  startupController(wrongInventory, states: &states) { controller in
+  startupController(wrongInventory, states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(
       &composition, controller: &controller, issued: { _ in doorbells += 1 })
     { failure = exact }
@@ -2426,7 +2627,12 @@ private func compositionDrive(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
   var second: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(
       &composition, controller: &controller, issueAccepted: false)
     { failure = exact }
@@ -2447,7 +2653,12 @@ private func compositionDrive(
 
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(
       &composition, controller: &controller, securityEvidence: .some(nil), entryEvidence: false)
     { failure = exact }
@@ -2645,9 +2856,16 @@ private func publishRV64CompositionPopulation(
   return inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
       publication.withUnsafeMutableBufferPointer { output in
-        guard var controller = CPUStartupController(
+        var admittedController: CPUStartupController?
+        if case .success(let admitted) = composition.admitStartupController(
           family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
           bootHardwareID: 0)
+        { admittedController = admitted }
+        else if let direct = CPUStartupController(
+          family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
+          bootHardwareID: 0)
+        { admittedController = direct }
+        guard var controller = admittedController
         else {
           return .processorPublication(.secondaryNotEntered(inventoryIndex: 0, hardwareID: 0))
         }
@@ -2775,10 +2993,12 @@ private func publishRV64CompositionPopulation(
   var report: SecondaryCPUStartupDriveReport?
   compositionDeviceTreeInventory().withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
-      guard var controller = CPUStartupController(
+      var admittedController: CPUStartupController?
+      if case .success(let admitted) = composition.admitStartupController(
         family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
         bootHardwareID: 0)
-      else { return }
+      { admittedController = admitted }
+      guard var controller = admittedController else { return }
       if case .success(let exact) = compositionDrive(
         &composition, controller: &controller,
         securityEvidence: CPUStartupSecurityFeatureSet.required(for: .rv64),
@@ -2826,6 +3046,134 @@ private func rawStatesController(
     }
   }
   #expect(failure == .startupStateOverlapsBootBlock && composition.publishedProcessorCount == nil)
+}
+
+@Test func compositionStartupAdmissionProvesBootBlockOverlapBeforeWriting() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let handoff = CompositionWritableHandoff(fixture: fixture)
+  var composition = EarlyBootComposition()
+  try #require(admitWritableComposition(fixture, handoff: handoff, into: &composition) == nil)
+  try #require(establishWritableCompositionInventory(fixture, handoff: handoff, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitWritableCompositionACPIInventory(
+      fixture: fixture, handoff: handoff, into: &composition, scratch: acpiScratch) == nil)
+
+  guard let blockBase = handoff.block.baseAddress else { return }
+  let before = (0..<64).map { handoff.block[$0] }
+  let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+    start: blockBase.assumingMemoryBound(to: UInt8.self), count: compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  compositionInventory().withUnsafeBufferPointer { processors in
+    if case .failure(let exact) = composition.admitStartupController(
+      family: .x64, transport: .x64InitSipiSipi,
+      processors: processors, states: overlappingStates, bootHardwareID: 11)
+    { failure = exact }
+  }
+  #expect(failure == .startupStateOverlapsBootBlock)
+  #expect((0..<64).map { handoff.block[$0] } == before)
+}
+
+@Test func compositionCapabilityAdmissionProvesBootBlockOverlapBeforeWriting() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let handoff = CompositionWritableHandoff(fixture: fixture)
+  var composition = EarlyBootComposition()
+  try #require(admitWritableComposition(fixture, handoff: handoff, into: &composition) == nil)
+  try #require(establishWritableCompositionInventory(fixture, handoff: handoff, into: &composition) == nil)
+
+  guard let blockBase = handoff.block.baseAddress else { return }
+  let before = (0..<64).map { handoff.block[$0] }
+  let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+    start: blockBase.assumingMemoryBound(to: UInt8.self), count: 2)
+  var failure: EarlyBootCompositionFailure?
+  let result: Result<ProcessorCapabilityReduction<BitsetCapabilityEvidence>, EarlyBootCompositionFailure> =
+    composition.admitCapabilityReduction(population: 2, states: overlappingStates)
+  if case .failure(let exact) = result { failure = exact }
+  #expect(failure == .capabilityStateOverlapsBootBlock)
+  #expect((0..<64).map { handoff.block[$0] } == before)
+}
+
+@Test func compositionStartupAdmissionAcceptsOnlyOneDistinctStateArtifact() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+  var firstStates = [UInt8](repeating: 7, count: compositionInventory().count)
+  var distinctStates = [UInt8](repeating: 7, count: compositionInventory().count)
+  var firstAdmitted = false
+  var sameMemoryReadmitted = false
+  var distinctFailure: EarlyBootCompositionFailure?
+
+  compositionInventory().withUnsafeBufferPointer { processors in
+    firstStates.withUnsafeMutableBufferPointer { state in
+      if case .success = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      { firstAdmitted = true }
+      if case .success = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      { sameMemoryReadmitted = true }
+    }
+    distinctStates.withUnsafeMutableBufferPointer { state in
+      if case .failure(let exact) = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      { distinctFailure = exact }
+    }
+  }
+  #expect(firstAdmitted && sameMemoryReadmitted)
+  #expect(distinctFailure == .startupControllerAlreadyAdmitted)
+  #expect(distinctStates == [UInt8](repeating: 7, count: compositionInventory().count))
+}
+
+@Test func startupAndCapabilityAdmissionRejectEachOthersStateBeforeWriting() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+  var startupStates = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+
+  compositionInventory().withUnsafeBufferPointer { processors in
+    startupStates.withUnsafeMutableBufferPointer { state in
+      guard case .success = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      else { return }
+      guard let base = state.baseAddress else { return }
+      for index in state.indices { state[index] = 7 }
+      let overlapping = UnsafeMutableBufferPointer<UInt8>(start: base, count: 2)
+      let result: Result<ProcessorCapabilityReduction<BitsetCapabilityEvidence>, EarlyBootCompositionFailure> =
+        composition.admitCapabilityReduction(population: 2, states: overlapping)
+      if case .failure(let exact) = result { failure = exact }
+    }
+  }
+  #expect(failure == .capabilityStateOverlapsStartupState)
+  #expect(startupStates == [UInt8](repeating: 7, count: compositionInventory().count))
+}
+
+@Test func startupAdmissionRejectsAdmittedCapabilityStateBeforeWriting() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+  var capabilityStates = [UInt8](repeating: 0, count: 2)
+  var startupFailure: EarlyBootCompositionFailure?
+
+  capabilityStates.withUnsafeMutableBufferPointer { capabilityState in
+    let admitted: Result<ProcessorCapabilityReduction<BitsetCapabilityEvidence>, EarlyBootCompositionFailure> =
+      composition.admitCapabilityReduction(population: 2, states: capabilityState)
+    guard case .success = admitted, let base = capabilityState.baseAddress else { return }
+    for index in capabilityState.indices { capabilityState[index] = 7 }
+    let overlapping = UnsafeMutableBufferPointer<UInt8>(
+      start: base, count: compositionInventory().count)
+    compositionInventory().withUnsafeBufferPointer { processors in
+      if case .failure(let exact) = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: overlapping, bootHardwareID: 11)
+      { startupFailure = exact }
+    }
+  }
+  #expect(startupFailure == .startupStateOverlapsCapabilityState)
+  #expect(capabilityStates == [UInt8](repeating: 7, count: 2))
 }
 
 @Test func startupStateCannotOverwriteTheMemoryMap() throws {
@@ -3281,7 +3629,12 @@ private func admitCompositionACPIInventoryOnly(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
   var doorbells = 0
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = compositionDrive(
       &composition, controller: &controller, issued: { _ in doorbells += 1 })
     { failure = exact }
@@ -3295,7 +3648,12 @@ private func admitCompositionACPIInventoryOnly(
   guard case .success = composition.admitX64TrampolinePage(physical: compositionTrampolinePage)
   else { Issue.record("trampoline admission refused after the pre-machine refusal"); return }
   var report: SecondaryCPUStartupDriveReport?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .success(let completed) = compositionDrive(&composition, controller: &controller) {
       report = completed
     }
@@ -3312,7 +3670,12 @@ private func admitCompositionACPIInventoryOnly(
   var waits: [UInt64] = []
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .success(let completed) = composition.driveX64InitSipiSipiStartup(
       controller: &controller,
       send: { sends.append($0) },
@@ -3348,7 +3711,13 @@ private func admitCompositionACPIInventoryOnly(
   var sends = 0
   var failure: SecondaryStartupCompositionFailure<X64InitSipiSipiStartFailure>?
   startupController(
-    compositionInventory(), states: &states, transport: .x64AcpiWakeupMailbox
+    compositionInventory(), states: &states, transport: .x64AcpiWakeupMailbox,
+    admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64AcpiWakeupMailbox,
+          processors: processors, states: state, bootHardwareID: 11))
+    }
   ) { controller in
     if case .failure(let exact) = composition.driveX64InitSipiSipiStartup(
       controller: &controller,
@@ -3386,7 +3755,13 @@ private func admitCompositionACPIInventoryOnly(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var report: SecondaryCPUStartupDriveReport?
   startupController(
-    compositionInventory(), states: &states, transport: .x64AcpiWakeupMailbox
+    compositionInventory(), states: &states, transport: .x64AcpiWakeupMailbox,
+    admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64AcpiWakeupMailbox,
+          processors: processors, states: state, bootHardwareID: 11))
+    }
   ) { controller in
     if case .success(let completed) = composition.driveX64WakeupMailboxStartup(
       controller: &controller,
@@ -3426,7 +3801,12 @@ private func admitCompositionACPIInventoryOnly(
   mailbox.initializeMemory(as: UInt8.self, repeating: 0)
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var failure: SecondaryStartupCompositionFailure<X64WakeupMailboxStartFailure>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = composition.driveX64WakeupMailboxStartup(
       controller: &controller,
       into: mailbox,
@@ -3448,14 +3828,19 @@ private func admitCompositionACPIInventoryOnly(
 
 private func armStartupController(
   _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  admission: ((UnsafeBufferPointer<FirmwareProcessor>, UnsafeMutableBufferPointer<UInt8>)
+    -> CPUStartupController?)? = nil,
   body: (inout CPUStartupController) -> Void
 ) {
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
-      guard var controller = CPUStartupController(
-        family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
-        bootHardwareID: 0)
-      else { return }
+      var admitted = admission?(processors, state)
+      if admitted == nil {
+        admitted = CPUStartupController(
+          family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
+          bootHardwareID: 0)
+      }
+      guard var controller = admitted else { return }
       body(&controller)
     }
   }
@@ -3463,14 +3848,19 @@ private func armStartupController(
 
 private func rvStartupController(
   _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  admission: ((UnsafeBufferPointer<FirmwareProcessor>, UnsafeMutableBufferPointer<UInt8>)
+    -> CPUStartupController?)? = nil,
   body: (inout CPUStartupController) -> Void
 ) {
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
-      guard var controller = CPUStartupController(
-        family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
-        bootHardwareID: 0)
-      else { return }
+      var admitted = admission?(processors, state)
+      if admitted == nil {
+        admitted = CPUStartupController(
+          family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
+          bootHardwareID: 0)
+      }
+      guard var controller = admitted else { return }
       body(&controller)
     }
   }
@@ -3510,7 +3900,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var calls: [[UInt64]] = []
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3548,7 +3943,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3578,7 +3978,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3598,7 +4003,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3632,7 +4042,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var calls: [[UInt64]] = []
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  rvStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .rv64, transport: .sbiHartStart,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveRV64SBIHartStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3671,7 +4086,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>?
-  startupController(compositionInventory(), states: &states) { controller in
+  startupController(compositionInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .x64, transport: .x64InitSipiSipi,
+          processors: processors, states: state, bootHardwareID: 11))
+    }) { controller in
     if case .failure(let exact) = composition.driveRV64SBIHartStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3701,7 +4121,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>?
-  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  rvStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .rv64, transport: .sbiHartStart,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveRV64SBIHartStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3726,7 +4151,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   }
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  rvStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .rv64, transport: .sbiHartStart,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveRV64SBIHartStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3757,7 +4187,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x58000,
@@ -3776,7 +4211,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   // non-usable kernel entry still reaches the one drive attempt.
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3806,7 +4246,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x60000,
@@ -3841,7 +4286,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var calls = 0
   var failure: SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>?
-  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  rvStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .rv64, transport: .sbiHartStart,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveRV64SBIHartStartup(
       controller: &controller,
       entryPoint: 0x100000,
@@ -3860,7 +4310,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   // non-usable kernel entry still reaches the one drive attempt.
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  rvStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .rv64, transport: .sbiHartStart,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveRV64SBIHartStartup(
       controller: &controller,
       entryPoint: 0x40800,
@@ -3995,7 +4450,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var calls = 0
   var missing: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller, entryPoint: 0x40800, contextID: 0,
       invoke: { _, _, _, _ in calls += 1; return 0 },
@@ -4006,7 +4466,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
 
   try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
   var outside: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller, entryPoint: 0x41000, contextID: 0,
       invoke: { _, _, _, _ in calls += 1; return 0 },
@@ -4021,7 +4486,12 @@ private func admitCompositionDeviceTreeInventoryFamily(
   // still reaches the composition's one drive attempt.
   var clock: UInt64 = 0
   var report: SecondaryCPUStartupDriveReport?
-  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+  armStartupController(compositionDeviceTreeInventory(), states: &states, admission: { processors, state in
+      successfullyAdmittedController(
+        composition.admitStartupController(
+          family: .arm64, transport: .psciCPUOn,
+          processors: processors, states: state, bootHardwareID: 0))
+    }) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller, entryPoint: 0x40800, contextID: 0,
       invoke: { _, _, _, _ in 0 },

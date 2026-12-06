@@ -7,17 +7,29 @@ extension RingRecord {
 
 /// LibTessera §5.2. Serialize fields explicitly rather than sharing a Swift layout.
 public struct PortPacket {
+  /// The key supplied when the operation was submitted.
   public var key: UInt64 = 0
+  /// The operation's status code.
   public var error: UInt32 = 0
+  /// The subsystem that defined `error`.
   public var subsystem: UInt16 = 0
+  /// Error-classification flags defined by the completing subsystem.
   public var errorFlags: UInt16 = 0
+  /// Error-specific detail such as a required capacity.
   public var detail: UInt64 = 0
+  /// The kind of object or operation that completed.
   public var kind: UInt32 = 0
+  /// Completion flags, including the multi-shot `MORE` bit.
   public var flags: UInt32 = 0
+  /// The first completion-specific result word.
   public var result0: UInt64 = 0
+  /// The second completion-specific result word.
   public var result1: UInt64 = 0
+  /// Auxiliary completion-specific data.
   public var aux: UInt64 = 0
+  /// The monotonic timestamp at which the operation completed.
   public var timestamp: UInt64 = 0
+  /// Create an empty completion packet; every field defaults to zero.
   public init() {}
 
   func record() -> RingRecord {
@@ -49,11 +61,10 @@ public struct PortOperation: Equatable {
   /// observer state. It is not user input and cannot make a token valid:
   /// index and serial remain the port's authority.
   public let attachment: UInt64
-  /// The object the operation was reserved for and its completion kind, as
-  /// given to `reserve`. Both are fixed for the life of the reservation, so
-  /// whoever receives a rearm, cancellation or close callback can route it
-  /// to the operation's owner without asking the port again.
+  /// The object KOID the operation was reserved for, fixed for the life of
+  /// the reservation so callbacks can route it without asking the port again.
   public let source: UInt64
+  /// The completion kind fixed when the operation was reserved.
   public let kind: UInt32
 
   fileprivate init(index: Int, serial: UInt64, attachment: UInt64, source: UInt64, kind: UInt32) {
@@ -69,7 +80,11 @@ public struct PortOperation: Equatable {
 /// The submitter captures its process KOID and the original object handle
 /// under the table epoch; neither field comes from the completion packet.
 public struct OperationHandle: Equatable {
+  /// The submitting process KOID and exact handle name, including its salt
+  /// and generation.
   public let process, name: UInt64
+  /// Create a captured operation owner. Nil for either zero operand because
+  /// neither can name a live operation submission.
   public init?(process: UInt64, name: UInt64) {
     guard process != 0, name != 0 else { return nil }
     self.process = process
@@ -82,7 +97,12 @@ public struct OperationHandle: Equatable {
 /// port lock and acted on after it is dropped; `inFlight` means the slot's
 /// packet is being written and must not be observed yet.
 public enum PortPulse: Equatable {
-  case inactive, inFlight
+  /// No completion is being committed.
+  case inactive
+  /// A completion slot is being written but is not observable yet.
+  case inFlight
+  /// A completion became observable; `wake` is the number of waiters to wake
+  /// after the port lock is released.
   case committed(wake: Int)
 }
 
@@ -121,6 +141,7 @@ public struct PortSlot {
   // The pending operation here is parked as work when it is cancelled
   // (`parkWhenCancelled`).
   fileprivate var parksCancel = false
+  /// Create zeroed slot storage for a freshly allocated port slab.
   public init() {}
 }
 
@@ -129,10 +150,13 @@ public struct PortSlot {
 /// while it waited: whoever took the work does not carry it out and finishes
 /// the cancellation instead.
 public struct PortDeferredWork {
+  /// The pending operation with which this work was parked.
   public let operation: PortOperation
+  /// The first three backend operands captured when the work was parked.
   public let operands: (UInt64, UInt64, UInt64)
   /// The fourth operand (`deferWork(_:operands:extra:)`).
   public let extra: UInt64
+  /// Whether the operation was cancelled before the work was claimed.
   public let cancelled: Bool
 }
 

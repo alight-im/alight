@@ -95,6 +95,15 @@ public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
   public func breaksPassedClosure(_ spin: inout Spin) { spin.withLock { _ in sleeps() } }
 #endif
 
+#if STORED_CLOSURE
+  // Keeping the closure in a local variable does not change the context it
+  // runs in when the same value reaches `@AnyContext` code.
+  public func breaksStoredClosure(_ spin: inout Spin) {
+    let body: (inout UInt64) -> Void = { _ in sleeps() }
+    spin.withLock(body)
+  }
+#endif
+
 #if SLEEPING_FLAGS
   @_semantics("tarwin.context.any")
   public func breaksFlags() -> KernelAllocationContext { .sleepable }
@@ -111,6 +120,17 @@ public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
   }
   @_semantics("tarwin.context.any")
   public func breaksFunctionValue(_ hook: Hook) { hook.run() }
+#endif
+
+#if ACCESSOR
+  public struct Trap {
+    public var value: Int {
+      sleeps()
+      return 0
+    }
+  }
+  @_semantics("tarwin.context.any")
+  public func breaksAccessor(_ trap: Trap) { _ = trap.value }
 #endif
 
 #if C_SYMBOL

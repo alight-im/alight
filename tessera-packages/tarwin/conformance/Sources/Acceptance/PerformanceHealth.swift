@@ -1,0 +1,157 @@
+import Foundation
+
+/// Machine-readable method evidence for one performance measurement. The
+/// numeric TSV row says what was measured; this prefix says whether the run
+/// was an independent, isolated sample whose workload, version, configuration
+/// and toolchain can be compared with the other rows in its budget series.
+struct PerformanceHealth: Equatable {
+  let workload: String
+  let workloadVersion: String
+  let configuration: String
+  let compiler: String
+  let compilerOptions: String
+  let statistic: String
+  let samples: UInt64
+  let independent: Bool
+  let isolated: Bool
+  let rawComplete: Bool
+
+  /// Whether the capture satisfies the method rules that one row can prove
+  /// by itself. Cross-row consistency is checked over the complete series.
+  func healthy(key: String) -> Bool {
+    let compilerPairConsistent = (compiler == "-") == (compilerOptions == "-")
+    let compilerBound = compiler != "-" && compilerOptions != "-"
+    return samples > 0 && independent && isolated && rawComplete
+      && statistic == performanceStatistic(key) && compilerPairConsistent
+      && (!performanceCompilerBound(key) || compilerBound)
+  }
+}
+
+/// The statistic §34.2 requires a budget's per-trial value to represent.
+/// Interactive and deadline targets are percentile-under-load measurements;
+/// averaging or repeating an idle measurement cannot satisfy them.
+func performanceStatistic(_ key: String) -> String {
+  switch key {
+  case "interactive.wake-p99-us": return "p99-under-load"
+  case "deadline.release-p999-us": return "p999-under-load"
+  default: return "measurement"
+  }
+}
+
+/// Workloads for which the toolchain is part of the comparison. SPEC is
+/// explicit in §34.2; the two build benchmarks are equally meaningless when
+/// one side uses a different compiler or option set.
+func performanceCompilerBound(_ key: String) -> Bool {
+  key == "spec2017.rate" || key == "spec2017.speed"
+    || key == "swiftpm.tarwin-corpus" || key == "guest.kernel-build.rate"
+}
+
+func performanceEvidenceRow(_ budget: Budget) -> String {
+  [
+    "performance-evidence", budget.name, "tarwin-performance-health", "v1",
+    performanceStatistic(budget.name),
+    performanceCompilerBound(budget.name) ? "compiler-bound" : "compiler-not-bound",
+  ].joined(separator: "\t")
+}
+
+private func performanceDecimal(_ text: String) -> UInt64? {
+  guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+  var value: UInt64 = 0
+  for byte in text.utf8 {
+    let digit = UInt64(byte - 48)
+    let multiplied = value.multipliedReportingOverflow(by: 10)
+    if multiplied.overflow { return nil }
+    let added = multiplied.partialValue.addingReportingOverflow(digit)
+    if added.overflow { return nil }
+    value = added.partialValue
+  }
+  return value
+}
+
+private func lowerHexDigest(_ text: String) -> Bool {
+  text.utf8.count == 64
+    && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+}
+
+/// Parses the strict health prefix of one performance capture. Raw workload
+/// output may follow the terminator, but the header itself is exact: every
+/// field is present once, bound to the collection, machine, build, key,
+/// comparator system, trial and sealed unit. Unknown vocabulary is malformed
+/// evidence rather than a failed measurement method.
+func performanceHealth(
+  root: String, ref: Reference, key: String, system: String, trial: Int,
+  unit: String, collection: UUID
+) -> PerformanceHealth? {
+  let url = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
+    .appendingPathComponent(ref.serial).appendingPathComponent(key)
+    .appendingPathComponent("\(system)-\(trial).log")
+  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+  defer { try? handle.close() }
+  guard let data = try? handle.read(upToCount: 64 * 1024), !data.isEmpty else { return nil }
+  let marker = Data("end\ttarwin-performance-health\n".utf8)
+  guard let end = data.range(of: marker),
+    let text = String(data: data.prefix(end.upperBound), encoding: .utf8)
+  else { return nil }
+  var lines = text.components(separatedBy: .newlines).makeIterator()
+  guard lines.next() == "tarwin-performance-health\tv1\t26.11.1" else { return nil }
+
+  var singles: [String: String] = [:]
+  var terminated = false
+  while let line = lines.next() {
+    if line == "end\ttarwin-performance-health" {
+      terminated = true
+      break
+    }
+    let fields = line.components(separatedBy: "\t")
+    guard fields.count == 2, singles[fields[0]] == nil else { return nil }
+    singles[fields[0]] = fields[1]
+  }
+  guard terminated else { return nil }
+
+  let names = [
+    "collection", "key", "arch", "serial", "system", "build", "trial", "workload",
+    "workload-version", "configuration", "compiler", "compiler-options", "statistic",
+    "unit", "samples", "independent", "interference", "raw-evidence",
+  ]
+  guard Set(singles.keys) == Set(names),
+    singles["collection"] == collection.uuidString,
+    singles["key"] == key,
+    singles["arch"] == ref.arch,
+    singles["serial"] == ref.serial,
+    singles["system"] == system,
+    singles["build"] == evidenceBuild(ref, system: system),
+    singles["trial"].flatMap(performanceDecimal) == UInt64(trial),
+    let workload = singles["workload"], safeID(workload),
+    let workloadVersion = singles["workload-version"], safeID(workloadVersion),
+    let configuration = singles["configuration"], lowerHexDigest(configuration),
+    let compiler = singles["compiler"], compiler == "-" || safeID(compiler),
+    let compilerOptions = singles["compiler-options"],
+    compilerOptions == "-" || lowerHexDigest(compilerOptions),
+    let statistic = singles["statistic"],
+    ["measurement", "p99-under-load", "p999-under-load"].contains(statistic),
+    singles["unit"] == unit,
+    let samples = singles["samples"].flatMap(performanceDecimal),
+    let independentText = singles["independent"], independentText == "yes" || independentText == "no",
+    let interference = singles["interference"], interference == "isolated" || interference == "shared",
+    let raw = singles["raw-evidence"], raw == "complete" || raw == "incomplete"
+  else { return nil }
+
+  return PerformanceHealth(
+    workload: workload, workloadVersion: workloadVersion, configuration: configuration,
+    compiler: compiler, compilerOptions: compilerOptions, statistic: statistic,
+    samples: samples, independent: independentText == "yes", isolated: interference == "isolated",
+    rawComplete: raw == "complete")
+}
+
+/// A budget comparison is meaningful only when every system and trial used
+/// the same workload identity, version, canonical configuration digest and
+/// compiler binding. The controller cannot know which compiler is correct,
+/// but it can reject a series whose operator changed those inputs mid-run.
+func performanceSeriesConsistent(_ healths: [PerformanceHealth]) -> Bool {
+  guard let first = healths.first else { return false }
+  return healths.allSatisfy {
+    $0.workload == first.workload && $0.workloadVersion == first.workloadVersion
+      && $0.configuration == first.configuration && $0.compiler == first.compiler
+      && $0.compilerOptions == first.compilerOptions
+  }
+}

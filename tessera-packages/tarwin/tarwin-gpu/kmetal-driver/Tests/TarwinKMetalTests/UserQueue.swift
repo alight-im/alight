@@ -190,7 +190,9 @@ final class KMetalUserRingTests: XCTestCase {
     // ring; opening it as a fresh endpoint is refused rather than adopted.
     let tail = raw.baseAddress!.advanced(by: 64).assumingMemoryBound(to: Atomic<UInt64>.self)
     tail.pointee.store(9, ordering: .releasing)
-    XCTAssertNil(KMetalUserRing(opening: raw, capacity: 64, slotBytes: 64, role: .consumer))
+    if case .some = KMetalUserRing(opening: raw, capacity: 64, slotBytes: 64, role: .consumer) {
+      XCTFail("corrupt ring opened")
+    }
   }
 
   func testReopenedEndpointsContinueOneSerialization() {
@@ -234,10 +236,12 @@ final class KMetalUserRingTests: XCTestCase {
     defer { raw.deallocate() }
     let shifted = UnsafeMutableRawBufferPointer(
       start: raw.baseAddress!.advanced(by: 8), count: bytes)
-    XCTAssertNil(KMetalUserRing.initialize(
-      memory: shifted, capacity: 64, slotBytes: 64, role: .producer))
+    if case .some = KMetalUserRing.initialize(
+      memory: shifted, capacity: 64, slotBytes: 64, role: .producer)
+    { XCTFail("unaligned ring initialized") }
     let short = UnsafeMutableRawBufferPointer(start: raw.baseAddress, count: bytes - 1)
-    XCTAssertNil(KMetalUserRing.initialize(
-      memory: short, capacity: 64, slotBytes: 64, role: .producer))
+    if case .some = KMetalUserRing.initialize(
+      memory: short, capacity: 64, slotBytes: 64, role: .producer)
+    { XCTFail("short ring initialized") }
   }
 }

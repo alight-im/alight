@@ -1,0 +1,39 @@
+import DocKit
+
+/// Conceptual documentation for section 32 limit conformance: what the
+/// on-target limit engine proves and why host mechanism tests remain only one
+/// part of the evidence ladder.
+@DocPage(title: "Tarwin limit conformance", path: "tarwin/conformance/limits")
+enum LimitEvidence {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Section 32 limits are behavioral boundaries, not constants to be echoed back to a test. Conformance must show that the exact boundary is admitted, the first representable input beyond it is refused, refusal leaves no partial success, admitted populations can be released completely and simultaneous actors cannot overcommit the same resource. A test that only compares a constant in an implementation with a constant in a document proves neither behavior nor scale.
+        """#)
+
+        DocText("On-target measurement").docHeading(1).tocID("on-target-measurement")
+
+        DocText(#"""
+        The conformance guest's limit engine is given a kernel mechanism as operations for admission, release and population. It grows geometrically until refusal, closes in on the exact boundary and then probes one unit beyond it. The mechanism, not the test case, supplies the behavior being measured. Cleanup is driven back to empty and the guest heap is checked for restored allocation accounting. A second measurement starts all available processors together, has them admit against the same mechanism under the kernel's locking discipline, probes refusal beyond the shared total and releases together. The capture therefore records concurrent-actor count, exact accepted and rejected populations, partial-success state and concurrent cleanup rather than only a final integer.
+        """#)
+
+        DocText(#"""
+        The strict `tarwin-limit-health` v2 prefix separates missing evidence from failed behavior. A missing or malformed capture is not verified. A complete capture whose boundary, cleanup, override or concurrency rows contradict the sealed definition fails even if its result row says pass. Default and policy/option forms are independently addressable rows so a job-policy override cannot be skipped behind the default case.
+        """#)
+
+        DocText("Coverage ladder").docHeading(1).tocID("coverage-ladder")
+
+        DocText(#"""
+        Host conformance tests pin mechanism boundaries quickly: channel message width, queue construction, port credits, ring geometry, handle-table width, job policy, timer capacity, virtual-machine and virtual-CPU admission, probe cost and map capacity, mapping storage, memory-object size, processor count, physical-memory topology and NUMA machine-input validation. They are necessary development evidence because they catch regressions before an emulator boot, but they do not prove that a kernel sustains the population on a reference machine.
+        """#)
+
+        DocText(#"""
+        The guest implements the limits whose enforcing kernel mechanisms can execute in its freestanding composition. A limit without an on-target enforcing mechanism remains an unproduced case frame and makes the guest transcript incomplete; it is never silently replaced by a host test. The hosted conformance registry may cover machine-description boundaries such as NUMA topology through the hosted machine, but that remains hosted development evidence. Release acceptance still requires the physical or QEMU-suite adapter to produce the planned limit evidence for every reference architecture.
+        """#)
+
+        DocText("Scale relationship").docHeading(1).tocID("scale-relationship")
+
+        DocText(#"""
+        The scale package complements exact-boundary tests with sustained-population behavior: maximum handle transfers in flight, large mapping populations, timer queues, ports, channels and peer-death cleanup. These tests detect quadratic scans and ownership loss at realistic section 32 populations. They are host component evidence and do not relax the separate section 34.2 performance gates or make a missing on-target limit case acceptable.
+        """#)
+    }
+}

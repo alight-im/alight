@@ -8,13 +8,15 @@ let package = Package(
     .library(name: "TarwinDebugImage", targets: ["TarwinDebugImage"]),
     .executable(name: "tarwin-dump-inspect", targets: ["tarwin-dump-inspect"]),
   ],
-  dependencies: [],
   targets: [
-    .target(name: "TarwinDebugImage", dependencies: []),
+    .target(name: "TarwinDebugImage"),
     .target(name: "TarwinDumpInspect", dependencies: ["TarwinDebugImage"]),
     .executableTarget(name: "tarwin-dump-inspect", dependencies: ["TarwinDumpInspect"]),
     .testTarget(
-      name: "TarwinDebugImageTests", dependencies: ["TarwinDebugImage", "TarwinDumpInspect"],
+      name: "TarwinDebugImageTests",
+      dependencies: [
+        "TarwinDebugImage", "TarwinDumpInspect",
+      ],
       path: "tests/TarwinDebugImageTests"),
   ]
 )

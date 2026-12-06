@@ -28,7 +28,11 @@ import PackageDescription
 //   `DmaTranslation` unit (section 19.4 rule 1): kernel-chosen domains,
 //   blocked-then-activated requester bindings, exact-access page
 //   installation and the detach/invalidate quarantine sequence, with the
-//   machine's own DMA as the evidence of what was installed.
+//   machine's own DMA as the evidence of what was installed. The same
+//   target carries the hosted wired-line/message-vector controller as
+//   tarwin-device's `DeviceInterruptHardware`: vectors born masked,
+//   sequence-checked completion and lease-epoch-keyed interrupt-remapping
+//   ownership (section 18.2).
 // - `TarwinArchHostedSched`: the hosted machine boundary and machine counter
 //   as tarwin-sched's `SchedulerMachine` and `SchedulerCounterSource`
 //   (sections 11.3, 12.10 and 17.1).
@@ -58,6 +62,7 @@ let package = Package(
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-boot"),
     .package(path: "../../tarwin-device"),
+    .package(name: "TarwinDeviceKernel", path: "../../tarwin-device/kernel"),
     .package(path: "../../tarwin-sched"),
     .package(path: "../../tarwin-mm"),
     .package(path: "../../kcore"),
@@ -110,6 +115,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinDeviceKernel", package: "TarwinDeviceKernel"),
         .product(name: "TarwinFirmware", package: "tarwin-device"),
       ]),
     .testTarget(
@@ -118,6 +124,7 @@ let package = Package(
         "TarwinArchHostedDevice",
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinDeviceKernel", package: "TarwinDeviceKernel"),
         .product(name: "TarwinFirmware", package: "tarwin-device"),
       ]),
     .target(

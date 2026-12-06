@@ -27,7 +27,7 @@ enum IPCLargeMessages {
         DocText("Capture geometry").docHeading(1).tocID("geometry")
 
         DocText(#"""
-        Copy-on-write eligibility is the same rule everywhere the question is asked: at least 16 KiB, a page-aligned start, a power-of-two nonzero page size, and the final page may be partial. The capture geometry describes which pages of the payload move as copy-on-write snapshots and which edge bytes, if any, still copy — a payload that starts aligned but ends mid-page moves its whole pages and copies the tail. Because the rule is one rule, a write planned as copy-on-write is never executed as a copy by a different interpretation further down the path, and the conformance pins the boundary cases rather than each layer re-deriving them.
+        Copy-on-write eligibility is the same rule everywhere the question is asked: at least 16 KiB, a page-aligned start, a power-of-two nonzero page size, and the final page may be partial. The capture geometry is the page-granular snapshot extent of the payload: a payload that starts aligned but ends mid-page snapshots that final page too, while the message length still exposes only the requested bytes. Because the rule is one rule, a write planned as copy-on-write is never executed as a copy by a different interpretation further down the path, and the conformance pins the boundary cases rather than each layer re-deriving them.
         """#)
 
         DocText("Memory serialization").docHeading(1).tocID("serialization")

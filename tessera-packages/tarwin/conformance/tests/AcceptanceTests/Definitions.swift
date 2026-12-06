@@ -194,6 +194,7 @@ import Testing
     try Data("x".utf8).write(to: url.appendingPathExtension("log"))
     try Data("x".utf8).write(to: url.appendingPathExtension("tsv"))
   }
+  try writeReferenceEvidence(root: root, ref: ref, collection: id)
   #expect(collect(try acceptanceTool("true"), root.path, ref, id))
   #expect(completedCollection(root.path, ref, id))
   let definitions = root.appendingPathComponent("board.definitions.tsv")

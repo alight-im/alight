@@ -111,6 +111,11 @@ private func score(
       unknown(ref.arch, ref)
       continue
     }
+    if physical && !validReferenceEvidence(root: root, ref: ref, collection: id) {
+      report("reference evidence binding: " + ref.serial, .missing)
+      unknown(ref.arch, ref)
+      continue
+    }
     if failed.contains(ref.serial) || !completedCollection(root, ref, id) {
       report("lab collection: " + ref.serial, .missing)
       unknown(ref.arch, ref)
@@ -135,7 +140,7 @@ private func score(
     } else {
       report(roleKey, .missing)
     }
-    for b in budgets(ref.battery) { report(b.name, budgetVerdict(root, ref, b)) }
+    for b in budgets(ref.battery) { report(b.name, budgetVerdict(root, ref, b, collection: id)) }
   }
   if physical {
     for arch in ["aarch64", "x64"] where !qualifying.contains(arch) {

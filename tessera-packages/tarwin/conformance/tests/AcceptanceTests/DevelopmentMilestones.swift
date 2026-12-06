@@ -39,6 +39,7 @@ import Testing
     try Data("synthetic unit-test capture only".utf8).write(to: url.appendingPathExtension("log"))
   }
   #expect(run(args) == 1)  // unsealed
+  try writeReferenceEvidence(root: root, ref: ref, collection: id)
   try #require(collect(try acceptanceTool("true"), root.path, ref, id))
   #expect(run(args) == 0)
   #expect(run(Array(args.dropFirst())) != 0)  // cannot score QEMU as physical

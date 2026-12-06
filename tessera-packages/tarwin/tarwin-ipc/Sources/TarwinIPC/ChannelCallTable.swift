@@ -7,11 +7,17 @@ public struct ChannelCallResponse: Equatable {
   /// response outputs. The provider needs it when a reply arrives on another
   /// process's thread; the value is never user-supplied at match time.
   public let process: UInt64
+  /// User address of the response byte output range.
   public let bytesAddress: UInt64
+  /// Capacity of the response byte output range.
   public let byteCapacity: UInt64
+  /// User address of the response handle-name output array.
   public let handlesAddress: UInt64
+  /// Capacity of the response handle-name output array.
   public let handleCapacity: UInt64
 
+  /// Capture the caller-owned response destinations. The initializer stores
+  /// addresses only; pinning and validation belong to the syscall provider.
   public init(
     process: UInt64, bytesAddress: UInt64, byteCapacity: UInt64,
     handlesAddress: UInt64, handleCapacity: UInt64
@@ -28,13 +34,20 @@ public struct ChannelCallResponse: Equatable {
 /// close. `operation` is the completion-port reservation whose ownership now
 /// passes to the provider; it must finish or finish-cancel it exactly once.
 public struct PendingChannelCall: Equatable {
+  /// The service-wire transaction identifier of the removed call.
   public let transaction: UInt64
+  /// The call's absolute deadline.
   public let deadline: UInt64
+  /// KOID of the completion port reserved for this call.
   public let port: UInt64
+  /// The caller's completion key.
   public let key: UInt64
+  /// The completion-port reservation now owned by the removing provider.
   public let operation: PortOperation
+  /// The caller-owned response destinations captured at submission.
   public let response: ChannelCallResponse
 
+  /// Assemble the complete state of a removed call.
   public init(
     transaction: UInt64, deadline: UInt64, port: UInt64, key: UInt64,
     operation: PortOperation, response: ChannelCallResponse
@@ -55,6 +68,8 @@ public struct PendingChannelCall: Equatable {
 /// boundaries: copying it cannot double-activate or double-abandon a call
 /// because the table state remains authoritative.
 public struct ChannelCallReservation: Equatable {
+  /// Opaque generation-checked token to place in the paired completion
+  /// operation's attachment.
   public let attachment: UInt64
   fileprivate let index: Int
   fileprivate let generation: UInt32
@@ -84,6 +99,7 @@ public struct ChannelCallSlot {
     process: 0, bytesAddress: 0, byteCapacity: 0, handlesAddress: 0, handleCapacity: 0)
   var nextFree = -1
 
+  /// Create zeroed fixed slot storage for a freshly allocated endpoint slab.
   public init() {}
 }
 
@@ -93,11 +109,17 @@ public struct ChannelCallSlot {
 /// completes at once rather than occupying a slot. `duplicate` means the
 /// transaction id is already live on this end.
 public enum ChannelCallBeginResult: Equatable {
+  /// The transaction was reserved; the value must be activated or abandoned.
   case reserved(ChannelCallReservation)
+  /// The transaction identifier cannot be used by the service wire.
   case invalidTransaction
+  /// The response destination has no owning process identity.
   case invalidProcess
+  /// The transaction identifier is already live on this endpoint.
   case duplicate
+  /// No fixed transaction or response slot is free.
   case noSpace
+  /// The deadline had already passed at submission time.
   case expired
 }
 
@@ -107,8 +129,12 @@ public enum ChannelCallBeginResult: Equatable {
 /// the reply is discarded and the call ends as Timeout instead. `none`
 /// leaves the reply as ordinary channel input.
 public enum ChannelCallMatch: Equatable {
+  /// The transaction does not name an outstanding asynchronous call.
   case none
+  /// The reply matched and consumed a live call.
   case matched(PendingChannelCall)
+  /// The transaction matched a call whose deadline had already passed; the
+  /// reply is discarded and the call completes as a timeout.
   case expired(PendingChannelCall)
 }
 
@@ -153,7 +179,9 @@ public struct ChannelCallTable: ~Copyable {
     freeHead = 0
   }
 
+  /// The fixed maximum number of asynchronous calls live on this endpoint.
   public var capacity: Int { slots.count }
+  /// The earliest deadline among live calls, or nil when none is live.
   public var nextDeadline: UInt64? { transactions.nextDeadline }
 
   private func attachment(index: Int, generation: UInt32) -> UInt64 {

@@ -61,9 +61,16 @@ func captureHashes(
 ) -> Data? {
   let dir = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial)
-  let paths = plan.flatMap { [$0.stem + ".tsv", $0.stem + ".log"] }
+  let samplePaths = plan.flatMap { [$0.stem + ".tsv", $0.stem + ".log"] }
+  let referencePaths = ref.target == .physical ? referenceEvidenceRelativePaths() : []
+  let paths = referencePaths + samplePaths
   for path in paths {
-    guard captureExists(dir.appendingPathComponent(path)) else { return nil }
+    let url = dir.appendingPathComponent(path)
+    let exists =
+      path.hasPrefix("reference/") && path != "reference/evidence.tsv"
+      ? referenceArtifactExists(url)
+      : captureExists(url)
+    guard exists else { return nil }
   }
   guard let executable = sha256Executable(environment: environment) else { return nil }
   let child = Process()

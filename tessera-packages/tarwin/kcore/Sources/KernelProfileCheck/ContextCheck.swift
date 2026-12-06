@@ -131,19 +131,21 @@ public struct KernelContextChecker {
       // shows it does not block.
       result = .sleepable
     } else if KernelContextChecker.isClosure(function) || function.position == nil
-      || function.attributes.contains("thunk") || function.attributes.contains("global_init")
+      || function.attributes.contains("thunk") || function.attributes.contains("reabstraction_thunk")
+      || function.attributes.contains("global_init")
       || function.attributes.contains("global_init_once_fn")
       || name.hasPrefix("default argument ") || name.hasPrefix("protocol witness for ")
       || name.hasPrefix("variable initialization expression of ")
       || name.hasPrefix("one-time initialization function for ")
-      || name.hasPrefix("reabstraction thunk") || name.hasPrefix("key path ")
-      || name.hasSuffix(".unsafeMutableAddressor")
+      || name.hasPrefix("reabstraction thunk") || name.hasPrefix("thunk for ")
+      || name.hasPrefix("key path ") || name.hasSuffix(".unsafeMutableAddressor")
     {
       result = .inherited
-    } else if function.attributes.contains("transparent"),
-      [".getter", ".setter", ".modify", ".read"].contains(where: { name.hasSuffix($0) })
-    {
-      // Accessors of a stored property.
+    } else if [".getter", ".setter", ".modify", ".read"].contains(where: { name.hasSuffix($0) }) {
+      // Accessors of a property. They are not independent context roots:
+      // whether transparent or not, their bodies are checked in the context
+      // of every function that reaches them unless the programmer explicitly
+      // annotated the accessor itself (handled above).
       result = .inherited
     } else if name.contains(".init("), let position = function.position,
       let text = source(position), !text.hasPrefix("init")
@@ -303,6 +305,76 @@ public struct KernelContextChecker {
     return entries.map(\.symbol)
   }
 
+  /// Whether the callee of one apply is known to run in `@AnyContext`, for
+  /// the rule that also checks a non-escaping closure handed to it. A direct
+  /// function is known by its semantics or foreign annotation. A protocol or
+  /// class dispatch is known either because the requirement itself declares
+  /// the context, or because the closed program lets the checker see that
+  /// every implementation it can reach is `@AnyContext`.
+  private mutating func calleeIsAnyContextForClosureArgument(
+    _ callee: SILValue, in function: SILFunction
+  ) -> Bool {
+    func targetIsAnyContext(_ symbol: String) -> Bool {
+      guard let target = program.functions[symbol] else { return false }
+      if target.semantics.contains(KernelSemantics.anyContext)
+        || target.semantics.contains(KernelSemantics.anyContextAsserted)
+      {
+        return true
+      }
+      return target.isForeign && annotations.anyContext.contains(target.symbol)
+    }
+
+    switch callee.origin {
+    case .function(let target):
+      return targetIsAnyContext(target)
+    case .witness(let key, let type):
+      let requirement = KernelContextChecker.requirement(key)
+      if program.protocols.contains(requirement.protocol) {
+        return program.requirements[requirement.key] == true
+      }
+      let targets = witnessTargets(key: key, type: type, in: function)
+      return !targets.isEmpty && targets.allSatisfy(targetIsAnyContext)
+    case .classMethod(let key):
+      let targets = program.classMethods[key] ?? []
+      return !targets.isEmpty && targets.allSatisfy(targetIsAnyContext)
+    case .parameter, .unknown:
+      return false
+    }
+  }
+
+  /// Diagnostics for function values captured by a partial application.
+  /// Reabstraction thunks commonly hide the closure the compiler has already
+  /// formed behind a compiler-generated parameter; the capture is the exact
+  /// body whose context has to be proved. Scalar captures carry no function
+  /// provenance and are ignored.
+  private mutating func capturedClosureDiagnostics(
+    of value: SILValue, calleeName: String, at position: SourcePosition?
+  ) -> [KernelDiagnostic] {
+    var result: [KernelDiagnostic] = []
+    var pending = value.captures
+    var seen: Set<Int> = []
+    while let capture = pending.popLast() {
+      // Captures refer backwards through SIL's SSA graph, so this walk is
+      // finite. The identity guard keeps a heavily shared partial application
+      // DAG linear in the instructions that formed it rather than exponential
+      // in repeated captures; -1 is only an opaque leaf with no children.
+      if capture.provenanceID >= 0, !seen.insert(capture.provenanceID).inserted { continue }
+      if case .function(let target) = capture.origin {
+        result += call(
+          target, from: "'\(calleeName)'", at: program.functions[target]?.position)
+      } else if capture.noEscape, capture.origin == .unknown {
+        result.append(
+          KernelDiagnostic(
+            code: "TARWIN-K0001", position: position,
+            message:
+              "a function value passed to @AnyContext '\(calleeName)' captures a non-escaping function value whose context is not declared"
+          ))
+      }
+      pending.append(contentsOf: capture.captures)
+    }
+    return result
+  }
+
   /// Rule 3 (`TARWIN-K0001`): every `@AnyContext` function, and every
   /// non-escaping closure handed to one, calls only `@AnyContext` code and
   /// never builds sleeping allocation flags.
@@ -311,15 +383,31 @@ public struct KernelContextChecker {
     for symbol in program.order {
       guard let function = program.functions[symbol], function.hasBody else { continue }
       if context(of: function) == .anyContext { result += violations(in: symbol) }
-      for case .apply(let callee, let arguments, _) in function.events {
-        guard case .function(let target) = callee.origin, let target = program.functions[target],
-          !target.isForeign || annotations.anyContext.contains(target.symbol),
-          target.semantics.contains(KernelSemantics.anyContext)
-            || target.semantics.contains(KernelSemantics.anyContextAsserted)
-        else { continue }
+      for case .apply(let callee, let arguments, let position) in function.events {
+        guard calleeIsAnyContextForClosureArgument(callee, in: function) else { continue }
+        let calleeName =
+          switch callee.origin {
+          case .function(let target): program.functions[target]?.name ?? target
+          case .witness(let key, _): "requirement '\(key)'"
+          case .classMethod(let key): "class method '\(key)'"
+          case .parameter, .unknown: "a function value"
+          }
         for argument in arguments where argument.noEscape {
-          guard case .function(let passed) = argument.origin else { continue }
-          result += call(passed, from: "'\(target.name)'", at: program.functions[passed]?.position)
+          guard case .function(let passed) = argument.origin else {
+            // The callee will run the value in @AnyContext. If dataflow cannot
+            // name the function written here, there is no body the check can
+            // hold to that context; accepting it would make memory a launder.
+            result.append(
+              KernelDiagnostic(
+                code: "TARWIN-K0001", position: position ?? function.position,
+                message:
+                  "'\(function.name)' passes a non-escaping function value whose context is not declared to @AnyContext '\(calleeName)'"
+              ))
+            continue
+          }
+          result += call(passed, from: "'\(calleeName)'", at: program.functions[passed]?.position)
+          result += capturedClosureDiagnostics(
+            of: argument, calleeName: calleeName, at: position ?? function.position)
         }
       }
     }

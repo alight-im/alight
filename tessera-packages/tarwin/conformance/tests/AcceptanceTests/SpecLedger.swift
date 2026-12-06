@@ -171,7 +171,7 @@ private func microsecondCeiling(_ text: String) -> Double? {
   return Double(text.dropFirst(2).dropLast(3).trimmingCharacters(in: .whitespaces))
 }
 
-private func budget(named name: String) -> Budget? {
+private func budgetDefinition(named name: String) -> Budget? {
   budgets(true).first { $0.name == name }
 }
 
@@ -190,7 +190,7 @@ private func budget(named name: String) -> Budget? {
   for (row, name) in mapping {
     let target = try #require(rows[row], Comment(rawValue: row))
     let ceiling = try #require(microsecondCeiling(target), Comment(rawValue: target))
-    let budget = try #require(budget(named: name), Comment(rawValue: name))
+    let budget = try #require(budgetDefinition(named: name), Comment(rawValue: name))
     #expect(budget.limit == ceiling, Comment(rawValue: row))
     #expect(budget.baseline == "absolute" && budget.lower && budget.unit == "microseconds")
   }
@@ -330,7 +330,7 @@ private func performanceBaseline(_ requirement: String) -> String? {
       performanceRatioAndDirection(requirement), Comment(rawValue: requirement))
     let baseline = try #require(performanceBaseline(requirement), Comment(rawValue: requirement))
     for key in keys {
-      let budget = try #require(budget(named: key), Comment(rawValue: key))
+      let budget = try #require(budgetDefinition(named: key), Comment(rawValue: key))
       #expect(budget.limit == ratio && budget.lower == lower && budget.baseline == baseline,
         Comment(rawValue: row + " / " + key))
     }
@@ -371,14 +371,14 @@ private func performanceBaseline(_ requirement: String) -> String? {
   ] {
     let target = try #require(rows[row], Comment(rawValue: row))
     let ceiling = try #require(microsecondCeiling(target), Comment(rawValue: target))
-    let budget = try #require(budget(named: name), Comment(rawValue: name))
+    let budget = try #require(budgetDefinition(named: name), Comment(rawValue: name))
     #expect(budget.limit == ceiling && budget.lower && budget.baseline == "absolute")
   }
   let cpuRow = try #require(rows["Guest CPU-bound performance"], Comment(rawValue: "cpu-bound"))
   let percent = try #require(
     decimalScalar(in: cpuRow, pattern: #"≥ ([0-9]+(?:\.[0-9]+)?)% of bare metal"#),
     Comment(rawValue: cpuRow))
-  let cpu = try #require(budget(named: "hv.cpu-bound"), Comment(rawValue: "hv.cpu-bound"))
+  let cpu = try #require(budgetDefinition(named: "hv.cpu-bound"), Comment(rawValue: "hv.cpu-bound"))
   #expect(cpu.limit == percent / 100 && !cpu.lower && cpu.baseline == "bare-metal")
 }
 
@@ -390,7 +390,7 @@ private func performanceBaseline(_ requirement: String) -> String? {
       in: text,
       pattern: #"Overhead of an attached trivial probe: ≤ ([0-9]+(?:\.[0-9]+)?) ns per hook hit"#),
     Comment(rawValue: "missing §27.4 trivial-probe overhead"))
-  let probe = try #require(budget(named: "probe.trivial-ns"), Comment(rawValue: "probe.trivial-ns"))
+  let probe = try #require(budgetDefinition(named: "probe.trivial-ns"), Comment(rawValue: "probe.trivial-ns"))
   #expect(probe.limit == nanoseconds && probe.lower && probe.baseline == "absolute")
   #expect(probe.unit == "nanoseconds")
 }
@@ -416,13 +416,13 @@ private func performanceBaseline(_ requirement: String) -> String? {
       pattern: #"system services running again in ≤ ([0-9]+(?:\.[0-9]+)?) s on reference devices"#),
     Comment(rawValue: "missing §29.3 soft-reboot target"))
 
-  let ipc = try #require(budget(named: "ipc.service-call-64b-us"), Comment(rawValue: "ipc budget"))
+  let ipc = try #require(budgetDefinition(named: "ipc.service-call-64b-us"), Comment(rawValue: "ipc budget"))
   #expect(ipc.limit == ipcMicroseconds && ipc.lower && ipc.baseline == "absolute")
   #expect(ipc.unit == "microseconds")
-  let interrupt = try #require(budget(named: "device.interrupt-wake-us"), Comment(rawValue: "interrupt budget"))
+  let interrupt = try #require(budgetDefinition(named: "device.interrupt-wake-us"), Comment(rawValue: "interrupt budget"))
   #expect(interrupt.limit == interruptMicroseconds && interrupt.lower && interrupt.baseline == "absolute")
   #expect(interrupt.unit == "microseconds")
-  let reboot = try #require(budget(named: "boot.soft-reboot-services-us"), Comment(rawValue: "soft-reboot budget"))
+  let reboot = try #require(budgetDefinition(named: "boot.soft-reboot-services-us"), Comment(rawValue: "soft-reboot budget"))
   #expect(reboot.limit == rebootSeconds * 1_000_000 && reboot.lower && reboot.baseline == "absolute")
   #expect(reboot.unit == "microseconds")
 }
@@ -435,7 +435,7 @@ private func performanceBaseline(_ requirement: String) -> String? {
   let loopbackTarget = try #require(
     rows["TCP request-response round trip over loopback"], Comment(rawValue: "missing loopback row"))
   let loopbackCeiling = try #require(microsecondCeiling(loopbackTarget), Comment(rawValue: loopbackTarget))
-  let loopback = try #require(budget(named: "net.loopback-tcp-rr-us"), Comment(rawValue: "loopback budget"))
+  let loopback = try #require(budgetDefinition(named: "net.loopback-tcp-rr-us"), Comment(rawValue: "loopback budget"))
   #expect(loopback.limit == loopbackCeiling && loopback.lower && loopback.baseline == "absolute")
   #expect(loopback.unit == "microseconds")
 
@@ -444,7 +444,7 @@ private func performanceBaseline(_ requirement: String) -> String? {
   let percent = try #require(
     decimalScalar(in: udpTarget, pattern: #"Within ([0-9]+(?:\.[0-9]+)?)% of Linux with io_uring"#),
     Comment(rawValue: udpTarget))
-  let udp = try #require(budget(named: "net.udp-small-packet-per-core"), Comment(rawValue: "UDP budget"))
+  let udp = try #require(budgetDefinition(named: "net.udp-small-packet-per-core"), Comment(rawValue: "UDP budget"))
   #expect(udp.limit == (100 - percent) / 100 && !udp.lower)
   #expect(udp.baseline == "linux-io_uring" && udp.unit == "packets-per-second-per-core")
 }
@@ -468,4 +468,74 @@ private func performanceBaseline(_ requirement: String) -> String? {
   #expect(Set(logged).count == logged.count)
   #expect(Set(logged) == Set(decisionCases))
   #expect(Set(decisionCases).count == decisionCases.count)
+}
+
+// Physical acceptance must prove that the laboratory machine implements the
+// reference ISA, not merely that its inventory row names an architecture.
+// Pin the machine-readable feature population to §5.1's mandatory column so
+// a spec change cannot leave stale evidence vocabulary behind.
+@Test func referenceISAFeatureInventoryTracksTheNormativeHardwareTable() throws {
+  let text = try normativeSpecification()
+  func mandatory(_ arch: String) throws -> String {
+    let line = try #require(
+      text.components(separatedBy: "\n").first { $0.hasPrefix("| " + arch + " |") },
+      Comment(rawValue: "missing §5.1 row " + arch))
+    let cells = line.split(separator: "|", omittingEmptySubsequences: false)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+    let cell: String? = cells.count > 2 ? cells[2] : nil
+    return try #require(cell)
+  }
+
+  let arm = try mandatory("aarch64")
+  #expect(arm.contains("`aarch64.base`") && referenceISATarget("aarch64") == "aarch64.base")
+  let armPhrases = [
+    ("el2", "EL2"), ("feat-vhe", "FEAT_VHE"), ("feat-pan", "FEAT_PAN"),
+    ("feat-pan2", "PAN2"), ("feat-tgran16", "FEAT_TGran16"), ("gicv3", "GICv3"),
+    ("generic-timer", "generic timer"), ("psci-1.1", "PSCI 1.1"),
+  ]
+  #expect(referenceISAFeatures(arch: "aarch64", backend: nil).count == armPhrases.count)
+  for (feature, phrase) in armPhrases {
+    #expect(referenceISAFeatures(arch: "aarch64", backend: nil).contains(feature), Comment(rawValue: feature))
+    #expect(arm.contains(phrase), Comment(rawValue: phrase))
+  }
+
+  let x64 = try mandatory("x64")
+  #expect(x64.contains("`x64.v3`") && referenceISATarget("x64") == "x64.v3")
+  let common = [
+    "cet-shadow-stack-user", "cet-shadow-stack-supervisor", "ibt-user", "ibt-supervisor",
+    "smep", "smap", "umip", "x2apic", "invariant-tsc", "tsc-deadline",
+  ]
+  for phrase in [
+    "CET shadow stacks", "indirect branch tracking", "user and supervisor mode", "SMEP",
+    "SMAP", "UMIP", "x2APIC", "invariant TSC", "TSC-deadline",
+  ] {
+    #expect(x64.contains(phrase), Comment(rawValue: phrase))
+  }
+  let vmx = referenceISAFeatures(arch: "x64", backend: "vmx")
+  let svm = referenceISAFeatures(arch: "x64", backend: "svm")
+  #expect(vmx.prefix(common.count).elementsEqual(common))
+  #expect(svm.prefix(common.count).elementsEqual(common))
+  #expect(vmx.count == common.count + 4 && svm.count == common.count + 3)
+  for feature in ["vmx", "ept", "unrestricted-guest", "posted-interrupts"] {
+    #expect(vmx.contains(feature) && !svm.contains(feature), Comment(rawValue: feature))
+  }
+  for feature in ["svm", "npt", "avic"] {
+    #expect(svm.contains(feature) && !vmx.contains(feature), Comment(rawValue: feature))
+  }
+  #expect(x64.contains("VMX with EPT, unrestricted guest and posted interrupts"))
+  #expect(x64.contains("SVM with NPT and AVIC"))
+
+  let rv64 = try mandatory("rv64")
+  #expect(rv64.contains("`rv64.base`") && referenceISATarget("rv64") == "rv64.base")
+  let rvPhrases = [
+    ("rva23s64", "RVA23S64"), ("h-extension", "H extension"), ("sstc", "Sstc"),
+    ("svpbmt", "Svpbmt"), ("svinval", "Svinval"), ("svnapot", "Svnapot"),
+    ("sv48", "Sv48"), ("zicfiss", "Zicfiss"), ("zicfilp", "Zicfilp"),
+    ("ssaia", "Ssaia"), ("imsic", "IMSIC"), ("aplic", "APLIC"), ("sbi-2.0", "SBI 2.0"),
+  ]
+  #expect(referenceISAFeatures(arch: "rv64", backend: nil).count == rvPhrases.count)
+  for (feature, phrase) in rvPhrases {
+    #expect(referenceISAFeatures(arch: "rv64", backend: nil).contains(feature), Comment(rawValue: feature))
+    #expect(rv64.contains(phrase), Comment(rawValue: phrase))
+  }
 }

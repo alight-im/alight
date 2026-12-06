@@ -28,10 +28,43 @@ enum SILOrigin: Equatable {
   case unknown
 }
 
-struct SILValue {
+struct SILValue: Equatable {
   var origin: SILOrigin
   /// The value passed through a conversion to a non-escaping function type.
   var noEscape: Bool
+  /// Whether the SSA value is a function value rather than the direct
+  /// `function_ref`, `witness_method` or `class_method` SSA value of a call
+  /// instruction. Swift represents even direct callees as SSA values, so the
+  /// distinction has to be dataflow provenance: a thin-to-thick conversion,
+  /// a function conversion or a partial application creates a value whose
+  /// context the section 8.1 rule cannot know at its use.
+  var isFunctionValue = false
+  /// Function and value captures of a partial application, in argument order.
+  /// Reabstraction thunks make the captured closure the only place where the
+  /// body that will run can still be named; keeping the capture with the SSA
+  /// value lets the context check follow it without guessing through the
+  /// compiler-generated thunk's parameter.
+  var captures: [SILValue] = []
+  /// The SSA result that introduced this provenance node, or -1 for an
+  /// unknown or synthesized value. It is identity for capture-graph traversal
+  /// only; equality deliberately remains semantic so two aliases of one
+  /// closure compare as the same memory fact.
+  var provenanceID: Int = -1
+
+  static func == (left: SILValue, right: SILValue) -> Bool {
+    left.origin == right.origin && left.noEscape == right.noEscape
+      && left.isFunctionValue == right.isFunctionValue && left.captures == right.captures
+  }
+}
+
+/// The dataflow fact of one local memory slot. Unknown is stickier than an
+/// uninitialized slot: it means two possible stores, a non-local alias or a
+/// value without provenance may reach a load, so a later store in linear SIL
+/// order cannot prove that every path carries the later value.
+enum SILMemoryContent: Equatable {
+  case uninitialized
+  case value(SILValue)
+  case unknown
 }
 
 enum SILEvent {
@@ -320,6 +353,14 @@ struct SILParser {
     }
 
     var values: [Int: SILValue] = [:]
+    // Local memory is part of closure provenance. A non-escaping closure is
+    // commonly formed once, stored in a stack slot and loaded at the call;
+    // losing it there would silently exempt its body from the rule for a
+    // closure handed to @AnyContext code. This is deliberately single-slot
+    // dataflow: overwriting a slot replaces its fact, and an address the
+    // parser cannot prove local has no fact.
+    var memoryBases: [Int: Int] = [:]
+    var memoryContents: [Int: SILMemoryContent] = [:]
     var index = start + 1
     var firstBlock = true
     while index < lines.count {
@@ -334,13 +375,17 @@ struct SILParser {
         }
         if firstBlock {
           for id in SILParser.valueIDs(in: text, from: text.bytes.startIndex) {
-            values[id] = SILValue(origin: .parameter, noEscape: false)
+            var parameter = SILValue(origin: .parameter, noEscape: false)
+            parameter.provenanceID = id
+            values[id] = parameter
           }
           firstBlock = false
         }
         continue
       }
-      instruction(text, into: &result, values: &values)
+      instruction(
+        text, into: &result, values: &values, memoryBases: &memoryBases,
+        memoryContents: &memoryContents)
     }
     functions.append(result)
     return index + 1
@@ -408,8 +453,26 @@ struct SILParser {
     return false
   }
 
+  /// Opcodes whose use of a memory operand is either the local access the
+  /// dataflow understands or a non-escaping projection/debug use. Every other
+  /// use of a local address invalidates the slot's provenance: the parser can
+  /// no longer prove that nothing writes through the escaped address.
+  static func isLocalMemoryAccessOpcode(_ opcode: String) -> Bool {
+    switch opcode {
+    case "alloc_stack", "store", "assign", "load", "copy_addr", "begin_access", "end_access",
+      "begin_unpaired_access", "end_unpaired_access", "destroy_addr", "dealloc_stack",
+      "unchecked_addr_cast", "copy_value", "begin_borrow", "move_value", "mark_dependence",
+      "explicit_copy_value", "borrowed", "debug_value", "debug_value_addr",
+      "struct_element_addr", "tuple_element_addr", "index_addr":
+      return true
+    default:
+      return false
+    }
+  }
+
   private func instruction(
-    _ text: Line, into function: inout SILFunction, values: inout [Int: SILValue]
+    _ text: Line, into function: inout SILFunction, values: inout [Int: SILValue],
+    memoryBases: inout [Int: Int], memoryContents: inout [Int: SILMemoryContent]
   ) {
     // Result ids, then the opcode.
     var cursor = text.bytes.startIndex
@@ -431,12 +494,40 @@ struct SILParser {
     let commentStart = isLiteral ? text.bytes.endIndex : (text.find(" // ") ?? text.bytes.endIndex)
     let typeStart = text.find(" : $", from: opcodeEnd) ?? commentStart
 
-    func define(_ value: SILValue) { for id in results { values[id] = value } }
+    func define(_ input: SILValue) {
+      var value = input
+      if let first = results.first { value.provenanceID = first }
+      for id in results { values[id] = value }
+    }
     func operand() -> SILValue {
       guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first else {
         return SILValue(origin: .unknown, noEscape: false)
       }
       return values[id] ?? SILValue(origin: .unknown, noEscape: false)
+    }
+    func memoryBase(of id: Int) -> Int? {
+      if let base = memoryBases[id] { return base }
+      return memoryContents[id] != nil ? id : nil
+    }
+    /// If this instruction's first operand is a local address, make every
+    /// result an alias of the same slot. Access operations and address-carrying
+    /// ownership operations share this path; value-carrying operations simply
+    /// find no memory base and only use the ordinary SSA alias above.
+    func propagateMemoryAlias() {
+      guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first,
+        let base = memoryBase(of: id)
+      else { return }
+      for result in results { memoryBases[result] = base }
+    }
+
+    // A local address passed anywhere the dataflow does not understand may be
+    // stored elsewhere and written later. Conservatively forget the slot's
+    // value before interpreting this instruction. Reads and projections in the
+    // whitelist cannot perform such a write by themselves.
+    if !SILParser.isLocalMemoryAccessOpcode(opcode) {
+      for id in SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart) {
+        if let base = memoryBase(of: id) { memoryContents[base] = .unknown }
+      }
     }
 
     switch opcode {
@@ -460,12 +551,103 @@ struct SILParser {
       guard let hash = text.find(", #", from: opcodeEnd), let keyEnd = text.find(" : ", from: hash)
       else { return }
       define(SILValue(origin: .classMethod(key: text.string((hash + 3)..<keyEnd)), noEscape: false))
-    case "thin_to_thick_function", "convert_function", "convert_escape_to_noescape", "copy_value",
-      "begin_borrow", "move_value", "mark_dependence", "partial_apply", "explicit_copy_value",
-      "borrowed", "copy_block", "thick_to_objc_metatype":
+    case "alloc_stack":
+      // A stack slot starts uninitialized. Its key being present is what
+      // makes the address local; its unknown value is what keeps an early
+      // load from acquiring provenance.
+      for result in results {
+        memoryBases[result] = result
+        memoryContents[result] = .uninitialized
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "store", "assign":
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      if ids.count >= 2, let destination = memoryBase(of: ids[1]) {
+        if let escaped = memoryBase(of: ids[0]) { memoryContents[escaped] = .unknown }
+        let source = values[ids[0]] ?? SILValue(origin: .unknown, noEscape: false)
+        // A second store through another control-flow path is not proof that
+        // either value reaches a later load. Only repetition of the same SSA
+        // value keeps the fact; anything else fails closed.
+        switch memoryContents[destination] ?? .uninitialized {
+        case .uninitialized:
+          memoryContents[destination] =
+            source.origin == .unknown ? .unknown : .value(source)
+        case .value(let existing):
+          memoryContents[destination] = existing == source ? .value(existing) : .unknown
+        case .unknown:
+          memoryContents[destination] = .unknown
+        }
+      }
+    case "load":
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if let address = ids.first, let base = memoryBase(of: address),
+        case .some(.value(let stored)) = memoryContents[base]
+      {
+        value = stored
+      }
+      // Even when provenance is unknown, the loaded type still says whether
+      // the value is non-escaping. Keeping that fact separate is what lets the
+      // context check refuse a closure it cannot name instead of losing it.
+      value.noEscape = value.noEscape || text.find("@noescape", from: opcodeEnd) != nil
+      define(value)
+    case "copy_addr":
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      if ids.count >= 2, let source = memoryBase(of: ids[0]),
+        let destination = memoryBase(of: ids[1])
+      {
+        memoryContents[destination] = memoryContents[source] ?? .unknown
+      }
+    case "begin_access", "unchecked_addr_cast":
+      propagateMemoryAlias()
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "destroy_addr":
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        memoryContents[base] = .uninitialized
+      }
+    case "dealloc_stack":
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        memoryContents.removeValue(forKey: base)
+        memoryBases.removeValue(forKey: base)
+      }
+    // Ownership and borrow operations do not change what an SSA value is.
+    // They are aliases, so a direct callee remains direct through them. When
+    // they carry an address, they alias its local slot as well.
+    case "copy_value", "begin_borrow", "move_value", "mark_dependence", "explicit_copy_value",
+      "borrowed":
+      propagateMemoryAlias()
+      define(operand())
+    // These operations create or convert a function value. Its origin remains
+    // useful for checking a non-escaping closure where it is written, but an
+    // apply of the value itself is no longer a direct call under KC-021.
+    case "thin_to_thick_function", "convert_function", "convert_escape_to_noescape",
+      "copy_block":
       var value = operand()
+      value.isFunctionValue = true
       if opcode == "convert_escape_to_noescape" || text.find("@noescape", from: opcodeEnd) != nil
         || text.find("[on_stack]", from: opcodeEnd) != nil
+      {
+        value.noEscape = true
+      }
+      define(value)
+    case "partial_apply":
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      guard let calleeID = ids.first else { return }
+      var value = values[calleeID] ?? SILValue(origin: .unknown, noEscape: false)
+      // The captures are the parenthesized operands after the callee. They
+      // are semantic inputs of the function value: in particular a
+      // reabstraction thunk captures the closure it will reinvoke.
+      var open = typeStart
+      while open > opcodeEnd, text.bytes[open - 1] != 0x28 { open -= 1 }
+      value.captures = SILParser.valueIDs(in: text, from: open, to: typeStart).map {
+        values[$0] ?? SILValue(origin: .unknown, noEscape: false)
+      }
+      value.isFunctionValue = true
+      if text.find("@noescape", from: opcodeEnd) != nil || text.find("[on_stack]", from: opcodeEnd) != nil
       {
         value.noEscape = true
       }
@@ -479,9 +661,11 @@ struct SILParser {
       let arguments = SILParser.valueIDs(in: text, from: open, to: typeStart).map {
         values[$0] ?? SILValue(origin: .unknown, noEscape: false)
       }
+      var callee = values[calleeID] ?? SILValue(origin: .unknown, noEscape: false)
+      if callee.isFunctionValue { callee = SILValue(origin: .unknown, noEscape: callee.noEscape) }
       function.events.append(
         .apply(
-          callee: values[calleeID] ?? SILValue(origin: .unknown, noEscape: false),
+          callee: callee,
           arguments: arguments, position: position))
       define(SILValue(origin: .unknown, noEscape: false))
     case "enum", "inject_enum_addr":

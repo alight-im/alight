@@ -58,13 +58,13 @@ private func testCounterTrack(
     return
   }
   var record = [UInt8](repeating: 0, count: 256)
-  #expect(
-    encodeUserTraceRecord(
-      3, .counter, 44, 0,
-      3, { UInt8(97 + Int($0)) },
-      4, { UInt8(110 + Int($0)) },
-      0, { _ in 0 },
-      { record[Int($0)] = $1 }))
+  let encoded = encodeUserTraceRecord(
+    3, .counter, 44, 0,
+    3, { UInt8(97 + Int($0)) },
+    4, { UInt8(110 + Int($0)) },
+    0, { _ in 0 },
+    { record[Int($0)] = $1 })
+  #expect(encoded)
   var tail: UInt64 = 0
   var packets: [[UInt8]] = []
   var counterUUID: UInt64 = 0

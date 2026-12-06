@@ -39,3 +39,77 @@ func writeBehaviorHealthCapture(
   ].joined(separator: "\t")
   try Data(tsv.utf8).write(to: stem.appendingPathExtension("tsv"))
 }
+
+/// Writes the canonical physical-reference binding record and nonempty audit
+/// artifacts for tests whose collection path must pass the harness boundary.
+func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws {
+  let directory = root.appendingPathComponent(ref.serial).appendingPathComponent("reference")
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  var lines = [
+    "tarwin-reference-evidence\tv1\t26.11.1",
+    "collection\t" + collection.uuidString,
+    "arch\t" + ref.arch,
+    "isa-target\t" + referenceISATarget(ref.arch),
+    "serial\t" + ref.serial,
+    "tarwin-build\t" + ref.tarwin,
+    "linux-build\t" + ref.linux,
+  ]
+  lines += referenceEvidenceArtifacts.map { "artifact\t" + $0.role }
+  lines.append("end\ttarwin-reference-evidence")
+  try Data((lines.joined(separator: "\n") + "\n").utf8).write(
+    to: directory.appendingPathComponent("evidence.tsv"))
+  for artifact in referenceEvidenceArtifacts {
+    let contents =
+      artifact.role == "reference-isa-features"
+      ? requiredReferenceISAFeatureEvidence(ref: ref, collection: collection)
+      : artifact.role + " fixture\n"
+    try Data(contents.utf8).write(to: directory.appendingPathComponent(artifact.file))
+  }
+}
+
+/// Writes one strictly bound performance measurement. Tests can override one
+/// health field at a time while keeping the rest of the series well formed.
+func writePerformanceCapture(
+  root: URL, ref: Reference, budget: Budget, system: String, trial: Int,
+  value: Int, collection: UUID, workload: String = "reference-workload",
+  version: String = "1.0", configuration: String = String(repeating: "a", count: 64),
+  compiler: String? = nil, statistic: String? = nil, independent: String = "yes",
+  interference: String = "isolated", raw: String = "complete", samples: UInt64 = 128
+) throws {
+  let compilerBound = performanceCompilerBound(budget.name)
+  let compilerName = compiler ?? (compilerBound ? "reference-compiler" : "-")
+  let compilerOptions = compilerName == "-" ? "-" : String(repeating: "b", count: 64)
+  let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(budget.name)
+    .appendingPathComponent("\(system)-\(trial)")
+  try FileManager.default.createDirectory(
+    at: stem.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let lines = [
+    "tarwin-performance-health\tv1\t26.11.1",
+    "collection\t" + collection.uuidString,
+    "key\t" + budget.name,
+    "arch\t" + ref.arch,
+    "serial\t" + ref.serial,
+    "system\t" + system,
+    "build\t" + evidenceBuild(ref, system: system),
+    "trial\t" + String(trial),
+    "workload\t" + workload,
+    "workload-version\t" + version,
+    "configuration\t" + configuration,
+    "compiler\t" + compilerName,
+    "compiler-options\t" + compilerOptions,
+    "statistic\t" + (statistic ?? performanceStatistic(budget.name)),
+    "unit\t" + budget.unit,
+    "samples\t" + String(samples),
+    "independent\t" + independent,
+    "interference\t" + interference,
+    "raw-evidence\t" + raw,
+    "end\ttarwin-performance-health",
+    "raw workload observations follow",
+  ]
+  try Data(lines.joined(separator: "\n").utf8).write(to: stem.appendingPathExtension("log"))
+  let row = [
+    "26.11.1", ref.target.rawValue, ref.arch, ref.serial, budget.name, system,
+    evidenceBuild(ref, system: system), String(trial), String(value), budget.unit,
+  ].joined(separator: "\t")
+  try Data(row.utf8).write(to: stem.appendingPathExtension("tsv"))
+}

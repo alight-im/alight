@@ -1,0 +1,402 @@
+import Synchronization
+import TarwinKMetal
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private struct CountingQueueHook: KMetalQueueNotificationHook {
+  var count = 0
+  mutating func notify() { count += 1 }
+}
+
+private func queueBytes(_ seed: UInt8, count: Int = 64) -> [UInt8] {
+  (0..<count).map { seed &+ UInt8(truncatingIfNeeded: $0) }
+}
+
+private func makeRingBytes(_ byteCount: Int) -> UnsafeMutableRawBufferPointer {
+  UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 64)
+}
+
+/// Behavioral tests of the serialized client/device lane composition over
+/// the section 22.8 rings. The two sides share disjoint aligned ring
+/// allocations, while completion ownership storage is separate fixed memory,
+/// exactly the shape a trusted driver binding publishes after charging it.
+private func withQueueLane(
+  ownershipCapacity: Int = 8,
+  _ body: (
+    inout KMetalUserQueueClient<CountingQueueHook>,
+    inout KMetalUserQueueDevice<CountingQueueHook>,
+    UnsafeMutableRawBufferPointer, UnsafeMutableRawBufferPointer
+  ) -> Void
+) {
+  guard let commandBytes = KMetalUserRing.byteCount(capacity: 64, slotBytes: 64),
+    let completionBytesCount = KMetalUserRing.byteCount(capacity: 64, slotBytes: 64)
+  else { return XCTFail("ring geometry refused") }
+  let commandMemory = makeRingBytes(commandBytes)
+  let completionMemory = makeRingBytes(completionBytesCount)
+  let backlog = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ownershipCapacity * 64, alignment: 8)
+  defer {
+    commandMemory.deallocate()
+    completionMemory.deallocate()
+    backlog.deallocate()
+  }
+  guard
+    let clientCommands = KMetalUserRing.initialize(
+      memory: commandMemory, capacity: 64, slotBytes: 64, role: .producer),
+    let deviceCommands = KMetalUserRing(
+      opening: commandMemory, capacity: 64, slotBytes: 64, role: .consumer),
+    let deviceCompletions = KMetalUserRing.initialize(
+      memory: completionMemory, capacity: 64, slotBytes: 64, role: .producer),
+    let clientCompletions = KMetalUserRing(
+      opening: completionMemory, capacity: 64, slotBytes: 64, role: .consumer),
+    var client = KMetalUserQueueClient(
+      commands: clientCommands, completions: clientCompletions,
+      doorbell: CountingQueueHook())
+  else { return XCTFail("client lane setup refused") }
+
+  let recordBuffer = UnsafeMutableBufferPointer<KMetalQueueCompletionRecord>.allocate(
+    capacity: ownershipCapacity)
+  for index in 0..<ownershipCapacity {
+    recordBuffer.baseAddress!.advanced(by: index).initialize(to: KMetalQueueCompletionRecord())
+  }
+  defer {
+    recordBuffer.baseAddress!.deinitialize(count: ownershipCapacity)
+    recordBuffer.deallocate()
+  }
+  guard
+    var device = KMetalUserQueueDevice(
+      commands: deviceCommands, completions: deviceCompletions,
+      completionRecords: recordBuffer, completionBytes: backlog,
+      interrupt: CountingQueueHook())
+  else { return XCTFail("device lane setup refused") }
+  body(&client, &device, commandMemory, completionMemory)
+}
+
+private func submit(_ client: inout KMetalUserQueueClient<CountingQueueHook>, seed: UInt8) {
+  var bytes = queueBytes(seed)
+  XCTAssertEqual(bytes.withUnsafeBytes { client.submit($0) }, .accepted)
+}
+
+private func consume(
+  _ device: inout KMetalUserQueueDevice<CountingQueueHook>, seed: UInt8
+) -> KMetalQueueCommandToken? {
+  var copy = [UInt8](repeating: 0, count: 64)
+  let outcome = copy.withUnsafeMutableBytes { device.nextCommand(into: $0) }
+  guard case .copied(let token) = outcome else {
+    XCTFail("command was not accepted into ownership: \(outcome)")
+    return nil
+  }
+  XCTAssertEqual(copy, queueBytes(seed))
+  return token
+}
+
+private func completionBytes(_ seed: UInt8) -> [UInt8] { queueBytes(seed &+ 0x80) }
+
+private func complete(
+  _ device: inout KMetalUserQueueDevice<CountingQueueHook>,
+  _ token: KMetalQueueCommandToken, seed: UInt8
+) -> KMetalQueueCompletion {
+  var bytes = completionBytes(seed)
+  return bytes.withUnsafeBytes { device.complete(token, bytes: $0) }
+}
+
+final class KMetalUserQueueLaneTests: XCTestCase {
+
+  func testCompletionOwnershipStorageMustBeDisjoint() {
+    guard let commandBytes = KMetalUserRing.byteCount(capacity: 64, slotBytes: 64),
+      let completionBytesCount = KMetalUserRing.byteCount(capacity: 64, slotBytes: 64)
+    else { return XCTFail("ring geometry refused") }
+    let commandMemory = makeRingBytes(commandBytes)
+    let completionMemory = makeRingBytes(completionBytesCount)
+    defer {
+      commandMemory.deallocate()
+      completionMemory.deallocate()
+    }
+    guard
+      let deviceCommands = KMetalUserRing.initialize(
+        memory: commandMemory, capacity: 64, slotBytes: 64, role: .consumer),
+      let deviceCompletions = KMetalUserRing.initialize(
+        memory: completionMemory, capacity: 64, slotBytes: 64, role: .producer)
+    else { return XCTFail("ring setup refused") }
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 16)
+    defer { storage.deallocate() }
+    let recordPointer = storage.baseAddress!.assumingMemoryBound(
+      to: KMetalQueueCompletionRecord.self)
+    recordPointer.initialize(to: KMetalQueueCompletionRecord())
+    defer { recordPointer.deinitialize(count: 1) }
+    let records = UnsafeMutableBufferPointer(start: recordPointer, count: 1)
+    let overlappingBacklog = UnsafeMutableRawBufferPointer(
+      start: storage.baseAddress, count: 64)
+    if case .some = KMetalUserQueueDevice(
+      commands: deviceCommands, completions: deviceCompletions,
+      completionRecords: records, completionBytes: overlappingBacklog,
+      interrupt: CountingQueueHook())
+    { XCTFail("overlapping completion ownership storage admitted") }
+  }
+
+  func testCommandAndCompletionCrossByteExactWithPostPublicationNotifications() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 3)
+      XCTAssertEqual(client.withDoorbell { $0.count }, 1)
+      guard let token = consume(&device, seed: 3) else { return }
+      XCTAssertEqual(complete(&device, token, seed: 3), .published)
+      XCTAssertEqual(device.withInterrupt { $0.count }, 1)
+      var receipt = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+      XCTAssertEqual(receipt, completionBytes(3))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testCommandRingFullIsNonSubmissionAndRaisesNoDoorbell() {
+    withQueueLane { client, _, _, _ in
+      var written = 0
+      while written < 64 {
+        submit(&client, seed: UInt8(truncatingIfNeeded: written + 1))
+        written += 1
+      }
+      var extra = queueBytes(99)
+      XCTAssertEqual(extra.withUnsafeBytes { client.submit($0) }, .full)
+      XCTAssertEqual(client.withDoorbell { $0.count }, 64)
+    }
+  }
+
+  func testCompletionRingFullRetainsExactEvidenceAndPublishesItFIFO() {
+    withQueueLane(ownershipCapacity: 65) { client, device, _, _ in
+      var tokens: [KMetalQueueCommandToken] = []
+      for index in 0..<64 {
+        submit(&client, seed: UInt8(truncatingIfNeeded: index + 1))
+        guard let token = consume(
+          &device, seed: UInt8(truncatingIfNeeded: index + 1))
+        else { return }
+        tokens.append(token)
+      }
+      // The command ring's consumer position advanced, so one newer command
+      // can be published before any completion leaves the completion ring.
+      submit(&client, seed: 65)
+      guard let retainedToken = consume(&device, seed: 65) else { return }
+      tokens.append(retainedToken)
+
+      // Complete out of command order. FIFO means the order completion
+      // evidence is offered, not the order the commands happened to arrive.
+      for index in stride(from: 63, through: 1, by: -2) {
+        XCTAssertEqual(
+          complete(&device, tokens[index], seed: UInt8(truncatingIfNeeded: index + 1)),
+          .published)
+      }
+      for index in stride(from: 62, through: 0, by: -2) {
+        XCTAssertEqual(
+          complete(&device, tokens[index], seed: UInt8(truncatingIfNeeded: index + 1)),
+          .published)
+      }
+      XCTAssertEqual(device.withInterrupt { $0.count }, 64)
+      XCTAssertEqual(complete(&device, retainedToken, seed: 65), .retained)
+      XCTAssertEqual(device.withInterrupt { $0.count }, 64)
+      XCTAssertEqual(device.retainedCompletions, 1)
+
+      let offeredSeeds = stride(from: 63, through: 1, by: -2).map { UInt8($0 + 1) }
+        + stride(from: 62, through: 0, by: -2).map { UInt8($0 + 1) }
+      var receipt = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+      XCTAssertEqual(receipt, completionBytes(offeredSeeds[0]))
+      XCTAssertEqual(device.serviceCompletions(), .published(1))
+      XCTAssertEqual(device.withInterrupt { $0.count }, 65)
+
+      // Drain every completion and check the exact publication order: the
+      // completion evidence order already in the ring, with the retained
+      // newer receipt after all of it.
+      for seed in offeredSeeds.dropFirst() + [65] {
+        receipt = [UInt8](repeating: 0, count: 64)
+        XCTAssertEqual(
+          receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+        XCTAssertEqual(receipt, completionBytes(seed))
+      }
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .empty)
+    }
+  }
+
+  func testDuplicateAndStaleCompletionTokensOwnNothing() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 8)
+      guard let token = consume(&device, seed: 8) else { return }
+      XCTAssertEqual(complete(&device, token, seed: 8), .published)
+      XCTAssertEqual(complete(&device, token, seed: 8), .unowned)
+      var receipt = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .empty)
+      XCTAssertEqual(complete(&device, token, seed: 8), .unowned)
+    }
+  }
+
+  func testCompletionOwnershipCapacityLeavesCommandRingedAsBackpressure() {
+    withQueueLane(ownershipCapacity: 4) { client, device, _, _ in
+      var tokens: [KMetalQueueCommandToken] = []
+      for index in 0..<5 { submit(&client, seed: UInt8(index + 1)) }
+      for index in 0..<4 {
+        guard let token = consume(&device, seed: UInt8(index + 1)) else { return }
+        tokens.append(token)
+      }
+      var scratch = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        scratch.withUnsafeMutableBytes { device.nextCommand(into: $0) },
+        .completionCapacity)
+      XCTAssertEqual(complete(&device, tokens[0], seed: 1), .published)
+      guard let fifth = consume(&device, seed: 5) else { return }
+      XCTAssertEqual(complete(&device, fifth, seed: 5), .published)
+    }
+  }
+
+  func testCommandScratchOverlappingTransportIsMalformedAndConsumesNothing() {
+    withQueueLane { client, device, _, completionMemory in
+      submit(&client, seed: 11)
+      let overlapping = UnsafeMutableRawBufferPointer(
+        start: completionMemory.baseAddress, count: 64)
+      XCTAssertEqual(device.nextCommand(into: overlapping), .malformed)
+      guard consume(&device, seed: 11) != nil else { return }
+    }
+  }
+
+  func testMalformedCompletionInputDoesNotConsumeOwnership() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 12)
+      guard let token = consume(&device, seed: 12) else { return }
+      var short = [UInt8](repeating: 1, count: 63)
+      XCTAssertEqual(
+        short.withUnsafeBytes { device.complete(token, bytes: $0) }, .malformed)
+      XCTAssertEqual(device.activeCommands, 1)
+      XCTAssertEqual(complete(&device, token, seed: 12), .published)
+    }
+  }
+
+  func testCommandRingCorruptionQuarantinesBothHalvesWithoutNotifications() {
+    withQueueLane { client, device, commandMemory, _ in
+      submit(&client, seed: 20)
+      let before = client.withDoorbell { $0.count }
+      let head = commandMemory.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
+      head.pointee.store(65, ordering: .releasing)
+      var scratch = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        scratch.withUnsafeMutableBytes { device.nextCommand(into: $0) }, .violation)
+      XCTAssertEqual(device.state, .quarantined)
+      var command = queueBytes(21)
+      XCTAssertEqual(command.withUnsafeBytes { client.submit($0) }, .violation)
+      XCTAssertEqual(client.state, .quarantined)
+      XCTAssertEqual(client.withDoorbell { $0.count }, before)
+      XCTAssertEqual(command.withUnsafeBytes { client.submit($0) }, .quarantined)
+    }
+  }
+
+  func testCompletionRingCorruptionQuarantinesWithoutClientVisibility() {
+    withQueueLane { client, device, _, completionMemory in
+      submit(&client, seed: 30)
+      guard let token = consume(&device, seed: 30) else { return }
+      let head = completionMemory.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
+      head.pointee.store(65, ordering: .releasing)
+      XCTAssertEqual(complete(&device, token, seed: 30), .quarantined)
+      XCTAssertEqual(device.state, .quarantined)
+      client.quarantine()
+      var receipt = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .quarantined)
+    }
+  }
+
+  func testRetirementStopsSubmissionButNotCompletionDrain() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 40)
+      client.retire()
+      var command = queueBytes(41)
+      XCTAssertEqual(command.withUnsafeBytes { client.submit($0) }, .retired)
+      guard let token = consume(&device, seed: 40) else { return }
+      XCTAssertEqual(complete(&device, token, seed: 40), .published)
+      var receipt = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testReorderedCompletionsPublishInEvidenceOrder() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 50)
+      submit(&client, seed: 51)
+      submit(&client, seed: 52)
+      guard let first = consume(&device, seed: 50), let second = consume(&device, seed: 51),
+        let third = consume(&device, seed: 52)
+      else { return }
+      XCTAssertEqual(complete(&device, third, seed: 52), .published)
+      XCTAssertEqual(complete(&device, first, seed: 50), .published)
+      XCTAssertEqual(complete(&device, second, seed: 51), .published)
+      for seed in [UInt8(52), 50, 51] {
+        var receipt = [UInt8](repeating: 0, count: 64)
+        XCTAssertEqual(
+          receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+        XCTAssertEqual(receipt, completionBytes(seed))
+      }
+    }
+  }
+}
+
+final class KMetalUserQueueLaneScaleBenchmarkTests: XCTestCase {
+  private func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  func testLaneLifecycleCostDoesNotGrowWithHistory() {
+    withQueueLane(ownershipCapacity: 16) { client, device, _, _ in
+      var times: [UInt64] = []
+      var failures = 0
+      var start = nanoseconds()
+      let iterations = 20_000
+      let batch = 2_000
+      for iteration in 0..<iterations {
+        var command = queueBytes(UInt8(truncatingIfNeeded: iteration))
+        guard command.withUnsafeBytes({ client.submit($0) }) == .accepted else {
+          failures += 1
+          continue
+        }
+        var scratch = [UInt8](repeating: 0, count: 64)
+        guard case .copied(let token) = scratch.withUnsafeMutableBytes({
+          device.nextCommand(into: $0)
+        }) else {
+          failures += 1
+          continue
+        }
+        var receipt = queueBytes(UInt8(truncatingIfNeeded: iteration &+ 1))
+        guard receipt.withUnsafeBytes({ device.complete(token, bytes: $0) }) == .published else {
+          failures += 1
+          continue
+        }
+        var copy = [UInt8](repeating: 0, count: 64)
+        guard copy.withUnsafeMutableBytes({ client.pollCompletion(into: $0) }) == .copied else {
+          failures += 1
+          continue
+        }
+        if (iteration + 1) % batch == 0 {
+          let end = nanoseconds()
+          times.append(end - start)
+          start = end
+        }
+      }
+      XCTAssertEqual(failures, 0)
+      let half = times.count / 2
+      guard let first = times[1..<half].min(), let second = times[half...].min() else {
+        return XCTFail("missing benchmark batches")
+      }
+      print("kmetal user queue lifecycle: \(Double(second) / Double(batch)) ns; batches \(times)")
+      XCTAssertLessThanOrEqual(second, first * 3)
+    }
+  }
+}

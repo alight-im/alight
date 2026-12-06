@@ -19,15 +19,28 @@ private func submissionWord(_ r: inout RingRecord, _ index: Int, _ value: UInt64
 /// an operand. Words 16...31 are outside a 64-byte port record and must be
 /// zero in the private copy made by RingEndpoint.
 public struct PortSubmissionFrame {
+  /// The submitter's completion key, copied unchanged into the completion.
   public let key: UInt64
+  /// The namespaced operation word: bits 24...31 select the namespace and
+  /// bits 0...23 select the operation inside it.
   public let opcode: UInt32
+  /// The handle or first operand of the operation, interpreted only by the
+  /// backend that owns the opcode.
   public let object: UInt64
+  /// The operation timeout in operations that have one; zero otherwise.
   public let deadline: UInt64
+  /// The first operation-specific argument lane.
   public let argument0: UInt64
+  /// The second operation-specific argument lane.
   public let argument1: UInt64
+  /// The third operation-specific argument lane.
   public let argument2: UInt64
+  /// The fourth operation-specific argument lane.
   public let argument3: UInt64
 
+  /// Create a frame from already decoded lanes. Validation of the operation
+  /// shape remains the responsibility of `PortSubmission` or the owning
+  /// namespace-one backend.
   public init(
     key: UInt64, opcode: UInt32, object: UInt64, deadline: UInt64,
     argument0: UInt64 = 0, argument1: UInt64 = 0, argument2: UInt64 = 0,
@@ -43,6 +56,10 @@ public struct PortSubmissionFrame {
     self.argument3 = argument3
   }
 
+  /// Parse one fixed 64-byte wire record. Reserved flags and the words
+  /// outside the record must be zero; the operation opcode itself is left
+  /// for the dispatcher so an unknown core operation can fail closed as
+  /// Unsupported rather than disappearing as malformed framing.
   public init?(record r: borrowing RingRecord) {
     // Opcode zero is not malformed framing: it is an unknown core operation
     // and must reach the dispatcher so it can complete Unsupported. Only the
@@ -80,14 +97,22 @@ public struct PortSubmissionFrame {
 /// namespace one is every other asynchronous system call, by its call
 /// number (`PortCallSubmission`). The other namespaces are unassigned.
 public enum PortSubmissionOpcode: UInt32 {
+  /// Arm a signal observer whose completion port is the ring's own port.
   case signalWait = 1
+  /// Arm a one-shot timer whose completion port is the ring's own port.
   case timerSet = 2
+  /// Arm a periodic timer whose completion port is the ring's own port.
   case timerSetPeriodic = 3
+  /// Perform `Channel.write` without a system-call entry.
   case channelWrite = 4
+  /// Perform `Channel.read` without a system-call entry.
   case channelRead = 5
+  /// Perform the asynchronous form of `Channel.call` without a system-call entry.
   case channelCall = 6
 
+  /// Extract the namespace bits of an opcode word.
   public static func namespace(_ opcode: UInt32) -> UInt32 { opcode >> 24 }
+  /// Extract the operation number inside an opcode namespace.
   public static func operation(_ opcode: UInt32) -> UInt32 { opcode & 0x00ff_ffff }
 }
 
@@ -95,8 +120,11 @@ public enum PortSubmissionOpcode: UInt32 {
 /// repeat, or report only edges. The values are the wire encoding of the
 /// submission record's option bits, shared with `Object.waitAsync`.
 public enum WaitOptions: UInt64, Equatable {
+  /// Complete once and disarm the observer.
   case once = 0
+  /// Complete for each matching signal state until cancelled.
   case `repeat` = 1
+  /// Complete only for a transition into the requested signal state.
   case edge = 2
 }
 
@@ -104,8 +132,12 @@ public enum WaitOptions: UInt64, Equatable {
 /// mask, which must be nonzero because a wait on nothing could never
 /// complete, and its firing mode.
 public struct SignalWaitSubmission {
+  /// The nonzero signal mask being observed.
   public let mask: UInt32
+  /// Whether the wait is one-shot, repeating or edge-triggered.
   public let options: WaitOptions
+  /// Create validated wait operands; nil when `mask` is zero and therefore
+  /// no completion could ever become due.
   public init?(mask: UInt32, options: WaitOptions) {
     guard mask != 0 else { return nil }
     self.mask = mask
@@ -118,10 +150,16 @@ public struct SignalWaitSubmission {
 /// slack and whether the timer is a wake source, which the backend admits
 /// only for a process holding `tessera.power.wake`.
 public struct TimerSubmission {
+  /// The first deadline on the timer object's clock.
   public let first: UInt64
+  /// The repetition period, or zero for a one-shot arming.
   public let period: UInt64
+  /// The coalescing slack the kernel may use when programming the timer.
   public let slack: UInt64
+  /// Whether expiry is a system wake source.
   public let wake: Bool
+  /// Create decoded timer operands. Entitlement admission for `wake` remains
+  /// the backend's responsibility because it depends on the caller.
   public init(first: UInt64, period: UInt64, slack: UInt64, wake: Bool) {
     self.first = first
     self.period = period
@@ -136,11 +174,17 @@ public struct TimerSubmission {
 /// capacities the drain narrows to one maximum legal message before
 /// pinning.
 public struct ChannelMessageSubmission {
+  /// User address of the message byte input or output range.
   public let bytesAddress: UInt64
+  /// Byte input dimension for a write or output capacity for a read.
   public let byteCount: UInt64
+  /// User address of the word-aligned handle array, ignored when empty.
   public let handlesAddress: UInt64
+  /// Handle input dimension for a write or output capacity for a read.
   public let handleCount: UInt64
 
+  /// Create decoded message operands. Range, permission and alignment
+  /// admission happen at the user-memory boundary of the executing kernel.
   public init(bytesAddress: UInt64, byteCount: UInt64, handlesAddress: UInt64, handleCount: UInt64) {
     self.bytesAddress = bytesAddress
     self.byteCount = byteCount
@@ -154,15 +198,26 @@ public struct ChannelMessageSubmission {
 /// permission checks remain composition responsibilities. Counts are full
 /// words here even though the channel limits make their high bits zero.
 public struct ChannelCallParameters {
+  /// User address of the service-wire request bytes.
   public let requestAddress: UInt64
+  /// Exact request byte count, including its 24-byte service header.
   public let requestByteCount: UInt64
+  /// User address of the request handle-word array.
   public let requestHandlesAddress: UInt64
+  /// Exact number of handles moved with the request.
   public let requestHandleCount: UInt64
+  /// User address of the response byte output range.
   public let responseAddress: UInt64
+  /// Capacity of the response byte output range.
   public let responseByteCapacity: UInt64
+  /// User address of the response handle-name output array.
   public let responseHandlesAddress: UInt64
+  /// Capacity of the response handle-name output array.
   public let responseHandleCapacity: UInt64
 
+  /// Validate and retain the eight call operands. Nil when the request is
+  /// not a legal channel message with a service header or a capacity cannot
+  /// be represented by the call contract.
   public init?(
     requestAddress: UInt64, requestByteCount: UInt64,
     requestHandlesAddress: UInt64, requestHandleCount: UInt64,
@@ -188,6 +243,7 @@ public struct ChannelCallParameters {
     self.responseHandleCapacity = responseHandleCapacity
   }
 
+  /// Decode the eight words of one user-memory parameter block.
   public init?(words: UnsafeBufferPointer<UInt64>) {
     guard words.count == 8 else { return nil }
     self.init(
@@ -234,10 +290,16 @@ public struct ChannelCallParameters {
 /// asynchronous system call travels in opcode namespace one as a
 /// `PortCallSubmission` decoded by its owning package (IP-055).
 public enum PortSubmissionPayload {
+  /// A signal wait with validated mask and mode operands.
   case signalWait(SignalWaitSubmission)
+  /// A timer arming; `periodic` selects the period operand's meaning.
   case timer(TimerSubmission, periodic: Bool)
+  /// A channel write whose dimensions satisfy the wire message limits.
   case channelWrite(ChannelMessageSubmission)
+  /// A channel read whose handle capacity fits the public call's width.
   case channelRead(ChannelMessageSubmission)
+  /// An asynchronous channel call; the value is the user address of its
+  /// 64-byte parameter block.
   case channelCall(parameterBlock: UInt64)
 }
 
@@ -245,11 +307,19 @@ public enum PortSubmissionPayload {
 /// signal operation set that TarwinIPC itself interprets. Other asynchronous
 /// calls are `PortCallSubmission`.
 public struct PortSubmission {
+  /// The submitter's completion key.
   public let key: UInt64
+  /// The object handle the operation acts on.
   public let object: UInt64
+  /// The operation timeout where the operation has one; currently zero for
+  /// every core IPC payload.
   public let deadline: UInt64
+  /// The validated core operation and its operands.
   public let payload: PortSubmissionPayload
 
+  /// Decode and validate one core IPC submission frame. Nil means malformed
+  /// input; unknown opcodes are handled earlier by the ring dispatcher so
+  /// they can complete as Unsupported.
   public init?(frame: PortSubmissionFrame) {
     guard frame.object != 0,
       let opcode = PortSubmissionOpcode(rawValue: frame.opcode)
@@ -299,6 +369,8 @@ public struct PortSubmission {
     }
   }
 
+  /// Decode and validate one core IPC submission directly from its wire
+  /// record.
   public init?(record: borrowing RingRecord) {
     guard let frame = PortSubmissionFrame(record: record) else { return nil }
     self.init(frame: frame)
@@ -321,13 +393,22 @@ public struct PortSubmission {
 public struct PortCallSubmission: Equatable {
   public static let namespace: UInt32 = 1
 
+  /// The submitter's completion key.
   public let key: UInt64
+  /// The train-private asynchronous system-call number.
   public let call: UInt64
+  /// The operation timeout where the system call has one; zero otherwise.
   public let deadline: UInt64
+  /// The first system-call operand.
   public let operand0: UInt64
+  /// The second system-call operand.
   public let operand1: UInt64
+  /// The third system-call operand.
   public let operand2: UInt64
+  /// The fourth system-call operand.
   public let operand3: UInt64
+  /// The fifth system-call operand, or the argument-block address when the
+  /// owning call's encoding uses that lane as its tail pointer.
   public let operand4: UInt64
 
   /// The opcode word for `call`, or nil when the number does not fit the
@@ -356,6 +437,8 @@ public struct PortCallSubmission: Equatable {
     self.operand4 = operand4
   }
 
+  /// Decode one namespace-one frame. The backend that owns `call` remains
+  /// responsible for every operand, right, range and pin check.
   public init?(frame: PortSubmissionFrame) {
     guard PortSubmissionOpcode.namespace(frame.opcode) == Self.namespace,
       PortSubmissionOpcode.operation(frame.opcode) != 0
@@ -383,6 +466,10 @@ public struct RingMapping {
   /// caller keeps its Memory allocation pinned and mapped.
   public var storage: UnsafeBufferPointer<Atomic<UInt32>> { unsafe words }
 
+  /// Initialize `memory` as one fresh port-ring pair. Nil when the memory
+  /// is not exactly large enough, is not 64-byte aligned, or does not use
+  /// the port ring's 64-byte records. Existing bytes are never reset unless
+  /// every geometric check has already passed.
   public init?(initializing memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32) {
     let geometry = RingGeometry(count: count, stride: stride)
     // RingMapping is the port-ring initializer: both submission operation

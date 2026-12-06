@@ -58,6 +58,9 @@ public struct PerfettoTraceEvidence: ~Copyable {
   private var lastActive = -1
   /// -1 is the nested kernel source; any other value is one active user slot.
   private var nextSource = -1
+  /// User rings detached after malformed evidence. Monotonic service evidence,
+  /// never a resettable debugging convenience.
+  private var malformedDetachments: UInt64 = 0
 
   /// Bind the kernel rings and allocate `userCapacity` empty user slots.
   /// `counterCapacity` is the service-wide bound of interned user counters.
@@ -109,6 +112,10 @@ public struct PerfettoTraceEvidence: ~Copyable {
   public var logLost: UInt64 { kernel.logLost }
   /// Records every kernel CPU ring counted lost before the service took them.
   public var kernelTraceLost: UInt64 { kernel.traceLost }
+  /// User rings this export detached after malformed evidence. The count is
+  /// service evidence of input loss alongside the Perfetto loss markers whose
+  /// output acceptance caused the detachments.
+  public var malformedUserDetachments: UInt64 { malformedDetachments }
 
   private func userRing(
     _ token: PerfettoTraceEvidenceUserToken
@@ -214,10 +221,17 @@ public struct PerfettoTraceEvidence: ~Copyable {
   }
 
   /// Export at most one record from the next fair source. `.progress` means
-  /// one shared ring accepted one complete event packet; `.empty` means the
-  /// kernel composition and every active user ring were empty. Backpressure
-  /// or invalid evidence leaves the fair cursor at that source, exactly as in
-  /// the underlying ring compositions.
+  /// one shared ring accepted one complete event packet or the export accepted
+  /// one data-loss marker; `.empty` means the kernel composition and every
+  /// active user ring were empty. Backpressure leaves the fair cursor at that
+  /// source. Malformed kernel evidence remains fail-closed because kernel ring
+  /// memory is kernel-owned and its corruption indicts the exporter's input
+  /// composition. Malformed user evidence is different: user memory is writable
+  /// by its producer, so one thread must not poison every other thread and the
+  /// kernel. The export emits a sequence-level Perfetto loss marker; only after
+  /// the sink accepts that marker does it detach the offending ring and move
+  /// the fair cursor on. If the marker is backpressured the ring stays attached
+  /// and the same loss is retried rather than silently dropped.
   public mutating func step(sink: ([UInt8]) -> Bool) -> DrainResult {
     let sources = activeByBase.count + 1
     var source = nextSource
@@ -241,8 +255,25 @@ public struct PerfettoTraceEvidence: ~Copyable {
         nextSource = source
         return .backpressure
       case .invalid:
-        nextSource = source
-        return .invalid
+        guard source != -1 else {
+          nextSource = source
+          return .invalid
+        }
+        // The loss itself is output evidence. Do not detach before output
+        // acceptance: a temporary output stall must not convert malformed user
+        // input into silent loss. The marker needs no track or timestamp, so it
+        // cannot invent evidence from bytes already proved malformed.
+        guard sink(perfettoLossMarker()) else {
+          nextSource = source
+          return .backpressure
+        }
+        let following = sourceAfter(source)
+        let token = PerfettoTraceEvidenceUserToken(
+          slot: source, generation: generations[source])
+        guard detachUserTrace(token) else { return .invalid }
+        if malformedDetachments != UInt64.max { malformedDetachments += 1 }
+        nextSource = following
+        return .progress
       }
     }
     return .empty

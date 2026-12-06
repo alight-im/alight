@@ -199,12 +199,22 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
     lines.append(bound.row)
   }
   if ref.target == .physical {
+    lines.append(
+      [
+        "reference-isa", ref.arch, referenceISATarget(ref.arch), "reference-isa-features",
+      ].joined(separator: "\t"))
+    lines.append(
+      [
+        "reference-evidence", "tarwin-reference-evidence", "v1",
+        referenceEvidenceArtifacts.map { $0.role }.joined(separator: ","),
+      ].joined(separator: "\t"))
     for budget in budgets(ref.battery) {
       lines.append(
         [
           "budget", budget.name, budget.baseline, String(budget.limit),
           budget.lower ? "lower-is-better" : "higher-is-better", budget.unit, "10",
         ].joined(separator: "\t"))
+      lines.append(performanceEvidenceRow(budget))
     }
   }
   return lines.joined(separator: "\n") + "\n"
@@ -282,6 +292,7 @@ func collect(_ program: String, _ root: String, _ ref: Reference, _ run: UUID) -
     try child.run()
     child.waitUntilExit()
     guard child.terminationReason == .exit && child.terminationStatus == 0,
+      validReferenceEvidence(root: root, ref: ref, collection: run),
       let sealed = receipt(root, ref, run)
     else { return false }
     try sealed.write(to: receiptURL(root, ref), options: .atomic)

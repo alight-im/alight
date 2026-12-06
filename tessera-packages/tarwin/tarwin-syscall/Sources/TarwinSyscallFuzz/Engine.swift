@@ -358,10 +358,14 @@ public func evaluateSyscallFuzzInput(_ input: SyscallFuzzInput) -> SyscallFuzzEv
       case .terminateBadOrigin: outcome = .terminated
       }
       resultStatus = outcome == .resumed ? frame.rax : nil
+      // rcx and r11 are the x64 trap-control clobbers (return PC and flags),
+      // not syscall results. The stubs carry those architectural meanings
+      // around `syscall`, so exactness decision EX-204 excludes them from
+      // user-register preservation evidence.
       registerCorruption =
-        frame.rbx != original.rbx || frame.rcx != original.rcx || frame.rbp != original.rbp
+        frame.rbx != original.rbx || frame.rbp != original.rbp
         || frame.rsp != original.rsp || frame.r8 != original.r8 || frame.r9 != original.r9
-        || frame.r10 != original.r10 || frame.r11 != original.r11 || frame.r12 != original.r12
+        || frame.r10 != original.r10 || frame.r12 != original.r12
         || frame.r13 != original.r13 || frame.r14 != original.r14 || frame.r15 != original.r15
     case .rv64:
       var gprs = randomFill(input, count: 32)

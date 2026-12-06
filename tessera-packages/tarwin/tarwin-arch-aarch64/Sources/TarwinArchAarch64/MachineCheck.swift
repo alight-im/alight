@@ -281,6 +281,18 @@ public struct ArmMachineCheckEvent: Equatable, Sendable {
     }
   }
 
+  /// Finish the record scan with the completeness reported by
+  /// `armScanRASErrorRecords`. An incomplete scan is not evidence that every
+  /// damaging record was found, even when one already observed record proved
+  /// some user memory contained: a second kernel or unknown record may remain
+  /// unread. Corrected-error polling may use the records already observed,
+  /// but an exception outcome cannot rely on a partial scan.
+  @_semantics("tarwin.context.any")
+  public mutating func finishRecordScan(complete: Bool) {
+    finishRecordScan()
+    if !complete { fatal = true }
+  }
+
   /// `instructionPointer` is the saved ELR of the interrupted program. An
   /// interrupted user program whose access cannot complete is terminated;
   /// kernel code in the same position may continue only at the exact fixup

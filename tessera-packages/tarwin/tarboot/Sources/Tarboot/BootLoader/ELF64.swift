@@ -34,6 +34,75 @@ public struct InspectedImage {
   public let loaderRecords: Range<Int>?
 }
 
+/// A required Tessera note of a native image.
+///
+/// The cases name evidence semantics rather than wire numbers so admission
+/// diagnostics do not duplicate the note format. Build IDs are authenticated
+/// image identity; entitlements, train, target and profile notes are the
+/// policy inputs boot admission must validate before installation.
+public enum TesseraRequiredNote: Equatable, Sendable {
+  /// The 32-byte build identifier.
+  case buildID
+  /// The signed entitlement inventory.
+  case entitlements
+  /// The train identity note.
+  case train
+  /// The target-triple and feature note.
+  case target
+  /// The Tessera image-profile note.
+  case profile
+}
+
+/// Exact structural reason ELF image admission refuses an immutable artifact.
+///
+/// These cases are loader evidence, not operator copy. They distinguish a
+/// malformed image container from a valid container that is not a signed
+/// Tessera native image. The optional inspection APIs erase this evidence for
+/// compatibility; new composition code should use `inspectELFAdmission` or
+/// `inspectELFRefusal` when it needs to report or test the exact boundary.
+public enum ELFInspectionRefusal: Equatable, Sendable {
+  /// The byte snapshot is too short or wraps the address space.
+  case malformedSnapshot
+  /// A byte in ELF identification padding is nonzero.
+  case nonzeroIdentificationPadding(index: Int)
+  /// The fixed ELF64 header, target machine or program-header table is invalid.
+  case invalidImageHeader
+  /// A program header requires dynamic linking or an interpreter.
+  case forbiddenProgramHeader(kind: UInt32)
+  /// A PT_LOAD segment violates alignment, permission, extent or ordering rules.
+  case invalidLoadSegment
+  /// Two nonzero PT_LOAD segments share bytes in the immutable file image.
+  case overlappingLoadFilePages
+  /// A PT_NOTE header is malformed or claims a loaded image address.
+  case invalidNoteProgramHeader
+  /// A note record, padding byte or Tessera descriptor is malformed or repeated.
+  case malformedTesseraNote
+  /// No valid PT_LOAD segment exists.
+  case missingLoadSegments
+  /// The required entry point is not inside executable file bytes of a load segment.
+  case entryOutsideExecutableImage
+  /// Tessera notes begin before the end of the rounded loaded file pages.
+  case misplacedNotes
+  /// A required Tessera note is absent.
+  case missingRequiredNote(TesseraRequiredNote)
+  /// A finalizer is present in an image that must not have one.
+  case unexpectedFinalizer
+  /// A required finalizer is absent.
+  case missingFinalizer
+  /// The signature note begins inside the rounded loaded file pages.
+  case misplacedSignatureNote
+  /// The ELF section inventory is malformed or names a section outside Tessera's inventory.
+  case invalidSectionInventory
+  /// PT_GNU_RELRO geometry or file displacement is invalid.
+  case invalidRelroLayout
+  /// The caller requires `.tirload` loader records and the image has none.
+  case missingLoaderRecords
+  /// TLS or another Tessera program-header contract is malformed.
+  case invalidTesseraProgramHeaders
+  /// The image is structurally valid but carries no signature note.
+  case missingSignature
+}
+
 struct ELFReader {
   let bytes: UnsafeRawBufferPointer
   // Every access below lies within a previously bounded header, segment
@@ -90,29 +159,111 @@ public func inspectELF(
   _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool = false
 ) -> InspectedImage? {
-  guard
-    let parsed = inspectLayout(
-      bytes, target: target, addressLimit: addressLimit,
-      finalized: finalized, requiresEntry: requiresEntry,
-      requiresLoaderRecords: requiresLoaderRecords),
-    parsed.notes.signature != nil
-  else { return nil }
+  inspectELFAdmission(
+    bytes, target: target, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry,
+    requiresLoaderRecords: requiresLoaderRecords)
+}
+
+/// Inspect a signed native image and return exact structural refusal evidence.
+///
+/// The returned image is only structural preflight evidence. Its notes and
+/// page contents still have to authenticate against the trust store before
+/// any executable mapping is published. A failure identifies the first
+/// immutable artifact rule in inspection order that the bytes violate; no
+/// machine, memory or signature state is consumed by the check.
+///
+/// - Parameters:
+///   - bytes: Immutable complete ELF file snapshot.
+///   - target: Required ELF machine (`ElfMachine.aarch64`, `.x64` or `.rv64`).
+///   - addressLimit: Exclusive physical/virtual address bound for image extents.
+///   - finalized: Whether the image must carry a finalizer note.
+///   - requiresEntry: Whether a nonzero executable entry point is mandatory.
+///   - requiresLoaderRecords: Whether a `.tirload` section is mandatory.
+/// - Returns: The inspected image, or nil with `refusal` set to exact evidence.
+public func inspectELFAdmission(
+  _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
+  finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool = false,
+  refusal: inout ELFInspectionRefusal?
+) -> InspectedImage? {
+  refusal = nil
+  var structuralRefusal: ELFInspectionRefusal?
+  guard let parsed = inspectLayoutEvidence(
+    bytes, target: target, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry,
+    requiresLoaderRecords: requiresLoaderRecords, refusal: &structuralRefusal)
+  else {
+    refusal = structuralRefusal ?? .invalidImageHeader
+    return nil
+  }
+  guard parsed.notes.signature != nil else {
+    refusal = .missingSignature
+    return nil
+  }
   return parsed
+}
+
+/// Erasing compatibility form of `inspectELFAdmission`.
+public func inspectELFAdmission(
+  _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
+  finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool = false
+) -> InspectedImage? {
+  var refusal: ELFInspectionRefusal?
+  return inspectELFAdmission(
+    bytes, target: target, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry,
+    requiresLoaderRecords: requiresLoaderRecords, refusal: &refusal)
+}
+
+/// Exact reason signed-image inspection refuses `bytes`, or nil when it is
+/// structurally admissible. This convenience evaluates the same implementation
+/// as `inspectELFAdmission`; callers must not use it to skip authentication.
+public func inspectELFRefusal(
+  _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
+  finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool = false
+) -> ELFInspectionRefusal? {
+  var refusal: ELFInspectionRefusal?
+  _ = inspectELFAdmission(
+    bytes, target: target, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry,
+    requiresLoaderRecords: requiresLoaderRecords, refusal: &refusal)
+  return refusal
 }
 
 func inspectLayout(
   _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool
 ) -> InspectedImage? {
-  guard bytes.count >= 64, relocationExtent(bytes.baseAddress, bytes.count) != nil else { return nil }
-  for index in 9..<16 where bytes[index] != 0 { return nil }
+  var refusal: ELFInspectionRefusal?
+  return inspectLayoutEvidence(
+    bytes, target: target, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry,
+    requiresLoaderRecords: requiresLoaderRecords, refusal: &refusal)
+}
+
+func inspectLayoutEvidence(
+  _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
+  finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool,
+  refusal: inout ELFInspectionRefusal?
+) -> InspectedImage? {
+  refusal = nil
+  func fail(_ why: ELFInspectionRefusal) -> InspectedImage? {
+    refusal = why
+    return nil
+  }
+  guard bytes.count >= 64, relocationExtent(bytes.baseAddress, bytes.count) != nil else {
+    return fail(.malformedSnapshot)
+  }
+  for index in 9..<16 where bytes[index] != 0 {
+    return fail(.nonzeroIdentificationPadding(index: index))
+  }
   let r = ELFReader(bytes: bytes)
   let header = ImageHeader(
     magic: r.u32(0), wordClass: bytes[4], encoding: bytes[5], identVersion: bytes[6],
     version: r.u32(20), kind: r.u16(16), machine: r.u16(18), headerBytes: r.u16(52),
     programOffset: r.u64(32), entryBytes: r.u16(54), count: r.u16(56))
   let size = UInt64(bytes.count)
-  guard header.accepts(target, size) else { return nil }
+  guard header.accepts(target, size) else { return fail(.invalidImageHeader) }
   let entry = r.u64(24)
   var mappedEntry = !requiresEntry && entry == 0
   var nextFilePage: UInt64 = 0
@@ -127,7 +278,7 @@ func inspectLayout(
   let end = start + Int(header.count) * 56
   for at in stride(from: start, to: end, by: 56) {
     let kind = r.u32(at)
-    if forbiddenProgramHeader(kind) { return nil }
+    if forbiddenProgramHeader(kind) { return fail(.forbiddenProgramHeader(kind: kind)) }
     let offset = r.u64(at + 8)
     let length = r.u64(at + 32)
     switch kind {
@@ -135,9 +286,9 @@ func inspectLayout(
       let segment = LoadSegment(
         fileOffset: offset, fileBytes: length, virtualAddress: r.u64(at + 16),
         memoryBytes: r.u64(at + 40), alignment: r.u64(at + 48), flags: r.u32(at + 4))
-      guard order.append(segment, target, size, addressLimit) else { return nil }
+      guard order.append(segment, target, size, addressLimit) else { return fail(.invalidLoadSegment) }
       if length != 0 {
-        guard offset >= nextFilePage else { return nil }
+        guard offset >= nextFilePage else { return fail(.overlappingLoadFilePages) }
         let page = imagePage(target)
         nextFilePage = ((offset + length + page - 1) / page) * page
       }
@@ -151,9 +302,10 @@ func inspectLayout(
       // program header therefore carries no image virtual address; a nonzero
       // one is not an alternate placement or execution permission.
       guard r.u64(at + 16) == 0, offset & 3 == 0,
-        imageContains(size, offset, length), length <= noteBudget,
-        r.readNotes(Int(offset)..<Int(offset + length), &notes)
-      else { return nil }
+        imageContains(size, offset, length), length <= noteBudget
+      else { return fail(.invalidNoteProgramHeader) }
+      guard r.readNotes(Int(offset)..<Int(offset + length), &notes)
+      else { return fail(.malformedTesseraNote) }
       if let current = firstNoteOffset {
         firstNoteOffset = min(current, offset)
       } else {
@@ -163,30 +315,38 @@ func inspectLayout(
     default: break
     }
   }
-  guard order.seen, mappedEntry, let buildIDRecord = notes.buildIDRecord,
-    let firstNoteOffset, firstNoteOffset >= nextFilePage,
-    UInt64(buildIDRecord.lowerBound) >= nextFilePage,
-    notes.entitlements != nil, notes.train != nil, notes.target != nil, notes.profile != nil,
-    finalized || notes.finalizer == nil, !finalized || notes.finalizer != nil
-  else { return nil }
+  guard order.seen else { return fail(.missingLoadSegments) }
+  guard mappedEntry else { return fail(.entryOutsideExecutableImage) }
+  guard let buildIDRecord = notes.buildIDRecord else {
+    return fail(.missingRequiredNote(.buildID))
+  }
+  guard let firstNoteOffset, firstNoteOffset >= nextFilePage,
+    UInt64(buildIDRecord.lowerBound) >= nextFilePage
+  else { return fail(.misplacedNotes) }
+  guard notes.entitlements != nil else { return fail(.missingRequiredNote(.entitlements)) }
+  guard notes.train != nil else { return fail(.missingRequiredNote(.train)) }
+  guard notes.target != nil else { return fail(.missingRequiredNote(.target)) }
+  guard notes.profile != nil else { return fail(.missingRequiredNote(.profile)) }
+  guard finalized || notes.finalizer == nil else { return fail(.unexpectedFinalizer) }
+  guard !finalized || notes.finalizer != nil else { return fail(.missingFinalizer) }
   if let signatureRecord = notes.signatureRecord,
     UInt64(signatureRecord.lowerBound) < nextFilePage
-  { return nil }
+  { return fail(.misplacedSignatureNote) }
   let programs = start..<end
-  guard r.validSectionInventory(programs: programs) else { return nil }
+  guard r.validSectionInventory(programs: programs) else { return fail(.invalidSectionInventory) }
   let structural = InspectedImage(
     entry: entry, notes: notes, programHeaders: programs, loaderRecords: nil)
   // PT_GNU_RELRO is image structure, not a hint installation may reinterpret:
   // malformed ordering, coverage or file displacement fails the same immutable
   // image before signature admission or any loader record is consumed.
   guard ImageRelroCursor(structural, file: bytes, addressLimit: addressLimit) != nil else {
-    return nil
+    return fail(.invalidRelroLayout)
   }
   let records: Range<Int>?
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
-  case .invalid: return nil
+  case .invalid: return fail(.invalidSectionInventory)
   case .absent:
-    guard !requiresLoaderRecords else { return nil }
+    guard !requiresLoaderRecords else { return fail(.missingLoaderRecords) }
     records = nil
   case .found(let extent):
     records = extent
@@ -196,6 +356,6 @@ func inspectLayout(
   // BO-033's boot-loader half: a malformed TLS template is refused here rather
   // than when a thread block is reserved.
   guard validTesseraProgramHeaders(image, file: bytes, addressLimit: addressLimit)
-  else { return nil }
+  else { return fail(.invalidTesseraProgramHeaders) }
   return image
 }

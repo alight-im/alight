@@ -200,13 +200,16 @@ public enum CPUPublicationFailure: Error, Equatable {
   case startupEvidenceCorrupted(inventoryIndex: Int)
 }
 
-/// Identity of the controller evidence a boot composition drove, written
-/// only inside the composition transition. External callers can copy a
-/// controller value and share the proof, but constructing a replacement over
-/// the same or different memory never manufactures it.
-struct CPUStartupCompositionDriveIdentity: Equatable {
+/// Identity of the immutable inventory, mutable state memory and startup
+/// shape backing one controller inside a boot composition. External callers
+/// can copy a controller value and share the proof, but constructing a
+/// replacement over the same or different memory never manufactures it.
+struct CPUStartupCompositionMemoryIdentity: Equatable {
   var inventoryMemory: Range<UInt>?
   var stateMemory: Range<UInt>?
+  var family: ProcessorFamily
+  var transport: CPUStartupTransport
+  var bootHardwareID: UInt64
 }
 
 /// Validated secondary-CPU startup order and security-first admission state.
@@ -234,15 +237,25 @@ public struct CPUStartupController {
   /// Inventory index of the boot processor, which is never issued for
   /// startup and publishes as `.boot`.
   public let bootIndex: Int
+  /// Firmware hardware identifier of the boot processor the controller was
+  /// admitted over. It is immutable inventory evidence, not a caller-selected
+  /// startup target.
+  public var bootHardwareID: UInt64 { processors[bootIndex].hardwareID }
   /// Count of startup tokens issued so far; equals the number of
   /// secondaries the architecture has been asked to start.
   public private(set) var issued = 0
   private var scan = 0
+  /// Proof that the controller was admitted through the boot composition
+  /// after the composition proved its mutable state memory disjoint from the
+  /// immutable boot artifacts that memory could otherwise destroy. It is
+  /// internal rather than public evidence: callers may copy the controller
+  /// value, but only composition admission can admit the proof into it.
+  var compositionAdmissionIdentity: CPUStartupCompositionMemoryIdentity?
   /// Proof written by the one composition drive that consumed this controller.
   /// It is internal rather than public evidence: callers may copy the
   /// controller value, but only the composition transition can admit the
   /// proof into a controller it drives.
-  var compositionDriveIdentity: CPUStartupCompositionDriveIdentity?
+  var compositionDriveIdentity: CPUStartupCompositionMemoryIdentity?
 
   public var processorCount: Int { processors.count }
   public var issueComplete: Bool { scan == processors.count }
@@ -376,9 +389,13 @@ public struct CPUStartupController {
       bootIndex: boot)
   }
 
-  /// Admission with exact public failure evidence. This is the checked form
-  /// boot composition uses; the optional initializer remains for callers that
-  /// already collapse every refusal into a terminal bad-boot path.
+  /// Admission with exact public failure evidence. This validates the
+  /// controller itself; it does not know the composition's immutable boot
+  /// artifacts, so controllers used for machine startup or publication must
+  /// come from `EarlyBootComposition.admitStartupController`, which performs
+  /// that overlap proof before this initializer writes state. The optional
+  /// initializer remains for callers that already collapse every refusal into
+  /// a terminal bad-boot path.
   public static func admit(
     family: ProcessorFamily, transport: CPUStartupTransport,
     processors: UnsafeBufferPointer<FirmwareProcessor>,

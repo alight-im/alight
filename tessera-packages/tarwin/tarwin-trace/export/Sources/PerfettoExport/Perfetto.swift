@@ -26,6 +26,18 @@ func wrapPacket(_ packet: [UInt8]) -> [UInt8] {
   dataField(&out, 1, packet)
   return out
 }
+/// A sequence-level Perfetto data-loss marker. Value 1 is the protocol's
+/// bare `DATA_LOSS_PRESENT`: evidence was lost, with no more specific buffer
+/// corruption or overwrite cause attributable by this exporter. The packet is
+/// deliberately sequence metadata rather than an invented timestamped event:
+/// malformed input evidence does not carry a trustworthy time.
+public func perfettoLossMarker(sequence: UInt32 = 1) -> [UInt8] {
+  var packet: [UInt8] = []
+  integerField(&packet, 10, UInt64(sequence))  // trusted_packet_sequence_id
+  integerField(&packet, 42, 1)  // previous_packet_dropped: DATA_LOSS_PRESENT
+  return wrapPacket(packet)
+}
+
 public func perfettoTrack(_ uuid: UInt64, _ label: String, _ counter: Bool) -> [UInt8] {
   var track: [UInt8] = []
   integerField(&track, 1, uuid)

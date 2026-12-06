@@ -46,6 +46,13 @@ private func makeBacking(
     context: context, space: &space, binding: 9, bytes: regions * 0x1000, access: access)
 }
 
+private func sparseResidencyAdmitted(
+  _ value: consuming KMetalSparseResidency?
+) -> Bool {
+  if case .some = value { return true }
+  return false
+}
+
 /// Sparse resources of the KMetal driver contract (Tarwin.md section 22.7
 /// rules 4 and 5).
 final class KMetalSparseTests: XCTestCase {
@@ -335,30 +342,29 @@ final class KMetalSparseTests: XCTestCase {
       let geometry = KMetalSparseGeometry(regionBytes: 0x1000, regionCount: 2, unbackedRead: .fault)
     else { return XCTFail() }
     var wrongCount = [KMetalSparseRegionRecord](repeating: KMetalSparseRegionRecord(), count: 3)
-    wrongCount.withUnsafeMutableBufferPointer { wrongCount in
-      XCTAssertNil(
-        KMetalSparseResidency(
-          context: context, resource: 77, geometry: geometry, storage: wrongCount))
+    wrongCount.withUnsafeMutableBufferPointer { wrongStorage in
+      XCTAssertFalse(sparseResidencyAdmitted(KMetalSparseResidency(
+        context: context, resource: 77, geometry: geometry, storage: wrongStorage)))
     }
     var records = [KMetalSparseRegionRecord](repeating: KMetalSparseRegionRecord(), count: 2)
-    records.withUnsafeMutableBufferPointer { records in
-      XCTAssertNil(
-        KMetalSparseResidency(context: context, resource: 0, geometry: geometry, storage: records))
+    records.withUnsafeMutableBufferPointer { recordStorage in
+      XCTAssertFalse(sparseResidencyAdmitted(KMetalSparseResidency(
+        context: context, resource: 0, geometry: geometry, storage: recordStorage)))
       // Storage one residency already published into is not pristine and
       // cannot seed another.
       do {
         guard
           var first = KMetalSparseResidency(
-            context: context, resource: 77, geometry: geometry, storage: records)
+            context: context, resource: 77, geometry: geometry, storage: recordStorage)
         else { return XCTFail("first residency refused") }
         var bufferSlots = [KMetalBufferSlot](repeating: KMetalBufferSlot(), count: 4)
         var addressSlots = [KMetalAddressSlot](repeating: KMetalAddressSlot(), count: 6)
-        bufferSlots.withUnsafeMutableBufferPointer { bufferSlots in
-          addressSlots.withUnsafeMutableBufferPointer { addressSlots in
-            guard var buffers = KMetalBufferTable(slots: bufferSlots),
+        bufferSlots.withUnsafeMutableBufferPointer { bufferStorage in
+          addressSlots.withUnsafeMutableBufferPointer { addressStorage in
+            guard var buffers = KMetalBufferTable(slots: bufferStorage),
               var space = KMetalAddressAllocator(
                 base: 0x4000_0000_0000, bytes: 1 << 24, granuleBytes: 0x1000,
-                slots: addressSlots),
+                slots: addressStorage),
               let buffer = buffers.create(
                 context: context, space: &space, binding: 9, bytes: 0x1000,
                 access: read | write)
@@ -370,13 +376,13 @@ final class KMetalSparseTests: XCTestCase {
           }
         }
       }
-      XCTAssertNil(
-        KMetalSparseResidency(context: context, resource: 78, geometry: geometry, storage: records))
+      XCTAssertFalse(sparseResidencyAdmitted(
+        KMetalSparseResidency(context: context, resource: 78, geometry: geometry, storage: recordStorage)))
       context.indicate(.deviceLost)
       var fresh = [KMetalSparseRegionRecord](repeating: KMetalSparseRegionRecord(), count: 2)
-      fresh.withUnsafeMutableBufferPointer { fresh in
-        XCTAssertNil(
-          KMetalSparseResidency(context: context, resource: 77, geometry: geometry, storage: fresh))
+      fresh.withUnsafeMutableBufferPointer { freshStorage in
+        XCTAssertFalse(sparseResidencyAdmitted(
+          KMetalSparseResidency(context: context, resource: 77, geometry: geometry, storage: freshStorage)))
       }
     }
   }

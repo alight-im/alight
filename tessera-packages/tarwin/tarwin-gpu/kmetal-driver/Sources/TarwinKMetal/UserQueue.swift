@@ -88,10 +88,10 @@ public struct KMetalUserRing: ~Copyable {
   /// bytes, as the family profile negotiates (section 22.8 rule 3).
   public let capacity: Int
   public let slotBytes: Int
-  private let role: KMetalRingRole
+  fileprivate let role: KMetalRingRole
   private let head: UnsafeMutablePointer<Atomic<UInt64>>
   private let tail: UnsafeMutablePointer<Atomic<UInt64>>
-  private let slots: UnsafeMutableRawBufferPointer
+  fileprivate let slots: UnsafeMutableRawBufferPointer
   /// The value this endpoint last release-published. Exactly one serialized
   /// endpoint owns that position, so even a forward external rewrite is
   /// corruption rather than a batch of legitimate peer publications.
@@ -297,5 +297,554 @@ public struct KMetalUserRing: ~Copyable {
   /// can make this stale immediately; it is never admission evidence.
   public var occupancy: UInt64 {
     head.pointee.load(ordering: .acquiring) &- tail.pointee.load(ordering: .acquiring)
+  }
+
+  /// Validate the current transport sample and answer whether both positions
+  /// are equal. Unlike `occupancy`, this applies the canonical ordering,
+  /// exact local-publication and peer high-water rules before equality is
+  /// interpreted, so queue teardown never treats wrapping corrupt bytes as
+  /// an empty ring. The answer is transport evidence at this endpoint's
+  /// serialization point; a peer can of course publish new work afterwards
+  /// unless the lane's retirement serialization already stopped it.
+  public mutating func validateIdle() -> Bool {
+    guard let (produced, consumed) = validatedPositions() else { return false }
+    return produced == consumed
+  }
+}
+
+// MARK: - Serialized queue lanes
+
+/// Lifecycle of one serialized user-mode queue lane. `retiring` stops the
+/// client's half from accepting new work while the device half gives every
+/// command already accepted exact completion or failure ownership. A
+/// quarantined lane never resumes: its shared positions have lost canonical
+/// ordering evidence, or its doorbell or lane owner convicted it.
+public enum KMetalUserQueueState: Equatable {
+  case live
+  case retiring
+  case quarantined
+}
+
+/// One endpoint-local notification edge. The ring positions remain the only
+/// work or completion evidence; a notification only tells the peer's owner
+/// to look. Implementations write the granted doorbell or raise the bound
+/// interrupt. They are invoked strictly after the release publication that
+/// makes the edge honest, never before it.
+public protocol KMetalQueueNotificationHook: ~Copyable {
+  mutating func notify()
+}
+
+/// The result of offering one command slot to the client half of a queue.
+public enum KMetalQueueSubmission: Equatable {
+  /// The complete slot is published and the doorbell edge was raised after
+  /// publication.
+  case accepted
+  /// The byte string is not exactly one slot, or overlaps ring memory.
+  case malformed
+  /// The valid command ring is full. This is definite non-submission, not
+  /// corruption and not ownership of a frame or command ticket.
+  case full
+  /// The submission endpoint observed transport corruption. The lane is now
+  /// quarantined.
+  case violation
+  /// The lane was already retiring. Quarantine remains a distinct answer.
+  case retired
+  case quarantined
+}
+
+/// The result of polling one completion slot on the client half.
+public enum KMetalQueueClientPoll: Equatable {
+  case copied
+  case empty
+  case malformed
+  /// The completion endpoint observed transport corruption. The lane is now
+  /// quarantined.
+  case violation
+  case quarantined
+}
+
+private func kmetalRingFootprint(
+  _ ring: borrowing KMetalUserRing
+) -> (base: UInt, bytes: UInt)? {
+  guard let slotBase = ring.slots.baseAddress else { return nil }
+  return (UInt(bitPattern: slotBase) - 128, UInt(ring.slots.count) + 128)
+}
+
+private func kmetalRangesOverlap(
+  _ first: (base: UInt, bytes: UInt)?, _ second: (base: UInt, bytes: UInt)?
+) -> Bool {
+  guard let first, let second, first.bytes != 0, second.bytes != 0 else { return true }
+  if first.base <= second.base { return second.base - first.base < first.bytes }
+  return first.base - second.base < second.bytes
+}
+
+private func kmetalPointerOverlaps(
+  _ pointer: UnsafeRawPointer, bytes: UInt, _ range: (base: UInt, bytes: UInt)?
+) -> Bool {
+  guard let range else { return true }
+  let first = (base: UInt(bitPattern: pointer), bytes: bytes)
+  if first.base <= range.base { return range.base - first.base < first.bytes }
+  return first.base - range.base < range.bytes
+}
+
+/// The client half of one KMetal user-mode queue pair (Tarwin.md section
+/// 22.8). It owns exactly the producer endpoint of the command ring and the
+/// consumer endpoint of the completion ring. Ring memory, cache coherence
+/// and the doorbell mapping remain platform composition; this type adds the
+/// ordering the transport requires but a bare ring cannot express: no
+/// doorbell edge exists before its command position is release-published,
+/// a full command ring is honest non-submission rather than corruption or
+/// ownership, retirement stops new work without erasing completion evidence
+/// already published, and either endpoint's corruption quarantines the whole
+/// lane rather than letting later shared bytes rehabilitate it.
+///
+/// The value is move-only and the endpoints are serialized by ownership.
+/// Families that negotiate concurrent lanes use separate queue pairs rather
+/// than sharing this value across threads.
+public struct KMetalUserQueueClient<Doorbell: KMetalQueueNotificationHook & ~Copyable>:
+  ~Copyable
+{
+  private var commands: KMetalUserRing
+  private var completions: KMetalUserRing
+  private var doorbell: Doorbell
+  public private(set) var state = KMetalUserQueueState.live
+
+  /// Take ownership of the two client endpoints. They must have disjoint
+  /// ring storage, the command endpoint must be the producer and the
+  /// completion endpoint the consumer. Endpoint construction or opening is
+  /// deliberately left to the binding owner: first initialization happens
+  /// exactly once before either endpoint is published, while restart opens
+  /// positions of the same live epoch without zeroing them.
+  public init?(
+    commands: consuming KMetalUserRing, completions: consuming KMetalUserRing,
+    doorbell: consuming Doorbell
+  ) {
+    guard commands.role == .producer, completions.role == .consumer,
+      !kmetalRangesOverlap(kmetalRingFootprint(commands), kmetalRingFootprint(completions))
+    else { return nil }
+    self.commands = commands
+    self.completions = completions
+    self.doorbell = doorbell
+  }
+
+  /// Offer exactly one command slot. The doorbell hook runs only after the
+  /// ring reports the complete copy and release publication, so a spurious
+  /// edge can never make unsubmitted bytes queue evidence. A full ring is
+  /// returned to the client without notifying the device (section 22.8
+  /// rule 7).
+  public mutating func submit(_ bytes: UnsafeRawBufferPointer) -> KMetalQueueSubmission {
+    switch state {
+    case .retiring: return .retired
+    case .quarantined: return .quarantined
+    case .live: break
+    }
+    switch commands.write(bytes) {
+    case .written:
+      doorbell.notify()
+      return .accepted
+    case .malformed: return .malformed
+    case .full: return .full
+    case .violation:
+      state = .quarantined
+      return .violation
+    }
+  }
+
+  /// Copy out the oldest published completion. Retirement does not erase or
+  /// inhibit this drain: exact ownership of already accepted work still has
+  /// to reach the client before the lane's memory can leave.
+  public mutating func pollCompletion(
+    into bytes: UnsafeMutableRawBufferPointer
+  ) -> KMetalQueueClientPoll {
+    guard state != .quarantined else { return .quarantined }
+    switch completions.read(into: bytes) {
+    case .copied: return .copied
+    case .empty: return .empty
+    case .malformed: return .malformed
+    case .violation:
+      state = .quarantined
+      return .violation
+    }
+  }
+
+  /// Stop new submissions. Completion polling remains available for the
+  /// drain; teardown itself belongs to the lane owner because object,
+  /// scanout and memory lifetime are outside the transport.
+  public mutating func retire() {
+    if state == .live { state = .retiring }
+  }
+
+  /// Convict the lane from outside the transport, for example after a
+  /// doorbell access fault or device reset. The lane never resumes in the
+  /// old epoch.
+  public mutating func quarantine() { state = .quarantined }
+
+  /// The doorbell hook, for a caller that owns platform state inside it.
+  public mutating func withDoorbell<R>(_ body: (inout Doorbell) -> R) -> R {
+    body(&doorbell)
+  }
+}
+
+/// A token the device half issues when it accepts one ringed command into
+/// driver ownership. The token is local serialization evidence, not a
+/// client capability and not a command serial: it lets the transport prove
+/// that a completion belongs to exactly one command currently owned by the
+/// lane, even when a family completes commands out of order. Callers cannot
+/// construct one outside this module.
+public struct KMetalQueueCommandToken: Equatable {
+  internal let raw: UInt64
+}
+
+/// Caller-owned state of one bounded command-completion ownership record.
+/// The same record tracks an active command and then carries its queued
+/// completion bytes until those bytes are published, which is what makes
+/// retention capacity exact rather than a second unbounded queue.
+public struct KMetalQueueCompletionRecord {
+  internal var generation: UInt64 = 0
+  internal var next: Int32 = -1
+  /// 0 free, 1 an active command, 2 a retained completion.
+  internal var state: UInt8 = 0
+
+  public init() {}
+
+  internal var pristine: Bool { generation == 0 && next == -1 && state == 0 }
+}
+
+/// The result of asking the device half for the oldest ringed command.
+public enum KMetalQueueDeviceCommand: Equatable {
+  /// One complete command slot was copied into the caller's private memory
+  /// and accepted into exact driver ownership under the returned token.
+  case copied(KMetalQueueCommandToken)
+  /// No published command is waiting.
+  case empty
+  /// Every bounded ownership record is already an active command or a
+  /// retained completion. The command remains in the ring; this is honest
+  /// backpressure, never loss or consumption.
+  case completionCapacity
+  /// The caller's scratch is not exactly one command slot or overlaps the
+  /// transport.
+  case malformed
+  /// The command endpoint observed transport corruption. The lane is now
+  /// quarantined.
+  case violation
+  case quarantined
+}
+
+/// The result of offering exact completion or failure evidence for one
+/// owned command.
+public enum KMetalQueueCompletion: Equatable {
+  /// The completion reached the completion ring during this call.
+  case published
+  /// The completion ring was full or older evidence was still retained, so
+  /// the exact private receipt is retained in FIFO order. It is not visible
+  /// to the client yet and no interrupt was raised for it.
+  case retained
+  /// The token is not one live command of this lane: foreign, stale,
+  /// duplicated or completed before consumption. Nothing is queued.
+  case unowned
+  /// The byte string is not exactly one completion slot or overlaps the
+  /// transport. Nothing is queued.
+  case malformed
+  case quarantined
+}
+
+/// The result of flushing retained completion evidence.
+public enum KMetalQueueFlush: Equatable {
+  /// There was no retained completion.
+  case empty
+  /// This many retained completions reached the ring. One coalesced
+  /// interrupt edge was raised after their position publications.
+  case published(Int)
+  /// Older evidence remains because the valid completion ring is full.
+  case full
+  /// Internal composition memory overlapped the ring. This is driver misuse,
+  /// never client transport evidence.
+  case malformed
+  /// The completion endpoint observed transport corruption. The lane is now
+  /// quarantined.
+  case violation
+  case quarantined
+}
+
+private let kmetalQueueMaximumCompletionRecords = 65_536
+private let kmetalQueueMaximumGeneration: UInt64 = (1 << 47) - 1
+
+private func kmetalCompletionRecordFootprint(
+  _ records: UnsafeMutableBufferPointer<KMetalQueueCompletionRecord>
+) -> (base: UInt, bytes: UInt)? {
+  guard let base = records.baseAddress else { return nil }
+  return (
+    base: UInt(bitPattern: base),
+    bytes: UInt(records.count) * UInt(MemoryLayout<KMetalQueueCompletionRecord>.stride))
+}
+
+/// The device or driver half of one KMetal user-mode queue pair (Tarwin.md
+/// section 22.8 rules 3 to 7). It owns the command ring's consumer endpoint
+/// and the completion ring's producer endpoint, and adds the ownership rule
+/// the bare rings cannot know: a command is consumed only when a bounded
+/// record exists that can carry its exact terminal evidence all the way to
+/// completion-ring publication. Consequently completion evidence for honest
+/// work is never dropped for lack of transport retention.
+///
+/// `completionRecords` and `completionBytes` are fixed caller-owned storage
+/// of the same capacity. Record `i` owns byte slice `i` throughout. When a
+/// command is consumed its record becomes active; when the family reports
+/// completion or failure the exact slot bytes are copied into that record's
+/// private slice before the record enters the FIFO. If the completion ring
+/// is full the record remains retained. A record and its token generation
+/// recycle only after the complete slot is copied to the ring and its
+/// producer position is release-published. Newer completion evidence can
+/// therefore never bypass older evidence, and internal retention never makes
+/// a frame or command visible before publication.
+///
+/// The family remains responsible for validating the private command copy,
+/// executing or refusing it, and passing the token back exactly once. The
+/// lane deliberately treats the command and completion payloads as opaque:
+/// their format belongs to the negotiated family profile. The bound
+/// interrupt hook runs once after a batch in which at least one completion
+/// position was release-published; edges coalesce because ring positions
+/// remain authoritative.
+public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Copyable>:
+  ~Copyable
+{
+  private var commands: KMetalUserRing
+  private var completions: KMetalUserRing
+  private var interrupt: Interrupt
+  private let records: UnsafeMutableBufferPointer<KMetalQueueCompletionRecord>
+  private let completionBytes: UnsafeMutableRawBufferPointer
+  private var freeHead: Int32 = -1
+  private var queueHead: Int32 = -1
+  private var queueTail: Int32 = -1
+  public private(set) var activeCommands = 0
+  public private(set) var retainedCompletions = 0
+  public private(set) var state = KMetalUserQueueState.live
+
+  /// Take ownership of the two device endpoints and the fixed completion
+  /// ownership storage. `completionBytes.count` must be exactly
+  /// `completionRecords.count * completion-slot-bytes`; record and byte
+  /// storage must be disjoint from each other and from both rings. The
+  /// capacity is the family's
+  /// negotiated upper bound of commands accepted but not yet visible as
+  /// completions. It may be smaller than the ring capacity: consumption then
+  /// backpressures honestly at that bound instead of accepting work whose
+  /// terminal evidence could not be retained.
+  public init?(
+    commands: consuming KMetalUserRing, completions: consuming KMetalUserRing,
+    completionRecords: UnsafeMutableBufferPointer<KMetalQueueCompletionRecord>,
+    completionBytes: UnsafeMutableRawBufferPointer,
+    interrupt: consuming Interrupt
+  ) {
+    guard commands.role == .consumer, completions.role == .producer,
+      !completionRecords.isEmpty, completionRecords.count <= kmetalQueueMaximumCompletionRecords,
+      completionRecords.count <= Int(Int32.max),
+      completionBytes.count == completionRecords.count * completions.slotBytes,
+      !kmetalRangesOverlap(kmetalRingFootprint(commands), kmetalRingFootprint(completions)),
+      completionBytes.baseAddress != nil
+    else { return nil }
+    let completionRange = kmetalRingFootprint(completions)
+    let commandRange = kmetalRingFootprint(commands)
+    guard let recordRange = kmetalCompletionRecordFootprint(completionRecords),
+      let backlogBase = completionBytes.baseAddress
+    else { return nil }
+    let backlog = (
+      base: UInt(bitPattern: backlogBase), bytes: UInt(completionBytes.count))
+    guard !kmetalRangesOverlap(backlog, commandRange),
+      !kmetalRangesOverlap(backlog, completionRange),
+      !kmetalRangesOverlap(recordRange, commandRange),
+      !kmetalRangesOverlap(recordRange, completionRange),
+      !kmetalRangesOverlap(recordRange, backlog)
+    else { return nil }
+    for index in completionRecords.indices where !completionRecords[index].pristine {
+      return nil
+    }
+    for index in completionRecords.indices {
+      completionRecords[index] = KMetalQueueCompletionRecord()
+      completionRecords[index].generation = 1
+      completionRecords[index].next =
+        index + 1 == completionRecords.count ? -1 : Int32(index + 1)
+    }
+    self.commands = commands
+    self.completions = completions
+    self.records = completionRecords
+    self.completionBytes = completionBytes
+    self.interrupt = interrupt
+    freeHead = 0
+  }
+
+  private func token(at index: Int) -> KMetalQueueCommandToken {
+    KMetalQueueCommandToken(raw: records[index].generation << 16 | UInt64(index))
+  }
+
+  private func tokenIndex(_ token: KMetalQueueCommandToken) -> Int? {
+    let index = Int(token.raw & 0xffff)
+    guard index < records.count,
+      records[index].generation == token.raw >> 16,
+      records[index].generation < kmetalQueueMaximumGeneration
+    else { return nil }
+    return index
+  }
+
+  private func completionSlot(_ index: Int) -> UnsafeMutableRawPointer? {
+    completionBytes.baseAddress?.advanced(by: index * completions.slotBytes)
+  }
+
+  private func overlapsTransport(_ pointer: UnsafeRawPointer, bytes count: Int) -> Bool {
+    let range = (base: UInt(bitPattern: pointer), bytes: UInt(count))
+    return kmetalPointerOverlaps(
+      pointer, bytes: UInt(count), kmetalRingFootprint(commands))
+      || kmetalPointerOverlaps(
+        pointer, bytes: UInt(count), kmetalRingFootprint(completions))
+      || completionBytes.baseAddress.map {
+        kmetalRangesOverlap(
+          range, (base: UInt(bitPattern: $0), bytes: UInt(completionBytes.count)))
+      } == true
+      || kmetalCompletionRecordFootprint(records).map {
+        kmetalRangesOverlap(range, $0)
+      } == true
+  }
+
+  /// Copy out the oldest ringed command into private scratch and accept it
+  /// into driver ownership. No command is consumed when completion ownership
+  /// storage is full, so the ring position remains the honest backpressure
+  /// evidence. The returned token must be passed to `complete` exactly once,
+  /// whether the family executes the command or rejects its private copy.
+  public mutating func nextCommand(
+    into bytes: UnsafeMutableRawBufferPointer
+  ) -> KMetalQueueDeviceCommand {
+    guard state != .quarantined else { return .quarantined }
+    guard freeHead >= 0 else { return .completionCapacity }
+    let index = Int(freeHead)
+    guard records[index].generation < kmetalQueueMaximumGeneration else {
+      return .completionCapacity
+    }
+    guard let scratch = bytes.baseAddress,
+      !overlapsTransport(UnsafeRawPointer(scratch), bytes: bytes.count)
+    else { return .malformed }
+    switch commands.read(into: bytes) {
+    case .copied:
+      freeHead = records[index].next
+      records[index].next = -1
+      records[index].state = 1
+      activeCommands += 1
+      return .copied(token(at: index))
+    case .empty: return .empty
+    case .malformed: return .malformed
+    case .violation:
+      state = .quarantined
+      return .violation
+    }
+  }
+
+  private mutating func enqueueCompletion(record index: Int) {
+    records[index].state = 2
+    records[index].next = -1
+    if queueTail >= 0 {
+      records[Int(queueTail)].next = Int32(index)
+    } else {
+      queueHead = Int32(index)
+    }
+    queueTail = Int32(index)
+    retainedCompletions += 1
+  }
+
+  private mutating func freePublishedCompletion(record index: Int) {
+    let generation = records[index].generation
+    records[index] = KMetalQueueCompletionRecord()
+    records[index].generation = generation + 1
+    records[index].next = freeHead
+    freeHead = Int32(index)
+    retainedCompletions -= 1
+  }
+
+  /// Publish as much retained completion evidence as the completion ring
+  /// honestly accepts, oldest first. Full ring space is backpressure only;
+  /// nothing is discarded or reordered. The interrupt hook runs after the
+  /// batch if at least one completion position was release-published.
+  @discardableResult
+  public mutating func serviceCompletions() -> KMetalQueueFlush {
+    guard state != .quarantined else { return .quarantined }
+    var published = 0
+    var answer = KMetalQueueFlush.empty
+    while queueHead >= 0 {
+      let index = Int(queueHead)
+      guard let slot = completionSlot(index) else { return .malformed }
+      let outcome = completions.write(UnsafeRawBufferPointer(
+        start: slot, count: completions.slotBytes))
+      switch outcome {
+      case .written:
+        queueHead = records[index].next
+        if queueHead < 0 { queueTail = -1 }
+        freePublishedCompletion(record: index)
+        published += 1
+        answer = .published(published)
+      case .full:
+        answer = published == 0 ? .full : .published(published)
+      case .violation:
+        state = .quarantined
+        answer = .violation
+      case .malformed:
+        answer = .malformed
+      }
+      if outcome != .written { break }
+    }
+    if published != 0 { interrupt.notify() }
+    return answer
+  }
+
+  /// Accept exact terminal evidence for one active command. The bytes are
+  /// copied into private fixed storage before publication, so caller memory
+  /// cannot mutate the receipt afterwards and a full completion ring cannot
+  /// lose it. Publication is then attempted in FIFO order. `.retained` is
+  /// successful acceptance into the lane, not loss; the family must not
+  /// retry the same token. `.unowned` means the token is stale, duplicated
+  /// or foreign and nothing was queued.
+  public mutating func complete(
+    _ token: KMetalQueueCommandToken, bytes: UnsafeRawBufferPointer
+  ) -> KMetalQueueCompletion {
+    guard state != .quarantined else { return .quarantined }
+    guard bytes.count == completions.slotBytes, let source = bytes.baseAddress,
+      !overlapsTransport(source, bytes: bytes.count)
+    else { return .malformed }
+    guard let index = tokenIndex(token), records[index].state == 1,
+      activeCommands != 0, let target = completionSlot(index)
+    else { return .unowned }
+    target.copyMemory(from: source, byteCount: completions.slotBytes)
+    records[index].state = 2
+    activeCommands -= 1
+    enqueueCompletion(record: index)
+    switch serviceCompletions() {
+    case .violation: return .quarantined
+    case .malformed: return .malformed
+    case .quarantined: return .quarantined
+    case .empty, .full, .published(_):
+      return records[index].state == 0 ? .published : .retained
+    }
+  }
+
+  /// Stop treating the lane as part of the current device epoch. Already
+  /// ringed commands still have to be consumed and completed or failed;
+  /// retirement itself does not erase ownership.
+  public mutating func retire() {
+    if state == .live { state = .retiring }
+  }
+
+  /// Convict the lane from outside the transport, for example after a
+  /// doorbell violation or device reset. Outstanding resources drain through
+  /// the lane owner's recovery path, never through these untrusted rings.
+  public mutating func quarantine() { state = .quarantined }
+
+  /// Positive drain evidence for transport memory: the lane is not
+  /// quarantined, no command it accepted still lacks visible terminal
+  /// evidence, no completion is retained, and the canonical command-ring
+  /// positions have no unpublished work. Memory lifetime, object drain,
+  /// scanout and client teardown remain the lane owner's additional steps.
+  public mutating func transportDrained() -> Bool {
+    state != .quarantined && activeCommands == 0 && retainedCompletions == 0
+      && commands.validateIdle()
+  }
+
+  /// The interrupt hook, for a caller that owns platform state inside it.
+  public mutating func withInterrupt<R>(_ body: (inout Interrupt) -> R) -> R {
+    body(&interrupt)
   }
 }
