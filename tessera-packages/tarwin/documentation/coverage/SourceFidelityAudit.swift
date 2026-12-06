@@ -12,7 +12,7 @@ enum CoverageSourceFidelityAudit {
         DocMarkdown("Purpose and audit boundary").docHeading(1).tocID("purpose-and-audit-boundary")
 
         DocMarkdown(#"""
-        This audit page makes the coverage conversion checkable as conversion rather than as new implementation evidence. It adds no evidence, changes no requirement status and does not weaken the release-blocked state. Within the DocKit tree the evidence of record resides in `tarwin/coverage`, the thirty-five sequence-supplement pages and `tarwin/coverage/evidence-open-gates`; `tarwin/coverage/conversion-integrity` remains the transformation contract and source-line map. The markdown source remains the input ledger of record until the DocKit pipeline renders this tree end-to-end.
+        This audit page makes the coverage conversion checkable as conversion rather than as new implementation evidence. It adds no evidence, changes no requirement status and does not weaken the release-blocked state. Within the DocKit tree the evidence of record resides in `tarwin/coverage`, the thirty-five sequence-supplement pages and `tarwin/coverage/evidence-open-gates`; `tarwin/coverage/conversion-integrity` remains the transformation contract and source-line map. The strict DocKit pipeline renders this tree end-to-end; the markdown source remains the input ledger for later evidence updates pending the separate tree-wide markdown-retirement migration.
         """#)
 
         DocMarkdown(#"""

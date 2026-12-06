@@ -531,7 +531,7 @@ enum CoverageConversionIntegrity {
         DocMarkdown("Maintenance rule").docHeading(1).tocID("maintenance-rule")
 
         DocMarkdown(#"""
-        The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end and must not be deleted by the conversion lane. When the source moves, update the evidence page, this provenance map, the source-fidelity audit and any conversion note that describes the affected structure in the same request. Never resolve a divergence by silently dropping a caveat, weakening an evidence class, rewriting only the DocKit side of a link target or marking a requirement implemented outside the source ledger.
+        The strict DocKit pipeline renders this tree end-to-end. The markdown source remains the input ledger for later evidence updates and must not be deleted by the conversion lane while markdown retirement remains a separate tree-wide migration. When the source moves, update the evidence page, this provenance map, the source-fidelity audit and any conversion note that describes the affected structure in the same request. Never resolve a divergence by silently dropping a caveat, weakening an evidence class, rewriting only the DocKit side of a link target or marking a requirement implemented outside the source ledger.
         """#)
     }
 }
