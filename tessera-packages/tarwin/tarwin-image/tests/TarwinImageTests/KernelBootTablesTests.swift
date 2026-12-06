@@ -392,7 +392,10 @@ private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
           do { let named = tables.reachFrames(directMapBase: supply.directBase, physicalBytes: supply.physicalEnd); #expect(named) }
           // The direct map is named once.
           do { let again = tables.reachFrames(directMapBase: supply.directBase, physicalBytes: supply.physicalEnd); #expect(!again) }
-          for refused in [nil, 0, supply.physicalStart + 8, root, supply.physicalEnd] as [UInt64?] {
+          for refused in [
+              nil, 0, supply.physicalStart + 8, root, supply.physicalEnd,
+              UInt64.max - page + 1,
+            ] as [UInt64?] {
             let mapped = tables.map(
               root: root, virtual: base, physical: 1 << 32, bytes: page, protection: .data,
               tableFrame: { refused })

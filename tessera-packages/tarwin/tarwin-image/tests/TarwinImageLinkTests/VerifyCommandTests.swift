@@ -1,5 +1,6 @@
 import Foundation
 import TarbootSet
+import TarwinImage
 import TarwinImageLink
 import TarwinImageVerify
 import TarwinLoader
@@ -37,6 +38,62 @@ private func cliSigningRoot() throws -> [UInt8] {
     return []
   }
   return [UInt8](root)
+}
+
+private func cliBaselineFeatures() throws -> [UInt8] {
+  var features = [UInt8](
+    repeating: 0, count: baselineCPUFeatureSetByteCount(KernelImageArchitecture.aarch64.machine))
+  let written = features.withUnsafeMutableBytes {
+    writeBaselineCPUFeatureSet(KernelImageArchitecture.aarch64.machine, into: $0)
+  }
+  try #require(written == features.count)
+  return features
+}
+
+private func cliExecutionArguments(
+  image: String, root: String, revocations: String, features: String, entitlements: String,
+  vscale: String = "1"
+) -> [String] {
+  [
+    "aarch64", "--execute",
+    "--enrolled-root", "release=\(root)",
+    "--revocations", revocations,
+    "--at", String(testChainValidAt),
+    "--current-train", "26.11.1",
+    "--architecture-baseline", "yes",
+    "--trusted-features", features,
+    "--process-vscale", vscale,
+    "--entitlement-policy", entitlements,
+    "--installation", "certified",
+    "--device-key", "this-device",
+    "--developer-mode", "no",
+    image,
+  ]
+}
+
+private struct CLIExecutionFixture {
+  var directory: URL
+  var image: String
+  var root: String
+  var revocations: String
+  var features: String
+  var entitlements: String
+
+  func remove() { try? FileManager.default.removeItem(at: directory) }
+}
+
+private func makeCLIExecutionFixture(features featureBytes: [UInt8]? = nil) throws -> CLIExecutionFixture {
+  let directory = try cliFixtureDirectory()
+  let signed = try cliSignImage(bootSetImage(.kernel), role: .kernel)
+  let image = try writeCLIFile(signed, named: "kernel.signed.timg", in: directory)
+  let root = try writeCLIFile(cliSigningRoot(), named: "root.der", in: directory)
+  let revocations = try writeCLIFile(cliEmptyRevocations(), named: "revocations.trv1", in: directory)
+  let featureWire = try featureBytes ?? cliBaselineFeatures()
+  let features = try writeCLIFile(featureWire, named: "features.tvfs", in: directory)
+  let entitlements = try writeCLIFile(Array("[]".utf8), named: "policy.json", in: directory)
+  return CLIExecutionFixture(
+    directory: directory, image: image, root: root, revocations: revocations,
+    features: features, entitlements: entitlements)
 }
 
 private func cliFixtureDirectory() throws -> URL {
@@ -247,6 +304,64 @@ private func makeCLIAuthenticationFixture(
       "aarch64", "--finalization-evidence", evidenceText, output,
     ])
     #expect(report.contains("finalized=yes\n") && report.contains("finalization-evidence=verified\n"))
+  }
+
+  /// `--execute` is the complete command surface over the loader's production
+  /// execution admission: all train, CPU, vector-scale, entitlement-policy and
+  /// installation facts are explicit independent inputs, and admission reports
+  /// the signed entitlement mask rather than merely repeating artifact facts.
+  @Test func executionAdmissionCommandReportsAdmittedSignedKernel() throws {
+    let fixture = try makeCLIExecutionFixture()
+    defer { fixture.remove() }
+    let report = try runTarwinImageVerify(
+      arguments: cliExecutionArguments(
+        image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+        features: fixture.features, entitlements: fixture.entitlements))
+    #expect(
+      report.contains("execution-admission=admitted\n")
+        && report.contains("execution-entitlement-mask=0x0\n")
+        && report.contains("signed=yes\n"))
+  }
+
+  /// CPU truth is independent evidence at the command boundary. A canonical
+  /// empty feature set is well formed input but cannot satisfy the signed
+  /// kernel's baseline target, producing the loader's exact TVISA refusal.
+  @Test func executionAdmissionCommandReportsMissingCPUFeatureAsFailure() throws {
+    let fixture = try makeCLIExecutionFixture(features: [0, 0])
+    defer { fixture.remove() }
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(
+        arguments: cliExecutionArguments(
+          image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+          features: fixture.features, entitlements: fixture.entitlements))
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("unsupportedCPUFeature") == true)
+  }
+
+  /// The execution mode never invents train or platform facts. Omitting even
+  /// one explicit fact is command misuse before any artifact authentication.
+  @Test func executionAdmissionRequiresEveryIndependentFact() throws {
+    let fixture = try makeCLIExecutionFixture()
+    defer { fixture.remove() }
+    var arguments = cliExecutionArguments(
+      image: fixture.image, root: fixture.root, revocations: fixture.revocations,
+      features: fixture.features, entitlements: fixture.entitlements)
+    guard let index = arguments.firstIndex(of: "--current-train") else {
+      Issue.record("fixture lost --current-train")
+      return
+    }
+    arguments.remove(at: index + 1)
+    arguments.remove(at: index)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: arguments)
+    } catch let error {
+      failure = error
+    }
+    #expect(failure?.message.contains("--execute needs --current-train") == true)
   }
 
   /// A root file that is not the independently enrolled issuer of the image's
