@@ -781,8 +781,9 @@ entry for this release prefix whose train, security version, kernel
 architecture, system root, package size and digest match the authenticated
 train and whose metadata size and SHA-256 bind the exact metadata bytes the
 mirror served. A tampered, truncated, overlong, coded or missing document,
-a catalog without an entry for the prefix, an entry whose train facts
-diverge and an entry that does not bind the served metadata all fail closed.
+ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without
+an entry for the prefix, an entry whose train facts diverge and an entry
+that does not bind the served metadata all fail closed.
 Discovery documents are small bounded records - a catalog caps at 1024
 fixed-size entries - so each fetch is one bounded pass with a hard size
 ceiling a hostile mirror cannot stream past.
@@ -843,18 +844,21 @@ the served TRM1 metadata binds the archive's size and whole-object SHA-256.
 
 ```
 tarwin-package-pack mirrorfetch \
-  --host <host> [--port <port>] --release-prefix <path> --output <archive> \
+  --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive> \
   (--release-root <root certificate DER> | --platform-root <der>)...
   --boot-driver <archive member path>...
   [--trust certified|standard] [--revocations <revocation member>]
   [--now <unix seconds>] [--security-floor <version>]
 ```
 
-`release-prefix` is the catalog layout prefix the release is published under,
-starting and ending with `/`. The metadata document is fetched whole from
-`<prefix>train.trm`, then every object of both slots and every edition the
-metadata names is fetched through the device's own HTTP/1.1 range transport
-from `<prefix>objects/`, exactly as a device fetches it. The assembled
+`root` is the mirror document root's URL path, starting and ending with `/`;
+it defaults to `/`, the server root. `release-prefix` is the catalog layout
+prefix the release is published under inside that root, also starting and
+ending with `/`. The metadata document is fetched whole from the release
+prefix below the document root at `train.trm`, then every object of both
+slots and every edition the metadata names is fetched through the device's
+own HTTP/1.1 range transport from the release prefix's `objects/` tree,
+exactly as a device fetches it. The assembled
 publication authenticates under installation trust exactly as
 `tarwin-package-check` validates a served directory before one output byte is
 written; a mirror serving bytes that are no authentic train fails there. The

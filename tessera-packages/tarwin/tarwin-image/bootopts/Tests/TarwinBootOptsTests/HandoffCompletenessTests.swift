@@ -251,6 +251,12 @@ private func validate(
     if case .failure(let rejection) = validate(info, regions) {
       Issue.record("firmware-runtime-data backing was rejected: \(rejection)")
     }
+
+    // EFI_MEMORY_RP memory is not readable backing even when its ownership
+    // kind would otherwise be suitable firmware data.
+    regions = handoffRegions()
+    regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 3, attributes: 0x2000))
+    #expect(validate(info, regions) == .failure(.uncoveredFirmwareTable))
   }
 
   @Test func ownershipCoverageMayBeSplitAtMemoryMapBoundaries() {

@@ -17,6 +17,12 @@ private struct NoChannelPageTransfers: ChannelPageTransfers {
   }
 }
 
+/// The result of one channel transport operation, in the error vocabulary
+/// the wire and the system calls share. `shouldWait` is the bounded-queue
+/// backpressure answer of Tarwin §16.1: nothing was consumed and the caller
+/// may wait for `WRITABLE`. `bufferTooSmall` carries the byte and handle
+/// counts the message actually needs, so the caller can size its next read
+/// without guessing.
 public enum ChannelStatus: Equatable {
   case ok, shouldWait, peerClosed, outOfRange, invalidHandle, accessDenied, handleLimit
   /// The user payload range faulted while the memory manager captured it.
@@ -28,6 +34,10 @@ public enum ChannelStatus: Equatable {
   case transferFailed
 }
 
+/// The byte and handle dimensions of one queued channel message, as the
+/// wire header states them and `peek` reports them to a reader sizing its
+/// output buffers. Both counts are exact: a reader that offers less is
+/// answered `bufferTooSmall` rather than a truncated message.
 public struct ChannelSize: Equatable {
   public fileprivate(set) var bytes = 0
   public fileprivate(set) var handles = 0

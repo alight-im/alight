@@ -35,11 +35,19 @@ public struct ActiveServiceCallReservation: ~Copyable {
   fileprivate let generation: UInt32
 }
 
+/// The outcome of reserving one active-call slot before the direct switch
+/// is attempted. `duplicate` means the transaction already has a live direct
+/// or reserved call on the service; `invalid` means the operands cannot name
+/// a call at all. A reservation that is neither installed nor abandoned
+/// would leak its slot, so the result is move-only.
 public enum ActiveServiceReservationResult: ~Copyable {
   case reserved(ActiveServiceCallReservation)
   case noSpace, duplicate, invalid
 }
 
+/// The outcome of matching one `Service.reply` against the active-call
+/// table. Exactly one of these endings consumes the call's slot; the others
+/// leave the donation's ownership untouched for the path that still owns it.
 public enum ActiveServiceReply: Equatable {
   case replied
   case notFound
@@ -55,6 +63,10 @@ public enum ActiveServiceReply: Equatable {
   case inconsistent
 }
 
+/// The outcome of cancelling one active call by transaction, as a deadline
+/// expiry or caller cancellation does. `none` means no live call carries the
+/// transaction; `inconsistent` means scheduler and table state disagree,
+/// which is an invariant failure of the composition.
 public enum ActiveServiceCancel: Equatable {
   case none
   case cancelled(transaction: UInt64)

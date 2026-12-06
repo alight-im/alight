@@ -171,6 +171,63 @@ extension Host {
 }
 
 final class DeviceSpaceTests: XCTestCase {
+  /// A hot-plug publication freezes slot admission before the platform
+  /// inventory is sampled, and the committed removal changes the registry.
+  func testHotplugPublicationFreezesEnumerationThenCommitsRemoval() {
+    let host = Host(slots: 2)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    let empty: [HardwareDevice] = []
+    var observedFrozen = false
+    var result: DeviceHotplugPublication?
+    empty.withUnsafeBufferPointer { devices in
+      let replaced = UnsafeBufferPointer<DeviceLocation>(start: nil, count: 0)
+      result = host.devices.pointee.publishHotplug(
+        restarts: UnsafePointer(host.restarts), teardown: BoardTeardown(board: host.board),
+        hardware: BoardRestart(board: host.board)
+      ) { registry in
+        if case .transitioning = registry.change(deviceRoot: true, after: nil) {
+          observedFrozen = true
+        }
+        return DeviceHotplugInventory(
+          devices: devices, replaced: replaced, removalReason: .surprise)
+      }
+    }
+    XCTAssertEqual(result, .committed)
+    XCTAssertTrue(observedFrozen)
+    XCTAssertNil(host.devices.pointee.reconcile { registry in registry.snapshotNode(at: 0) })
+  }
+
+  /// When enumeration cannot produce trustworthy evidence the machine stays
+  /// fenced, but a later complete inventory is still the same reconciliation
+  /// path and thaws admission when it commits.
+  func testRefusedHotplugInventoryKeepsAdmissionFrozenUntilRepair() {
+    let host = Host(slots: 2)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    let node = host.node(1)
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let refused = host.devices.pointee.publishHotplug(
+      restarts: UnsafePointer(host.restarts), teardown: BoardTeardown(board: host.board),
+      hardware: BoardRestart(board: host.board)
+    ) { _ in nil }
+    XCTAssertEqual(refused, .inventoryRefused)
+    XCTAssertNotEqual(driver.devices.createSlot(root: driver.root, node: node, driver: driver.me).status, 0)
+
+    let same = [function(1, group: 7)]
+    var repaired: DeviceHotplugPublication?
+    same.withUnsafeBufferPointer { devices in
+      let replaced = UnsafeBufferPointer<DeviceLocation>(start: nil, count: 0)
+      repaired = host.devices.pointee.publishHotplug(
+        restarts: UnsafePointer(host.restarts), teardown: BoardTeardown(board: host.board),
+        hardware: BoardRestart(board: host.board)
+      ) { _ in
+        DeviceHotplugInventory(
+          devices: devices, replaced: replaced, removalReason: .orderly)
+      }
+    }
+    XCTAssertEqual(repaired, .committed)
+    XCTAssertEqual(driver.devices.createSlot(root: driver.root, node: node, driver: driver.me).status, 0)
+  }
+
   /// Section 19.2's filter as the kernel classifies it from the function: a
   /// driver brings its device up through its slot, and cannot move a BAR,
   /// turn off ACS or the IOMMU's control, or start a reset behind

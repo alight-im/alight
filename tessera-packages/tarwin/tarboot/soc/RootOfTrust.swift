@@ -96,6 +96,30 @@ enum PayloadRoot {
     }
   }
 
+  /// Section 5.2 evidence for the rollback-counter row: read the floor object
+  /// itself before admission rather than inferring capability from transport
+  /// startup. The value is read again when anti-rollback uses it.
+  func monotonicCounterEvidence() -> Bool {
+    securityFloor() != nil
+  }
+
+  /// Section 5.2 evidence for the sealed-storage row: prove that the exact
+  /// protected-slot object exists and answers before the platform token is
+  /// issued. On a TPM the pinned public area and complete 16-byte object are
+  /// validated without exposing or changing authorization; on a secure
+  /// element the counter transport itself answers.
+  func sealedStorageEvidence() -> Bool {
+    switch self {
+    case .tpm(let tpm):
+      let none = UnsafeRawBufferPointer(start: UnsafeRawPointer(tpm), count: 0)
+      guard var bytes = SoCProtectedSlotBytes(port: tpm, authorization: none) else { return false }
+      var sample = InlineArray<16, UInt8>(repeating: 0)
+      return bytes.read(into: &sample)
+    case .element(let element):
+      return element.pointee.counter(socSecureElementSlotCounter) != nil
+    }
+  }
+
   func slotStore() -> PayloadSlotStore? {
     switch self {
     case .tpm(let tpm):

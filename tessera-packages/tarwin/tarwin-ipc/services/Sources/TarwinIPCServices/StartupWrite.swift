@@ -1,5 +1,10 @@
 import TarwinABI
 
+/// The outcome of the privileged startup write. The batch is whole or
+/// nothing: `invalidShape` and `untransferable` leave no handle moved, no
+/// byte written and nothing visible in either table, with `untransferable`
+/// naming the index of the handle preflight refused. `written` carries the
+/// exact byte count of the one message the bootstrap channel ever carries.
 public enum StartupWriteOutcome: Equatable {
   /// The one message the bootstrap channel ever carries was published,
   /// with exactly this many bytes and all of its handles moved.
@@ -62,6 +67,12 @@ public protocol StartupWriteTransport {
   )
 }
 
+/// The ordering of the privileged startup write, composed over the
+/// channel machinery the kernel already has: shape and encode before
+/// reserving, reserve the exact bytes and handle list, preflight every
+/// handle against the authority, then publish atomically. A publish after
+/// a successful preflight cannot fail, which is a contract of the
+/// transport; a failure at any earlier step withdraws the reservation.
 public enum StartupWritePlan {
 
   /// The most entries one startup message may carry: the channel's handle

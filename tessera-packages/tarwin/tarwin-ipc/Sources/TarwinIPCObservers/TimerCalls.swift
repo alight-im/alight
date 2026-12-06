@@ -47,6 +47,11 @@ private func timerError(_ code: UInt32) -> CallResult {
   CallResult(status: syscallStatus(code, 1))
 }
 
+/// The system-call provider of `Timer.create`, `Timer.set`,
+/// `Timer.setPeriodic` and `Timer.cancel` (Tarwin §17.2). Register-word
+/// validation happens before any timer shard lock; an arming that is taken
+/// on owes exactly one completion, synchronously refused with `OutOfMemory`
+/// when the destination port has no completion reservation left.
 public struct TimerCalls<C: TimerCaller>: CallProvider {
   public var context: C
   public init(context: C) { self.context = context }

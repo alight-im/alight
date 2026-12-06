@@ -46,7 +46,7 @@ final class ProtectedRecordTablesTests: XCTestCase {
   }
 
   private func links(_ count: Int) -> UnsafeMutableBufferPointer<UInt32> {
-    let box = LinkBox(links: .allocate(capacity: count))
+    let box = LinkBox(links: .allocate(capacity: count + 1))
     addTeardownBlock { box.links.deallocate() }
     return box.links
   }
@@ -125,6 +125,22 @@ final class ProtectedRecordTablesTests: XCTestCase {
     XCTAssertTrue(table.permitsExecution(second, identity: identity(1), pages: pages))
   }
 
+  /// Backing slot zero stays empty as the sacrificial masked-index target;
+  /// the first image instance is always in a later backing slot.
+  func testCodeSigningSlotZeroIsReservedForSpeculationMasking() throws {
+    guard var table = ProtectedCodeSigningTable(links: links(1)) else { return XCTFail("no table") }
+    let pages = RecordTablePages(table.wordCount)
+    var writer = GatedWriter()
+    let first = try reference(name(&table, 1, &writer, pages))
+    XCTAssertNotEqual(first.slot, 0)
+    XCTAssertEqual(table.markExecutable(first, writer: &writer, pages: pages), .written)
+    XCTAssertEqual(table.unload(first, writer: &writer, pages: pages), .written)
+    let second = try reference(name(&table, 2, &writer, pages))
+    XCTAssertEqual(second.slot, first.slot)
+    for word in 0..<CodeSigningRecord.wordCount { XCTAssertEqual(pages.words[word], 0) }
+    XCTAssertEqual(table.capacity, 1)
+  }
+
   func testNamingRefusesWhatIsNotAnImageAndAFailingGateNamesNothing() throws {
     guard var table = ProtectedCodeSigningTable(links: links(2)) else { return XCTFail("no table") }
     let pages = RecordTablePages(table.wordCount)
@@ -147,7 +163,7 @@ final class ProtectedRecordTablesTests: XCTestCase {
     _ = try reference(name(&table, 2, &writer, pages))
     XCTAssertEqual(name(&table, 3, &writer, pages), .full)
     // A reference outside the table names nothing.
-    let outside = CodeSigningReference(slot: 2, generation: 1)
+    let outside = CodeSigningReference(slot: 3, generation: 1)
     XCTAssertNil(table.record(outside, pages: pages))
     XCTAssertEqual(table.markExecutable(outside, writer: &writer, pages: pages), .invalid)
   }
@@ -163,7 +179,7 @@ final class ProtectedRecordTablesTests: XCTestCase {
     // A kernel write primitive (the chain is ordinary memory) points the
     // next free slot's link back at a live image, whose own link leads to
     // the other live image and from there beyond the table.
-    guard let free = (0..<4).first(where: { $0 != Int(a.slot) && $0 != Int(b.slot) }) else {
+    guard let free = (1..<5).first(where: { $0 != Int(a.slot) && $0 != Int(b.slot) }) else {
       return XCTFail("no free slot")
     }
     chain[free] = a.slot + 1
@@ -186,13 +202,14 @@ final class ProtectedRecordTablesTests: XCTestCase {
     guard var table = ProtectedCodeSigningTable(links: links(3)) else { return XCTFail("no table") }
     let pages = RecordTablePages(table.wordCount)
     var writer = GatedWriter()
-    // Slot 0 has named every image it can; slot 1 holds words of no layout.
-    pages.words[6] = UInt64.max
-    pages.words[CodeSigningRecord.wordCount + 7] = 1
+    // Backing slot zero is reserved. Backing slot 1 has named every image it
+    // can; backing slot 2 holds words of no layout, leaving only backing slot 3.
+    pages.words[CodeSigningRecord.wordCount + 6] = UInt64.max
+    pages.words[2 * CodeSigningRecord.wordCount + 7] = 1
     let only = try reference(name(&table, 1, &writer, pages))
-    XCTAssertEqual(only.slot, 2)
+    XCTAssertEqual(only.slot, 3)
     XCTAssertEqual(name(&table, 2, &writer, pages), .full)
-    XCTAssertEqual(pages.words[6], UInt64.max)
+    XCTAssertEqual(pages.words[CodeSigningRecord.wordCount + 6], UInt64.max)
     XCTAssertFalse(
       table.permitsExecution(
         CodeSigningReference(slot: 1, generation: 0), identity: identity(1), pages: pages))
@@ -304,7 +321,7 @@ final class ProtectedRecordTablesTests: XCTestCase {
         writer: &writer, pages: pages))
     // An effective mask outside what was signed (a write that did not go
     // through the gate): the record no longer decodes and answers nothing.
-    pages.words[3] |= mask(.hypervisor)
+    pages.words[Int(slot) * EntitlementRecord.wordCount + 3] |= mask(.hypervisor)
     XCTAssertEqual(table.effective(slot: slot, owner: 5, pages: pages).mask, 0)
     XCTAssertFalse(table.granted(.networkClient, slot: slot, owner: 5, pages: pages))
   }

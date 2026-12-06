@@ -201,6 +201,14 @@ extension SendFlags {
 }
 
 extension LibTessera {
+  /// The endpoint's fixed version-1 `Object.info` record, typed as
+  /// `EndpointInfo`.
+  public mutating func endpointInfo(_ endpoint: Handle) throws(TesseraError) -> EndpointInfo {
+    try objectRecord(endpoint, topic: EndpointInfo.topic, byteCount: EndpointInfo.byteCount) {
+      EndpointInfo(wire: $0)
+    }
+  }
+
   public mutating func endpointCreate(
     family: AddressFamily, protocol proto: NetProtocol, options: EndpointOptions = EndpointOptions(rawValue: 0)
   ) throws(TesseraError) -> Handle {

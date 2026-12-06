@@ -248,14 +248,23 @@ public func payloadMain(
   var sample = InlineArray<32, UInt8>(repeating: 0)
   let entropySource = root.entropy32(into: &sample)
 
-  // Section 5.1: every CPU is admitted from its own evidence.
+  // Section 5.1: every CPU is admitted from its own evidence. Section 5.2's
+  // root-of-trust rows are evidence too: read the exact rollback counter and
+  // sealed slot object before issuing the platform token instead of inferring
+  // them from a transport that merely started.
+  let securityFloor = root.securityFloor()
+  let sealedStorage = root.sealedStorageEvidence()
   let processors = admitMachineProcessors(tree, console, arenaState)
-  guard
-    let platform = admitTarwinPlatform(
-      facts: socPlatformFacts(
-        chain: chain, memoryBytes: memoryBytes, rootOfTrust: true,
-        entropySource: entropySource),
-      processors: processors.intersection)
+  let facts = socPlatformFacts(
+    chain: chain, memoryBytes: memoryBytes, rootOfTrust: true,
+    monotonicCounter: securityFloor != nil, sealedStorage: sealedStorage,
+    entropySource: entropySource)
+  if let refusal = tarwinPlatformAdmissionRefusal(
+    facts: facts, processors: processors.intersection)
+  {
+    refuseMachine(console, platformAdmissionRefusalReason(refusal))
+  }
+  guard let platform = admitTarwinPlatform(facts: facts, processors: processors.intersection)
   else { refuseMachine(console, "the platform does not meet section 5.2") }
   let hold = holdSecondaryProcessors(processors, console)
   console.line("tarboot: platform admitted")
@@ -278,8 +287,6 @@ public func payloadMain(
   }
   let archive = physical(object.archive)
   let signature = physical(object.signature)
-
-  let securityFloor = root.securityFloor()
 
   // Boot information the kernel receives; preparation fills the rest.
   var info = emptyBootInfo()

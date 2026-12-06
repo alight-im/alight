@@ -276,6 +276,9 @@ private final class StartupFixture {
     let info = try #require(kernel.info(memory))
     #expect(info.size == 2 * pageSize && info.objectId == kernel.koid(memory))
     #expect(info.options.isEmpty && info.parentId == 0)
+    // The typed convenience asks the generic object service for exactly the
+    // same version-1 record and decodes all of it.
+    #expect(try tessera.memoryInfo(memory) == info)
 
     // New memory reads as zero; a write that crosses the page boundary
     // comes back exactly.

@@ -275,6 +275,147 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   }
 }
 
+
+/// TPM2_PCR_Event follows the reference TPM contract: the TPM itself hashes
+/// the event bytes for its SHA-256 bank, returns that digest and extends the
+/// selected resettable application PCR.
+@Test func tpmPcrEventHashesEventAndExtendsItExactly() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let event = Array("measure this".utf8)
+  let eventCommand = command(
+    0x8002, 0x13c,
+    be(23, 4) + passwordArea([]) + be(UInt64(event.count), 2) + event)
+  let response = tpm.execute(eventCommand)
+  #expect(word(response, 6, 4) == 0)
+  let eventDigest = TPM2SHA256.hash(event)
+  #expect(word(response, 14, 4) == 1)
+  #expect(word(response, 18, 2) == 0x000b)
+  #expect(Array(response[20..<52]) == eventDigest)
+  #expect(Array(response[20..<52]) != TPM2SHA256.hash([UInt8](repeating: 0, count: event.count)))
+
+  let read = tpm.execute(command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 0, 0x80]))
+  #expect(word(read, 6, 4) == 0)
+  #expect(Array(read[30..<62]) == TPM2SHA256.hash([UInt8](repeating: 0, count: 32) + eventDigest))
+}
+
+/// A NULL PCR handle makes TPM2_PCR_Event a hashing oracle without PCR
+/// authority; malformed event data changes neither the PCR nor the
+/// result into a partial event.
+@Test func tpmPcrEventNullHandleHashesWithoutExtendingAndMalformedInputHasNoEffect() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let event: [UInt8] = [1, 2, 3, 4]
+  let nullEvent = command(
+    0x8002, 0x13c,
+    be(0x4000_0007, 4) + passwordArea([]) + be(UInt64(event.count), 2) + event)
+  let response = tpm.execute(nullEvent)
+  #expect(word(response, 6, 4) == 0)
+  #expect(Array(response[20..<52]) == TPM2SHA256.hash(event))
+
+  let before = tpm.execute(command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 0, 0x80]))
+  let malformed = command(
+    0x8002, 0x13c,
+    be(23, 4) + passwordArea([]) + be(1025, 2) + [UInt8](repeating: 0, count: 1025))
+  #expect(word(tpm.execute(malformed), 6, 4) != 0)
+  let after = tpm.execute(command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 0, 0x80]))
+  #expect(Array(after[30..<62]) == Array(before[30..<62]))
+}
+
+/// TPM2_PCR_Reset clears exactly the PCRs the PC Client allocation exposes
+/// to locality zero. Static RTM PCR 0 keeps its measurement history, while
+/// debug PCR 16 and application PCR 23 return to zero.
+@Test func tpmPcrResetHonoursLocalityZeroResetMatrix() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let digest = [UInt8](repeating: 0x77, count: 32)
+  for pcr: UInt8 in [0, 16, 23] {
+    #expect(word(tpm.execute(extendPcrCommand(pcr, digest: digest)), 6, 4) == 0)
+  }
+  func reset(_ pcr: UInt32) -> [UInt8] {
+    tpm.execute(command(0x8002, 0x13d, be(UInt64(pcr), 4) + passwordArea([])))
+  }
+  #expect(word(reset(0), 6, 4) != 0)
+  #expect(word(reset(16), 6, 4) == 0)
+  #expect(word(reset(23), 6, 4) == 0)
+
+  let selection: [UInt8] = [1, 0, 0x81]
+  let read = tpm.execute(command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3] + selection))
+  #expect(word(read, 6, 4) == 0)
+  let extendedZero = TPM2SHA256.hash([UInt8](repeating: 0, count: 32) + digest)
+  #expect(Array(read[30..<62]) == extendedZero)
+  #expect(Array(read[64..<96]) == [UInt8](repeating: 0, count: 32))
+  #expect(Array(read[98..<130]) == [UInt8](repeating: 0, count: 32))
+}
+
+/// TPM2_Hash is the TPM's SHA-256 oracle. Non-NULL hierarchy tickets use
+/// that hierarchy's generated proof and the exact reference HMAC input;
+/// generated-value input is unsafe and therefore receives the empty ticket.
+@Test func tpmHashProducesSha256AndArchitecturalHashcheckTickets() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let data = Array("abc".utf8)
+  func hash(_ data: [UInt8], hierarchy: UInt32) -> [UInt8] {
+    tpm.execute(command(
+      0x8001, 0x17d,
+      be(UInt64(data.count), 2) + data + be(0x000b, 2) + be(UInt64(hierarchy), 4)))
+  }
+  let nullResponse = hash(data, hierarchy: 0x4000_0007)
+  #expect(word(nullResponse, 6, 4) == 0)
+  #expect(word(nullResponse, 10, 2) == 32)
+  #expect(Array(nullResponse[12..<44]) == TPM2SHA256.hash(data))
+  #expect(word(nullResponse, 44, 2) == 0x8024)
+  #expect(word(nullResponse, 46, 4) == 0x4000_0007)
+  #expect(word(nullResponse, 50, 2) == 0)
+
+  // HMAC key 00..1f over TPM_ST_HASHCHECK || SHA256 || TPM2B_DIGEST(sha256("abc")),
+  // independently pinned against RFC 2104 HMAC-SHA256.
+  let platformResponse = hash(data, hierarchy: 0x4000_000c)
+  #expect(word(platformResponse, 6, 4) == 0)
+  #expect(word(platformResponse, 46, 4) == 0x4000_000c)
+  #expect(word(platformResponse, 50, 2) == 32)
+  #expect(Array(platformResponse[52..<84]).map { String(format: "%02x", $0) }.joined() == "a5d274adb36f06b03df6987d3991ffbf1f04adecfe84378a3121bbd63f07c144")
+
+  let generated: [UInt8] = [0xff, 0x54, 0x43, 0x47, 0]
+  let unsafeResponse = hash(generated, hierarchy: 0x4000_000c)
+  #expect(word(unsafeResponse, 6, 4) == 0)
+  #expect(word(unsafeResponse, 46, 4) == 0x4000_0007)
+  #expect(word(unsafeResponse, 50, 2) == 0)
+
+  var writer = StateWriter()
+  tpm.encodeState(into: &writer)
+  let freshEntropy = TPMEntropy((64..<128).map(UInt8.init))
+  var restored = try #require(tpmFixture(entropy: freshEntropy))
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+  let restoredResponse = restored.execute(command(
+    0x8001, 0x17d,
+    be(UInt64(data.count), 2) + data + be(0x000b, 2) + be(0x4000_000c, 4)))
+  #expect(Array(restoredResponse[52..<84]) == Array(platformResponse[52..<84]))
+  #expect(freshEntropy.calls.isEmpty)
+
+  let invalidHierarchy = tpm.execute(command(
+    0x8001, 0x17d,
+    be(UInt64(data.count), 2) + data + be(0x000b, 2) + be(0x4000_0002, 4)))
+  #expect(word(invalidHierarchy, 6, 4) != 0)
+}
+
+/// TPM2_GetTestResult reports the observable self-test state rather than
+/// implying success before TPM2_SelfTest ran.
+@Test func tpmGetTestResultFollowsSelfTestExecution() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let before = tpm.execute(command(0x8001, 0x17c, []))
+  #expect(word(before, 6, 4) == 0)
+  #expect(word(before, 10, 2) == 0)
+  #expect(word(before, 12, 4) != 0)
+  #expect(word(tpm.execute(command(0x8001, 0x143, [1])), 6, 4) == 0)
+  let after = tpm.execute(command(0x8001, 0x17c, []))
+  #expect(word(after, 6, 4) == 0)
+  #expect(word(after, 10, 2) == 0)
+  #expect(word(after, 12, 4) == 0)
+}
+
 @Test func tpmCapabilitiesExposeExactlyTheImplementedProfile() throws {
   var tpm = try #require(tpmFixture())
   _ = tpm.execute(startupClear())
@@ -308,9 +449,9 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
 
   let commandReply = capability(2, 0, 32)
   let commandCount = Int(word(commandReply, 15, 4))
-  #expect(commandCount == 11)
+  #expect(commandCount == 15)
   let commands = Set((0..<commandCount).map { word(commandReply, 19 + $0 * 4, 4) & 0xffff })
-  #expect(commands == [0x134, 0x137, 0x143, 0x144, 0x145, 0x14e, 0x169, 0x17a, 0x17b, 0x17e, 0x182])
+  #expect(commands == [0x134, 0x137, 0x13c, 0x13d, 0x143, 0x144, 0x145, 0x14e, 0x169, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x182])
 }
 
 /// TPM2_Shutdown is not the machine reset that permits TPM2_Startup again:

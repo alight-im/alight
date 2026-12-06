@@ -12,7 +12,7 @@ private final class SealingKeyring {
   var keyring: KernelKeyring
 
   init(capacity: Int = 8) {
-    storage = .allocate(capacity: capacity)
+    storage = .allocate(capacity: capacity + 1)
     keyring = KernelKeyring(storage: storage)!
   }
 

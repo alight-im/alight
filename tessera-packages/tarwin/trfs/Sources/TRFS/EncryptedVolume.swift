@@ -7,10 +7,19 @@
 /// volume. It lets the encrypted-media adapters reject a key/geometry binding
 /// attached to the wrong partition before any key is used.
 public protocol TrfsRetiredBlockIO {
+  /// Number of 4 KiB sectors in the exact partition view.
   var blocks: UInt64 { get }
+  /// Trusted partition identity asserted outside volume-controlled bytes.
   var partition: TrfsPartitionIdentity { get }
+  /// Move one terminally retired ciphertext transfer to or from a physical span.
+  ///
+  /// The result is a byte count only after DMA retirement, revocation and cache
+  /// maintenance. Nil means failure or uncertainty; retrying inside the media
+  /// adapter is forbidden because it cannot know the device did not complete it.
   func transfer(_ block: UInt64, physical: UInt64, count: Int, read: Bool) -> Int?
+  /// Make prior writes stable before returning true.
   func flush() -> Bool
+  /// Erase a private plaintext or ciphertext span without exposing it to the driver.
   func erase(_ bytes: UnsafeMutableRawBufferPointer)
   /// A write of one sector that returns its length only once the sector is
   /// on stable media, with the same retirement rule as `transfer`.
@@ -39,6 +48,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
   /// opaque facts lets the mount owner audit epoch rotation without making the
   /// key reference transferable or exportable.
   public let binding: TrfsVolumeCryptoBinding
+  /// Number of sectors visible to TRFS after geometry binding.
   public var blocks: UInt64 { io.blocks }
   // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   @unsafe public init?(
@@ -133,6 +143,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
 public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   private let io: IO, pin: SectorPin
   public let binding: TrfsVolumeCryptoBinding
+  /// Number of sectors visible to TRFS after controller geometry binding.
   public var blocks: UInt64 { io.blocks }
 
   // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.

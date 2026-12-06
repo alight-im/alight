@@ -76,6 +76,23 @@ extension LibTessera {
     ).first
   }
 
+  /// Reads one fixed-size version-1 `Object.info` record. The typed query
+  /// helpers share this exact contract: they ask for the record's topic at
+  /// version 1 and require the kernel to write the complete version-1
+  /// record. A shorter answer is not partially decoded, and a longer one is
+  /// not silently truncated into a value of the wrong schema.
+  @inline(__always)
+  mutating func objectRecord<Record>(
+    _ handle: Handle, topic: UInt32, byteCount: Int,
+    decode: (UnsafeRawBufferPointer) -> Record
+  ) throws(TesseraError) -> Record {
+    try withRecord(byteCount) { (bytes) throws(TesseraError) in
+      let written = try objectInfo(handle, topic: topic, version: 1, out: bytes)
+      guard written == UInt64(byteCount) else { throw TesseraError(.badState, subsystem: .kernel) }
+      return decode(UnsafeRawBufferPointer(bytes))
+    }
+  }
+
   /// Names are at most 64 bytes of UTF-8; longer is refused before entry.
   public mutating func objectSetName(_ handle: Handle, name: UnsafeRawBufferPointer)
     throws(TesseraError)

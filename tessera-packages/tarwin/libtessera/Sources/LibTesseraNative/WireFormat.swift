@@ -152,8 +152,16 @@ public struct MessageEncoder {
   }
 
   /// Opens a Vector<T>: write the element count, then put each element,
-  /// then `endVector()`.
-  public mutating func beginVector(count elements: Int) { put(UInt64(elements)) }
+  /// then `endVector()`. A negative count is invalid input; it is latched as
+  /// an overflow so `finish()` refuses the message rather than trapping or
+  /// emitting a huge wire count.
+  public mutating func beginVector(count elements: Int) {
+    guard elements >= 0 else {
+      overflowed = true
+      return
+    }
+    put(UInt64(elements))
+  }
 
   /// Pads the elements of a vector to the 8-byte boundary.
   public mutating func endVector() { _ = reserve(0, alignment: 8) }

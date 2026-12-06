@@ -153,6 +153,21 @@ public struct JobInfo: Equatable, Sendable {
 }
 
 extension LibTessera {
+  /// The process's fixed version-1 `Object.info` record, typed as
+  /// `ProcessInfo`.
+  public mutating func processInfo(_ process: Handle) throws(TesseraError) -> ProcessInfo {
+    try objectRecord(process, topic: ProcessInfo.topic, byteCount: ProcessInfo.byteCount) {
+      ProcessInfo(wire: $0)
+    }
+  }
+
+  /// The job's fixed version-1 `Object.info` record, typed as `JobInfo`.
+  public mutating func jobInfo(_ job: Handle) throws(TesseraError) -> JobInfo {
+    try objectRecord(job, topic: JobInfo.topic, byteCount: JobInfo.byteCount) {
+      JobInfo(wire: $0)
+    }
+  }
+
   /// Asks the Launcher to start `executable`. The initial handles are moved
   /// into the child. The completion has kind `Launch`: result0 is the
   /// child's Process handle, result1 the channel to it, aux its process id.

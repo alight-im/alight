@@ -21,6 +21,10 @@ public struct QueuedServiceWaitSlot {
   public init() {}
 }
 
+/// The outcome of recording one blocked blocking-`Channel.call` caller in
+/// `QueuedServiceWaits` before its request is queued (IP-050). Room for the
+/// record is checked before anything is sent, so a `noSpace` refusal means
+/// nothing was sent and the caller was never blocked.
 public enum QueuedServiceWaitAdmission: Equatable {
   case admitted
   /// The (service, transaction) pair already has a blocked caller.
@@ -29,6 +33,10 @@ public enum QueuedServiceWaitAdmission: Equatable {
   case invalid
 }
 
+/// The outcome of a server thread dequeueing a queued request in
+/// `Service.receive`: whether the blocked caller's class now reaches the
+/// server through the propagation graph. `notWaiting` is the ordinary answer
+/// for asynchronous calls and already-ended waits, which lend nothing.
 public enum QueuedServiceWaitServe: Equatable {
   /// The caller's class now reaches the server thread and everything that
   /// thread in turn waits on.

@@ -34,7 +34,8 @@ import TarwinUpdate
 /// The first way reconstructing a train package from a mirror fails past
 /// the discovery, transport and publication contracts themselves.
 public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
-  /// The host, release prefix or output arguments cannot be used.
+  /// The host, document root, release prefix or output arguments cannot be
+  /// used.
   case invalidArguments(String)
   /// The output path already exists; reconstruction never replaces output.
   case outputConflict(String)
@@ -239,18 +240,19 @@ private func fetchedEditionInventory(
 
 /// Reconstruct the canonical train package archive of one release from the
 /// objects and metadata a mirror serves, validating the assembled
-/// publication with the caller's validation closure. Internal: tests drive
-/// fixture authorities through the authority form; production callers use
-/// the explicit-trust options form.
+/// publication with the caller's validation closure. `root` is the mirror's
+/// document-root URL path and `releasePrefix` the catalog-relative prefix
+/// inside it. Internal: tests drive fixture authorities through the
+/// authority form; production callers use the explicit-trust options form.
 func fetchTrainMirrorPackage(
-  host: String, port: UInt16, releasePrefix: String, output: String,
-  validate: (URL) throws -> TrainPublicationReport
+  host: String, port: UInt16, root: String = "/", releasePrefix: String,
+  output: String, validate: (URL) throws -> TrainPublicationReport
 ) throws -> TrainMirrorFetchReport {
-  guard validMirrorFetchPath(host), validMirrorFetchPath(releasePrefix),
-    releasePrefix.hasPrefix("/"), releasePrefix.hasSuffix("/")
+  guard validMirrorFetchPath(host), validCatalogPrefix(root),
+    validCatalogPrefix(releasePrefix)
   else {
     throw TrainMirrorFetchError.invalidArguments(
-      "host or release prefix cannot appear in a request")
+      "host, document root or release prefix cannot appear in a request")
   }
   guard !FileManager.default.fileExists(atPath: output) else {
     throw TrainMirrorFetchError.outputConflict(output)
@@ -260,8 +262,9 @@ func fetchTrainMirrorPackage(
   // object tree carries and binds the package the reconstruction must
   // reproduce. Installation trust is established from the signed objects
   // themselves after they are fetched, never from this record.
+  let servedReleasePrefix = root + String(releasePrefix.dropFirst())
   let metadataBytes = try mirrorDocumentFetch(
-    host: host, port: port, path: releasePrefix + "train.trm")
+    host: host, port: port, path: servedReleasePrefix + "train.trm")
   let metadata = try decodeTrainReleaseMetadata(metadataBytes)
   var deltaBases: [Digest256] = []
   var seenBases = Set<String>()
@@ -278,7 +281,7 @@ func fetchTrainMirrorPackage(
     return false
   }
 
-  let objectPrefix = releasePrefix + "objects/"
+  let objectPrefix = servedReleasePrefix + "objects/"
   let staging = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: staging) }
@@ -412,11 +415,12 @@ func fetchTrainMirrorPackage(
 /// authority. Internal: tests drive fixture authorities through it.
 @discardableResult
 func fetchTrainMirrorPackage(
-  host: String, port: UInt16, releasePrefix: String, output: String,
-  authority: TrainPackageAuthority, securityFloor: UInt64 = 0
+  host: String, port: UInt16, root: String = "/", releasePrefix: String,
+  output: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainMirrorFetchReport {
   try fetchTrainMirrorPackage(
-    host: host, port: port, releasePrefix: releasePrefix, output: output
+    host: host, port: port, root: root, releasePrefix: releasePrefix,
+    output: output
   ) { staging in
     try validateTrainPublication(
       directory: staging, authority: authority, securityFloor: securityFloor)
@@ -424,12 +428,15 @@ func fetchTrainMirrorPackage(
 }
 
 /// Reconstruct the canonical train package archive of one release from the
-/// mirror serving it, under explicit installation trust. The release
-/// prefix is the catalog layout prefix the release is published under,
-/// starting and ending with `/`: the metadata document is fetched from
-/// `<prefix>train.trm` and every object through the device's own HTTP/1.1
-/// range transport from `<prefix>objects/`, exactly as a device fetches
-/// them. The assembled publication authenticates exactly as
+/// mirror serving it, under explicit installation trust. `root` is the
+/// mirror document root's URL path, starting and ending with `/`; `/` is
+/// the server root. The release prefix is the catalog layout prefix the
+/// release is published under inside that root, also starting and ending
+/// with `/`. The metadata document is fetched from `train.trm` below the
+/// release prefix below the document root, and every object is fetched
+/// through the device's own HTTP/1.1 range transport from that prefix's
+/// `objects/` tree, exactly as a device fetches them. The assembled
+/// publication authenticates exactly as
 /// `validateTrainPublication` authenticates a served directory before one
 /// output byte is written, the canonical archive is reproduced from those
 /// authenticated bytes, and the reproduction must be exactly the package
@@ -438,12 +445,13 @@ func fetchTrainMirrorPackage(
 /// must not already exist and is published atomically by the pack contract.
 @discardableResult
 public func fetchTrainMirrorPackage(
-  host: String, port: UInt16, releasePrefix: String, output: String,
-  options: TrainPublicationValidationOptions
+  host: String, port: UInt16, root: String = "/", releasePrefix: String,
+  output: String, options: TrainPublicationValidationOptions
 ) throws -> TrainMirrorFetchReport {
   try validatedOptions(options)
   return try fetchTrainMirrorPackage(
-    host: host, port: port, releasePrefix: releasePrefix, output: output
+    host: host, port: port, root: root, releasePrefix: releasePrefix,
+    output: output
   ) { staging in
     try validateTrainExtraction(extraction: staging, options: options)
   }

@@ -119,14 +119,16 @@ private func removeMirrorFetchFixture(_ fixture: MirrorFetchFixture) {
 }
 
 private func serveMirrorFetch(
-  _ fixture: MirrorFetchFixture, mutate: (MirrorServer) -> Void = { _ in }
+  _ fixture: MirrorFetchFixture, documentRoot: String = "/",
+  mutate: (MirrorServer) -> Void = { _ in }
 ) throws -> MirrorServer {
   let server = MirrorServer(prefix: "/")
   let inside = String(fixture.releasePrefix.dropFirst())
+  let publishedPrefix = String((documentRoot + inside).dropFirst())
   for (name, bytes) in fixture.objects {
-    server.publish(inside + name, bytes: bytes)
+    server.publish(publishedPrefix + name, bytes: bytes)
   }
-  server.publish(inside + "train.trm", bytes: fixture.encodedMetadata)
+  server.publish(publishedPrefix + "train.trm", bytes: fixture.encodedMetadata)
   mutate(server)
   try server.start()
   return server
@@ -134,10 +136,12 @@ private func serveMirrorFetch(
 
 final class MirrorFetchTests: XCTestCase {
   private func fetch(
-    _ fixture: MirrorFetchFixture, server: MirrorServer, output: String
+    _ fixture: MirrorFetchFixture, server: MirrorServer, output: String,
+    documentRoot: String = "/"
   ) throws -> TrainMirrorFetchReport {
     try fetchTrainMirrorPackage(
-      host: "127.0.0.1", port: server.port, releasePrefix: fixture.releasePrefix,
+      host: "127.0.0.1", port: server.port, root: documentRoot,
+      releasePrefix: fixture.releasePrefix,
       output: output, authority: fixture.package.authority)
   }
 
@@ -165,6 +169,39 @@ final class MirrorFetchTests: XCTestCase {
     let original = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
     let reproduced = try XCTUnwrap(FileManager.default.contents(atPath: output))
     XCTAssertEqual(reproduced, original)
+  }
+
+  func testFetchReconstructsFromANonRootDocumentTree() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture, documentRoot: "/mirror/")
+    defer { server.stop() }
+    let output = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: output) }
+
+    let report = try fetch(fixture, server: server, output: output, documentRoot: "/mirror/")
+
+    XCTAssertEqual(report.packageDigest, fixture.metadata.packageDigest)
+    let original = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+    let reproduced = try XCTUnwrap(FileManager.default.contents(atPath: output))
+    XCTAssertEqual(reproduced, original)
+  }
+
+  func testFetchRejectsADocumentRootOutsideTheCatalogUrlContract() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture, documentRoot: "/mirror/")
+    defer { server.stop() }
+
+    XCTAssertThrowsError(
+      try fetch(
+        fixture, server: server, output: fetchOutputPath(), documentRoot: "/../")
+    ) { error in
+      guard case TrainMirrorFetchError.invalidArguments = error else {
+        XCTFail("expected invalidArguments, got \(error)")
+        return
+      }
+    }
   }
 
   func testFetchReproducesAFormatVersionOneArchive() throws {

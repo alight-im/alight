@@ -1,9 +1,17 @@
-// The caller serializes volume access. The private 4 KiB scratch page stays
-// mapped and exclusive until the volume is released; it is never driver DMA.
+/// Whole-sector media underneath one serialized TRFS volume.
+///
+/// The caller serializes volume access. The private 4 KiB scratch page stays
+/// mapped and exclusive until the volume is released; it is never driver DMA.
+/// Implementations must report only terminally completed transfers: a failed
+/// or uncertain transfer is never repaired into success by this protocol.
 public protocol TrfsMedia {
+  /// Number of 4 KiB sectors in the exact partition geometry admitted at mount.
   var blocks: UInt64 { get }
+  /// Read one complete sector, returning false without fabricating zeros on failure.
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
+  /// Write one complete sector, returning false when the transfer failed or is uncertain.
   func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool
+  /// Make all prior writes stable before returning true.
   func flush() -> Bool
   /// Write one sector and return only once it, and nothing else, is known to
   /// be on stable media: a forced-unit-access write where the device has
@@ -18,13 +26,24 @@ public protocol TrfsMedia {
 }
 
 extension TrfsMedia {
+  /// Default durable publication write for devices without forced unit access.
+  ///
+  /// This is a write followed by a flush. Devices with a true durable-write
+  /// command should override it so the anchor reaches stable media as one
+  /// operation.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     unsafe write(block, from: bytes) && flush()
   }
+  /// Default for devices with no discard operation.
   @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool { false }
 }
 
+/// A 256-bit authenticated content digest stored as four little-endian words.
+///
+/// A digest is evidence over exact plaintext bytes. It is never a capability
+/// and never authorizes access by itself; callers also carry object identity,
+/// rights and publication context where those are required.
 public struct TrfsDigest: Equatable {
   let a, b, c, d: UInt64
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
@@ -75,7 +94,13 @@ extension UnsafeMutableRawBufferPointer {
   }
 }
 
+/// An immutable head reference naming one committed snapshot of a volume.
+///
+/// The sector index is volume-internal evidence used for authentication and
+/// backward ordering. Clients retain snapshots through this package rather
+/// than trying to construct references from untrusted bytes.
 public struct TrfsSnapshot: Equatable {
+  /// SHA-256 digest of the exact head record sector.
   public let digest: TrfsDigest
   let block: UInt64
   init(_ block: UInt64, _ digest: TrfsDigest) {
@@ -116,13 +141,20 @@ struct TrfsPublication: Equatable {
   let mount, generation: UInt64
   let root: TrfsSnapshot
 }
+/// Result of resolving one directory entry in one immutable snapshot.
 public enum TrfsLookup: Equatable {
+  /// No live entry exists at the exact byte-string name.
   case absent
+  /// The entry names a regular file object ID.
   case file(UInt64)
+  /// The entry names a directory object ID.
   case directory(UInt64)
+  /// The entry names a symbolic-link object ID.
   case symlink(UInt64)
+  /// Authenticated or structural evidence is damaged; this is never absence.
   case damaged
 }
+/// TRFS object kinds visible through directory entries and attributes.
 public enum TrfsNodeKind: UInt8 {
   case file = 1
   case directory = 2
@@ -136,18 +168,29 @@ public struct TrfsExtent: Equatable {
   public let sectors: UInt64
   let mount: UInt64
 }
+/// Result of asking whether one file owns a reserved extent.
 public enum TrfsExtentLookup: Equatable {
+  /// No reservation is live in the selected snapshot.
   case absent
+  /// Reservation evidence is damaged; this is never absence.
   case damaged
+  /// The file owns this mount-bound extent.
   case extent(TrfsExtent)
 }
 
+/// Atomic rename semantics for file and symbolic-link objects.
 public enum TrfsRenameMode { case noReplace, replace, exchange }
 private enum TrfsParentLookup: Equatable {
   case absent
   case damaged
   case parent(UInt64)
 }
+/// Outcome classification for a logical file resize.
+///
+/// `busy` means a file-memory version pins the old size. `outOfRange` means
+/// the requested boundary violates the file-size ceiling or object shape.
+/// `noSpace` is append-only volume exhaustion, while `failed` is media or
+/// integrity failure.
 public enum TrfsResizeResult: Equatable { case ok, busy, outOfRange, noSpace, failed }
 /// Classifies the root cause of the most recent failed publication attempt.
 /// The distinction is observable at the capability boundary: running out of
@@ -161,6 +204,7 @@ public struct TrfsDirectoryEntry: Equatable {
   public let id: UInt64
   public let kind: TrfsNodeKind
   public let name: [UInt8]
+  /// Construct one copied directory-entry fact.
   public init(id: UInt64, kind: TrfsNodeKind, name: [UInt8]) {
     self.id = id
     self.kind = kind
@@ -168,6 +212,12 @@ public struct TrfsDirectoryEntry: Equatable {
   }
 }
 
+/// Serialized owner of one mounted or formatable TRFS v1 volume.
+///
+/// The value owns the media implementation and one private 4 KiB scratch page.
+/// It implements record-chain reads, copy-on-write index maintenance and the
+/// append/flush/alternate-anchor publication protocol. Namespace rights,
+/// concurrency and kernel handle ownership are deliberately above this type.
 @safe
 public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   let io: M, page: UnsafeMutableRawBufferPointer
@@ -195,12 +245,18 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   private static var nodeMagic: UInt64 { 0x0001_0000_4e46_5254 }  // TRFN
   /// Offset of a metadata record's index reference.
   static var indexAt: Int { 4056 }
+/// Immutable head of the currently selected committed snapshot, when mounted.
   public var snapshot: TrfsSnapshot? { state?.head }
   var publication: TrfsPublication? {
     guard let state, !readonly else { return nil }
     return .init(mount: incarnation, generation: state.generation, root: state.head)
   }
   var canPublish: Bool { writable != nil }
+  /// Construct a volume owner over caller-pinned, exclusive 4 KiB scratch memory.
+  ///
+  /// The scratch memory must remain mapped, private to this volume and outside
+  /// driver DMA for the lifetime of the value. Construction does not mount or
+  /// format; callers explicitly choose `mount`, `mountSystem` or `formatBlank`.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   @unsafe public init?(media: M, scratch: UnsafeMutableRawBufferPointer) {
     guard media.blocks >= 4, scratch.count == 4096, unsafe scratch.baseAddress != nil else { return nil }
@@ -257,7 +313,9 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     install(a, readonly: expected != nil)
     return true
   }
-  /// Consume one boot attempt. The caller takes the expected hash from the
+  /// Consume the one measured system-mount attempt.
+  ///
+  /// The caller takes the expected hash from the
   /// verified slot's immutable boot set. Its measurement provider must commit
   /// the digest to PCR 11 and publish the matching log event before success.
   public mutating func mountSystem(

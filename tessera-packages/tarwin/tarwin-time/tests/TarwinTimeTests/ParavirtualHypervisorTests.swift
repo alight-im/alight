@@ -27,6 +27,7 @@ import Testing
     let presence = try #require(ParavirtualHypervisor.x64(cpuid: tarwinHostCpuid))
     #expect(presence.tarwin)
     #expect(presence.clock && presence.stealTime && presence.kick && presence.yield)
+    #expect(presence.stableClock)
     #expect(presence.featureBase == ParavirtualGuestABI.x64CompatibleBase)
   }
 
@@ -71,6 +72,7 @@ import Testing
     #expect(!presence.tarwin)
     #expect(presence.stealTime)
     #expect(!presence.clock && !presence.kick && !presence.yield)
+    #expect(!presence.stableClock)
     #expect(presence.featureBase == stackedBase)
 
     // The signature alone is not enough: when the block's maximum leaf does

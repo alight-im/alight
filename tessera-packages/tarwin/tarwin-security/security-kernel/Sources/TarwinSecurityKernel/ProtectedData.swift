@@ -95,8 +95,10 @@ public struct ProtectedDataLayout: Equatable, Sendable {
     func pages(_ words: Int) -> Int {
       words / pageWordCount + (words % pageWordCount == 0 ? 0 : 1)
     }
-    let imagePages = pages(imageCapacity * CodeSigningRecord.wordCount)
-    let processPages = pages(processCapacity * EntitlementRecord.wordCount)
+    // Capacities count usable records. Backing record zero of each chained
+    // table is the sacrificial speculation target and still occupies space.
+    let imagePages = pages((imageCapacity + 1) * CodeSigningRecord.wordCount)
+    let processPages = pages((processCapacity + 1) * EntitlementRecord.wordCount)
     let recordPages = imagePages + processPages + 1
     let tableWords = pageTablePageCount.multipliedReportingOverflow(by: pageWordCount)
     let recordWords = recordPages.multipliedReportingOverflow(by: pageWordCount)
@@ -131,9 +133,9 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
 
   public let resources: ProtectedResourceDirectory
 
-  /// Protected data for `imageLinks.count` loaded image instances,
-  /// `processLinks.count` processes, the resource directory `resources`, and
-  /// no page-table pages.
+  /// Protected data whose backing link storage has `imageLinks.count` and
+  /// `processLinks.count` entries; usable capacity is one less in each table
+  /// because backing slot zero is reserved for speculation-safe indexing.
   public init?(
     port: Port, resources directoryLayout: ResourceRightsDirectoryLayout,
     state: UnsafeMutablePointer<ProtectedDataState>,
@@ -146,9 +148,10 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       processLinks: processLinks, writers: writers, pageTablePageCount: 0)
   }
 
-  /// Protected data for `imageLinks.count` loaded image instances,
-  /// `processLinks.count` processes, the resource directory `resources` and
-  /// `pageTablePageCount` pages of translation tables, over the port's run,
+  /// Protected data whose backing link storage has `imageLinks.count` and
+  /// `processLinks.count` entries (usable capacity is one less), the
+  /// resource directory `resources` and `pageTablePageCount` pages of
+  /// translation tables, over the port's run,
   /// which must hold zeroes. `state` (uninitialized), the links and `writers`
   /// (uninitialized, one per CPU of the port) are kernel memory the caller
   /// keeps pinned for the life of the kernel; every copy of the value shares
@@ -164,7 +167,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   ) {
     guard
       let layout = ProtectedDataLayout(
-        imageCapacity: imageLinks.count, processCapacity: processLinks.count,
+        imageCapacity: imageLinks.count - 1, processCapacity: processLinks.count - 1,
         pageWordCount: port.pageWordCount, pageTablePageCount: pageTablePageCount),
       port.wordCount >= layout.wordCount, port.cpuCount > 0, writers.count == port.cpuCount,
       let directory = ProtectedResourceDirectory(

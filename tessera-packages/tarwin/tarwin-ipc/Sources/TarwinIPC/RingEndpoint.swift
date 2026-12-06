@@ -1,10 +1,18 @@
 import Synchronization
 
+/// One 64-byte ring record copied out of shared memory: thirty-two
+/// little-endian words. Copying once before interpreting is what keeps a
+/// malicious or racing peer from changing the operands mid-validation;
+/// the record in hand is the operation, whatever the shared bytes do next.
 public struct RingRecord {
   public var words = InlineArray<32, UInt32>(repeating: 0)
   public init() {}
 }
 
+/// The outcome of one step of a ring endpoint: a record transferred, the
+/// peer not yet caught up, or a peer whose mapping fails the wire
+/// contract. `notifyPeer` reports whether the transfer crossed the peer's
+/// idle flag, which is the one condition a notification may be sent on.
 public enum RingStep: Equatable {
   case transferred(notifyPeer: Bool)
   case wait, invalidPeer, wrongSide
@@ -172,12 +180,19 @@ public struct RingEndpoint: ~Copyable {
   }
 }
 
+/// Why a kernel consumption pass over a submission ring stopped: the
+/// producer went idle or caught up, a backend answered capacity and the
+/// record stays in the ring, the pass spent its bounded budget, or the
+/// peer's mapping is terminally invalid.
 public enum SubmissionStop {
   case idle, capacity, budget, invalidPeer
   /// Never produced; see `RingStep.exhausted`.
   case exhausted
 }
 
+/// The tally of one consumption pass: how many records were carried out,
+/// whether the peer must be notified and why the pass stopped. The caller
+/// acts on the notification after the ring's locks are dropped.
 public struct SubmissionBatch {
   public let count: UInt32
   public let notifyPeer: Bool

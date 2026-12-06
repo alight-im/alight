@@ -151,19 +151,21 @@ public func socChainEvidence<S: ByteSource>(_ tree: S) -> SoCChainEvidence? {
 /// The section 5.2 facts of a SoC platform: the chain's declarations joined
 /// with what the payload observed. `memoryBytes` is the sum of the device
 /// tree's memory banks; `rootOfTrust` is true only when the payload itself
-/// exchanged commands with a TPM 2.0 or DICE secure element (which carries
-/// the monotonic counters and sealed storage the row requires);
-/// `entropySource` only when the payload drew bytes from a hardware source.
-/// A raw payload exists for phones and tablets, so the platform is mobile.
+/// exchanged commands with a TPM 2.0 or DICE secure element;
+/// `monotonicCounter` and `sealedStorage` only when those exact root-of-trust
+/// objects answered their evidence commands; `entropySource` only when the
+/// payload drew bytes from a hardware source. A raw payload exists for phones
+/// and tablets, so the platform is mobile.
 public func socPlatformFacts(
-  chain: SoCChainEvidence, memoryBytes: UInt64, rootOfTrust: Bool, entropySource: Bool
+  chain: SoCChainEvidence, memoryBytes: UInt64, rootOfTrust: Bool,
+  monotonicCounter: Bool, sealedStorage: Bool, entropySource: Bool
 ) -> PlatformFacts {
   PlatformFacts(
     mobile: true, uefi: false, verified: chain.verifiedBoot,
     firmwareMajor: 0, firmwareMinor: 0,
     tableMajor: chain.treeMajor, tableMinor: chain.treeMinor,
     iommuCoversAll: chain.iommuCoversAll, protectedRoot: rootOfTrust,
-    monotonicCounter: rootOfTrust, sealedStorage: rootOfTrust,
+    monotonicCounter: monotonicCounter, sealedStorage: sealedStorage,
     entropySource: entropySource, memoryBytes: memoryBytes,
     storageBytes: chain.storage.bytes, nvme: chain.storage.nvme,
     storageMajor: chain.storage.major, storageMinor: chain.storage.minor)

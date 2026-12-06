@@ -20,6 +20,11 @@ public func validateChannelHandleNames(
   return .allowed
 }
 
+/// The outcome of moving the handle array of one service response.
+/// `installed` and `discarded` carry how many handles were consumed, so the
+/// caller can complete the exact byte and handle counts the response
+/// completion reports; the refusal cases mirror the transport's validation
+/// and leave ownership where the failure semantics put it.
 public enum ChannelResponseHandleMove: Equatable {
   case installed(Int)
   case discarded(Int)

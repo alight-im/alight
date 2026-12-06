@@ -2,11 +2,20 @@ import Synchronization
 import TarwinIPC
 import TarwinObject
 
+/// What `Port.enter` established about the calling thread's position:
+/// `ready` means submissions were consumed or completions were already due
+/// and the call returns without sleeping, `wouldSleep` means the thread is
+/// enrolled to block, and `error` carries the refusal's status code.
 public enum PortEnterDecision: Equatable {
   case ready, wouldSleep
   case error(UInt32)
 }
 
+/// One deferred queue event a ring turn or port operation raises while its
+/// locks are held. Events are latched and acted on after the locks are
+/// dropped — readiness signals, observer rearming, peer doorbells, owed ring
+/// turns and terminal ring failure — so no callback re-enters a source or a
+/// port from inside the port lock.
 public enum PortQueueEvent: Equatable {
   case readiness(UInt64, UInt32)
   case rearm(UInt64, PortOperation)

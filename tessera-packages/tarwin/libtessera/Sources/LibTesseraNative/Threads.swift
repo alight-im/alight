@@ -104,6 +104,16 @@ extension LibTessera {
     try call(TarwinCall.threadId, thread.raw).first
   }
 
+  /// The thread's fixed version-1 `Object.info` record, typed as
+  /// `ThreadInfo`. This is a convenience over the generic query only in
+  /// schema selection; rights and object validity remain the kernel's
+  /// judgment.
+  public mutating func threadInfo(_ thread: Handle) throws(TesseraError) -> ThreadInfo {
+    try objectRecord(thread, topic: ThreadInfo.topic, byteCount: ThreadInfo.byteCount) {
+      ThreadInfo(wire: $0)
+    }
+  }
+
   public mutating func threadSetQos(_ thread: Handle, qos: Qos) throws(TesseraError) {
     _ = try call(TarwinCall.threadSetQos, thread.raw, UInt64(qos.rawValue))
   }

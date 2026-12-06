@@ -20,7 +20,7 @@ private final class KeyringFixture {
   var keyring: KernelKeyring
 
   init(capacity: Int = 8) {
-    storage = .allocate(capacity: capacity)
+    storage = .allocate(capacity: capacity + 1)
     keyring = KernelKeyring(storage: storage)!
   }
 
@@ -728,6 +728,26 @@ final class KeyringTests: XCTestCase {
 
     XCTAssertFalse(fixture.keyring.lock(original), "a key with no wrapped form cannot lock")
     XCTAssertEqual(fixture.tag(original, message), expected)
+  }
+
+  /// Slot zero is reserved as the sacrificial target of a transiently
+  /// mispredicted masked index: even after fills, destroys and reuse, no key
+  /// material ever enters it.
+  func testSlotZeroNeverHoldsKeyMaterial() {
+    let fixture = KeyringFixture(capacity: 2)
+    var material = rootBytes
+    for round in 0..<8 {
+      material[0] = UInt8(round + 1)
+      let first = fixture.install(material, .authentication)!
+      let second = fixture.install(material, .authentication)!
+      XCTAssertNil(fixture.install(material, .authentication), "both usable slots are full")
+      XCTAssertTrue(fixture.keyring.destroy(first))
+      XCTAssertTrue(fixture.keyring.destroy(second))
+    }
+    for byte in 0..<64 { XCTAssertEqual(fixture.storage[0].material[byte], 0) }
+    for byte in 0..<72 { XCTAssertEqual(fixture.storage[0].wrapped[byte], 0) }
+    XCTAssertEqual(fixture.keyring.liveCount, 0)
+    XCTAssertEqual(fixture.keyring.capacity, 2)
   }
 
   func testDestroyedReferenceNeverNamesALaterKey() {

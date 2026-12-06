@@ -22,6 +22,10 @@ public protocol RingPollingPolicy {
   func allowsDedicatedPolling(process: UInt64, cpu: UInt32) -> Bool
 }
 
+/// The outcome of asking the `Power` resource's policy for a dedicated
+/// polling CPU (Tarwin §10.5 rule 2). Admission is the policy's alone: the
+/// directory never second-guesses a refusal, and a grant covers the rings
+/// the process already holds when it arrives after they exist.
 public enum RingPollAdmission: Equatable {
   case admitted(RingPollGrant)
   /// The Power policy refuses this process or this CPU.
@@ -43,6 +47,10 @@ public protocol RingPollMachine {
   ) -> RingPollTurn?
 }
 
+/// How one pass of a dedicated polling CPU ended. The pass never waits for
+/// a notification: a quiet pass means a whole round of the process's rings
+/// consumed nothing, so the loop relaxes the CPU and starts the next pass,
+/// and `unassigned` hands the CPU back to the scheduler.
 public enum RingPollPass: Equatable {
   /// No process holds this CPU; it returns to the scheduler.
   case unassigned

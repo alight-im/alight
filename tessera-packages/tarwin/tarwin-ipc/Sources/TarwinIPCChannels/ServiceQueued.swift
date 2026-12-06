@@ -17,6 +17,10 @@ struct NoServicePageTransfers: ChannelPageTransfers {
   }
 }
 
+/// The outcome of draining one queued service request from a channel FIFO
+/// in `Service.receive`. The admission is atomic under the pair lock: either
+/// one well-formed nonzero-transaction request is consumed, or the queue
+/// head is left exactly as it was for an ordinary `Channel.read`.
 public enum ServiceQueuedReceiveResult: Equatable {
   /// One well-formed nonzero-transaction service request was dequeued. The
   /// transaction is decoded from the request header and is the exact id the

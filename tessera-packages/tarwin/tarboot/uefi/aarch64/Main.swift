@@ -119,6 +119,9 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   case let .refused(reason):
     return refuseMachine(console, reason)
   }
+  if let refusal = tarwinPlatformAdmissionRefusal(facts: facts, processors: intersection) {
+    return refuseMachine(console, platformAdmissionRefusalReason(refusal))
+  }
   guard let platform = admitTarwinPlatform(facts: facts, processors: intersection),
     var store = opened, let storage
   else { return refuseMachine(console, platformShortfall(facts)) }

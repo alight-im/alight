@@ -34,18 +34,22 @@ public protocol ProtectedRecordPages {
   func unmaskInterrupts(_ state: InterruptState)
 }
 
-/// The free chain of a record table: one link per slot, in ordinary kernel
-/// memory the caller keeps pinned for the table's life.
+/// The free chain of a record table: one link per backing slot, in ordinary
+/// kernel memory the caller keeps pinned for the table's life. Backing slot
+/// zero is never handed out: it is the sacrificial record a transiently
+/// mispredicted bounds check may read through `speculationSafeIndex`, so no
+/// live authority may occupy it (section 25.8).
 struct ProtectedSlotChain {
   private let links: UnsafeMutableBufferPointer<UInt32>
   /// One-based number of the first free slot; zero when none is free.
   private var firstFree: UInt32 = 0
 
   init?(links: UnsafeMutableBufferPointer<UInt32>) {
-    guard !links.isEmpty, links.count < Int(UInt32.max) else { return nil }
+    guard links.count >= 2, links.count < Int(UInt32.max) else { return nil }
     self.links = links
+    (links.baseAddress!).initialize(to: 0)
     var index = links.count
-    while index > 0 {
+    while index > 1 {
       index -= 1
       (links.baseAddress! + index).initialize(to: firstFree)
       firstFree = UInt32(index + 1)
@@ -120,15 +124,16 @@ public struct ProtectedCodeSigningTable: ~Copyable {
   private var chain: ProtectedSlotChain
   public private(set) var liveCount = 0
 
-  /// A table of `links.count` slots. The protected pages must hold zeros
-  /// (every slot unused) when the table is made. Nil for no slots or more
-  /// than a reference can number.
+  /// A table whose backing has `links.count` slots and whose usable
+  /// capacity is one less. The protected pages must hold zeros (every slot
+  /// unused) when the table is made. Nil when there is no usable slot or
+  /// more backing slots than a reference can number.
   public init?(links: UnsafeMutableBufferPointer<UInt32>) {
     guard let chain = ProtectedSlotChain(links: links) else { return nil }
     self.chain = chain
   }
 
-  public var capacity: Int { chain.slotCount }
+  public var capacity: Int { chain.slotCount - 1 }
 
   /// Number of protected words the table occupies.
   public var wordCount: Int { chain.slotCount * CodeSigningRecord.wordCount }
@@ -256,13 +261,14 @@ public struct ProtectedEntitlementTable: ~Copyable {
   private var chain: ProtectedSlotChain
   public private(set) var liveCount = 0
 
-  /// A table of `links.count` slots over protected pages that hold zeros.
+  /// A table whose backing has `links.count` slots and whose usable
+  /// capacity is one less, over protected pages that hold zeros.
   public init?(links: UnsafeMutableBufferPointer<UInt32>) {
     guard let chain = ProtectedSlotChain(links: links) else { return nil }
     self.chain = chain
   }
 
-  public var capacity: Int { chain.slotCount }
+  public var capacity: Int { chain.slotCount - 1 }
   public var wordCount: Int { chain.slotCount * EntitlementRecord.wordCount }
 
   private func firstWord(_ slot: UInt32) -> Int? {

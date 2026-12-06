@@ -87,6 +87,11 @@ public struct ChannelCallSlot {
   public init() {}
 }
 
+/// The outcome of reserving one asynchronous `Channel.call` transaction
+/// before the request can be observed (IP-005). `expired` means the
+/// deadline had already passed at submission: nothing is sent and the call
+/// completes at once rather than occupying a slot. `duplicate` means the
+/// transaction id is already live on this end.
 public enum ChannelCallBeginResult: Equatable {
   case reserved(ChannelCallReservation)
   case invalidTransaction
@@ -96,6 +101,11 @@ public enum ChannelCallBeginResult: Equatable {
   case expired
 }
 
+/// The outcome of matching one reply against the outstanding calls of an
+/// end. `matched` consumes the call and yields its pending completion work;
+/// `expired` means the matching call had already passed its deadline, so
+/// the reply is discarded and the call ends as Timeout instead. `none`
+/// leaves the reply as ordinary channel input.
 public enum ChannelCallMatch: Equatable {
   case none
   case matched(PendingChannelCall)

@@ -14,8 +14,11 @@ public struct CipherBlock: Equatable {
 /// Kernel-resolved, pinned key object with two distinct AES-256 schedules.
 /// No key bytes, schedules or callable cipher capability enter a driver.
 public protocol XtsCipher: ~Copyable {
+  /// Identity of the nonexportable key object this schedule was expanded from.
   var keyObject: UInt64 { get }
+  /// Encrypt one tweak block under the tweak schedule.
   mutating func encryptTweak(_ block: CipherBlock) -> CipherBlock?
+  /// Transform one data block under the data schedule in the requested direction.
   mutating func data(_ block: CipherBlock, decrypt: Bool) -> CipherBlock?
   /// Transform one whole data unit of 16-byte blocks; `tweak` is the unit's
   /// number before encryption. The ranges are equal or disjoint. False
@@ -54,6 +57,7 @@ extension XtsCipher where Self: ~Copyable {
 /// Allocator-verified contiguous physical range and its private CPU mapping.
 @safe
 public struct SectorPin {
+  /// Contiguous physical address and private CPU mapping of the same span.
   public let physical: UInt64, bytes: UnsafeMutableRawBufferPointer
   // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
   @unsafe public init?(physical: UInt64, bytes: UnsafeMutableRawBufferPointer) {
@@ -65,6 +69,11 @@ public struct SectorPin {
     unsafe self.bytes = bytes
   }
 }
+/// Terminal state of one sector-sized encrypted transfer.
+///
+/// `waiting` means DMA revocation is not yet complete, so both pins remain
+/// device-reachable and must not be touched. `failed` is terminal failure,
+/// never permission to inspect plaintext or retry the same command as success.
 public enum SectorResult: Equatable { case waiting, completed, failed, inactive }
 
 /// A one-shot transfer. Pin the key, cache and ciphertext storage through
@@ -77,6 +86,7 @@ public struct XtsSector: ~Copyable {
   private var phase: Phase = .fresh
   private var completion: Bool?
   // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
+  /// Construct a transfer only when plaintext and ciphertext pins are disjoint.
   public init?(unit: EncryptedUnit, cache: SectorPin, staging: SectorPin) {
     func separate(_ a: UInt64, _ b: UInt64, _ n: Int) -> Bool {
       (a > b ? a - b : b - a) >= UInt64(n)
@@ -100,6 +110,11 @@ public struct XtsSector: ~Copyable {
       to: (decrypt ? cache : stage).bytes, tweak: unit.tweak, decrypt: decrypt)
   }
   // Invariant: plaintext and ciphertext pins are disjoint, equal-length and live until DMA retirement.
+  /// Start the one transfer, encrypting plaintext before any device issue.
+  ///
+  /// The `issue` callback may return false only when no device access occurred
+  /// or can remain possible. Once it returns true the completion is owned by
+  /// `finish` and must not be substituted or retried as a success.
   public mutating func begin<C: XtsCipher & ~Copyable>(
     read: Bool, cipher: inout C,
     erase: (UnsafeMutableRawBufferPointer) -> Void, issue: (UInt64, UInt64, Int, Bool) -> Bool

@@ -1,6 +1,11 @@
 import TarwinIPC
 import TarwinObject
 
+/// The outcome of arming one timer, shared by the system-call and ring
+/// forms. `limit` is the per-process object quota or the fixed storage
+/// running out; `notEntitled` refuses a wake-source arming of a process
+/// without `tessera.power.wake`; `busy` is the ring backend's
+/// leave-it-in-the-ring answer when a needed lock is held elsewhere.
 public enum TimerArmResult: Equatable {
   case armed, invalidArgument, invalidHandle, wrongType, denied, notEntitled, limit
   /// Only from a ring backend: the timer was not armed, because arming it
@@ -43,6 +48,12 @@ struct TimerHeapWords {
   }
 }
 
+/// Fixed storage of one timer object in its CPU's shard: the clock its
+/// deadlines are read on, the coalescing window `[next, latest]` with its
+/// slack, the embedded heap indexes of the table's firing order and the
+/// destination of its completion. One timer has one live arming at a time;
+/// re-arming supersedes, and the superseded arming owes its Cancelled
+/// completion before the new one begins.
 public struct TimerSlot {
   fileprivate var object: UInt64 = 0
   fileprivate var port: UInt64 = 0

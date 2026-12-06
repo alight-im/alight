@@ -82,6 +82,18 @@ import Testing
   #expect(storage[40...].allSatisfy { $0 == 0x55 })
 }
 
+@Test func anEncoderRefusesANegativeVectorCountWithoutTrapping() {
+  var storage = [UInt8](repeating: 0, count: 64)
+  storage.withUnsafeMutableBytes { raw in
+    var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 0, version: 0))
+    encoder.beginVector(count: -1)
+    encoder.endVector()
+    #expect(encoder.overflowed)
+    #expect(throws: TesseraError.self) { _ = try encoder.finish() }
+  }
+  #expect(storage.allSatisfy { $0 == 0 })
+}
+
 @Test func hostileMessagesAreRefusedNotRead() throws {
   // A vector claiming more elements than the message could hold.
   var storage = [UInt8](repeating: 0, count: 64)

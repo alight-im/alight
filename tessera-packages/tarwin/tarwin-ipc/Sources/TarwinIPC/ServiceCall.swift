@@ -1,3 +1,8 @@
+/// The lifecycle of one service call transaction: waiting for a server,
+/// being served, or ended — by reply, deadline, peer close or
+/// cancellation. Only its winner completes the caller and releases any
+/// donated scheduling context; a state that is not live answers false to
+/// every later transition.
 public enum ServiceState {
   case waiting
   case serving
@@ -10,6 +15,10 @@ public enum ServiceState {
 // Owned by the service's transaction table, never shared with users. The
 // table holds the channel's lock across each transition. Only its winner
 // completes the caller and releases any donated scheduling context.
+/// One transaction in a service's call table, owned by the table and
+/// never shared with users. The table holds the channel's lock across each
+/// transition, which is what makes a reply, a deadline and a cancellation
+/// exclusive: exactly one of them moves the call out of its live state.
 public struct ServiceCall {
   public let transaction: UInt64
   public let deadline: UInt64

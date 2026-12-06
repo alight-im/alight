@@ -262,6 +262,9 @@ func withThreads(
   #expect(layout([TLSImage(template: 0, initializedBytes: 0, size: 8, alignment: 24)]) == nil)
   #expect(layout([TLSImage(template: 0, initializedBytes: 0, size: 8, alignment: 0)]) == nil)
   #expect(layout([TLSImage(template: 1, initializedBytes: 9, size: 8, alignment: 8)]) == nil)
+  // A block with initialised bytes must name the template they come from;
+  // zero is valid only for a wholly zero-filled block.
+  #expect(layout([TLSImage(template: 0, initializedBytes: 1, size: 8, alignment: 8)]) == nil)
   #expect(layout([TLSImage(template: 0, initializedBytes: 0, size: .max - 8, alignment: 8)]) == nil)
 }
 

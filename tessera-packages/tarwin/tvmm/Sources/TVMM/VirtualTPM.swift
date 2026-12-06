@@ -1,9 +1,10 @@
 // A bounded TPM 2.0 measured-boot device for one VM. The implemented profile
-// is a SHA-256 PCR bank, TPM-controlled entropy, capability discovery and the
-// ordinary/counter NV commands used by Tarwin's boot chain. Unsupported TPM
-// commands receive the architectural TPM_RC_COMMAND_CODE rather than being
-// approximated. Host entropy and platform/NV authorization values are machine
-// inputs; the device never synthesizes either.
+// is a SHA-256 PCR bank, exact PCR extend/event/reset behavior, one-shot
+// SHA-256 hashing, TPM-controlled entropy, capability discovery, self-test
+// evidence and the ordinary/counter NV commands used by Tarwin's boot chain.
+// Unsupported TPM commands receive the architectural TPM_RC_COMMAND_CODE
+// rather than being approximated. Host entropy and platform/NV authorization
+// values are machine inputs; the device never synthesizes either.
 
 public protocol VirtualTPMEntropySource: AnyObject {
   /// Return exactly count fresh bytes, or nil when the VM-scoped entropy
@@ -168,9 +169,12 @@ public struct VirtualTPM {
   private static let rcNVLocked: UInt32 = 0x148
   private static let rcNVAuthorization: UInt32 = 0x149
   private static let rcNVUninitialized: UInt32 = 0x14a
+  private static let rcNeedsTest: UInt32 = 0x153
+  private static let rcLocality: UInt32 = 0x907
   private static let rcBadTag: UInt32 = 0x01e
   private static let rcHash: UInt32 = 0x83
   private static let rcValue: UInt32 = 0x84
+  private static let rcHierarchy: UInt32 = 0x85
   private static let rcHandle: UInt32 = 0x8b
   private static let rcSize: UInt32 = 0x95
   private static let rcInsufficient: UInt32 = 0x9a
@@ -183,6 +187,10 @@ public struct VirtualTPM {
   private var initialized = false
   private var tested = false
   private var pcrUpdateCounter: UInt32 = 0
+  /// Lazily generated SHA-256 proof secrets, one per non-NULL hierarchy. They
+  /// are TPM state once generated because previously issued hash-check tickets
+  /// must remain verifiable across snapshot and migration.
+  private var hierarchyProofs: [UInt32: [UInt8]] = [:]
 
   /// `indexes` are the complete persistent NV inventory for this VM image.
   /// At most eight indexes keep enumeration and snapshot validation bounded;
@@ -286,10 +294,20 @@ public struct VirtualTPM {
     return false
   }
 
+  private static func extendAllowed(_ rawPcr: UInt64) -> Bool {
+    rawPcr < 24 && (rawPcr < 17 || rawPcr > 22)
+  }
+
+  private mutating func extendOnePcr(_ pcr: Int, digest: [UInt8]) {
+    var input = pcrs[pcr]
+    input.append(contentsOf: digest)
+    pcrs[pcr] = TPM2SHA256.hash(input)
+    pcrUpdateCounter &+= 1
+  }
+
   private mutating func extend(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
-    guard let rawPcr = tpmBE(command, 10, 4), rawPcr < 24,
-      rawPcr < 17 || rawPcr > 22
+    guard let rawPcr = tpmBE(command, 10, 4), Self.extendAllowed(rawPcr)
     else { return Self.failure(Self.parameterError(Self.rcValue, 1)) }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 14) {
@@ -304,12 +322,129 @@ public struct VirtualTPM {
       tpmBE(command, session.end, 4) == 1,
       tpmBE(command, session.end + 4, 2) == 0x000b
     else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
-    let pcr = Int(rawPcr)
-    var input = pcrs[pcr]
-    input.append(contentsOf: command[(session.end + 6)..<(session.end + 38)])
-    pcrs[pcr] = TPM2SHA256.hash(input)
+    extendOnePcr(Int(rawPcr), digest: Array(command[(session.end + 6)..<(session.end + 38)]))
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  /// TPM2_PCR_Event. As in the TPM reference implementation, the TPM itself
+  /// hashes the event bytes for every implemented PCR bank; with this
+  /// profile's one SHA-256 bank the returned list is exactly that digest.
+  /// TPM_RH_NULL hashes without extending, which is how a caller measures
+  /// event bytes without claiming PCR authority.
+  private mutating func pcrEvent(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
+    guard let rawPcr = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
+    let nullHandle: UInt64 = 0x4000_0007
+    guard rawPcr == nullHandle || Self.extendAllowed(rawPcr) else {
+      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard session.password.isEmpty else { return Self.failure(Self.rcNVAuthorization) }
+    guard session.end + 2 <= command.count, let eventSize = tpmBE(command, session.end, 2),
+      eventSize <= 1024, session.end + 2 + Int(eventSize) == command.count
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    let event = Array(command[(session.end + 2)..<command.count])
+    let digest = TPM2SHA256.hash(event)
+    if rawPcr != nullHandle { extendOnePcr(Int(rawPcr), digest: digest) }
+    var body: [UInt8] = []
+    tpmAppendBE(&body, 1, 4)
+    tpmAppendBE(&body, 0x000b, 2)
+    body.append(contentsOf: digest)
+    return Self.success(tag: 0x8002, body: body, sessions: true)
+  }
+
+  /// TPM2_PCR_Reset at the TIS locality zero exposed by tvmm. In the PC
+  /// Client allocation only the debug PCR 16 and application PCR 23 are
+  /// resettable at this locality; every static RTM and dynamic-locality PCR
+  /// keeps its measurement history.
+  private mutating func pcrReset(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
+    guard let rawPcr = tpmBE(command, 10, 4), rawPcr < 24 else {
+      return Self.failure(Self.parameterError(Self.rcHandle, 1))
+    }
+    guard rawPcr == 16 || rawPcr == 23 else { return Self.failure(Self.rcLocality) }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end == command.count, session.password.isEmpty else {
+      return Self.failure(Self.rcNVAuthorization)
+    }
+    pcrs[Int(rawPcr)] = [UInt8](repeating: 0, count: 32)
     pcrUpdateCounter &+= 1
     return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  /// TPM2_Hash for the implemented SHA-256 algorithm. A NULL hierarchy or
+  /// unsafe generated-value prefix produces the architectural empty ticket;
+  /// owner, endorsement and platform hierarchy tickets use that hierarchy's
+  /// VM-scoped proof secret and the exact reference TPM HMAC input
+  /// TPM_ST_HASHCHECK || hashAlg || TPM2B_DIGEST(digest).
+  private mutating func hashCommand(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 18, let size = tpmBE(command, 10, 2), size <= 1024
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    let end = 12 + Int(size)
+    guard end + 6 == command.count else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    guard tpmBE(command, end, 2) == 0x000b else {
+      return Self.failure(Self.parameterError(Self.rcHash, 2))
+    }
+    guard let rawHierarchy = tpmBE(command, end + 2, 4) else {
+      return Self.failure(Self.parameterError(Self.rcHierarchy, 3))
+    }
+    let hierarchy = UInt32(rawHierarchy)
+    let nullHierarchy: UInt32 = 0x4000_0007
+    let ticketHierarchies: Set<UInt32> = [0x4000_0001, 0x4000_000b, 0x4000_000c]
+    guard hierarchy == nullHierarchy || ticketHierarchies.contains(hierarchy) else {
+      return Self.failure(Self.parameterError(Self.rcHierarchy, 3))
+    }
+    let data = Array(command[12..<end])
+    let digest = TPM2SHA256.hash(data)
+    var body: [UInt8] = []
+    tpmAppendBE(&body, 32, 2)
+    body.append(contentsOf: digest)
+    tpmAppendBE(&body, 0x8024, 2)
+
+    let generatedPrefix: [UInt8] = [0xff, 0x54, 0x43, 0x47]
+    let unsafe = data.count >= 4 && Array(data[0..<4]) == generatedPrefix
+    guard hierarchy != nullHierarchy && !unsafe else {
+      tpmAppendBE(&body, UInt64(nullHierarchy), 4)
+      tpmAppendBE(&body, 0, 2)
+      return Self.success(tag: 0x8001, body: body, sessions: false)
+    }
+    let proof: [UInt8]
+    if let existing = hierarchyProofs[hierarchy] {
+      proof = existing
+    } else {
+      guard let fresh = entropy.randomBytes(32) else { return Self.failure(Self.rcFailure) }
+      hierarchyProofs[hierarchy] = fresh
+      proof = fresh
+    }
+    var ticketInput: [UInt8] = []
+    tpmAppendBE(&ticketInput, 0x8024, 2)
+    tpmAppendBE(&ticketInput, 0x000b, 2)
+    tpmAppendBE(&ticketInput, 32, 2)
+    ticketInput.append(contentsOf: digest)
+    let ticket = tvmmHmacSHA256(key: proof, chunks: [ticketInput])
+    tpmAppendBE(&body, UInt64(hierarchy), 4)
+    tpmAppendBE(&body, 32, 2)
+    body.append(contentsOf: ticket)
+    return Self.success(tag: 0x8001, body: body, sessions: false)
+  }
+
+  /// TPM2_GetTestResult. The fixed-profile self-test either completed
+  /// through TPM2_SelfTest or has not run; there is no deferred partial
+  /// test state to expose as progress.
+  private func testResult(_ command: [UInt8]) -> [UInt8] {
+    guard command.count == 10 else { return Self.failure(Self.rcCommandSize) }
+    var body: [UInt8] = []
+    tpmAppendBE(&body, 0, 2)
+    tpmAppendBE(&body, UInt64(tested ? 0 : Self.rcNeedsTest), 4)
+    return Self.success(tag: 0x8001, body: body, sessions: false)
   }
 
   private func readPcrs(_ command: [UInt8]) -> [UInt8] {
@@ -403,8 +538,9 @@ public struct VirtualTPM {
     case 2:  // TPM_CAP_COMMANDS
       let commands: [(UInt32, UInt32)] = [
         (0x134, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
-        (0x143, 0), (0x144, 0), (0x145, 0), (0x14e, 2 << 25),
-        (0x169, 1 << 25), (0x17a, 0), (0x17b, 0), (0x17e, 0), (0x182, 1 << 25),
+        (0x13c, 1 << 25), (0x13d, 1 << 25), (0x143, 0), (0x144, 0), (0x145, 0),
+        (0x14e, 2 << 25), (0x169, 1 << 25), (0x17a, 0), (0x17b, 0), (0x17c, 0),
+        (0x17d, 0), (0x17e, 0), (0x182, 1 << 25),
       ]
       let entries = commands.filter { $0.0 >= property }.map { code, attributes -> [UInt8] in
         var out: [UInt8] = []
@@ -545,10 +681,10 @@ public struct VirtualTPM {
   }
 
   /// The state a stopped machine's record holds (§24.4): the PCRs, those a
-  /// Shutdown(STATE) saved, the NV indexes' attributes and contents, and
-  /// whether the TPM has had its post-reset Startup. The inventory of
-  /// indexes and the platform authorization are the machine's configuration
-  /// and are not in it.
+  /// Shutdown(STATE) saved, the NV indexes' attributes and contents, generated
+  /// hierarchy proof secrets and whether the TPM has had its post-reset
+  /// Startup. The inventory of indexes and platform authorization are machine
+  /// configuration and are not in it.
   func encodeState(into out: inout StateWriter) {
     out.put(initialized)
     out.put(tested)
@@ -558,6 +694,11 @@ public struct VirtualTPM {
     for pcr in savedPcrs ?? [] { out.bytes += pcr }
     out.put(UInt64(nv.count), 1)
     for key in nv.keys.sorted() { nv[key]!.encodeState(into: &out) }
+    out.put(UInt64(hierarchyProofs.count), 1)
+    for key in hierarchyProofs.keys.sorted() {
+      out.put(UInt64(key), 4)
+      out.bytes += hierarchyProofs[key]!
+    }
   }
 
   /// Take a recorded state whole, or leave the TPM as it was: false for a
@@ -583,12 +724,24 @@ public struct VirtualTPM {
       indexes[key] = index
     }
     guard !reader.failed else { return false }
+    let proofCount = Int(reader.take(1))
+    guard proofCount <= 3 else { return false }
+    var proofs: [UInt32: [UInt8]] = [:]
+    for _ in 0..<proofCount {
+      let hierarchy = UInt32(reader.take(4))
+      guard [UInt32(0x4000_0001), 0x4000_000b, 0x4000_000c].contains(hierarchy),
+        proofs[hierarchy] == nil, !reader.failed
+      else { return false }
+      proofs[hierarchy] = (0..<32).map { _ in UInt8(reader.take(1)) }
+    }
+    guard !reader.failed, proofs.values.allSatisfy({ $0.count == 32 }) else { return false }
     initialized = wasInitialized
     tested = wasTested
     pcrUpdateCounter = counter
     pcrs = recorded
     savedPcrs = saved
     nv = indexes
+    hierarchyProofs = proofs
     return true
   }
 
@@ -628,6 +781,12 @@ public struct VirtualTPM {
     }
     guard initialized else { return Self.failure(Self.rcInitialize) }
     switch code {
+    case 0x13c:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return pcrEvent(command)
+    case 0x13d:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return pcrReset(command)
     case 0x145:  // TPM2_Shutdown
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       guard command.count == 12, let mode = tpmBE(command, 10, 2), mode == 0 || mode == 1 else {
@@ -654,6 +813,12 @@ public struct VirtualTPM {
     case 0x17b:
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return random(command)
+    case 0x17c:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return testResult(command)
+    case 0x17d:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return hashCommand(command)
     case 0x17a:
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return capability(command)

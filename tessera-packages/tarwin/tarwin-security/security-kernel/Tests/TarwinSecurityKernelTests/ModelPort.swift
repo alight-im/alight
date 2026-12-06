@@ -145,8 +145,8 @@ final class Fixture: @unchecked Sendable {
     port = ModelPort(
       cpuCount: cpus, pageWordCount: pageWordCount, pageCount: layout.wordCount / pageWordCount)
     state = .allocate(capacity: 1)
-    imageLinks = .allocate(capacity: images)
-    processLinks = .allocate(capacity: processes)
+    imageLinks = .allocate(capacity: images + 1)
+    processLinks = .allocate(capacity: processes + 1)
     writers = .allocate(capacity: cpus)
     guard
       let data = KernelProtectedData(

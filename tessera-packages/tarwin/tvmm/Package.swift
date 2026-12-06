@@ -7,7 +7,7 @@ let package = Package(
   products: [
     .library(name: "TVMM", targets: ["TVMM"]),
     .library(name: "AndroidAgent", targets: ["AndroidAgent"]),
-    .executable(name: "tvmm", targets: ["tvmm"]),
+    .executable(name: "tvmm", targets: ["tvmm-cli"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"),
@@ -49,10 +49,11 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
-    // `Sources/tvmm` would collide with `Sources/TVMM` on case-insensitive
-    // filesystems, so the executable's sources live under tvmm-cli.
+    // A target or source directory named exactly `tvmm` collides with the
+    // TVMM library module on case-insensitive filesystems. Keep the shipped
+    // executable product named tvmm while its module is tvmm-cli.
     .executableTarget(
-      name: "tvmm", dependencies: ["TVMMHost", "TVMMLinux"], path: "Sources/tvmm-cli"),
+      name: "tvmm-cli", dependencies: ["TVMMHost", "TVMMLinux"], path: "Sources/tvmm-cli"),
     .testTarget(
       name: "TVMMTests",
       dependencies: [

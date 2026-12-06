@@ -69,13 +69,24 @@ public struct KernelKeyring: ~Copyable {
 
   /// Take `storage` as the keyring's slots. Its memory need not be
   /// initialized; it must stay pinned and untouched by anything else for the
-  /// keyring's life. Nil for empty storage or more slots than a reference
-  /// can index.
+  /// keyring's life. Nil for fewer than two slots or more slots than a
+  /// reference can index.
+  ///
+  /// Slot zero is never a key. It is the sacrificial entry a transiently
+  /// mispredicted bounds check may read through `speculationSafeIndex`
+  /// (section 25.8), so placing a live key there would make one keyring
+  /// entry the speculation target of every out-of-range reference. The
+  /// slot is initialized as permanently spent before the free chain of
+  /// slots one onward is built.
   public init?(storage: UnsafeMutableBufferPointer<KeyringSlot>) {
-    guard !storage.isEmpty, storage.count < Int(UInt32.max) else { return nil }
+    guard storage.count >= 2, storage.count < Int(UInt32.max) else { return nil }
     slots = storage
+    var sentinel = KeyringSlot()
+    sentinel.state = slotSpent
+    sentinel.generation = UInt32.max
+    (storage.baseAddress!).initialize(to: sentinel)
     var index = storage.count
-    while index > 0 {
+    while index > 1 {
       index -= 1
       var slot = KeyringSlot()
       slot.nextFree = firstFree
@@ -84,7 +95,9 @@ public struct KernelKeyring: ~Copyable {
     }
   }
 
-  public var capacity: Int { slots.count }
+  /// The number of keys the keyring can hold. The sacrificial speculation
+  /// slot is backing storage, not key capacity.
+  public var capacity: Int { slots.count - 1 }
 
   /// Whether `bytes` is disjoint from the pinned backing storage whose
   /// slots, key material and wrapped forms this keyring borrows. The keyring

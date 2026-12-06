@@ -22,7 +22,7 @@ private final class BootKeyringStorage {
   let storage: UnsafeMutableBufferPointer<KeyringSlot>
 
   init(capacity: Int = 4) {
-    storage = .allocate(capacity: capacity)
+    storage = .allocate(capacity: capacity + 1)
     let raw = UnsafeMutableRawBufferPointer(storage)
     for index in raw.indices { raw[index] = 0 }
   }

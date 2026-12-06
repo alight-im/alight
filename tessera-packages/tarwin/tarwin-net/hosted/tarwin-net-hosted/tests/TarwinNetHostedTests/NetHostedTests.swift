@@ -239,6 +239,67 @@ final class NetHostedTests: XCTestCase {
     XCTAssertEqual(n.openCount("app"), 2)
   }
 
+  func testEndpointSocketOptionsMatchNativeSemantics() throws {
+    let n = net()
+    let listener = try n.listen(app: "app", on: v4)
+    let port = try XCTUnwrap(listener.local?.port)
+    let client = try n.connect(app: "app", to: .loopback(.v4, port: port))
+    wait(client.fd, write: true)
+    XCTAssertEqual(client.connectResult(), .some(nil))
+
+    XCTAssertFalse(try client.noDelay(), "NoDelay begins false, as in the native stack")
+    try client.setNoDelay(true)
+    XCTAssertTrue(try client.noDelay())
+    try client.setNoDelay(false)
+    XCTAssertFalse(try client.noDelay())
+
+    XCTAssertFalse(try client.keepAlive())
+    try client.setKeepAliveIdle(seconds: 5)
+    try client.setKeepAliveInterval(seconds: 2)
+    try client.setKeepAliveCount(2)
+    try client.setKeepAlive(true)
+    XCTAssertTrue(try client.keepAlive())
+    XCTAssertEqual(try client.keepAliveIdle(), 5)
+    XCTAssertEqual(try client.keepAliveInterval(), 2)
+    XCTAssertEqual(try client.keepAliveCount(), 2)
+    try client.setKeepAlive(false)
+    XCTAssertFalse(try client.keepAlive())
+    XCTAssertEqual(try client.keepAliveIdle(), 5,
+      "disabling probes does not erase independently configured timing")
+    XCTAssertThrowsError(try client.setKeepAliveIdle(seconds: 0)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+
+    try client.setHopLimit(37)
+    XCTAssertEqual(try client.hopLimit(), 37)
+    try client.setTypeOfService(32)
+    XCTAssertEqual(try client.typeOfService(), 32)
+    XCTAssertThrowsError(try client.setHopLimit(0)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try client.setTypeOfService(64)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try listener.setHopLimit(64)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+
+    let datagram = try n.datagram(app: "app", on: v4)
+    try datagram.setHopLimit(19)
+    XCTAssertEqual(try datagram.hopLimit(), 19)
+    try datagram.setTypeOfService(7)
+    XCTAssertEqual(try datagram.typeOfService(), 7)
+    XCTAssertThrowsError(try datagram.setNoDelay(true)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+
+    let datagram6 = try n.datagram(app: "app", on: .loopback(.v6))
+    try datagram6.setHopLimit(21)
+    XCTAssertEqual(try datagram6.hopLimit(), 21)
+    try datagram6.setTypeOfService(9)
+    XCTAssertEqual(try datagram6.typeOfService(), 9)
+  }
+
   func testListenerDropsFilteredPeers() throws {
     XCTAssertThrowsError(try net().listen(app: "app", on: .any(.v4))) {
       XCTAssertEqual($0 as? NetError, .denied("no server entitlement"))

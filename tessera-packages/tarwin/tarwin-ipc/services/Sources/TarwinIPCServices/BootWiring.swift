@@ -230,6 +230,11 @@ public enum BootWiring {
   }
 }
 
+/// Why resolving one startup entry failed. The cases are exact for the
+/// boot-fatal panic record and never cascade: a missing kernel object, an
+/// unregistered referenced service, a peer end an earlier write already
+/// consumed (which means the boot ran out of order, because the validator
+/// refuses shared peers) or output storage too small.
 public enum BootEntryFailure: Equatable {
   /// The kernel object the composition was asked for does not exist.
   case missingObject
@@ -252,6 +257,13 @@ public enum BootResolutionOutcome: Equatable {
   case failed(BootEntryFailure, Int)
 }
 
+/// The resolution half of one service's boot: turning the wiring's entries
+/// into the object capabilities of its startup message through the registry,
+/// and restoring the endpoints a failed boot step consumed so they remain
+/// available to later early services (IP-102). Resolution consumes each
+/// referenced peer end exactly once; restore is usable only before the
+/// startup write has published, because a published message owns the
+/// endpoints it carried.
 public enum BootWiringResolution {
 
   /// Restore the peer endpoints of the first `limit` entries of one

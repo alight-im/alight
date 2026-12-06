@@ -150,12 +150,17 @@ private func handoffAccumulatedBytes(current: UInt64, overlap: UInt64, needed: U
 // not table storage; unusable memory is no backing at all. ACPI-reclaimable
 // memory counts here because the kernel reads the tables before reclaiming
 // it, exactly as the type's name provides.
-private func handoffFirmwareBackingKind(_ kind: UInt32) -> Bool {
-  kind == KernelHandoffMemoryKind.reserved.rawValue
-    || kind == KernelHandoffMemoryKind.firmwareRuntimeData.rawValue
-    || kind == KernelHandoffMemoryKind.acpiReclaimable.rawValue
-    || kind == KernelHandoffMemoryKind.acpiNVS.rawValue
-    || kind == KernelHandoffMemoryKind.persistent.rawValue
+private func handoffFirmwareBackingKind(_ kind: UInt32, attributes: UInt32) -> Bool {
+  // EFI_MEMORY_RP (0x2000) makes the bytes unreadable however the map
+  // classifies the region; the kernel cannot consume a table whose
+  // structural prefix is backed by it. This is the same ownership fact
+  // TarwinBoot's deep handoff admission proves.
+  attributes & 0x2000 == 0
+    && (kind == KernelHandoffMemoryKind.reserved.rawValue
+      || kind == KernelHandoffMemoryKind.firmwareRuntimeData.rawValue
+      || kind == KernelHandoffMemoryKind.acpiReclaimable.rawValue
+      || kind == KernelHandoffMemoryKind.acpiNVS.rawValue
+      || kind == KernelHandoffMemoryKind.persistent.rawValue)
 }
 
 // ACPI 6.4's extended RSDP is 36 bytes on a 16-byte boundary. A flattened
@@ -243,6 +248,11 @@ private func handoffDisjoint(
 /// re-proves ordering, disjointness, entry validity and ownership; callers
 /// must still use TarwinBoot's byte decoder for magic, revision, reserved
 /// bytes and the producing-train window before trusting `info`.
+///
+/// Entry attributes are part of ownership evidence. In particular, a
+/// firmware-table structural prefix is backed only by memory the map both
+/// assigns to an admissible firmware-table owner and leaves readable; EFI
+/// read-protected memory never counts toward that backing.
 ///
 /// `geometry` is the exact measured kernel-image geometry: its page-rounded
 /// zero-based extent and strictest load alignment. Appendix A.1 revision 1
@@ -399,7 +409,7 @@ public func validateKernelHandoffStructure(
       let overlap = handoffOverlapBytes(info.rsdp, rsdpBytes, region.base, region.length)
       if overlap != 0 {
         if region.kind == KernelHandoffMemoryKind.usable.rawValue { rsdpInUsable = true }
-        if handoffFirmwareBackingKind(region.kind) { rsdpBacked += overlap }
+        if handoffFirmwareBackingKind(region.kind, attributes: region.attributes) { rsdpBacked += overlap }
       }
     }
     if deviceTreeBytes != 0 {
@@ -407,14 +417,14 @@ public func validateKernelHandoffStructure(
         info.deviceTree, deviceTreeBytes, region.base, region.length)
       if overlap != 0 {
         if region.kind == KernelHandoffMemoryKind.usable.rawValue { deviceTreeInUsable = true }
-        if handoffFirmwareBackingKind(region.kind) { deviceTreeBacked += overlap }
+        if handoffFirmwareBackingKind(region.kind, attributes: region.attributes) { deviceTreeBacked += overlap }
       }
     }
     if uefiBytes != 0 {
       let overlap = handoffOverlapBytes(info.uefiTable, uefiBytes, region.base, region.length)
       if overlap != 0 {
         if region.kind == KernelHandoffMemoryKind.usable.rawValue { uefiInUsable = true }
-        if handoffFirmwareBackingKind(region.kind) { uefiBacked += overlap }
+        if handoffFirmwareBackingKind(region.kind, attributes: region.attributes) { uefiBacked += overlap }
       }
     }
 

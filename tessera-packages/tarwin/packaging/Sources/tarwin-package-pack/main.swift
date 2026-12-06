@@ -157,7 +157,7 @@ let usageText = """
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorfetch
-           --host <host> [--port <port>] --release-prefix <path> --output <archive>
+           --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -697,8 +697,8 @@ do {
     guard let mirrorHost, let discoveryPrefix, let output else { usage() }
     printMirrorFetchReport(
       try fetchTrainMirrorPackage(
-        host: mirrorHost, port: mirrorPort, releasePrefix: discoveryPrefix,
-        output: output, options: validationOptions()))
+        host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+        releasePrefix: discoveryPrefix, output: output, options: validationOptions()))
   case "mirrordiscoverycheck":
     guard let package, let mirrorHost, let discoveryPrefix else { usage() }
     printMirrorDiscoveryReport(

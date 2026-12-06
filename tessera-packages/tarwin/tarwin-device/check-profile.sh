@@ -6,7 +6,7 @@ package=${1:-$here}
 compiler=${SWIFTC:-swiftc}
 out=$(mktemp -d)
 # The feature gates the kernel packages' SwiftPM manifests already require.
-features="-enable-experimental-feature Embedded -enable-experimental-feature Extern -enable-experimental-feature RawLayout -enable-experimental-feature Volatile -enable-builtin-module"
+features="-enable-experimental-feature Embedded -enable-experimental-feature Extern -enable-experimental-feature RawLayout -enable-experimental-feature Volatile -enable-experimental-feature SuppressedAssociatedTypes -enable-builtin-module"
 trap 'rm -rf "$out"' EXIT
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
   case "$(basename "$package")" in
