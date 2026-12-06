@@ -33,7 +33,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack mediacheck --package <archive> --media <media-root>
+         tarwin-package-pack mediacheck --package <archive> --media <media-root> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -44,7 +44,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack bootmediacheck --package <archive> --media <media-root>
+         tarwin-package-pack bootmediacheck --package <archive> --media <media-root> [--evidence <tvv>]
            --recovery-boot-set <archive> --recovery-signature <signature>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
@@ -132,7 +132,18 @@ let usageText = """
             --release-bundle <bundle> |
             --image <recovery-image> --package <archive>
             --recovery-boot-set <archive> --recovery-signature <signature> |
-            --package <archive> --mirror <mirror-root>)
+            --package <archive> --mirror <mirror-root> |
+            --mirror <mirror-root> --release-prefix <path> --package <archive>
+            [--release-prefix <path> --package <archive>]... |
+            --package <archive> --media <media-root> |
+            --package <archive> --media <media-root>
+            --recovery-boot-set <archive> --recovery-signature <signature> |
+            --package <archive> --host <host> [--port <port>] --prefix <path> |
+            --package <archive> --host <host> [--port <port>] [--root <path>]
+            --discovery-prefix <path> |
+            --host <host> [--port <port>] [--root <path>]
+            --release-prefix <path> --package <archive>
+            [--release-prefix <path> --package <archive>]...)
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -154,7 +165,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack mirrorreleasecheck --mirror <mirror-root>
+         tarwin-package-pack mirrorreleasecheck --mirror <mirror-root> [--evidence <tvv>]
            --release-prefix <path> --package <archive>
            [--release-prefix <path> --package <archive>]...
            (--release-root <der> | --platform-root <der>)...
@@ -162,7 +173,7 @@ let usageText = """
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorcheck --package <archive>
-           --host <host> [--port <port>] --prefix <path>
+           --host <host> [--port <port>] --prefix <path> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -183,13 +194,13 @@ let usageText = """
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrordiscoverycheck --package <archive>
-           --host <host> [--port <port>] [--root <path>] --release-prefix <path>
+           --host <host> [--port <port>] [--root <path>] --release-prefix <path> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorsitecheck
-           --host <host> [--port <port>] [--root <path>]
+           --host <host> [--port <port>] [--root <path>] [--evidence <tvv>]
            --release-prefix <path> --package <archive>
            [--release-prefix <path> --package <archive>]...
            (--release-root <der> | --platform-root <der>)...
@@ -312,7 +323,9 @@ while !arguments.isEmpty {
   case "--publication": publication = value
   case "--output": output = value
   case "--package":
-    if mode == "mirrorrelease" || mode == "mirrorreleasecheck" || mode == "mirrorsitecheck" {
+    if mode == "mirrorrelease" || mode == "mirrorreleasecheck" || mode == "mirrorsitecheck"
+      || (mode == "evidencecheck" && pendingMirrorReleasePrefix != nil)
+    {
       guard let prefix = pendingMirrorReleasePrefix else {
         stop(2, "--package needs a preceding --release-prefix")
       }
@@ -336,7 +349,7 @@ while !arguments.isEmpty {
   case "--release-prefix":
     guard mode == "catalog" || mode == "catalogcheck" || mode == "mirrorrelease"
       || mode == "mirrorreleasecheck" || mode == "mirrordiscoverycheck"
-      || mode == "mirrorsitecheck" || mode == "mirrorfetch"
+      || mode == "mirrorsitecheck" || mode == "mirrorfetch" || mode == "evidencecheck"
     else { stop(2, "unknown option \(name)") }
     if mode == "mirrordiscoverycheck" || mode == "mirrorfetch" {
       guard discoveryPrefix == nil else { stop(2, "one --release-prefix only") }
@@ -365,6 +378,10 @@ while !arguments.isEmpty {
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
   case "--root": mirrorRoot = value
+  case "--discovery-prefix":
+    guard mode == "evidencecheck" else { stop(2, "unknown option \(name)") }
+    guard discoveryPrefix == nil else { stop(2, "one --discovery-prefix only") }
+    discoveryPrefix = value
   case "--architecture":
     switch value {
     case "aarch64": mirrorArchitecture = .aarch64
@@ -405,15 +422,17 @@ if evidencePath != nil,
   ![
     "validate", "releasecheck", "macosarchivecheck", "macosimagecheck",
     "releasebundlecheck", "bootimagecheck", "bootdiskcheck", "mirrorlayoutcheck",
-    "mediacheck", "bootmediacheck", "evidencecheck",
+    "mirrorreleasecheck", "mediacheck", "bootmediacheck", "mirrorcheck",
+    "mirrordiscoverycheck", "mirrorsitecheck", "evidencecheck",
   ].contains(mode)
 {
   stop(2, "--evidence is valid only for offline artifact validation commands")
 }
 if mode == "evidencecheck" {
+  let packageSubject = package != nil || !mirrorReleaseSourcesInput.isEmpty
   let subjects = imagePath == nil
     ? [
-      package != nil, releasePath != nil, releaseArchivePath != nil,
+      packageSubject, releasePath != nil, releaseArchivePath != nil,
       releaseDiskImagePath != nil, releaseBundlePath != nil,
     ]
     : [
@@ -483,6 +502,10 @@ func operationName(_ operation: TrainValidationEvidenceOperation) -> String {
   case .recoveryVolumeImage: return "recovery volume image"
   case .recoveryDiskImage: return "recovery disk image"
   case .mirrorLayout: return "mirror layout"
+  case .mirrorRelease: return "mirror release"
+  case .servedMirrorPayload: return "served mirror payload"
+  case .servedMirrorDiscovery: return "served mirror discovery"
+  case .servedMirrorSite: return "served mirror site"
   case .carriedRecoveryMedia: return "carried recovery media"
   case .bootableRecoveryMedia: return "bootable recovery media"
   }
@@ -498,6 +521,10 @@ func printValidationEvidence(_ evidence: TrainValidationEvidence) {
   print("security floor \(evidence.securityFloor)")
   print("subject bytes \(evidence.subject.bytes)")
   print("subject digest \(hex(evidence.subject.digest))")
+  if let population = evidence.trainPopulation {
+    print("train population \(population.count)")
+    print("train population digest \(hex(population.digest))")
+  }
   print("outcome digest \(hex(evidence.outcomeDigest))")
   print("policy digest \(hex(evidence.policyDigest))")
 }
@@ -537,6 +564,7 @@ func printMirrorReport(_ report: TrainMirrorReport) {
   printReport(report.train)
   print("mirror objects \(report.objects)")
   print("mirror bytes \(report.bytes)")
+  print("mirror tree digest \(hex(report.treeDigest))")
 }
 
 func printMirrorFetchReport(_ report: TrainMirrorFetchReport) {
@@ -563,6 +591,7 @@ func printMirrorDiscoveryReport(_ report: TrainMirrorDiscoveryReport) {
   print("catalog entries \(report.catalogEntries)")
   print("discovery metadata bytes \(report.metadataBytes)")
   print("discovery catalog bytes \(report.catalogBytes)")
+  print("discovery document digest \(hex(report.documentDigest))")
   print(
     "\(report.catalogEntry.releasePrefix)\t\(architectureName(report.catalogEntry.kernelArchitecture))\t"
       + "\(report.catalogEntry.train.year).\(report.catalogEntry.train.month).\(report.catalogEntry.train.week)\t"
@@ -582,6 +611,8 @@ func printMirrorReleaseReport(_ report: TrainMirrorReleaseReport) {
   print("mirror release bytes \(report.publicationBytes)")
   print("mirror release metadata bytes \(report.metadataBytes)")
   print("mirror release catalog bytes \(report.catalogBytes)")
+  print("mirror release tree bytes \(report.treeBytes)")
+  print("mirror release tree digest \(hex(report.treeDigest))")
   for entry in report.catalog.entries {
     print(
       "\(entry.releasePrefix)\t\(architectureName(entry.kernelArchitecture))\t"
@@ -596,6 +627,8 @@ func printMirrorSiteReport(_ report: TrainMirrorSiteReport) {
   print("mirror site bytes \(report.objectBytes)")
   print("mirror site metadata bytes \(report.metadataBytes)")
   print("mirror site catalog bytes \(report.catalogBytes)")
+  print("mirror site tree bytes \(report.treeBytes)")
+  print("mirror site tree digest \(hex(report.treeDigest))")
   for release in report.releases {
     print(
       "\(release.releasePrefix)\t\(architectureName(release.metadata.kernelArchitecture))\t"
@@ -912,6 +945,35 @@ do {
       let report = try validateTrainMirrorLayout(
         package: package, mirror: mirrorLayoutPath, options: options)
       expected = try makeTrainMirrorLayoutValidationEvidence(report: report, options: options)
+    case .mirrorRelease:
+      guard imagePath == nil, package == nil, let mirrorLayoutPath,
+        !mirrorReleaseSourcesInput.isEmpty
+      else { usage() }
+      let report = try validateTrainMirrorRelease(
+        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
+        mirror: mirrorLayoutPath, options: options)
+      expected = try makeTrainMirrorReleaseValidationEvidence(report: report, options: options)
+    case .servedMirrorPayload:
+      guard imagePath == nil, let package, let mirrorHost, let mirrorPrefix else { usage() }
+      let report = try validateTrainMirror(
+        package: package, host: mirrorHost, port: mirrorPort, prefix: mirrorPrefix,
+        options: options)
+      expected = try makeTrainMirrorValidationEvidence(report: report, options: options)
+    case .servedMirrorDiscovery:
+      guard imagePath == nil, let package, let mirrorHost, let discoveryPrefix else { usage() }
+      let report = try validateTrainMirrorDiscovery(
+        package: package, host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+        releasePrefix: discoveryPrefix, options: options)
+      expected = try makeTrainMirrorDiscoveryValidationEvidence(report: report, options: options)
+    case .servedMirrorSite:
+      guard imagePath == nil, package == nil, let mirrorHost,
+        !mirrorReleaseSourcesInput.isEmpty
+      else { usage() }
+      let report = try validateTrainMirrorSite(
+        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
+        host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+        options: options)
+      expected = try makeTrainMirrorSiteValidationEvidence(report: report, options: options)
     case .carriedRecoveryMedia:
       guard imagePath == nil, let package, let mediaPath else { usage() }
       let report = try validateTrainRecoveryMediaArtifact(
@@ -950,16 +1012,26 @@ do {
         options: validationOptions()))
   case "mirrorreleasecheck":
     guard let mirrorLayoutPath else { usage() }
-    printMirrorReleaseReport(
-      try validateTrainMirrorRelease(
-        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
-        mirror: mirrorLayoutPath, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainMirrorRelease(
+      sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
+      mirror: mirrorLayoutPath, options: options)
+    printMirrorReleaseReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainMirrorReleaseValidationEvidence(report: report, options: options))
+    }
   case "mirrorcheck":
     guard let package, let mirrorHost, let mirrorPrefix else { usage() }
-    printMirrorReport(
-      try validateTrainMirror(
-        package: package, host: mirrorHost, port: mirrorPort, prefix: mirrorPrefix,
-        options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainMirror(
+      package: package, host: mirrorHost, port: mirrorPort, prefix: mirrorPrefix,
+      options: options)
+    printMirrorReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainMirrorValidationEvidence(report: report, options: options))
+    }
   case "mirrorfetch":
     guard let mirrorHost, let discoveryPrefix, let output else { usage() }
     printMirrorFetchReport(
@@ -982,17 +1054,27 @@ do {
     printMirrorFetchReport(report.package)
   case "mirrordiscoverycheck":
     guard let package, let mirrorHost, let discoveryPrefix else { usage() }
-    printMirrorDiscoveryReport(
-      try validateTrainMirrorDiscovery(
-        package: package, host: mirrorHost, port: mirrorPort, root: mirrorRoot,
-        releasePrefix: discoveryPrefix, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainMirrorDiscovery(
+      package: package, host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+      releasePrefix: discoveryPrefix, options: options)
+    printMirrorDiscoveryReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainMirrorDiscoveryValidationEvidence(report: report, options: options))
+    }
   case "mirrorsitecheck":
     guard let mirrorHost else { usage() }
-    printMirrorSiteReport(
-      try validateTrainMirrorSite(
-        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
-        host: mirrorHost, port: mirrorPort, root: mirrorRoot,
-        options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainMirrorSite(
+      sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
+      host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+      options: options)
+    printMirrorSiteReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainMirrorSiteValidationEvidence(report: report, options: options))
+    }
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {

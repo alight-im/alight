@@ -44,21 +44,31 @@ public struct TrainMirrorSiteReleaseReport: Equatable {
   public var objects: Int
   /// The object bytes fetched and compared for this release.
   public var bytes: UInt64
+  /// Canonical digest of this release's exact object tree, carried from the
+  /// digest-bound extraction across the byte-for-byte served comparison.
+  public var treeDigest: Digest256
 
   public init(
     releasePrefix: String, train: TrainPublicationReport,
-    metadata: TrainReleaseMetadata, objects: Int, bytes: UInt64
+    metadata: TrainReleaseMetadata, objects: Int, bytes: UInt64,
+    treeDigest: Digest256
   ) {
     self.releasePrefix = releasePrefix
     self.train = train
     self.metadata = metadata
     self.objects = objects
     self.bytes = bytes
+    self.treeDigest = treeDigest
   }
 }
 
 /// What validating a complete served mirror established.
 public struct TrainMirrorSiteReport: Equatable {
+  /// The canonical discovery catalog the served mirror reproduced byte for
+  /// byte, in canonical entry order.
+  public var catalog: TrainReleaseCatalog
+  /// Authenticated train reports in the catalog's canonical entry order.
+  public var trains: [TrainPublicationReport]
   /// One report per release prefix, in prefix byte order rather than input
   /// order.
   public var releases: [TrainMirrorSiteReleaseReport]
@@ -67,23 +77,39 @@ public struct TrainMirrorSiteReport: Equatable {
   public var metadataBytes: UInt64
   public var objects: Int
   public var objectBytes: UInt64
+  /// Combined byte count of every regular file in the served document tree:
+  /// publication objects, per-release metadata and the catalog.
+  public var treeBytes: UInt64
+  /// Canonical digest of the complete served document tree. Object digests
+  /// are those extraction verified and the served byte comparisons carried;
+  /// catalog and metadata digests are of the exact served bytes, so the
+  /// digest binds the mirror validation proved without rereading large
+  /// objects solely for audit evidence.
+  public var treeDigest: Digest256
 
   public init(
+    catalog: TrainReleaseCatalog, trains: [TrainPublicationReport],
     releases: [TrainMirrorSiteReleaseReport], catalogEntries: Int,
-    catalogBytes: UInt64, metadataBytes: UInt64, objects: Int, objectBytes: UInt64
+    catalogBytes: UInt64, metadataBytes: UInt64, objects: Int, objectBytes: UInt64,
+    treeBytes: UInt64, treeDigest: Digest256
   ) {
+    self.catalog = catalog
+    self.trains = trains
     self.releases = releases
     self.catalogEntries = catalogEntries
     self.catalogBytes = catalogBytes
     self.metadataBytes = metadataBytes
     self.objects = objects
     self.objectBytes = objectBytes
+    self.treeBytes = treeBytes
+    self.treeDigest = treeDigest
   }
 }
 
 private struct AuthenticatedMirrorSiteSource {
   var releasePrefix: String
   var extraction: URL
+  var contents: TrainPackageContents
   var train: TrainPublicationReport
   var metadata: TrainReleaseMetadata
   var encodedMetadata: [UInt8]
@@ -120,8 +146,9 @@ private func authenticateMirrorSiteSource(
       return [UInt8](data)
     }
     return AuthenticatedMirrorSiteSource(
-      releasePrefix: source.releasePrefix, extraction: extraction, train: train,
-      metadata: metadata, encodedMetadata: encodeTrainReleaseMetadata(metadata))
+      releasePrefix: source.releasePrefix, extraction: extraction, contents: contents,
+      train: train, metadata: metadata,
+      encodedMetadata: encodeTrainReleaseMetadata(metadata))
   } catch {
     try? FileManager.default.removeItem(at: extraction)
     throw error
@@ -204,19 +231,35 @@ private func validateAuthenticatedMirrorSite(
     let objectPrefix = root + inside + "objects/"
     let objectReport = try validateExtractedMirror(
       extraction: source.extraction, report: source.train,
-      host: host, port: port, prefix: objectPrefix)
+      host: host, port: port, prefix: objectPrefix,
+      treeDigest: source.contents.extractedTreeDigest)
     objects += objectReport.objects
     objectBytes += objectReport.bytes
     reports.append(
       TrainMirrorSiteReleaseReport(
         releasePrefix: source.releasePrefix, train: source.train,
         metadata: source.metadata, objects: objectReport.objects,
-        bytes: objectReport.bytes))
+        bytes: objectReport.bytes, treeDigest: objectReport.treeDigest))
   }
+  let leaves = authenticated.map { source in
+    MirrorReleaseLeaf(
+      source: TrainMirrorReleaseSource(
+        releasePrefix: source.releasePrefix, packagePath: ""),
+      contents: source.contents, report: source.train,
+      encodedMetadata: source.encodedMetadata,
+      publicationObjects: source.contents.entries.count,
+      publicationBytes: source.contents.entries.reduce(UInt64(0)) { $0 + $1.size })
+  }
+  let tree = mirrorReleaseTreeEvidence(encodedCatalog: canonicalCatalog, leaves: leaves)
+  var byPrefix: [String: AuthenticatedMirrorSiteSource] = [:]
+  for source in authenticated { byPrefix[source.releasePrefix] = source }
+  let trains = catalog.entries.compactMap { byPrefix[$0.releasePrefix]?.train }
   return TrainMirrorSiteReport(
-    releases: reports, catalogEntries: catalog.entries.count,
+    catalog: catalog, trains: trains, releases: reports,
+    catalogEntries: catalog.entries.count,
     catalogBytes: UInt64(servedCatalog.count), metadataBytes: metadataBytes,
-    objects: objects, objectBytes: objectBytes)
+    objects: objects, objectBytes: objectBytes,
+    treeBytes: tree.bytes, treeDigest: tree.digest)
 }
 
 /// Authenticate every source in deterministic prefix order, keep its private

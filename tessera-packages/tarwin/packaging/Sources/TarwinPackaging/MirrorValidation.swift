@@ -65,11 +65,19 @@ public struct TrainMirrorReport: Equatable {
   public var objects: Int
   /// The bytes fetched and compared, every object of every edition once.
   public var bytes: UInt64
+  /// Canonical digest of the exact object tree. Extraction established this
+  /// digest while writing the authenticated objects, and the byte-for-byte
+  /// served comparison carries it to the mirror payload without a second
+  /// large-object pass solely for audit evidence.
+  public var treeDigest: Digest256
 
-  public init(train: TrainPublicationReport, objects: Int, bytes: UInt64) {
+  public init(
+    train: TrainPublicationReport, objects: Int, bytes: UInt64, treeDigest: Digest256
+  ) {
     self.train = train
     self.objects = objects
     self.bytes = bytes
+    self.treeDigest = treeDigest
   }
 }
 
@@ -467,7 +475,7 @@ final class MirrorSourceMemory {
 /// through the device's transport and compared byte for byte.
 func validateExtractedMirror(
   extraction: URL, report: TrainPublicationReport,
-  host: String, port: UInt16, prefix: String
+  host: String, port: UInt16, prefix: String, treeDigest: Digest256 = .zero
 ) throws -> TrainMirrorReport {
   guard let memory = MirrorSourceMemory(host: host, prefix: prefix) else {
     throw TrainMirrorValidationError.invalidArguments("empty host")
@@ -500,7 +508,7 @@ func validateExtractedMirror(
       source.underlying.close()
     }
   }
-  return TrainMirrorReport(train: report, objects: objects, bytes: bytes)
+  return TrainMirrorReport(train: report, objects: objects, bytes: bytes, treeDigest: treeDigest)
 }
 
 /// Validate a mirror against one validated train package with an already
@@ -509,11 +517,16 @@ func validateTrainMirror(
   package: String, host: String, port: UInt16, prefix: String,
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainMirrorReport {
-  try withValidatedTrainPackage(
-    path: package, authority: authority, securityFloor: securityFloor
-  ) { extraction, report in
+  try withValidatedExtractedArchive(
+    path: package,
+    validate: { extraction in
+      try validateTrainPublication(
+        directory: extraction, authority: authority, securityFloor: securityFloor)
+    }
+  ) { extraction, report, contents in
     try validateExtractedMirror(
-      extraction: extraction, report: report, host: host, port: port, prefix: prefix)
+      extraction: extraction, report: report, host: host, port: port, prefix: prefix,
+      treeDigest: contents.extractedTreeDigest)
   }
 }
 
@@ -532,8 +545,11 @@ public func validateTrainMirror(
   options: TrainPublicationValidationOptions
 ) throws -> TrainMirrorReport {
   try validatedOptions(options)
-  return try withValidatedTrainPackage(path: package, options: options) { extraction, report in
+  return try withValidatedTrainPackageArtifact(
+    path: package, options: options
+  ) { extraction, report, contents in
     try validateExtractedMirror(
-      extraction: extraction, report: report, host: host, port: port, prefix: prefix)
+      extraction: extraction, report: report, host: host, port: port, prefix: prefix,
+      treeDigest: contents.extractedTreeDigest)
   }
 }

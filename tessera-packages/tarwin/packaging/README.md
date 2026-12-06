@@ -159,6 +159,7 @@ tarwin-package-pack media --package <archive> --output <media-root> \
   [--trust certified|standard] [--revocations <revocation member>]
   [--now <unix seconds>] [--security-floor <version>]
 tarwin-package-pack mediacheck --package <archive> --media <media-root> \
+  [--evidence <validation.tvv>] \
   (--release-root <root certificate DER> | --platform-root <der>)...
   --boot-driver <archive member path>...
   [--trust certified|standard] [--revocations <revocation member>]
@@ -203,6 +204,7 @@ tarwin-package-pack bootmedia --package <archive> --output <media-root> \
   [--trust certified|standard] [--revocations <revocation member>]
   [--now <unix seconds>] [--security-floor <version>]
 tarwin-package-pack bootmediacheck --package <archive> --media <media-root> \
+  [--evidence <validation.tvv>] \
   --recovery-boot-set <archive> --recovery-signature <signature> \
   (--release-root <root certificate DER> | --platform-root <der>)...
   --boot-driver <archive member path>...
@@ -757,12 +759,13 @@ root is exactly what those same authenticated packages reproduce.
 ```
 tarwin-package-pack mirrorrelease --output <mirror-root> \
   --release-prefix <path> --package <archive> \
-  [--release-prefix <path> --package <archive>]... \
+  [--release-prefix <path> --package <archive>]... [--evidence <validation.tvv>] \
   (--release-root <root certificate DER> | --platform-root <der>)... \
   --boot-driver <archive member path>... \
   [--trust certified|standard] [--revocations <revocation member>] \
   [--now <unix seconds>] [--security-floor <version>]
 tarwin-package-pack mirrorreleasecheck --mirror <mirror-root> \
+  [--evidence <validation.tvv>] \
   --release-prefix <path> --package <archive> \
   [--release-prefix <path> --package <archive>]... \
   (--release-root <root certificate DER> | --platform-root <der>)... \
@@ -798,9 +801,17 @@ object payload, requires the exact whole-root namespace and finally requires
 `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested
 release prefixes and a substituted catalog all fail closed. The tree is a
 machine upload contract, so host metadata is excluded rather than tolerated.
+The validation report also carries the complete-tree byte count and canonical
+transcript digest evidence uses: object digests are the digests extraction
+authenticated and exact validation carried, while metadata and catalog digests
+are computed from their canonical bytes. With `--evidence`,
+`mirrorreleasecheck` retains a TVV format-version-2 population record whose
+subject is that complete tree rather than only one train archive.
 The benchmark in `MirrorReleaseTests` prints staging and validation durations
-for a multi-megabyte mirror tree, giving release CI an operation-level
-performance signal for the complete pre-upload layout gate.
+for a multi-megabyte mirror tree, and `TrainValidationEvidenceTests` prints
+maximum-population evidence construction duration, giving release CI
+operation-level performance signals for the complete pre-upload layout and
+audit-evidence gates.
 
 ## Served-mirror validation
 
@@ -814,7 +825,7 @@ authenticated extraction.
 
 ```
 tarwin-package-pack mirrorcheck --package <archive> \
-  --host <host> [--port <port>] --prefix <path> \
+  --host <host> [--port <port>] --prefix <path> [--evidence <validation.tvv>] \
   (--release-root <root certificate DER> | --platform-root <der>)...
   --boot-driver <archive member path>...
   [--trust certified|standard] [--revocations <revocation member>]
@@ -845,6 +856,7 @@ anything. `mirrordiscoverycheck` closes that half of the distribution loop.
 ```
 tarwin-package-pack mirrordiscoverycheck --package <archive> \
   --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
+  [--evidence <validation.tvv>] \
   (--release-root <root certificate DER> | --platform-root <der>)...
   --boot-driver <archive member path>...
   [--trust certified|standard] [--revocations <revocation member>]
@@ -975,10 +987,12 @@ it against the reproduced digest the report carries.
 ## Offline validation evidence
 
 The validation commands can retain their successful result as one canonical
-TVV1 validation-evidence record by passing `--evidence <path>` to `validate`,
+TVV validation-evidence record by passing `--evidence <path>` to `validate`,
 `releasecheck`, `macosarchivecheck`, `macosimagecheck`,
 `releasebundlecheck`, `bootimagecheck`, `bootdiskcheck`,
-`mirrorlayoutcheck`, `mediacheck` or `bootmediacheck`. TVV1 is a
+`mirrorlayoutcheck`, `mirrorreleasecheck`, `mirrorcheck`,
+`mirrordiscoverycheck`, `mirrorsitecheck`, `mediacheck` or
+`bootmediacheck`. A single-train record uses TVV format version 1, a
 fixed-width digest-trailered record binding
 the operation, train, kernel architecture, security facts, certificate-validation
 instant, anti-rollback floor, root/driver/revocation population, target root,
@@ -1009,7 +1023,21 @@ canonical TRB1 family inventory. A local mirror object payload has no
 inventory object, so its subject is the canonical extracted-tree digest whose
 framed path/size/byte transcript extraction established and byte-for-byte
 validation carried to the mirror tree; the subject byte count is the aggregate
-compared object bytes. This keeps evidence small while still tying
+compared object bytes. Served payload evidence uses the same extracted-tree digest a
+`mirrorcheck` comparison carries, and served discovery evidence uses a
+digest of the exact served catalog-byte-count/catalog/metadata-byte-count/
+metadata transcript. A complete local or served mirror is a population rather
+than one train: `mirrorreleasecheck` and `mirrorsitecheck` therefore emit TVV format version 2. Its
+first semantic fields describe the first catalog train, while the record also
+binds a canonical train-population count and digest (release prefix, train,
+architecture, security version, target root and kernel digest in catalog
+order), an aggregate effective-revocation byte count and a canonical digest of
+the complete document tree. That tree transcript is made from the catalog,
+metadata and object digests validation already authenticated or compared, so
+no artifact-sized object is read a second time solely to write evidence;
+served mirror-site validation reconstructs the same boundary from the exact
+served catalog and metadata bytes plus extraction-established object digests. This
+keeps evidence small while still tying
 it to the artifact boundary validation actually checked. Evidence output uses
 the same atomic no-overwrite durability contract as every other packaging
 artifact.
@@ -1018,8 +1046,14 @@ artifact.
 matching the operation stored in the record (`--package`, `--release`,
 `--release-archive`, `--release-disk-image`, `--release-bundle`, or `--image`
 with the recovery image's `--package`, `--recovery-boot-set` and
-`--recovery-signature` inputs, or `--package` with `--mirror` for mirror-layout
-evidence), or `--package` with `--media` and, for bootable media,
+`--recovery-signature` inputs, `--package` with `--mirror` for mirror-layout
+evidence, or `--mirror` with the complete mirror release's repeated
+`--release-prefix`/`--package` source pairs for mirror-release evidence,
+`--package` with `--host`/`--prefix` for served payload evidence, `--package`
+with `--host`/`--discovery-prefix` for served discovery evidence, `--host`
+with repeated `--release-prefix`/`--package` source pairs for served
+mirror-site evidence, or
+`--package` with `--media` and, for bootable media,
 `--recovery-boot-set` and `--recovery-signature`) and the same explicit trust options as
 validation. It decodes the retained evidence,
 runs the complete validation again, reconstructs the evidence and requires
@@ -1099,11 +1133,12 @@ layout/ZIP64/UDIF release family and its mixed-artifact validation, plus the
 `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec
 for its canonical TRB1 family inventory,
 the `make*ValidationEvidence` constructors for offline package, layout,
-transport, bundle, recovery-image and exact mirror-payload evidence,
+transport, bundle, recovery-image, exact mirror-payload and complete
+mirror-release population evidence,
 `emitTrainValidationEvidence`,
 `verifyTrainValidationEvidence`, `checkTrainValidationEvidence` and the
 `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the
-canonical TVV1 audit record,
+canonical TVV audit record,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact,
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

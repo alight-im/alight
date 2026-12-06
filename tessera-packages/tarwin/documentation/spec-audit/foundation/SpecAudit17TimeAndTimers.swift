@@ -11,7 +11,7 @@ enum SpecAudit17TimeAndTimers {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 20987–21643. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. A parent bullet continuation that resumes after nested rows is a separate unlisted node whose zero-based parent level is carried in `audit-continuation-level` metadata; its minimum continuation indentation is structural and removed, while every other continuation indentation remains exact. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 20987–21643. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "20987-21643")
@@ -599,17 +599,23 @@ enum SpecAudit17TimeAndTimers {
             the timekeeper starts with no UTC and reads no real-time clock
             (TS-127); a test plays the time service with the reset domain's
             real-time clock.
-          **Gaps that remain:** `HostedTimekeeper` is constructed by the tests
-          only. The hosted kernel (`tessera/build/tarwin-hosted`) still starts
-          its own `SystemClocks` uncalibrated, the suspend platform of
-          `tarwin-power` (`HostedSuspendPlatform.parkBootCPU`) does not call
-          `sleep`, and no system call carries the time service's `Clock`
-          operations (open question 20). The native kernel calibrates nothing.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
             .docAttribute("audit-node-index", "39")
-            .docAttribute("audit-node-source-lines", "21313-21322")
+            .docAttribute("audit-node-source-lines", "21313-21316")
+
+        DocMarkdown(#"""
+        **Gaps that remain:** `HostedTimekeeper` is constructed by the tests
+        only. The hosted kernel (`tessera/build/tarwin-hosted`) still starts
+        its own `SystemClocks` uncalibrated, the suspend platform of
+        `tarwin-power` (`HostedSuspendPlatform.parkBootCPU`) does not call
+        `sleep`, and no system call carries the time service's `Clock`
+        operations (open question 20). The native kernel calibrates nothing.
+        """#)
+            .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "21317-21322")
 
         DocMarkdown(#"""
         §17.2 rule 2 at 4518 (TS-130; `TimerObjectSleepTests` run here, 3
@@ -646,7 +652,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-index", "41")
             .docAttribute("audit-node-source-lines", "21323-21353")
 
         DocMarkdown(#"""
@@ -668,7 +674,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-index", "42")
             .docAttribute("audit-node-source-lines", "21354-21368")
 
         DocMarkdown(#"""
@@ -680,7 +686,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-index", "43")
             .docAttribute("audit-node-source-lines", "21369-21373")
 
         DocMarkdown(#"""
@@ -699,7 +705,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-index", "44")
             .docAttribute("audit-node-source-lines", "21374-21385")
 
         DocMarkdown(#"""
@@ -715,7 +721,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
-            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-index", "45")
             .docAttribute("audit-node-source-lines", "21386-21394")
 
         DocMarkdown(#"""
@@ -733,7 +739,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
-            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-index", "46")
             .docAttribute("audit-node-source-lines", "21395-21405")
 
         DocMarkdown(#"""
@@ -742,7 +748,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
-            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-index", "47")
             .docAttribute("audit-node-source-lines", "21406-21407")
 
         DocMarkdown(#"""
@@ -762,7 +768,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-index", "48")
             .docAttribute("audit-node-source-lines", "21408-21420")
 
         DocMarkdown(#"""
@@ -776,7 +782,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-index", "49")
             .docAttribute("audit-node-source-lines", "21421-21427")
 
         DocMarkdown(#"""
@@ -787,7 +793,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-index", "50")
             .docAttribute("audit-node-source-lines", "21428-21431")
 
         DocMarkdown(#"""
@@ -807,7 +813,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-index", "51")
             .docAttribute("audit-node-source-lines", "21432-21444")
 
         DocMarkdown(#"""
@@ -822,7 +828,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
-            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-index", "52")
             .docAttribute("audit-node-source-lines", "21445-21452")
 
         DocMarkdown(#"""
@@ -837,7 +843,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
-            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-index", "53")
             .docAttribute("audit-node-source-lines", "21453-21460")
 
         DocMarkdown(#"""
@@ -847,7 +853,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-index", "54")
             .docAttribute("audit-node-source-lines", "21461-21463")
 
         DocMarkdown(#"""
@@ -861,7 +867,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-index", "55")
             .docAttribute("audit-node-source-lines", "21464-21470")
 
         DocMarkdown(#"""
@@ -869,7 +875,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-index", "56")
             .docAttribute("audit-node-source-lines", "21471-21471")
 
         DocMarkdown(#"""
@@ -901,7 +907,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-index", "57")
             .docAttribute("audit-node-source-lines", "21472-21496")
 
         DocMarkdown(#"""
@@ -916,7 +922,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-index", "58")
             .docAttribute("audit-node-source-lines", "21498-21505")
 
         DocMarkdown(#"""
@@ -932,7 +938,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-index", "59")
             .docAttribute("audit-node-source-lines", "21506-21514")
 
         DocMarkdown(#"""
@@ -948,7 +954,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-index", "60")
             .docAttribute("audit-node-source-lines", "21515-21523")
 
         DocMarkdown(#"""
@@ -961,7 +967,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-index", "61")
             .docAttribute("audit-node-source-lines", "21524-21529")
 
         DocMarkdown(#"""
@@ -978,7 +984,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-index", "62")
             .docAttribute("audit-node-source-lines", "21530-21539")
 
         DocMarkdown(#"""
@@ -1002,7 +1008,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-index", "63")
             .docAttribute("audit-node-source-lines", "21540-21556")
 
         DocMarkdown(#"""
@@ -1015,7 +1021,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-index", "64")
             .docAttribute("audit-node-source-lines", "21557-21562")
 
         DocMarkdown(#"""
@@ -1033,7 +1039,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-index", "65")
             .docAttribute("audit-node-source-lines", "21563-21573")
 
         DocMarkdown(#"""
@@ -1046,7 +1052,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-index", "66")
             .docAttribute("audit-node-source-lines", "21574-21579")
 
         DocMarkdown(#"""
@@ -1060,7 +1066,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-index", "67")
             .docAttribute("audit-node-source-lines", "21580-21586")
 
         DocMarkdown(#"""
@@ -1075,7 +1081,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-index", "68")
             .docAttribute("audit-node-source-lines", "21587-21594")
 
         DocMarkdown(#"""
@@ -1088,7 +1094,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-index", "69")
             .docAttribute("audit-node-source-lines", "21595-21600")
 
         DocMarkdown(#"""
@@ -1103,7 +1109,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-index", "70")
             .docAttribute("audit-node-source-lines", "21601-21608")
 
         DocMarkdown(#"""
@@ -1120,7 +1126,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-index", "71")
             .docAttribute("audit-node-source-lines", "21610-21619")
 
         DocMarkdown(#"""
@@ -1150,7 +1156,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-index", "72")
             .docAttribute("audit-node-source-lines", "21621-21643")
     }
 }

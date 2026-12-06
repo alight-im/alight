@@ -101,11 +101,16 @@ public struct TrainMirrorDiscoveryReport: Equatable {
   public var metadataBytes: UInt64
   /// The bytes of the served catalog document.
   public var catalogBytes: UInt64
+  /// Canonical digest of the exact discovery-document pair validation
+  /// accepted. The transcript frames catalog byte count and bytes followed by
+  /// metadata byte count and bytes, so evidence binds the complete served
+  /// discovery boundary rather than only the selected catalog entry.
+  public var documentDigest: Digest256
 
   public init(
     train: TrainPublicationReport, metadata: TrainReleaseMetadata,
     catalogEntry: TrainReleaseCatalogEntry, catalogEntries: Int,
-    metadataBytes: UInt64, catalogBytes: UInt64
+    metadataBytes: UInt64, catalogBytes: UInt64, documentDigest: Digest256
   ) {
     self.train = train
     self.metadata = metadata
@@ -113,6 +118,7 @@ public struct TrainMirrorDiscoveryReport: Equatable {
     self.catalogEntries = catalogEntries
     self.metadataBytes = metadataBytes
     self.catalogBytes = catalogBytes
+    self.documentDigest = documentDigest
   }
 }
 
@@ -280,6 +286,26 @@ func mirrorDocumentFetch(
   }
 }
 
+private func mirrorDiscoveryUpdateWord(_ hash: inout SHA256, _ value: UInt64) {
+  var frame = [UInt8](repeating: 0, count: 8)
+  for index in 0..<8 { frame[index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+  frame.withUnsafeBytes { hash.update($0) }
+}
+
+/// Commit to the complete discovery pair exactly as served. Fixed catalog-
+/// then-metadata order makes the transcript independent of fetch order while
+/// explicit sizes prevent boundary shifting between the two small documents.
+private func mirrorDiscoveryDocumentDigest(catalog: [UInt8], metadata: [UInt8]) -> Digest256 {
+  var hash = SHA256()
+  Array("TPK1-mirror-discovery\0".utf8).withUnsafeBytes { hash.update($0) }
+  mirrorDiscoveryUpdateWord(&hash, 2)
+  mirrorDiscoveryUpdateWord(&hash, UInt64(catalog.count))
+  catalog.withUnsafeBytes { hash.update($0) }
+  mirrorDiscoveryUpdateWord(&hash, UInt64(metadata.count))
+  metadata.withUnsafeBytes { hash.update($0) }
+  return hash.finish()
+}
+
 /// Validate the discovery chain of one authenticated extraction: derive
 /// the canonical metadata from the digest-bound objects, then compare the
 /// served documents against what the train requires.
@@ -346,7 +372,9 @@ private func validateExtractedMirrorDiscovery(
   return TrainMirrorDiscoveryReport(
     train: report, metadata: metadata, catalogEntry: entry,
     catalogEntries: catalog.entries.count,
-    metadataBytes: UInt64(servedMetadata.count), catalogBytes: UInt64(servedCatalog.count))
+    metadataBytes: UInt64(servedMetadata.count), catalogBytes: UInt64(servedCatalog.count),
+    documentDigest: mirrorDiscoveryDocumentDigest(
+      catalog: servedCatalog, metadata: servedMetadata))
 }
 
 private func validMirrorDiscoveryArguments(root: String, releasePrefix: String) throws {

@@ -123,12 +123,13 @@ enum MirrorDistributionGuide {
         DocCode(#"""
         tarwin-package-pack mirrorrelease --output <mirror-root> \
           --release-prefix <path> --package <archive> \
-          [--release-prefix <path> --package <archive>]... \
+          [--release-prefix <path> --package <archive>]... [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack mirrorreleasecheck --mirror <mirror-root> \
+          [--evidence <validation.tvv>] \
           --release-prefix <path> --package <archive> \
           [--release-prefix <path> --package <archive>]... \
           (--release-root <root certificate DER> | --platform-root <der>)... \
@@ -146,7 +147,7 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        `mirrorreleasecheck` authenticates every package again, compares each `<prefix>train.trm` byte for byte with freshly derived metadata, validates each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an object payload, requires the exact whole-root namespace and finally requires `catalog.trc` to reproduce byte for byte. Foreign files or directories, `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested release prefixes and a substituted catalog all fail closed. The tree is a machine upload contract, so host metadata is excluded rather than tolerated. The benchmark in `MirrorReleaseTests` prints staging and validation durations for a multi-megabyte mirror tree, giving release CI an operation-level performance signal for the complete pre-upload layout gate.
+        `mirrorreleasecheck` authenticates every package again, compares each `<prefix>train.trm` byte for byte with freshly derived metadata, validates each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an object payload, requires the exact whole-root namespace and finally requires `catalog.trc` to reproduce byte for byte. Foreign files or directories, `.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested release prefixes and a substituted catalog all fail closed. The tree is a machine upload contract, so host metadata is excluded rather than tolerated. Its report carries a canonical complete-tree digest assembled from the catalog, canonical metadata and authenticated object digests validation already established; no artifact-sized object is reread solely for audit evidence. `--evidence` retains that validation as a TVV format-version-2 record whose train-population digest binds every catalog train, architecture, security fact and release prefix, and whose subject is the complete document tree. The benchmark in `MirrorReleaseTests` prints staging and validation durations for a multi-megabyte mirror tree, giving release CI an operation-level performance signal for the complete pre-upload layout gate.
         """#)
 
         DocText("Served-mirror object validation").docHeading(1).tocID("served-object-validation")
@@ -157,7 +158,7 @@ enum MirrorDistributionGuide {
 
         DocCode(#"""
         tarwin-package-pack mirrorcheck --package <archive> \
-          --host <host> [--port <port>] --prefix <path> \
+          --host <host> [--port <port>] --prefix <path> [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -169,7 +170,7 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        A mirror object that ends early, carries one byte past the authenticated end or serves one differing byte fails the check, as do coded responses and unreachable or stalled servers; release automation treats the upload as published only after this passes. Integrity never comes from the channel: even over a flawless connection the bytes are the authenticated publication's or they are rejected.
+        A mirror object that ends early, carries one byte past the authenticated end or serves one differing byte fails the check, as do coded responses and unreachable or stalled servers; release automation treats the upload as published only after this passes. Integrity never comes from the channel: even over a flawless connection the bytes are the authenticated publication's or they are rejected. The validation report carries the extraction-established canonical object-tree digest across the byte comparison, so `--evidence` binds the exact served payload without rereading large objects solely for audit output.
         """#)
 
         DocText("Served-mirror discovery validation").docHeading(1).tocID("served-discovery-validation")
@@ -181,6 +182,7 @@ enum MirrorDistributionGuide {
         DocCode(#"""
         tarwin-package-pack mirrordiscoverycheck --package <archive> \
           --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
+          [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -192,7 +194,7 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        A tampered, truncated, overlong, coded or missing document, ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without an entry for the prefix, an entry whose train facts diverge and an entry that does not bind the served metadata all fail closed. Discovery documents are small bounded records — a catalog caps at 1024 fixed-size entries — so each fetch is one bounded pass with a hard size ceiling a hostile mirror cannot stream past.
+        A tampered, truncated, overlong, coded or missing document, ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without an entry for the prefix, an entry whose train facts diverge and an entry that does not bind the served metadata all fail closed. Discovery documents are small bounded records — a catalog caps at 1024 fixed-size entries — so each fetch is one bounded pass with a hard size ceiling a hostile mirror cannot stream past. With `--evidence`, the TVV subject is a digest of the exact catalog-byte-count/catalog/metadata-byte-count/metadata transcript rather than merely the selected entry, so the retained audit record binds the complete discovery boundary.
         """#)
 
         DocText("Complete served-mirror validation").docHeading(1).tocID("complete-served-validation")
@@ -205,7 +207,7 @@ enum MirrorDistributionGuide {
         tarwin-package-pack mirrorsitecheck \
           --host <host> [--port <port>] [--root <path>] \
           --release-prefix <path> --package <archive> \
-          [--release-prefix <path> --package <archive>]... \
+          [--release-prefix <path> --package <archive>]... [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -217,7 +219,12 @@ enum MirrorDistributionGuide {
         """#)
 
         DocText(#"""
-        `root` is the document tree's URL path, starting and ending with `/` and defaulting to `/`; release prefixes remain the catalog layout prefixes inside that tree. Input source order is irrelevant: release reports are in prefix byte order and the catalog is the canonical TRC1 order. The command fails closed on duplicate or overlapping source prefixes, a tampered metadata document, a missing object, one changed object byte, transport coding and framing violations. Validation keeps each extraction private and removes it on every path; the discovery proof completes before any image object is fetched, so a broken catalog never costs an image transfer.
+        `root` is the document tree's URL path, starting and ending with `/` and defaulting to `/`; release prefixes remain the catalog layout prefixes inside that tree. Input source order is irrelevant: release reports are in prefix byte order and the catalog is the canonical TRC1 order. The command fails closed on duplicate or overlapping source prefixes, a tampered metadata document, a missing object, one changed object byte, transport coding and framing violations. Validation keeps each extraction private and removes it on every path; the discovery proof completes before any image object is fetched, so a broken catalog never costs an image transfer. Its report also carries every payload's extraction-established tree digest and reconstructs the complete catalog/metadata/object document-tree transcript without another object pass; `--evidence` therefore emits the same TVV format-version-2 population evidence shape as local mirror-release validation.
+        """#)
+
+
+        DocText(#"""
+        `evidencecheck` reproduces these network gates rather than trusting a stored digest. A served payload record takes `--package`, `--host`, optional `--port` and `--prefix`; a discovery record takes `--package`, `--host`, optional `--port`, optional `--root` and `--discovery-prefix`; and a complete-site record takes `--host`, optional `--port`, optional `--root` and the repeated `--release-prefix`/`--package` source pairs. The validator runs again and requires bit-for-bit structural evidence equality.
         """#)
 
         DocText("Train package reconstruction from a served mirror").docHeading(1).tocID("package-reconstruction")

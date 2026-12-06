@@ -161,6 +161,7 @@ final class MirrorDiscoveryTests: XCTestCase {
     XCTAssertEqual(report.metadataBytes, UInt64(fixture.encodedMetadata.count))
     XCTAssertEqual(report.catalogBytes, UInt64(fixture.encodedCatalog.count))
     XCTAssertEqual(report.metadata, fixture.metadata)
+    XCTAssertNotEqual(report.documentDigest, .zero)
   }
 
   func testCatalogWithUnrelatedReleasesStillValidates() throws {

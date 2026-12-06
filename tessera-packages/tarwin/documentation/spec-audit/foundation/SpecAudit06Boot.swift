@@ -11,7 +11,7 @@ enum SpecAudit06Boot {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 12691–13728. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. A parent bullet continuation that resumes after nested rows is a separate unlisted node whose zero-based parent level is carried in `audit-continuation-level` metadata; its minimum continuation indentation is structural and removed, while every other continuation indentation remains exact. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 12691–13728. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "12691-13728")
@@ -1239,34 +1239,46 @@ enum SpecAudit06Boot {
         DocMarkdown(#"""
         bit 3 (standard installation): the boot set verified under the
               user-enrolled platform key (`bootIsStandardInstallation`).
-            Host tests `soCKernelBootReportsDebugImageAndStandardInstallationFromWhatWasSigned`,
-            `soCMeasurementInDeveloperModeExtendsPCR9OnceMore`,
-            `developerModeIsStoredOnceAndSurvivesEveryBootTransition`; on QEMU
-            `soc/qemu/boot.sh` boots a `debug` set on a chain in developer mode
-            and the test kernel finds state 7 and the measurement;
-            `uefi/qemu/boot.sh` sets the object's byte and requires state 5,
-            the measurement, and the byte still set after the boot. Both
-            scripts end with a boot whose machine holds the set's root as the
-            root its owner enrolled and no release root (`TARBOOT_ROOT=platform`
-            of the two `run.sh`: `tarwin,platform-root` from the chain, the
-            platform root built into the application) and require state 9.
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
             .docAttribute("audit-node-index", "68")
-            .docAttribute("audit-node-source-lines", "13463-13475")
+            .docAttribute("audit-node-source-lines", "13463-13464")
+
+        DocMarkdown(#"""
+        Host tests `soCKernelBootReportsDebugImageAndStandardInstallationFromWhatWasSigned`,
+        `soCMeasurementInDeveloperModeExtendsPCR9OnceMore`,
+        `developerModeIsStoredOnceAndSurvivesEveryBootTransition`; on QEMU
+        `soc/qemu/boot.sh` boots a `debug` set on a chain in developer mode
+        and the test kernel finds state 7 and the measurement;
+        `uefi/qemu/boot.sh` sets the object's byte and requires state 5,
+        the measurement, and the byte still set after the boot. Both
+        scripts end with a boot whose machine holds the set's root as the
+        root its owner enrolled and no release root (`TARBOOT_ROOT=platform`
+        of the two `run.sh`: `tarwin,platform-root` from the chain, the
+        platform root built into the application) and require state 9.
+        """#)
+            .docAttribute("audit-continuation-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "13465-13475")
 
         DocMarkdown(#"""
         bit 4 (soft reboot): `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:171`.
-            §25.5 rule 3 ("Developer mode and debug images are measured and
-            appear in attestations") and §4.2 ("early console (UART or firmware
-            framebuffer, debug images only)") depend on bits 1 and 2; the attestation statement takes them
-            as arguments (section 25) that nothing fills from the block.
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
-            .docAttribute("audit-node-index", "69")
-            .docAttribute("audit-node-source-lines", "13476-13480")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "13476-13476")
+
+        DocMarkdown(#"""
+        §25.5 rule 3 ("Developer mode and debug images are measured and
+        appear in attestations") and §4.2 ("early console (UART or firmware
+        framebuffer, debug images only)") depend on bits 1 and 2; the attestation statement takes them
+        as arguments (section 25) that nothing fills from the block.
+        """#)
+            .docAttribute("audit-continuation-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "13477-13480")
 
         DocMarkdown(#"""
         §6.6 ("the address of the previous kernel's panic record, if there
@@ -1303,7 +1315,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-index", "72")
             .docAttribute("audit-node-source-lines", "13481-13511")
 
         DocMarkdown(#"""
@@ -1321,7 +1333,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-index", "73")
             .docAttribute("audit-node-source-lines", "13512-13522")
 
         DocMarkdown(#"""
@@ -1355,7 +1367,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-index", "74")
             .docAttribute("audit-node-source-lines", "13523-13549")
 
         DocMarkdown(#"""
@@ -1367,7 +1379,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-index", "75")
             .docAttribute("audit-node-source-lines", "13550-13554")
 
         DocMarkdown(#"""
@@ -1383,7 +1395,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-index", "76")
             .docAttribute("audit-node-source-lines", "13555-13563")
 
         DocMarkdown(#"""
@@ -1408,7 +1420,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-index", "77")
             .docAttribute("audit-node-source-lines", "13565-13582")
 
         DocMarkdown(#"""
@@ -1418,7 +1430,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-index", "78")
             .docAttribute("audit-node-source-lines", "13583-13585")
 
         DocMarkdown(#"""
@@ -1432,7 +1444,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-index", "79")
             .docAttribute("audit-node-source-lines", "13586-13592")
 
         DocMarkdown(#"""
@@ -1456,7 +1468,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-index", "80")
             .docAttribute("audit-node-source-lines", "13593-13609")
 
         DocMarkdown(#"""
@@ -1476,7 +1488,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-index", "81")
             .docAttribute("audit-node-source-lines", "13610-13622")
 
         DocMarkdown(#"""
@@ -1490,7 +1502,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-index", "82")
             .docAttribute("audit-node-source-lines", "13623-13629")
 
         DocMarkdown(#"""
@@ -1511,7 +1523,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-index", "83")
             .docAttribute("audit-node-source-lines", "13630-13643")
 
         DocMarkdown(#"""
@@ -1524,7 +1536,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
-            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-index", "84")
             .docAttribute("audit-node-source-lines", "13644-13649")
 
         DocMarkdown(#"""
@@ -1536,7 +1548,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-index", "85")
             .docAttribute("audit-node-source-lines", "13650-13654")
 
         DocMarkdown(#"""
@@ -1557,7 +1569,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-index", "86")
             .docAttribute("audit-node-source-lines", "13656-13669")
 
         DocMarkdown(#"""
@@ -1576,7 +1588,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-index", "87")
             .docAttribute("audit-node-source-lines", "13671-13682")
 
         DocMarkdown(#"""
@@ -1598,7 +1610,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-index", "88")
             .docAttribute("audit-node-source-lines", "13684-13698")
 
         DocMarkdown(#"""
@@ -1616,7 +1628,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-index", "89")
             .docAttribute("audit-node-source-lines", "13700-13710")
 
         DocMarkdown(#"""
@@ -1640,7 +1652,7 @@ enum SpecAudit06Boot {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
-            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-index", "90")
             .docAttribute("audit-node-source-lines", "13712-13728")
     }
 }

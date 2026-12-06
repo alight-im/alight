@@ -1,4 +1,5 @@
 import Foundation
+import TarwinUpdate
 
 // Complete mirror release document trees. `mirrorstage` prepares the object
 // payload of one train, but the mirror root a device discovers is larger:
@@ -68,11 +69,23 @@ public struct TrainMirrorReleaseReport: Equatable {
   public var metadataBytes: UInt64
   /// Byte count of the canonical discovery catalog.
   public var catalogBytes: UInt64
+  /// Combined byte count of every regular file in the complete document tree:
+  /// publication objects, per-release metadata and the catalog.
+  public var treeBytes: UInt64
+  /// Canonical digest of the complete document tree. The transcript frames the
+  /// root-relative path, byte count and whole-file SHA-256 of every regular
+  /// file in UTF-8 path order. Publication-object digests are the archive
+  /// object digests extraction verified while writing and exact validation
+  /// carried across byte comparison; metadata and catalog digests are computed
+  /// from their exact canonical bytes. The digest therefore binds the upload
+  /// tree validation proved without another large-object pass.
+  public var treeDigest: Digest256
 
   public init(
     catalog: TrainReleaseCatalog, trains: [TrainPublicationReport],
     publicationObjects: Int, publicationBytes: UInt64,
-    metadataBytes: UInt64, catalogBytes: UInt64
+    metadataBytes: UInt64, catalogBytes: UInt64,
+    treeBytes: UInt64, treeDigest: Digest256
   ) {
     self.catalog = catalog
     self.trains = trains
@@ -80,10 +93,12 @@ public struct TrainMirrorReleaseReport: Equatable {
     self.publicationBytes = publicationBytes
     self.metadataBytes = metadataBytes
     self.catalogBytes = catalogBytes
+    self.treeBytes = treeBytes
+    self.treeDigest = treeDigest
   }
 }
 
-private struct MirrorReleaseLeaf {
+struct MirrorReleaseLeaf {
   var source: TrainMirrorReleaseSource
   var contents: TrainPackageContents
   var report: TrainPublicationReport
@@ -239,18 +254,89 @@ private func checkMirrorReleaseNamespace(
   }
 }
 
+struct MirrorReleaseTreeFile {
+  var path: [UInt8]
+  var size: UInt64
+  var digest: Digest256
+}
+
+private func mirrorReleaseSHA256(_ bytes: [UInt8]) -> Digest256 {
+  bytes.withUnsafeBytes { SHA256.hash($0) }
+}
+
+private func updateMirrorReleaseTreeWord(_ hash: inout SHA256, _ value: UInt64) {
+  var frame = [UInt8](repeating: 0, count: 8)
+  for index in 0..<8 { frame[index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+  frame.withUnsafeBytes { hash.update($0) }
+}
+
+private func updateMirrorReleaseTreeBytes(_ hash: inout SHA256, _ bytes: [UInt8]) {
+  bytes.withUnsafeBytes { hash.update($0) }
+}
+
+private func updateMirrorReleaseTreeDigest(_ hash: inout SHA256, _ digest: Digest256) {
+  var bytes = [UInt8](repeating: 0, count: 32)
+  for index in 0..<32 { bytes[index] = digest.byte(index) }
+  updateMirrorReleaseTreeBytes(&hash, bytes)
+}
+
+/// Commit to the exact regular-file population of a complete mirror document
+/// tree. Large publication objects enter through their already verified
+/// whole-object SHA-256 rather than being reread solely for audit evidence;
+/// exact validation has already carried those digests across a byte-for-byte
+/// comparison. Framing the path length, path bytes, size and digest in one
+/// canonical order makes concatenation or boundary shifting visible.
+func mirrorReleaseTreeEvidence(
+  encodedCatalog: [UInt8], leaves: [MirrorReleaseLeaf]
+) -> (bytes: UInt64, digest: Digest256) {
+  var files = [
+    MirrorReleaseTreeFile(
+      path: Array(trainReleaseCatalogObjectName.utf8), size: UInt64(encodedCatalog.count),
+      digest: mirrorReleaseSHA256(encodedCatalog))
+  ]
+  for leaf in leaves {
+    let base = mirrorReleasePrefixComponents(leaf.source.releasePrefix).joined(separator: "/")
+    func prefixed(_ path: String) -> String {
+      base.isEmpty ? path : base + "/" + path
+    }
+    files.append(MirrorReleaseTreeFile(
+      path: Array(prefixed("train.trm").utf8), size: UInt64(leaf.encodedMetadata.count),
+      digest: mirrorReleaseSHA256(leaf.encodedMetadata)))
+    for entry in leaf.contents.entries {
+      files.append(MirrorReleaseTreeFile(
+        path: Array(prefixed("objects/" + entry.path).utf8), size: entry.size, digest: entry.digest))
+    }
+  }
+  files.sort { $0.path.lexicographicallyPrecedes($1.path) }
+
+  var hash = SHA256()
+  updateMirrorReleaseTreeBytes(&hash, Array("TPK1-mirror-release-tree\0".utf8))
+  updateMirrorReleaseTreeWord(&hash, UInt64(files.count))
+  var total: UInt64 = 0
+  for file in files {
+    updateMirrorReleaseTreeWord(&hash, UInt64(file.path.count))
+    updateMirrorReleaseTreeBytes(&hash, file.path)
+    updateMirrorReleaseTreeWord(&hash, file.size)
+    updateMirrorReleaseTreeDigest(&hash, file.digest)
+    total += file.size
+  }
+  return (total, hash.finish())
+}
+
 private func makeMirrorReleaseReport(
-  catalog: TrainReleaseCatalog, leaves: [MirrorReleaseLeaf], catalogBytes: UInt64
+  catalog: TrainReleaseCatalog, leaves: [MirrorReleaseLeaf], encodedCatalog: [UInt8]
 ) -> TrainMirrorReleaseReport {
   var byPrefix: [String: MirrorReleaseLeaf] = [:]
   for leaf in leaves { byPrefix[leaf.source.releasePrefix] = leaf }
   let trains = catalog.entries.compactMap { byPrefix[$0.releasePrefix]?.report }
+  let tree = mirrorReleaseTreeEvidence(encodedCatalog: encodedCatalog, leaves: leaves)
   return TrainMirrorReleaseReport(
     catalog: catalog, trains: trains,
     publicationObjects: leaves.reduce(0) { $0 + $1.publicationObjects },
     publicationBytes: leaves.reduce(UInt64(0)) { $0 + $1.publicationBytes },
     metadataBytes: leaves.reduce(UInt64(0)) { $0 + UInt64($1.encodedMetadata.count) },
-    catalogBytes: catalogBytes)
+    catalogBytes: UInt64(encodedCatalog.count),
+    treeBytes: tree.bytes, treeDigest: tree.digest)
 }
 
 /// Stage one release inside a hidden mirror-root tree. The object extraction
@@ -315,7 +401,7 @@ private func stageTrainMirrorRelease(
   }
   moved = true
   return makeMirrorReleaseReport(
-    catalog: catalog, leaves: leaves, catalogBytes: UInt64(encodedCatalog.count))
+    catalog: catalog, leaves: leaves, encodedCatalog: encodedCatalog)
 }
 
 /// Stage the complete mirror document tree of one or more authenticated
@@ -404,7 +490,7 @@ private func validateTrainMirrorRelease(
       expected: encodedCatalog)
   else { throw TrainMirrorReleaseError.catalogMismatch }
   return makeMirrorReleaseReport(
-    catalog: catalog, leaves: leaves, catalogBytes: UInt64(encodedCatalog.count))
+    catalog: catalog, leaves: leaves, encodedCatalog: encodedCatalog)
 }
 
 /// Validate that a mirror document tree is exactly the complete release

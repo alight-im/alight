@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 379 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 379 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -246,6 +246,60 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Decision ledger conversion integrity (`tarwin/decisions/conversion-integrity`) — `decisions/DecisionsConversionIntegrity.swift`.
+        """#)
+
+        DocText("Additive decision shard gateways").docHeading(3).tocID("catalogue-decision-shard-gateways")
+
+        DocText(#"""
+        AA decision shard (`tarwin/decisions/shards/aa`) — `decisions/DecisionShardAA.swift`.
+        AC decision shard (`tarwin/decisions/shards/ac`) — `decisions/DecisionShardAC.swift`.
+        AH decision shard (`tarwin/decisions/shards/ah`) — `decisions/DecisionShardAH.swift`.
+        AR decision shard (`tarwin/decisions/shards/ar`) — `decisions/DecisionShardAR.swift`.
+        AX decision shard (`tarwin/decisions/shards/ax`) — `decisions/DecisionShardAX.swift`.
+        BO decision shard (`tarwin/decisions/shards/bo`) — `decisions/DecisionShardBO.swift`.
+        BR decision shard (`tarwin/decisions/shards/br`) — `decisions/DecisionShardBR.swift`.
+        DG decision shard (`tarwin/decisions/shards/dg`) — `decisions/DecisionShardDG.swift`.
+        DV decision shard (`tarwin/decisions/shards/dv`) — `decisions/DecisionShardDV.swift`.
+        E2E decision shard (`tarwin/decisions/shards/e2e`) — `decisions/DecisionShardE2E.swift`.
+        EN decision shard (`tarwin/decisions/shards/en`) — `decisions/DecisionShardEN.swift`.
+        EV decision shard (`tarwin/decisions/shards/ev`) — `decisions/DecisionShardEV.swift`.
+        EX decision shard (`tarwin/decisions/shards/ex`) — `decisions/DecisionShardEX.swift`.
+        FZ decision shard (`tarwin/decisions/shards/fz`) — `decisions/DecisionShardFZ.swift`.
+        GP decision shard (`tarwin/decisions/shards/gp`) — `decisions/DecisionShardGP.swift`.
+        HK decision shard (`tarwin/decisions/shards/hk`) — `decisions/DecisionShardHK.swift`.
+        HS decision shard (`tarwin/decisions/shards/hs`) — `decisions/DecisionShardHS.swift`.
+        HV decision shard (`tarwin/decisions/shards/hv`) — `decisions/DecisionShardHV.swift`.
+        IM decision shard (`tarwin/decisions/shards/im`) — `decisions/DecisionShardIM.swift`.
+        IP decision shard (`tarwin/decisions/shards/ip`) — `decisions/DecisionShardIP.swift`.
+        JT decision shard (`tarwin/decisions/shards/jt`) — `decisions/DecisionShardJT.swift`.
+        KC decision shard (`tarwin/decisions/shards/kc`) — `decisions/DecisionShardKC.swift`.
+        LD decision shard (`tarwin/decisions/shards/ld`) — `decisions/DecisionShardLD.swift`.
+        LT decision shard (`tarwin/decisions/shards/lt`) — `decisions/DecisionShardLT.swift`.
+        MM decision shard (`tarwin/decisions/shards/mm`) — `decisions/DecisionShardMM.swift`.
+        NET decision shard (`tarwin/decisions/shards/net`) — `decisions/DecisionShardNET.swift`.
+        OB decision shard (`tarwin/decisions/shards/ob`) — `decisions/DecisionShardOB.swift`.
+        OH decision shard (`tarwin/decisions/shards/oh`) — `decisions/DecisionShardOH.swift`.
+        PD decision shard (`tarwin/decisions/shards/pd`) — `decisions/DecisionShardPD.swift`.
+        PN decision shard (`tarwin/decisions/shards/pn`) — `decisions/DecisionShardPN.swift`.
+        PO decision shard (`tarwin/decisions/shards/po`) — `decisions/DecisionShardPO.swift`.
+        PR decision shard (`tarwin/decisions/shards/pr`) — `decisions/DecisionShardPR.swift`.
+        PT decision shard (`tarwin/decisions/shards/pt`) — `decisions/DecisionShardPT.swift`.
+        PW decision shard (`tarwin/decisions/shards/pw`) — `decisions/DecisionShardPW.swift`.
+        QE decision shard (`tarwin/decisions/shards/qe`) — `decisions/DecisionShardQE.swift`.
+        RC decision shard (`tarwin/decisions/shards/rc`) — `decisions/DecisionShardRC.swift`.
+        RV decision shard (`tarwin/decisions/shards/rv`) — `decisions/DecisionShardRV.swift`.
+        SE decision shard (`tarwin/decisions/shards/se`) — `decisions/DecisionShardSE.swift`.
+        ST decision shard (`tarwin/decisions/shards/st`) — `decisions/DecisionShardST.swift`.
+        SW decision shard (`tarwin/decisions/shards/sw`) — `decisions/DecisionShardSW.swift`.
+        SY decision shard (`tarwin/decisions/shards/sy`) — `decisions/DecisionShardSY.swift`.
+        TA decision shard (`tarwin/decisions/shards/ta`) — `decisions/DecisionShardTA.swift`.
+        TCP decision shard (`tarwin/decisions/shards/tcp`) — `decisions/DecisionShardTCP.swift`.
+        TH decision shard (`tarwin/decisions/shards/th`) — `decisions/DecisionShardTH.swift`.
+        TJ decision shard (`tarwin/decisions/shards/tj`) — `decisions/DecisionShardTJ.swift`.
+        TL decision shard (`tarwin/decisions/shards/tl`) — `decisions/DecisionShardTL.swift`.
+        TS decision shard (`tarwin/decisions/shards/ts`) — `decisions/DecisionShardTS.swift`.
+        UP decision shard (`tarwin/decisions/shards/up`) — `decisions/DecisionShardUP.swift`.
+        VM decision shard (`tarwin/decisions/shards/vm`) — `decisions/DecisionShardVM.swift`.
         """#)
 
         DocText(#"""
@@ -1689,7 +1743,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,661 ordered nonheading content lines, 119 exact first-heading page titles and 349 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,532 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,664 ordered nonheading content lines, 119 exact first-heading page titles and 349 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,532 page units with zero diagnostics.
         """#)
 
         DocText(#"""

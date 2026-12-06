@@ -103,7 +103,9 @@ enum DecisionsConversionIntegrity {
 
         DocCode(#"""
         output_directory="$(mktemp -d)"
-        dockit build \
+        swift build --package-path swift-packages/dokit --product dockit
+        dockit_bin="$(swift build --package-path swift-packages/dokit --show-bin-path)/dockit"
+        "$dockit_bin" build \
           --pages tessera-packages/tarwin/documentation/decisions \
           --output "$output_directory/decisions" \
           --base-url /docs \
@@ -112,7 +114,7 @@ enum DecisionsConversionIntegrity {
         """#, language: "sh")
 
         DocText(#"""
-        A passing gate means the extractor emitted no diagnostics, every `doc:` link in the row, shard-navigation and context pages resolved, catalog validation emitted no diagnostics and all four compiler artifacts were written. The gate is intentionally narrower than the whole Tarwin documentation tree: it proves this conversion renders without making decision-ledger validation depend on unrelated subsystem pages.
+        The compiler is rebuilt from the checkout in every gate invocation and the exact freshly built executable is invoked. Reusing a pre-existing `dockit` binary is not a valid gate: a stale binary can compile the same input while omitting renderer contract changes made after that binary was built. A passing gate means the extractor emitted no diagnostics, every `doc:` link in the row, shard-navigation and context pages resolved, catalog validation emitted no diagnostics and all four compiler artifacts were written. The gate is intentionally narrower than the whole Tarwin documentation tree: it proves this conversion renders without making decision-ledger validation depend on unrelated subsystem pages.
         """#)
 
         DocText(#"""
@@ -215,6 +217,24 @@ enum DecisionsConversionIntegrity {
 
         DocText(#"""
         The round-14 strict render gate passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,210 flat nodes, 9,511 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
+        """#)
+
+        DocText("Round-15 renderer-surface verification").docHeading(2).tocID("round-15-renderer-surface-verification")
+
+        DocText(#"""
+        Round 15 corrected the operational render gate itself. The pre-existing executable used for the first artifact experiment predated the current DocKit navigation-tree encoding: it still strict-compiled the input, but its catalog omitted `navigationTree`. Rebuilding `dockit` from the checkout and rerunning the same input produced the current catalog contract with the serialised navigation tree. The repeatable gate above now requires that rebuild so stale-tool evidence cannot be mistaken for a current render.
+        """#)
+
+        DocText(#"""
+        The round-15 audit then repeated the mission-specific source checks without using the conversion generator: `docs/decisions.md` retained the digest recorded above, exactly the nine row-start lines TJ-001 through TJ-009 remained on physical lines 8 through 16, each row had exactly one digest-named page in the `tj` shard with correct provenance, every Decision and Reason payload equalled its markdown cell exactly, the TJ shard linked the nine pages exactly once in source order and the stable Tessera context had no volatile direct row links. In the freshly compiled renderer catalog, both page lookup indexes contained all 3,152 pages with exact inverse mappings; the serialised navigation tree exposed exactly those nine children beneath `tarwin/decisions/tj` in source order with correct page indexes; the TJ shard's nine compiled link nodes resolved in source order; and every compiled TJ row still contained exactly its two source-cell markdown nodes.
+        """#)
+
+        DocText(#"""
+        The same artifact audit covered the search and agent-facing surfaces rather than stopping at catalog presence. The agent inventory carried exactly 3,152 page entries, including the nine TJ rows in source order with their plain-text decision projections. The nine row pages produced exactly 27 sectioned search documents. Decoding the compact BM25 posting streams found source-cell terms in the correct body sections: `uint64` in the TJ-002 decision, `swiftqd` in the TJ-005 and TJ-006 decisions, `tmp` in the TJ-007 reason and `begintransaction` in the TJ-009 decision. These checks prove that the conversion's inline-code-bearing terms survive into the searchable renderer surface rather than merely remaining in Swift source.
+        """#)
+
+        DocText(#"""
+        The round-15 strict render gate, using the freshly rebuilt compiler, passed on the final tree: 3,152 documentation units with unique identifiers, titles and paths, 22,215 flat nodes, 9,512 projected sections, exactly 6,242 compiled nodes carrying the markdown format attribute, exactly 3,151 compiled link nodes, zero extraction, link-resolution and catalog-validation diagnostics, zero strict warnings and all four compiler artifacts written.
         """#)
     }
 }
