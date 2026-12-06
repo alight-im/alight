@@ -179,4 +179,198 @@ public struct NestedTranslatedMemoryBus<M: NestedPhysicalMemory & NestedByteMemo
       return nil
     }
   }
+
+  /// The resolved page pieces of one attestation transfer. Even 104 bytes
+  /// starting at the last byte of a 4 KiB page touch only that page and the
+  /// next one, so two exact slots cover every supported translation granule.
+  private struct AttestationSpan {
+    var guests = InlineArray<2, UInt64>(repeating: 0)
+    var hosts = InlineArray<2, UInt64>(repeating: 0)
+    var byteCounts = InlineArray<2, Int>(repeating: 0)
+    var count = 0
+  }
+
+  /// Resolve every page of a fixed attestation transfer before any byte is
+  /// moved. Unlike ordinary scalar accesses these transfers are larger than
+  /// one architectural memory access, so partial translation is not enough:
+  /// a missing or unwritable later page must leave even the first page
+  /// untouched.
+  private func attestationSpan(
+    address: UInt64, byteCount: Int, operation: NestedMemoryOperation
+  ) -> Result<AttestationSpan, TVISAMemoryFault> {
+    guard byteCount > 0, byteCount <= TVISAAttestationFormat.reportByteCount,
+      pageBytes == 4096 || pageBytes == 16384,
+      UInt64(byteCount - 1) <= UInt64.max - address
+    else { return .failure(fault(address, operation, .invalidState)) }
+
+    var span = AttestationSpan()
+    var cursor = address
+    var remaining = byteCount
+    while remaining > 0 {
+      guard span.count < 2 else {
+        return .failure(fault(cursor, operation, .invalidState))
+      }
+      switch translatedHost(cursor, operation) {
+      case .failure(let cause): return .failure(fault(cursor, operation, cause))
+      case .success(let host):
+        span.guests[span.count] = cursor
+        span.hosts[span.count] = host
+      }
+      let offset = Int(cursor & (pageBytes - 1))
+      let inPage = min(remaining, Int(pageBytes) - offset)
+      span.byteCounts[span.count] = inPage
+      span.count += 1
+      remaining -= inPage
+      cursor &+= UInt64(inPage)
+    }
+    return .success(span)
+  }
+
+  private func attestationFault(
+    _ span: AttestationSpan, _ piece: Int, _ operation: NestedMemoryOperation
+  ) -> TVISAMemoryFault {
+    // The architectural fault address is guest-visible state; the missing
+    // backing address in the cause is host physical evidence.
+    TVISAMemoryFault(
+      address: span.guests[piece], operation: operation, isPermission: false,
+      width: 0, register: 0, value: 0,
+      cause: .memoryMissing(span.hosts[piece]))
+  }
+
+  /// Read the complete challenge. Backing presence is proven piece by piece
+  /// before the value is used. Because this is a read, no partial store can
+  /// become visible even when a later piece is absent.
+  public func loadAttestationChallenge(
+    address: UInt64
+  ) -> Result<TVISAAttestationChallenge, TVISAMemoryFault> {
+    switch attestationSpan(
+      address: address, byteCount: TVISAAttestationFormat.challengeByteCount,
+      operation: .read)
+    {
+    case .failure(let failure): return .failure(failure)
+    case .success(let span):
+      var challenge = TVISAAttestationChallenge()
+      var output = 0
+      for piece in 0..<span.count {
+        var done = 0
+        while done < span.byteCounts[piece] {
+          let width = min(8, span.byteCounts[piece] - done)
+          let (host, overflow) = span.hosts[piece].addingReportingOverflow(UInt64(done))
+          guard !overflow, let word = memory.loadBytes(host, width: width) else {
+            return .failure(attestationFault(span, piece, .read))
+          }
+          for index in 0..<width {
+            challenge[output] = UInt8(truncatingIfNeeded: word >> UInt64(index * 8))
+            output += 1
+          }
+          done += width
+        }
+      }
+      return .success(challenge)
+    }
+  }
+
+  /// Prove the complete report destination without generating or publishing
+  /// a report. Translation of every page is already atomic through
+  /// `attestationSpan`; this probe additionally proves backing-store presence
+  /// for every byte. No byte is written.
+  public func validateAttestationReportDestination(
+    address: UInt64
+  ) -> TVISAMemoryFault? {
+    switch attestationSpan(
+      address: address, byteCount: TVISAAttestationFormat.reportByteCount,
+      operation: .write)
+    {
+    case .failure(let failure): return failure
+    case .success(let span):
+      for piece in 0..<span.count {
+        var done = 0
+        while done < span.byteCounts[piece] {
+          let width = min(8, span.byteCounts[piece] - done)
+          let (host, overflow) = span.hosts[piece].addingReportingOverflow(UInt64(done))
+          guard !overflow, memory.loadBytes(host, width: width) != nil else {
+            return attestationFault(span, piece, .write)
+          }
+          done += width
+        }
+      }
+      return nil
+    }
+  }
+
+  /// Write the complete report. Every translated page and backing byte is
+  /// proven and every original byte is copied before the first store. If a
+  /// backing store fails part-way through, preceding pieces are restored on
+  /// the serialized vCPU lane, so the guest never observes a partial report
+  /// or a mixture of two reports.
+  public func storeAttestationReport(
+    address: UInt64, report: TVISAAttestationReport
+  ) -> TVISAMemoryFault? {
+    switch attestationSpan(
+      address: address, byteCount: TVISAAttestationFormat.reportByteCount,
+      operation: .write)
+    {
+    case .failure(let failure): return failure
+    case .success(let span):
+      var original = TVISAAttestationReport()
+      var input = 0
+      for piece in 0..<span.count {
+        var done = 0
+        while done < span.byteCounts[piece] {
+          let width = min(8, span.byteCounts[piece] - done)
+          let (host, overflow) = span.hosts[piece].addingReportingOverflow(UInt64(done))
+          guard !overflow, let word = memory.loadBytes(host, width: width) else {
+            return attestationFault(span, piece, .write)
+          }
+          for index in 0..<width {
+            original[input] = UInt8(truncatingIfNeeded: word >> UInt64(index * 8))
+            input += 1
+          }
+          done += width
+        }
+      }
+
+      input = 0
+      for piece in 0..<span.count {
+        var done = 0
+        while done < span.byteCounts[piece] {
+          let width = min(8, span.byteCounts[piece] - done)
+          var value: UInt64 = 0
+          for index in 0..<width {
+            value |= UInt64(report[input + index]) << UInt64(index * 8)
+          }
+          let (host, overflow) = span.hosts[piece].addingReportingOverflow(UInt64(done))
+          guard !overflow, memory.storeBytes(host, width: width, value: value) else {
+            // Roll back exactly the chunks already written. The backing bytes
+            // were read through these same primitives immediately before the
+            // publication attempt, so a restore failure is corruption of the
+            // memory contract itself; the writeback failure returned here is
+            // already the quarantine boundary.
+            var rollbackInput = 0
+            for rollbackPiece in 0..<span.count {
+              var rollbackDone = 0
+              while rollbackDone < span.byteCounts[rollbackPiece] {
+                if rollbackPiece == piece && rollbackDone >= done { break }
+                let rollbackWidth = min(8, span.byteCounts[rollbackPiece] - rollbackDone)
+                var originalWord: UInt64 = 0
+                for index in 0..<rollbackWidth {
+                  originalWord |= UInt64(original[rollbackInput + index]) << UInt64(index * 8)
+                }
+                let rollbackHost = span.hosts[rollbackPiece] + UInt64(rollbackDone)
+                _ = memory.storeBytes(
+                  rollbackHost, width: rollbackWidth, value: originalWord)
+                rollbackInput += rollbackWidth
+                rollbackDone += rollbackWidth
+              }
+              if rollbackPiece == piece { break }
+            }
+            return attestationFault(span, piece, .write)
+          }
+          input += width
+          done += width
+        }
+      }
+      return nil
+    }
+  }
 }

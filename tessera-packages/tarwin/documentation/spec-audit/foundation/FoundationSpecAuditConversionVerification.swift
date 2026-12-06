@@ -1,0 +1,98 @@
+import DocKit
+
+/// Verification contract and checkpoint census for the foundation specification-audit conversion.
+///
+/// This page is shard-local conversion metadata. It does not alter the evidence ledger and does not replace the markdown source while that source remains canonical.
+@DocPage(title: "Tarwin foundation specification audit verification", path: "tarwin/spec-audit/foundation/conversion-verification")
+enum FoundationSpecAuditConversionVerification {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        This page records how the §1–§18 foundation audit conversion is checked and the exact checkpoint census for that conversion. It is living shard metadata: a change to the foundation markdown ledger or to any foundation audit page must refresh the census and the checks in the same request.
+        """#)
+
+        DocText("Fidelity invariant").docHeading(1).tocID("fidelity-invariant")
+
+        DocText(#"""
+        The foundation shard is faithfully converted only when five independent checks pass for every section page. First, every nonblank transformed markdown ledger line must equal the corresponding nonblank DocKit payload line exactly and in order. Second, every Swift source in the shard must parse as Swift. Third, the page bodies must typecheck against the DocKit core once the source-only `@DocPage` extraction attribute is removed. Fourth, the strict DocKit compiler extraction must produce one page at each declared canonical path with zero diagnostics. Fifth, the source-range and status provenance must agree with the markdown heading. Page scaffolding, the leading status node, section headings and blank layout lines are outside the payload comparison; no ledger content line is outside it.
+        """#)
+
+        DocText(#"""
+        The payload comparison is deliberately mechanical. It does not judge whether an audit entry is current, whether evidence is strong or whether a gap has since been closed by implication. Those judgements belong to the rolling markdown ledger. The DocKit conversion must not summarise, reorder, repair or omit them.
+        """#)
+
+        DocText("Flat-document transformations").docHeading(1).tocID("flat-document-transformations")
+
+        DocText(#"""
+        The source section heading is represented by the page title and leading status node rather than repeated as ledger payload. Blank markdown lines become layout separation between DocKit nodes rather than content. Hard line wrapping and all remaining indentation are preserved inside the payload lines.
+        """#)
+
+        DocText(#"""
+        Top-level markdown dash bullets become `•`, first-level nested dash bullets become `◦` and second-level nested dash bullets become `▪`. Each source bullet is one payload node in this shard, including nested bullets, so the node order is the source scan order. Unbulleted informative section bodies are single payload nodes.
+        """#)
+
+        DocText(#"""
+        Markdown strong-emphasis delimiters are removed. Plain single-asterisk emphasis is removed only when it is paired prose emphasis; asterisks used in arithmetic, wildcard text or identifiers remain source text. Markdown links are flattened so the visible label is followed by its target in prose when the two differ. No other citation, identifier, punctuation or line-break evidence is normalised.
+        """#)
+
+        DocText("Verification procedure").docHeading(1).tocID("verification-procedure")
+
+        DocText(#"""
+        The ledger check extracts the raw `DocText` payload blocks after each page's fidelity note, removes the eight-space result-builder indentation and concatenates their nonblank lines in order. It applies the transformations above to the markdown section body, drops blank markdown lines and compares the two line sequences as whole strings. A difference in even one space, citation, identifier or nested marker is a conversion failure.
+        """#)
+
+        DocText(#"""
+        The scan check then looks for conversion residue in the eighteen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, and the page title, leading status node and documentation comment carry the section title and status exactly. It also requires the shard index to name every section page exactly once with that same title, status and canonical path.
+        """#)
+
+        DocText(#"""
+        The syntax check parses every Swift file in `tessera-packages/tarwin/documentation/spec-audit/foundation` in the Swift compiler's parse mode. The typecheck gate copies those sources outside the repository, removes only the source-only `@DocPage` attribute line and typechecks the page bodies together against the built DocKit core module. Neither gate is a claim that the whole DocKit package or the central documentation index has been type-checked in the same operation.
+        """#)
+
+        DocText(#"""
+        The structural check runs a strict documentation build over this directory. That exercises page metadata, raw-string extraction, flat result-builder recognition, heading modifiers, section derivation, search indexing and renderer-catalog construction. It must produce every shard page at its declared canonical path with zero warnings or other diagnostics.
+        """#)
+
+        DocText("Checkpoint census").docHeading(1).tocID("checkpoint-census")
+
+        DocText(#"""
+        The verified foundation conversion carries 460 top-level audit ledger entries, 413 nested audit list rows and two unbulleted informative section bodies: 875 payload nodes and 10,265 nonblank transformed payload lines across the eighteen section pages.
+        """#)
+
+        DocText(#"""
+        §1 Status, scope and rules for implementers: 6 entries, 44 payload lines, 10 payload nodes.
+        §2 Terminology: one unbulleted body, 4 payload lines, 1 payload node.
+        §3 Goals, non-goals and related work: one unbulleted body, 5 payload lines, 1 payload node.
+        §4 Architecture: 12 entries, 211 payload lines, 24 payload nodes.
+        §5 Hardware requirements: 32 entries, 623 payload lines, 55 payload nodes.
+        §6 Boot: 41 entries, 1,009 payload lines, 88 payload nodes.
+        """#)
+
+        DocText(#"""
+        §7 Images and the loader: 29 entries, 632 payload lines, 43 payload nodes.
+        §8 The Swift kernel profile: 40 entries, 1,011 payload lines, 78 payload nodes.
+        §9 Objects, handles and rights: 15 entries, 477 payload lines, 35 payload nodes.
+        §10 System calls: 46 entries, 764 payload lines, 70 payload nodes.
+        §11 Processes, jobs and threads: 28 entries, 641 payload lines, 54 payload nodes.
+        §12 Scheduling: 38 entries, 895 payload lines, 75 payload nodes.
+        """#)
+
+        DocText(#"""
+        §13 Virtual memory: 41 entries, 839 payload lines, 59 payload nodes.
+        §14 Kernel memory allocation: 21 entries, 472 payload lines, 40 payload nodes.
+        §15 Synchronization: 18 entries, 392 payload lines, 38 payload nodes.
+        §16 Inter-process communication: 43 entries, 931 payload lines, 86 payload nodes.
+        §17 Time and timers: 27 entries, 638 payload lines, 71 payload nodes.
+        §18 Interrupts, exceptions and traps: 23 entries, 677 payload lines, 47 payload nodes.
+        """#)
+
+        DocText("Checkpoint result").docHeading(1).tocID("checkpoint-result")
+
+        DocText(#"""
+        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status and shard-index scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 980 flat nodes with zero warnings or other diagnostics.
+        """#)
+
+        DocText(#"""
+        A later fold of the rolling audit invalidates this census when it changes the foundation ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and rerun the exact line comparison, residue, provenance and shard-index scans, parse gate, typecheck gate and strict structural extraction in the same request.
+        """#)
+    }
+}

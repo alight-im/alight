@@ -296,6 +296,11 @@ public enum TVISAExit: Equatable, Sendable {
 /// tests gives deterministic answers. Cancellation follows the run contract:
 /// once latched, it wins over any exit the run was otherwise taking.
 public protocol TVISAHardware {
+  /// Whether this machine combination can produce attestation reports for
+  /// the supplied principal. This is machine evidence, not a guest mode bit;
+  /// evidence for an ordinary confidential outer guest never by itself
+  /// admits the independent nested/confidential hardware combination.
+  mutating func supportsConfidentialAttestation(guest: UInt64) -> Bool
   mutating func machineCounter() -> UInt64
   mutating func trainPredictor(guest: UInt64, target: UInt64)
   mutating func leaveDataInBuffers(_ value: UInt64, guest: UInt64)
@@ -305,23 +310,50 @@ public protocol TVISAHardware {
   mutating func consumeCancelRequest() -> Bool
   mutating func hasFileInterrupt() -> Bool
   mutating func claimFileInterrupt() -> UInt32?
+  /// Produce the platform-authenticated report for this exact challenge.
+  /// Nil means the principal is not protected by the admitted confidential
+  /// combination and is surfaced as an unprotected-access exception.
+  mutating func attestationReport(
+    guest: UInt64, challenge: TVISAAttestationChallenge
+  ) -> TVISAAttestationReport?
 }
 
-/// The memory interface one TVISA guest access uses. Widths are byte counts,
-/// at most sixteen. Loads return the little-endian value in the low bytes;
-/// stores supply the low bytes in the same form. An implementation preflights
-/// every guest page the access touches before moving any byte, so a faulting
-/// store writes nothing; it never performs a partial multi-page access.
+extension TVISAHardware {
+  public mutating func supportsConfidentialAttestation(guest _: UInt64) -> Bool { false }
+  public mutating func attestationReport(
+    guest _: UInt64, challenge _: TVISAAttestationChallenge
+  ) -> TVISAAttestationReport? { nil }
+}
+
+/// The memory interface one TVISA guest access uses. Scalar widths are byte
+/// counts, at most sixteen. Loads return the little-endian value in the low
+/// bytes; stores supply the low bytes in the same form. An implementation
+/// preflights every guest page the access touches before moving any byte, so
+/// a faulting store writes nothing; it never performs a partial multi-page
+/// access. Attestation uses separate fixed-shape entry points because its
+/// 32-byte challenge and 104-byte report are architectural objects rather
+/// than scalar little-endian values.
 public protocol TVISAMemoryBus {
   func load(address: UInt64, width: Int, operation: NestedMemoryOperation) -> Result<UInt64, TVISAMemoryFault>
   func store(address: UInt64, width: Int, value: UInt64) -> TVISAMemoryFault?
+  /// Fixed-shape attestation accesses use the same translation rules as
+  /// scalar accesses but stronger publication behaviour. Both resolve every
+  /// touched page first; report stores also copy and restore original bytes
+  /// around a backing failure so no partial report is visible.
+  func loadAttestationChallenge(address: UInt64) -> Result<TVISAAttestationChallenge, TVISAMemoryFault>
+  /// Prove the whole report destination before platform evidence is
+  /// generated. This ordering keeps an unattestable memory access from
+  /// consuming or depending on attestation hardware state.
+  func validateAttestationReportDestination(address: UInt64) -> TVISAMemoryFault?
+  func storeAttestationReport(address: UInt64, report: TVISAAttestationReport) -> TVISAMemoryFault?
 }
 
-/// The exact world-switch and instruction semantics of the non-confidential
-/// TVISA subset relevant to nested virtualization. The implementation does
-/// not model confidential attestation: nested confidential virtual machines
-/// are a separately admitted hardware combination, so `attest` is undefined
-/// here unless a future port supplies that combination.
+/// The exact world-switch and instruction semantics of the TVISA subset
+/// relevant to nested virtualization. Confidential attestation is admitted
+/// only when the hardware port supplies the nested/confidential combination;
+/// the instruction remains undefined on ordinary hardware evidence. When it
+/// is admitted, challenge collection and report publication are exact
+/// fixed-shape private-memory accesses rather than a paravirtual byte copy.
 public struct TVISAInterpreter: Sendable {
   public var hasPortIO: Bool
   public var nestedVirtualizationEnabled: Bool
@@ -498,8 +530,35 @@ public struct TVISAInterpreter: Sendable {
       state.registers[register] = hardware.sampleBuffers(guest: guestIdentity)
     case .samplePredictor(let register):
       state.registers[register] = hardware.samplePredictor(guest: guestIdentity)
-    case .attest:
-      return .exception(.undefinedInstruction)
+    case .attest(let challengeRegister, let reportRegister):
+      guard hardware.supportsConfidentialAttestation(guest: guestIdentity) else {
+        return .exception(.undefinedInstruction)
+      }
+      let challengeAddress = state.registers[challengeRegister]
+      let reportAddress = state.registers[reportRegister]
+      let challenge: TVISAAttestationChallenge
+      switch memory.loadAttestationChallenge(address: challengeAddress) {
+      case .failure(let fault):
+        return .memoryFault(
+          enriched(
+            fault, width: TVISAAttestationFormat.challengeByteCount,
+            register: challengeRegister, value: 0))
+      case .success(let value): challenge = value
+      }
+      if let fault = memory.validateAttestationReportDestination(address: reportAddress) {
+        return .memoryFault(
+          enriched(
+            fault, width: TVISAAttestationFormat.reportByteCount,
+            register: reportRegister, value: 0))
+      }
+      guard let report = hardware.attestationReport(guest: guestIdentity, challenge: challenge)
+      else { return .exception(.unprotectedAccess) }
+      if let fault = memory.storeAttestationReport(address: reportAddress, report: report) {
+        return .memoryFault(
+          enriched(
+            fault, width: TVISAAttestationFormat.reportByteCount,
+            register: reportRegister, value: 0))
+      }
     case .enterGuest:
       guard nestedVirtualizationEnabled else { return .exception(.undefinedInstruction) }
       return .nestedEntry

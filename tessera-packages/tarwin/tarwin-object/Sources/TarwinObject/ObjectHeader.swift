@@ -97,8 +97,8 @@ public struct ObjectHeader: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   public init?(source: borrowing KoidSource, ownerJob: UInt64, kind: UInt32, maximumRights: UInt64)
   {
-    guard objectKindAllocated(kind), maximumRights >> 32 == 0,
-      kind != TarwinKind.presence || maximumRights & (TarwinRights.duplicate | TarwinRights.transfer) == 0,
+    guard objectKindAllocated(kind),
+      TarwinObjectRights.maximumRightsValid(kind: kind, rights: maximumRights),
       let koid = source.issue()
     else { return nil }
     self.koid = koid
@@ -166,7 +166,11 @@ public struct ObjectHeader: ~Copyable, Sendable {
   public var signals: UInt32 {
     @_semantics("tarwin.context.any") get { signalBits.load(ordering: .acquiring) }
   }
-  var released: Bool {
+  /// True after the final object-reference transition. This is destruction
+  /// evidence only: callers must not use it to resurrect or publish the
+  /// object, and the unique final-release winner remains responsible for the
+  /// one terminal destruction edge.
+  public var released: Bool {
     @_semantics("tarwin.context.any") get { references.load(ordering: .acquiring) == 0 }
   }
 

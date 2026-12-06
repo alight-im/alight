@@ -16,6 +16,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Watchdog servicing (§30.2 item 1) | `Watchdog.swift` | Services a `PlatformWatchdog` only while the scheduler makes decisions |
 | Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog, the chipset watchdog (ACPI WDAT) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
+| Critical-service entries (§30.2 item 3, §25.2) | `Sources/TarwinCriticalEntry/CriticalEntry.swift` | The linked kernel's fixed symbols for supervisor/service registration, process loss, restart-failure reports and deadline polling, over one serialized table built in boot-provided memory |
 | Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
 | Watchdog entries (§30.2, §25.2) | `Sources/TarwinWatchdogEntry/WatchdogEntry.swift` | The linked kernel's fixed symbols for CPU online/offline, idle transitions, scheduler heartbeats, timer and hard-interrupt lockup checks, hardware watchdog service, suspend/resume and the panic path's last service, over one installation built in boot-provided memory |
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord`, and `readPanicEvidence` the validated streaming reader for archived boot-failure evidence; `tarwin-panic-inspect` the host renderer that turns exact exported records into a canonical human-readable diagnosis |
@@ -63,6 +64,21 @@ watchdog hardware — the two defences of §30.2 stand on their own — and
 keeps every one of those entries as a link root and fails if anything besides
 the watchdog and panic platform boundaries, the freestanding memory routines
 and the stack protector's symbols remains undefined.
+
+`TarwinCriticalEntry` gives §30.2 rule 3 the same linked-kernel surface
+(PN-078). Boot installs one `CriticalServiceTable` in pinned memory
+(`criticalEntryBytesRequired` says how much). `tessera.init` registration,
+service registration, process loss and restart-failure reports go through
+`tarwin_critical_register_supervisor`, `tarwin_critical_register`,
+`tarwin_critical_process_lost` and `tarwin_critical_restart_failed`; the
+timer owner reads `tarwin_critical_next_deadline` and calls
+`tarwin_critical_poll`. The module itself serializes the table with a short
+spin lock after masking interrupts, publishes each restart through
+`tarwin_critical_platform_restart` while that serialization still holds, and
+raises unrecoverable losses through `tarwinPanic` only after the table is
+unlocked. The machine boundary is `tarwin_critical_platform_mask_interrupts`,
+`unmask_interrupts`, `relax` and `restart`; all are leaf operations in kernel
+context and must not allocate, sleep or re-enter the entries.
 
 A kernel fault the architecture port classifies as a panic
 (`armExceptionDisposition`, `x64ExceptionDisposition`,
@@ -461,7 +477,8 @@ context and are not run through the kernel-profile checker, because the
 trace package's functions they call declare none (PN-039). Nothing has run on physical hardware; the SoC watchdog
 driver, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and the recovery rules have run only on the host
-against models; the firmware error store in the hosted runs is a model of
+against models; the critical-service entries are linked and host-tested but
+no production kernel composition calls them yet; the firmware error store in the hosted runs is a model of
 ERST, not a firmware's. On the hosted machine the kernel is the test's own
 composition, not the hosted kernel image, and the slot state is held by the
 test rather than by firmware storage. The panic entries have run on the host, in the probe and in the linked
@@ -486,7 +503,9 @@ not reported falsely there.
 
 `swift test --filter TarwinPanicTests` (or one suite, for example
 `--filter HardwareWatchdogTests`) and
-`swift test --filter TarwinPanicEntryTests` on the host;
+`swift test --filter TarwinPanicEntryTests`,
+`swift test --filter TarwinWatchdogEntryTests` and
+`swift test --filter TarwinCriticalEntryTests` on the host;
 `check-embedded.sh` and `tests/check-kernel-profile.sh` for the three
 kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machines;
 `swift test --filter HostedPanicTests` in `tests/HostedPanic` on the

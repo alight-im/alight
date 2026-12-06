@@ -130,6 +130,16 @@ struct TestHardware: TVISAHardware {
   var trainedTargets: [UInt64] = []
   var bufferData: UInt64 = 0
   var predictorTarget: UInt64 = 0
+  var attestationAvailable = false
+  var attestationRefusesPrincipal = false
+  var attestationUnsupportedGuest: UInt64? = nil
+  var attestedGuests: [UInt64] = []
+  var attestedChallenges: [TVISAAttestationChallenge] = []
+
+  mutating func supportsConfidentialAttestation(guest: UInt64) -> Bool {
+    if let unsupported = attestationUnsupportedGuest, guest == unsupported { return false }
+    return attestationAvailable
+  }
 
   mutating func machineCounter() -> UInt64 { counter }
   mutating func trainPredictor(guest: UInt64, target: UInt64) { trainedTargets.append(target) }
@@ -147,6 +157,22 @@ struct TestHardware: TVISAHardware {
   mutating func hasFileInterrupt() -> Bool { !fileInterrupts.isEmpty }
   mutating func claimFileInterrupt() -> UInt32? {
     fileInterrupts.isEmpty ? nil : fileInterrupts.removeFirst()
+  }
+
+  mutating func attestationReport(
+    guest: UInt64, challenge: TVISAAttestationChallenge
+  ) -> TVISAAttestationReport? {
+    guard attestationAvailable, !attestationRefusesPrincipal else { return nil }
+    attestedGuests.append(guest)
+    attestedChallenges.append(challenge)
+    var measurement = InlineArray<32, UInt8>(repeating: 0)
+    var authentication = InlineArray<32, UInt8>(repeating: 0)
+    for index in 0..<32 {
+      measurement[index] = UInt8(index ^ 0x5a)
+      authentication[index] = challenge[index] &+ UInt8(index)
+    }
+    return TVISAAttestationReport(
+      measurement: measurement, challenge: challenge, authentication: authentication)
   }
 }
 

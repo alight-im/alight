@@ -70,9 +70,11 @@ public enum CriticalServiceRegistration: Sendable, Equatable {
   case refused
 }
 
-/// The system-critical processes. Mutated under the composing lock. Only
-/// processes the kernel has flagged system-critical are reported here, so
-/// the table is consulted on the rare loss of one, not on every exit.
+/// The system-critical processes. Mutated under the composing lock; the
+/// linked `TarwinCriticalEntry` module supplies that serialization for the
+/// kernel's one table. Only processes the kernel has flagged system-critical
+/// are reported here, so the table is consulted on the rare loss of one, not
+/// on every exit.
 @safe public struct CriticalServiceTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<CriticalServiceSlot>
   public let policy: CriticalServicePolicy

@@ -37,7 +37,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_one TarwinPanic "$root/Sources/TarwinPanic" "$target" "$stage"
     compile_one TarwinPanicEntry "$root/Sources/TarwinPanicEntry" "$target" "$stage"
     compile_one TarwinWatchdogEntry "$root/Sources/TarwinWatchdogEntry" "$target" "$stage"
-    echo "$target: TarwinPanic, TarwinPanicEntry and TarwinWatchdogEntry compile in no-allocation Embedded Swift"
+    compile_one TarwinCriticalEntry "$root/Sources/TarwinCriticalEntry" "$target" "$stage"
+    echo "$target: TarwinPanic, TarwinPanicEntry, TarwinWatchdogEntry and TarwinCriticalEntry compile in no-allocation Embedded Swift"
 
     # The entries linked the way the kernel links (unreferenced sections
     # dropped), with everything the entry module defines kept: the only
@@ -86,6 +87,7 @@ tarwin_watchdog_next_service_time
 tarwin_watchdog_suspend
 tarwin_watchdog_resume
 tarwin_watchdog_extend
+tarwin_watchdog_hardware_present
 EOF
     while IFS= read -r symbol; do
         "$nm" --defined-only "$stage/TarwinWatchdogEntry.o" | grep -Eq "[[:space:]]$symbol$" || {
@@ -106,6 +108,38 @@ EOF
         cat "$stage/watchdog-link.log" >&2
         echo "$target: the watchdog entries did not link up to the platform boundary" >&2; exit 1; }
     echo "$target: the watchdog entries link with only tarwin_watchdog_platform_* and the panic platform left"
+
+    # The critical-service entries linked the same way. Their public symbols
+    # are the roots; the only machine symbols they may need are the critical
+    # platform boundary, the panic entries and the freestanding runtime.
+    cat >"$stage/critical-entries" <<'EOF'
+tarwin_critical_register_supervisor
+tarwin_critical_register
+tarwin_critical_process_lost
+tarwin_critical_restart_failed
+tarwin_critical_next_deadline
+tarwin_critical_poll
+EOF
+    while IFS= read -r symbol; do
+        "$nm" --defined-only "$stage/TarwinCriticalEntry.o" | grep -Eq "[[:space:]]$symbol$" || {
+            echo "$target: the critical-service entries do not define $symbol" >&2; exit 1; }
+    done <"$stage/critical-entries"
+    sed 's/^/--undefined=/' "$stage/critical-entries" >"$stage/critical-roots"
+    "$linker" --gc-sections -e tarwin_critical_process_lost "@$stage/critical-roots" --error-limit=0 \
+        "$stage/TarwinCriticalEntry.o" "$stage/TarwinPanicEntry.o" "$stage/TarwinPanic.o" "$stage/KCore.o" \
+        -o "$stage/critical.elf" 2>"$stage/critical-link.log" || true
+    sed -n 's/.*undefined symbol: //p' "$stage/critical-link.log" | sort -u \
+        | grep -Ev '^(tarwin_(critical|panic)_platform_[a-z_]+|mem(set|cpy|move|cmp)|__stack_chk_(fail|guard))$' \
+        >"$stage/critical-stray" || true
+    if [ -s "$stage/critical-stray" ]; then
+        cat "$stage/critical-stray" >&2
+        echo "$target: the critical-service entries need symbols the platform boundaries do not name" >&2
+        exit 1
+    fi
+    grep -q 'undefined symbol: tarwin_critical_platform_' "$stage/critical-link.log" || {
+        cat "$stage/critical-link.log" >&2
+        echo "$target: the critical-service entries did not link up to the platform boundary" >&2; exit 1; }
+    echo "$target: the critical-service entries link with only tarwin_critical_platform_* and the panic platform left"
 
     # The stack protector's runtime (tarwin-security) calls
     # `tarwin_stack_check_failed` from `__stack_chk_fail`: linked with the

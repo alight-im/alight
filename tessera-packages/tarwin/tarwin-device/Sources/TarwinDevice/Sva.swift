@@ -346,6 +346,23 @@ public struct SvaDomain: ~Copyable {
   }
 #endif
 
+/// The exact permissions a device page request asks the process fault
+/// service to establish. PCIe PRI can ask for execute permission as well as
+/// read and write, so this is deliberately not `DmaAccess` (which describes
+/// only device DMA direction). The compatibility names mirror that direction
+/// vocabulary for callers that do not use execute permission.
+public struct SvaPagePermissions: OptionSet, Equatable, Sendable {
+  public let rawValue: UInt8
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+  public static let read = Self(rawValue: 1)
+  public static let write = Self(rawValue: 2)
+  public static let execute = Self(rawValue: 4)
+  public static let deviceRead = Self.read
+  public static let deviceWrite = Self.write
+  public static let both: Self = [.read, .write]
+}
+
 /// Validation of one device page request (PRI) before it is translated into
 /// a memory fault of the bound process. The composition's fault service
 /// then treats it like the CPU fault of section 13.12: same permissions,
@@ -355,11 +372,14 @@ public struct SvaDomain: ~Copyable {
 public struct SvaPageRequest: Equatable {
   public let pasid: UInt32
   public let address: UInt64
-  public let access: DmaAccess
+  public let access: SvaPagePermissions
   public let last: Bool
 
-  public init?(pasid: UInt32, address: UInt64, access: DmaAccess, last: Bool, page: UInt64) {
-    guard pasid != 0, page != 0, page & (page - 1) == 0, address & (page - 1) == 0
+  public init?(
+    pasid: UInt32, address: UInt64, access: SvaPagePermissions, last: Bool, page: UInt64
+  ) {
+    guard pasid != 0, !access.isEmpty, access.rawValue & ~0x7 == 0, page != 0,
+      page & (page - 1) == 0, address & (page - 1) == 0
     else { return nil }
     self.pasid = pasid
     self.address = address
@@ -371,7 +391,7 @@ public struct SvaPageRequest: Equatable {
 public enum SvaPageVerdict: Equatable {
   /// The request is well-formed and names a live binding; the fault service
   /// may service it with the process's own permissions.
-  case service(process: UInt64, address: UInt64, access: DmaAccess)
+  case service(process: UInt64, address: UInt64, access: SvaPagePermissions)
   /// The PASID has no live binding in this domain.
   case noBinding
   /// The request is malformed; it is failed back to the device.

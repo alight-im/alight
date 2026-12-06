@@ -23,7 +23,7 @@ private final class LifetimeFixture {
   init?(observerCapacity: Int, operationCapacity: Int) {
     let ids = KoidSource()
     guard let value = ObjectHeader(
-      source: ids, ownerJob: 1, kind: TarwinKind.port, maximumRights: 0xffff)
+      source: ids, ownerJob: 1, kind: TarwinKind.stream, maximumRights: 0xffff)
     else { return nil }
     header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     header.initialize(to: value)
@@ -247,6 +247,28 @@ final class ObjectLifetimeTests: XCTestCase {
       .completion(operation: 4, key: 40, cancelled: true),
     ])
     XCTAssertEqual(fixture.operations.armedCount(), 2)
+  }
+
+  func testObserverArmingRejectsBitsOutsideTheExactKindsSignalVocabulary() {
+    guard let fixture = LifetimeFixture(observerCapacity: 2, operationCapacity: 1)
+    else { return XCTFail("fixture creation failed") }
+    // The fixture is a Stream, whose vocabulary has READABLE, WRITABLE,
+    // ERROR and OVERRUN. User, reserved and peer-close bits are malformed
+    // wait masks there even though the observer primitive itself is
+    // kind-independent.
+    for mask in [TarwinSignal.user0, UInt32(1) << 16, TarwinSignal.peerClosed] {
+      XCTAssertEqual(
+        ObjectLifetime.armObserver(
+          header: fixture.header.pointee, observers: fixture.observers,
+          signals: mask, mode: .once, port: fixture.rawPort, key: 600, post: { _ in }),
+        .invalid)
+    }
+    guard case .armed(_, delivered: false) = ObjectLifetime.armObserver(
+      header: fixture.header.pointee, observers: fixture.observers,
+      signals: TarwinSignal.readable, mode: .once, port: fixture.rawPort,
+      key: 601, post: { _ in })
+    else { return XCTFail("defined stream signal did not arm") }
+    XCTAssertEqual(fixture.observers.armedCount(), 1)
   }
 
   func testDestructionOfAnIdleObjectIsExactEmptyEvidence() {

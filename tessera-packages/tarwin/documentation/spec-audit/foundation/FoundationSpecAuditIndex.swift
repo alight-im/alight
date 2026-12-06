@@ -17,7 +17,7 @@ enum FoundationSpecAuditIndex {
         """#)
 
         DocText(#"""
-        The conversion invariant is line exact after the flat-DocKit transformations documented on every page: markdown emphasis delimiters are removed, markdown links are flattened to their visible label and target in prose, top-level dash list markers become `•`, first-level nested markers become `◦` and deeper nested markers become `▪`. Hard-wrapped evidence lines and indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
+        The conversion invariant is line exact after the flat-DocKit transformations documented on every page: markdown strong-emphasis delimiters and paired prose single-asterisk emphasis delimiters are removed, markdown links are flattened to their visible label and target in prose, top-level dash list markers become `•`, first-level nested markers become `◦` and deeper nested markers become `▪`. Hard-wrapped evidence lines and indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
         """#)
 
         DocText(#"""
@@ -110,6 +110,12 @@ enum FoundationSpecAuditIndex {
 
         DocText(#"""
         §18 Interrupts, exceptions and traps — Partial. DocKit path `tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps`.
+        """#)
+
+        DocText("Conversion verification").docHeading(1).tocID("conversion-verification")
+
+        DocText(#"""
+        Tarwin foundation specification audit verification. DocKit path `tarwin/spec-audit/foundation/conversion-verification`. This shard-local page records the mechanical fidelity invariant, residue and provenance scans, parse and strict-extraction gates, checkpoint census and checkpoint result for §1–§18.
         """#)
 
     }

@@ -33,7 +33,7 @@ enum HandlesAndRights {
         DocText("Rights").docHeading(1).tocID("rights")
 
         DocText(#"""
-        Rights are a 64-bit bitmask on the capability, never on the object. The generic rights occupy the low bits — duplicate, transfer, read, write, execute, manage, inspect and the signal-control rights — and the object kind may define kind-specific rights above them. An object's maximum rights are fixed at creation and bound every capability ever installed for it: no derivation can amplify a capability beyond either the rights of the capability being derived or the object's maximum.
+        Rights are a 64-bit bitmask on the capability, never on the object. Bits 0 through 15 are the generic rights, bits 16 through 31 are type-specific, and bits 32 through 63 are reserved. TarwinObjectRights centralizes the object-independent ceiling rules and creation vocabulary: Memory's natural creation extra is Map, a Node's four independent filesystem extras are added only when the creation path proves the process is entitled to them, and Presence can never carry Duplicate or Transfer even though they are generic rights. An object's maximum rights are fixed at creation and bound every capability ever installed for it: no derivation can amplify a capability beyond either the rights of the capability being derived or the object's maximum.
         """#)
 
         DocText(#"""

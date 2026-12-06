@@ -132,6 +132,20 @@ public struct ObjectRevocationRouteSettlementReport: Equatable, Sendable {
   public let consistent: Bool
 }
 
+/// The exact outcome of retiring one operation and settling its route as one
+/// terminal edge. `stale` means the generationed ticket no longer named a
+/// live operation, so nothing was posted and no route was touched. Every
+/// other non-settled outcome is fail-closed corruption evidence rather than a
+/// revocation race: terminal publication is exactly once, and a completion
+/// that was posted but could not be accounted in its route is reported as
+/// `inconsistent` so the composition can stop trusting that fixed metadata.
+public enum ObjectRevocationTerminalSettlement: Equatable, Sendable {
+  case invalid
+  case stale
+  case inconsistent
+  case settled
+}
+
 public enum ObjectRevocationPlanner {
   @_semantics("tarwin.context.any")
   public static func close(owner: UInt64, handle: UInt64) -> ObjectRevocationPropagation {
@@ -367,6 +381,66 @@ public struct ObjectRightsRevocationSet: ~Copyable {
     post: (ObjectRightsOperationCompletion) -> Void
   ) -> Bool {
     finish(ticket, end: .explicitCancellation, post: post)
+  }
+
+  /// Publish one terminal outcome and settle the exact route reservation in
+  /// the same object-lock critical section. The sink sees the completion
+  /// first, then the route count is retired before the operation slot is
+  /// unlinked. This ordering is the single-operation counterpart of the mass
+  /// downgrade and destruction lanes: a correct composition never has an
+  /// instant in which user-visible terminal evidence exists while the route
+  /// still charges the operation as in flight.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  private func finishSettlingRoute<Sink: ObjectRightsOperationCompletionSink>(
+    _ ticket: ObjectRightsOperationTicket, end: ObjectRightsOperationEnd,
+    objectKoid: UInt64, router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationTerminalSettlement {
+    guard objectKoid != 0 else { return .invalid }
+    var consistent = true
+    let retired = finish(ticket, end: end) { terminal in
+      sink.postRevocationCompletion(terminal)
+      switch router.finish(
+        owner: terminal.handleOwner, handle: terminal.handle, objectKoid: objectKoid)
+      {
+      case .active, .removed:
+        break
+      case .invalid, .missing, .objectMismatch, .inconsistent:
+        consistent = false
+      }
+    }
+    guard retired else { return .stale }
+    return consistent ? .settled : .inconsistent
+  }
+
+  /// Normal operation completion with exact route settlement. The terminal
+  /// completion is still object-specific evidence; this registry neither
+  /// interprets its payload nor completes a stale ticket a second time.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func completeSettlingRoute<Sink: ObjectRightsOperationCompletionSink>(
+    _ ticket: ObjectRightsOperationTicket,
+    objectKoid: UInt64, router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationTerminalSettlement {
+    finishSettlingRoute(
+      ticket, end: .completed, objectKoid: objectKoid, router: router, sink: &sink)
+  }
+
+  /// Explicit cancellation with exact route settlement. It shares the one
+  /// generationed terminal transition with normal completion, handle close,
+  /// rights downgrade and destruction.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func cancelSettlingRoute<Sink: ObjectRightsOperationCompletionSink>(
+    _ ticket: ObjectRightsOperationTicket,
+    objectKoid: UInt64, router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationTerminalSettlement {
+    finishSettlingRoute(
+      ticket, end: .explicitCancellation, objectKoid: objectKoid,
+      router: router, sink: &sink)
   }
 
   /// Cancel every still-in-flight operation admitted through exactly this

@@ -43,6 +43,10 @@ enum TarwinDeviceAccessGuide {
         DMA access begins only after isolation. A slot can carry an `IommuDomain`, buffers name memory objects and directions, the kernel chooses IOVAs under the domain lock, and unmapping is synchronous through translation invalidation, device ATC invalidation where required, write drainage and pin release. An uncertain retirement quarantines the IOVA and pages; it is never recycled optimistically.
         """#)
 
+        DocText(#"""
+        Shared virtual addressing is demand faulting, not consent by device assertion. AMD-Vi units service peripheral page requests only when the same unit also has nonzero-PASID guest translation. `AmdViUnit` publishes a fresh kernel-owned PPR ring, drains exactly once by advancing its head, preserves overflow loss as explicit evidence and restarts logging only after the ring drains. A valid `AmdViPageRequest` is converted into the portable `SvaPageRequest` permission model, including execute permission; malformed or privileged requests are never serviced and answerable groups are failed with COMPLETE_PPR_REQUEST. Response submission is the same serialized command-queue evidence as every other IOMMU operation, so uncertainty is retried idempotently rather than answered twice under a guessed tag.
+        """#)
+
         DocText("Scale and failure rules").docHeading(1).tocID("scale-failure-rules")
 
         DocText(#"""

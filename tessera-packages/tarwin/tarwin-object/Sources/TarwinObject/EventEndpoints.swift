@@ -20,10 +20,15 @@ public struct EventNames {
 @safe
 public struct EventEndpoints: ~Copyable {
   public static var writableSignals: UInt32 {
-    @_semantics("tarwin.context.any") get { TarwinSignal.userMask | TarwinSignal.signaled }
+    @_semantics("tarwin.context.any") get {
+      TarwinObjectSignals.manuallySignalableMask(kind: TarwinKind.event)
+    }
   }
   public static var initialRights: UInt64 {
-    @_semantics("tarwin.context.any") get { TarwinRights.defaultCreated }
+    @_semantics("tarwin.context.any") get {
+      TarwinObjectRights.defaultCreatedRights(
+        kind: TarwinKind.event, nodeFilesystemRightsAllowed: false)
+    }
   }
   private let first: UnsafePointer<ObjectHeader>, second: UnsafePointer<ObjectHeader>?
   // KOID copies let the registry act on the exact last-handle transition even
@@ -167,7 +172,9 @@ public struct EventEndpoints: ~Copyable {
       }
       guard published, unsafe h == first || h == second else { return .invalidHandle }
       guard rights & TarwinRights.signal != 0 else { return .denied }
-      guard (set | clear) & ~Self.writableSignals == 0 else { return .invalidMask }
+      guard TarwinObjectSignals.signalUpdateValid(
+        kind: unsafe h.pointee.kind, set: set, clear: clear)
+      else { return .invalidMask }
       guard unsafe h == first ? !firstClosed : !secondClosed else { return .invalidHandle }
       let target = unsafe h == first ? second ?? first : first
       guard unsafe !(target == first ? firstClosed : secondClosed), unsafe !target.pointee.released else {

@@ -145,4 +145,205 @@ final class TVISATests: XCTestCase {
     hardware.cancel = true
     XCTAssertEqual(interpreter.run(state: &state, memory: bus, hardware: &hardware), .canceled)
   }
+
+  private func prepareAttestationProgram(
+    _ memory: inout FlatMemory, challenge: UInt64, report: UInt64
+  ) {
+    memory.writeInstruction(0, .move(register: 1, value: challenge))
+    memory.writeInstruction(16, .move(register: 2, value: report))
+    memory.writeInstruction(32, .attest(challenge: 1, report: 2))
+    memory.writeInstruction(48, .shutdown)
+  }
+
+  func testAttestationUsesTheExactReportShapeAndChallenge() {
+    var (memory, _) = makeIdentityMachine()
+    var stage2 = FlatStage2()
+    // Instructions, challenge and the two report halves deliberately live on
+    // non-contiguous host pages. Exact attestation is a translated object
+    // transfer, not an assumption that guest-contiguous memory is physically
+    // contiguous.
+    stage2.map(intermediate: 0, host: 0, length: 4096)
+    stage2.map(intermediate: 0x1_0000, host: 0x2000, length: 4096)
+    stage2.map(intermediate: 0x1_f000, host: 0x3000, length: 4096)
+    stage2.map(intermediate: 0x2_0000, host: 0x5000, length: 4096)
+    prepareAttestationProgram(&memory, challenge: 0x1_0010, report: 0x1_fff0)
+    for index in 0..<32 { memory.bytes[0x2010 + index] = UInt8(0xa0 + index) }
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    XCTAssertEqual(
+      interpreter.run(state: &state, memory: bus, hardware: &hardware, guestIdentity: 77),
+      .shutdown)
+    XCTAssertEqual(state.pc, 48)
+    XCTAssertEqual(state.executed, 3)
+    XCTAssertEqual(hardware.attestedGuests, [77])
+    XCTAssertEqual(hardware.attestedChallenges.count, 1)
+    for index in 0..<32 {
+      XCTAssertEqual(hardware.attestedChallenges[0][index], UInt8(0xa0 + index))
+    }
+
+    XCTAssertEqual(Array(memory.bytes[0x3ff0..<0x3ff8]), Array("TWHCGRPT".utf8))
+    for index in 0..<8 {
+      XCTAssertEqual(memory.bytes[0x3ff8 + index], UInt8(index ^ 0x5a))
+    }
+    for index in 0..<24 {
+      XCTAssertEqual(memory.bytes[0x5000 + index], UInt8((index + 8) ^ 0x5a))
+    }
+    for index in 0..<32 {
+      XCTAssertEqual(memory.bytes[0x5018 + index], UInt8(0xa0 + index))
+      XCTAssertEqual(memory.bytes[0x5038 + index], UInt8(0xa0 + 2 * index))
+    }
+  }
+
+  func testAttestationChallengeIsCapturedBeforeAnOverlappingReport() {
+    var (memory, stage2) = makeIdentityMachine()
+    prepareAttestationProgram(&memory, challenge: 0x3000, report: 0x3008)
+    for index in 0..<32 { memory.bytes[0x3000 + index] = UInt8(0x70 + index) }
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    XCTAssertEqual(
+      interpreter.run(state: &state, memory: bus, hardware: &hardware), .shutdown)
+    XCTAssertEqual(hardware.attestedChallenges.count, 1)
+    for index in 0..<32 {
+      XCTAssertEqual(hardware.attestedChallenges[0][index], UInt8(0x70 + index))
+    }
+    XCTAssertEqual(Array(memory.bytes[0x3008..<0x3010]), Array("TWHCGRPT".utf8))
+    for index in 0..<32 {
+      XCTAssertEqual(memory.bytes[0x3030 + index], UInt8(0x70 + index))
+      XCTAssertEqual(memory.bytes[0x3050 + index], UInt8(0x70 + 2 * index))
+    }
+  }
+
+  func testAttestationComposesAcrossSixteenKilobytePages() {
+    var (memory, _) = makeIdentityMachine()
+    var stage2 = FlatStage2(pageBytes: 16384)
+    stage2.map(intermediate: 0, host: 0, length: 32768)
+    prepareAttestationProgram(&memory, challenge: 0x2100, report: 0x3ff0)
+    for index in 0..<32 { memory.bytes[0x2100 + index] = UInt8(0x40 + index) }
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(
+      mode: .direct, memory: memory, stage2: stage2, pageBytes: 16384)
+    XCTAssertEqual(
+      interpreter.run(state: &state, memory: bus, hardware: &hardware), .shutdown)
+    XCTAssertEqual(Array(memory.bytes[0x3ff0..<0x3ff8]), Array("TWHCGRPT".utf8))
+    for index in 0..<32 {
+      XCTAssertEqual(memory.bytes[0x4018 + index], UInt8(0x40 + index))
+    }
+  }
+
+  func testAttestationIsUndefinedWithoutConfidentialHardwareEvidence() {
+    var (memory, stage2) = makeIdentityMachine()
+    prepareAttestationProgram(&memory, challenge: 0x2100, report: 0x3000)
+    for index in 0..<32 { memory.bytes[0x2100 + index] = 0xff }
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    XCTAssertEqual(
+      interpreter.run(state: &state, memory: bus, hardware: &hardware),
+      .exception(.undefinedInstruction))
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertTrue(hardware.attestedChallenges.isEmpty)
+    XCTAssertTrue(memory.bytes[0x3000..<0x3068].allSatisfy { $0 == 0 })
+  }
+
+  func testAttestationOfUnprotectedPrincipalIsExplicitlyRefused() {
+    var (memory, stage2) = makeIdentityMachine()
+    prepareAttestationProgram(&memory, challenge: 0x2100, report: 0x3000)
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    hardware.attestationRefusesPrincipal = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    XCTAssertEqual(
+      interpreter.run(state: &state, memory: bus, hardware: &hardware),
+      .exception(.unprotectedAccess))
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertTrue(memory.bytes[0x3000..<0x3068].allSatisfy { $0 == 0 })
+  }
+
+  func testAttestationFaultOnALaterPagePublishesNoBytes() {
+    var (memory, _) = makeIdentityMachine()
+    var stage2 = FlatStage2()
+    stage2.map(intermediate: 0, host: 0, length: 4096)
+    prepareAttestationProgram(&memory, challenge: 0x200, report: 0xff0)
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    let exit = interpreter.run(state: &state, memory: bus, hardware: &hardware)
+    guard case .memoryFault(let fault) = exit else {
+      XCTFail("expected a memory fault, got \(exit)")
+      return
+    }
+    XCTAssertEqual(fault.address, 0x1000)
+    XCTAssertEqual(fault.operation, .write)
+    XCTAssertEqual(fault.width, TVISAAttestationFormat.reportByteCount)
+    XCTAssertEqual(fault.register, 2)
+    XCTAssertEqual(fault.cause, .stage2Missing(0x1000))
+    XCTAssertTrue(hardware.attestedChallenges.isEmpty,
+      "destination validation precedes platform report generation")
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertTrue(memory.bytes[0xff0..<0x1000].allSatisfy { $0 == 0 })
+    XCTAssertTrue(memory.bytes[0x1000..<0x1058].allSatisfy { $0 == 0 })
+  }
+
+  func testMissingAttestationBackingIsFaultedBeforeReportGeneration() {
+    var (memory, _) = makeIdentityMachine()
+    var stage2 = FlatStage2()
+    stage2.map(intermediate: 0, host: 0, length: 4096)
+    // The translation exists but its host page is outside the backing RAM.
+    stage2.map(intermediate: 0x1000, host: 0x20_0000, length: 4096)
+    prepareAttestationProgram(&memory, challenge: 0x200, report: 0x1000)
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    let exit = interpreter.run(state: &state, memory: bus, hardware: &hardware)
+    guard case .memoryFault(let fault) = exit else {
+      XCTFail("expected a memory fault, got \(exit)")
+      return
+    }
+    XCTAssertEqual(fault.address, 0x1000)
+    XCTAssertEqual(fault.operation, .write)
+    XCTAssertEqual(fault.cause, .memoryMissing(0x20_0000))
+    XCTAssertTrue(hardware.attestedChallenges.isEmpty)
+    XCTAssertEqual(state.pc, 32)
+  }
+
+  func testFailedAttestationBackingStoreRollsBackEveryWrittenByte() {
+    var (memory, stage2) = makeIdentityMachine()
+    prepareAttestationProgram(&memory, challenge: 0x2100, report: 0x3ff0)
+    memory.failingByteStores.insert(0x4000)
+    for index in 0..<TVISAAttestationFormat.reportByteCount {
+      memory.bytes[0x3ff0 + index] = 0xcc
+    }
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    var interpreter = TVISAInterpreter()
+    let bus = NestedTranslatedMemoryBus(mode: .direct, memory: memory, stage2: stage2)
+    let exit = interpreter.run(state: &state, memory: bus, hardware: &hardware)
+    guard case .memoryFault(let fault) = exit else {
+      XCTFail("expected a memory fault, got \(exit)")
+      return
+    }
+    XCTAssertEqual(fault.operation, .write)
+    XCTAssertEqual(fault.width, TVISAAttestationFormat.reportByteCount)
+    XCTAssertEqual(fault.register, 2)
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertTrue(memory.bytes[0x3ff0..<0x4058].allSatisfy { $0 == 0xcc })
+  }
 }

@@ -49,6 +49,16 @@ enum TarwinNestedVirtualization {
         The audit distinction remains important: a correct control engine, walker or portable coordinator is not yet proof that a booted hypervisor has run that engine on FEAT_NV2, VMCS shadowing, nested SVM or rv64 nested-H hardware. Those are separate acceptance rows. The subsystem design nevertheless keeps the boundary narrow: when a hardware port arrives, it supplies evidence, entry and interception primitives, not a second semantic model.
         """#)
 
+        DocText("Nested confidential attestation").docHeading(1).tocID("attestation")
+
+        DocText(#"""
+        Confidential execution and nested execution are independent machine capabilities. Their composition is therefore not implied by either bit alone: a port exposes nested confidential attestation only when the hardware combination can protect the inner principal and still produce platform-authenticated evidence for it. On ordinary TVISA hardware evidence the `attest` instruction is undefined before any guest memory is read. On an admitted confidential combination, refusal for an unprotected principal is an unprotected-access exception rather than silent success or an empty report.
+        """#)
+
+        DocText(#"""
+        The report itself is a fixed 104-byte architectural object: format tag, measurement, guest challenge and platform authentication suffix. Tarwin never synthesizes the measurement or signature. The hardware port returns the authenticated object and the engine performs the memory transfer. Challenge collection and report publication resolve every touched page before use, and the complete report destination is validated before the platform is asked for evidence. Publication copies the original bytes first and rolls back already-written pieces if backing memory fails part-way through, so a nested guest cannot observe half of one report and half of another. This is an integrity boundary, not merely a convenience copy.
+        """#)
+
         DocText("Interrupt state under nesting").docHeading(1).tocID("interrupts")
 
         DocText(#"""

@@ -23,6 +23,69 @@ public enum TarwinRights {
     duplicate | transfer | read | write | signal | wait | inspect | manage | setProperty
 }
 
+/// The object-kind-aware part of the LibTessera §3.3 creation-rights rule.
+///
+/// `TarwinRights.defaultCreated` is the base mask every caller-created object
+/// receives. Some kinds have natural extras: Memory adds Map, and a Node adds
+/// the independent filesystem rights when the creating process is entitled to
+/// them. Entitlement is deliberately an input rather than inferred here: the
+/// object layer owns the exact vocabulary, while process entitlement evidence
+/// belongs to the creation call path. Presence is the exception in the other
+/// direction and can never carry Duplicate or Transfer regardless of the base
+/// creation mask.
+public enum TarwinObjectRights {
+  /// The exact natural extras named by §3.3 for one object kind. For Node
+  /// this is the vocabulary available when entitled, not evidence that the
+  /// creating process is entitled.
+  @_semantics("tarwin.context.any")
+  public static func naturalCreatedExtras(kind: UInt32) -> UInt64 {
+    switch kind {
+    case TarwinKind.memory:
+      return TarwinRights.map
+    case TarwinKind.node:
+      return TarwinRights.enumerate | TarwinRights.create | TarwinRights.delete
+        | TarwinRights.traverse
+    default:
+      return 0
+    }
+  }
+
+  /// Compute the default rights of a caller-created object of `kind`.
+  /// `nodeFilesystemRightsAllowed` is the creation path's already-enforced
+  /// entitlement evidence for the four Node filesystem extras; it is ignored
+  /// for every other kind. Presence rights always exclude duplication and
+  /// transfer so the specified unshareable capability cannot exist even by
+  /// default construction.
+  @_semantics("tarwin.context.any")
+  public static func defaultCreatedRights(
+    kind: UInt32, nodeFilesystemRightsAllowed: Bool
+  ) -> UInt64 {
+    var rights = TarwinRights.defaultCreated
+    if kind == TarwinKind.memory { rights |= TarwinRights.map }
+    if kind == TarwinKind.node && nodeFilesystemRightsAllowed {
+      rights |= naturalCreatedExtras(kind: kind)
+    }
+    if kind == TarwinKind.presence {
+      rights &= ~(TarwinRights.duplicate | TarwinRights.transfer)
+    }
+    return rights
+  }
+
+  /// Validate the object-independent part of a maximum-rights word. Bits
+  /// 32...63 are reserved for every kind, and Presence may never carry
+  /// Duplicate or Transfer. Type-specific bits 16...31 are passed through
+  /// here because their meanings are owned by the individual object type's
+  /// operation surface.
+  @_semantics("tarwin.context.any")
+  public static func maximumRightsValid(kind: UInt32, rights: UInt64) -> Bool {
+    guard rights & ~TarwinRights.validMask == 0 else { return false }
+    if kind == TarwinKind.presence {
+      return rights & (TarwinRights.duplicate | TarwinRights.transfer) == 0
+    }
+    return true
+  }
+}
+
 /// LibTessera §3.4 signal bits as UInt32 masks.
 public enum TarwinSignal {
   public static let readable: UInt32 = 1 << 0

@@ -149,30 +149,36 @@ public struct AmdViUnit {
   public let interruptRemapping: Bool
   /// The PASID table can have a second level.
   let contextLevels: Bool
-  let table: UInt64, commands: UInt64, events: UInt64, completion: UInt64
+  let table: UInt64, commands: UInt64, events: UInt64, completion: UInt64, requests: UInt64
   private static let slots: UInt64 = 256
-  private enum Reg {
+  enum Reg {
     static let table: UInt32 = 0x00, commands: UInt32 = 0x08, events: UInt32 = 0x10
-    static let control: UInt32 = 0x18, features: UInt32 = 0x30
+    static let control: UInt32 = 0x18, features: UInt32 = 0x30, pageRequests: UInt32 = 0x38
     static let commandHead: UInt32 = 0x2000, commandTail: UInt32 = 0x2008
     static let eventHead: UInt32 = 0x2010, eventTail: UInt32 = 0x2018
     static let status: UInt32 = 0x2020, extent: UInt32 = 0x2028
+    static let pageRequestHead: UInt32 = 0x2030, pageRequestTail: UInt32 = 0x2038
   }
-  private enum Control {
+  enum Control {
     static let unit: UInt64 = 1, eventLog: UInt64 = 1 << 2, commandBuffer: UInt64 = 1 << 12
+    static let pageRequestLog: UInt64 = 1 << 13, pageRequestInterrupt: UInt64 = 1 << 14
+    static let pageRequests: UInt64 = 1 << 15
     static let guestTranslation: UInt64 = 1 << 16
     /// 128-bit interrupt table entries, with 32-bit destinations in them.
     static let wideInterrupts: UInt64 = 1 << 17 | 1 << 50
-    // Peripheral page requests are not used; guest translation is turned
-    // on by `start` only.
-    static let unused: UInt64 = 1 << 13 | 1 << 15 | guestTranslation
+    // Firmware-left dynamic translation and page-request state is never
+    // adopted. `start` itself enables the supported subset after programming
+    // fresh kernel-owned structures.
+    static let unused: UInt64 = pageRequestLog | pageRequestInterrupt | pageRequests
+      | guestTranslation
     static let timeoutMask: UInt64 = 7 << 5
     /// One second for a device to answer a cache invalidation.
     static let timeout: UInt64 = 4 << 5
   }
-  private enum Status {
+  enum Status {
     static let overflow: UInt64 = 1, eventsRunning: UInt64 = 1 << 3
     static let commandsRunning: UInt64 = 1 << 4
+    static let pageRequestOverflow: UInt64 = 1 << 5, pageRequestsRunning: UInt64 = 1 << 7
   }
   static let limit: UInt64 = (1 << 52) - 1
   /// A blocked device: valid, translation valid, no table, no permission.
@@ -194,6 +200,17 @@ public struct AmdViUnit {
     guard features != .max, features & (1 << 6) != 0, (features >> 10) & 3 != 3 else {
       return nil
     }
+    // Translation by PASID needs guest tables with four-level walks,
+    // requests without a PASID routed to PASID 0, and user/supervisor
+    // protection so a device never reaches a process's supervisor pages.
+    let shared =
+      features & (1 << 4) != 0 && features & (1 << 37) != 0 && features & (1 << 48) != 0
+      && (features >> 12) & 3 <= 1 && (features >> 14) & 3 != 3
+    // A page-request feature without PASID translation is unusable to
+    // Tarwin and gets no kernel memory. When usable, its architectural
+    // registers must be inside the caller's trusted register extent.
+    let wantsPageRequests = features & 2 != 0 && shared
+    guard !wantsPageRequests || registerBytes >= Reg.pageRequestTail + 8 else { return nil }
     let pages = max(1, (UInt32(1) << deviceBits) * 32 / 4096)
     guard let table = memory.allocateContiguous(pages: pages), Self.page(table),
       table <= Self.limit - (UInt64(pages) * 4096 - 1),
@@ -201,20 +218,19 @@ public struct AmdViUnit {
       let events = memory.allocatePage(), Self.page(events),
       let completion = memory.allocatePage(), Self.page(completion)
     else { return nil }
+    let requests = wantsPageRequests ? memory.allocatePage() ?? 0 : 0
+    guard !wantsPageRequests || Self.page(requests) else { return nil }
     let end = table + UInt64(pages) * 4096
     guard
       commands < table || commands >= end, events < table || events >= end,
       completion < table || completion >= end,
-      commands != events, commands != completion, events != completion
+      !wantsPageRequests || requests < table || requests >= end,
+      commands != events, commands != completion, events != completion,
+      !wantsPageRequests
+        || (requests != commands && requests != events && requests != completion)
     else { return nil }
     self.deviceBits = deviceBits
     self.ats = ats
-    // Translation by PASID needs guest tables with four-level walks,
-    // requests without a PASID routed to PASID 0, and user/supervisor
-    // protection so a device never reaches a process's supervisor pages.
-    let shared =
-      features & (1 << 4) != 0 && features & (1 << 37) != 0 && features & (1 << 48) != 0
-      && (features >> 12) & 3 <= 1 && (features >> 14) & 3 != 3
     pasidBits = shared ? UInt8((features >> 32) & 31) + 1 : 0
     contextLevels = (features >> 14) & 3 != 0
     pageRequests = features & 2 != 0
@@ -223,9 +239,15 @@ public struct AmdViUnit {
     self.commands = commands
     self.events = events
     self.completion = completion
+    self.requests = requests
   }
   static func page(_ p: UInt64) -> Bool { p != 0 && p & 4095 == 0 && p <= limit - 4095 }
   var entries: UInt32 { UInt32(1) << deviceBits }
+  /// Whether this unit both can log page requests and can translate the
+  /// nonzero PASIDs those requests name. Tarwin does not enable a page-request
+  /// log for PASID-zero traffic because PASID zero is never a shared-address
+  /// binding.
+  public var servicesPageRequests: Bool { pageRequests && pasidBits != 0 }
   func valid(_ device: UInt16) -> Bool { UInt32(device) < entries }
   func entry(_ device: UInt16) -> UInt64? {
     valid(device) ? table + UInt64(device) * 32 : nil
@@ -256,9 +278,15 @@ public struct AmdViUnit {
     // Length code 8 is 256 sixteen-byte entries: one page.
     let commandBase = commands | 8 << 56
     let eventBase = events | 8 << 56
+    let requestBase = requests | 8 << 56
     r.write64(Reg.table, tableBase)
     r.write64(Reg.commands, commandBase)
     r.write64(Reg.events, eventBase)
+    if servicesPageRequests {
+      r.write64(Reg.pageRequests, requestBase)
+      r.write64(Reg.pageRequestHead, 0)
+      r.write64(Reg.pageRequestTail, 0)
+    }
     r.write64(Reg.commandHead, 0)
     r.write64(Reg.commandTail, 0)
     r.write64(Reg.eventHead, 0)
@@ -266,10 +294,15 @@ public struct AmdViUnit {
     guard r.read64(Reg.table) == tableBase, r.read64(Reg.commands) == commandBase,
       r.read64(Reg.events) == eventBase, r.read64(Reg.commandHead) == 0,
       r.read64(Reg.commandTail) == 0, r.read64(Reg.eventHead) == 0, r.read64(Reg.eventTail) == 0,
+      !servicesPageRequests
+        || (r.read64(Reg.pageRequests) == requestBase && r.read64(Reg.pageRequestHead) == 0
+          && r.read64(Reg.pageRequestTail) == 0),
       let expected = memory.word(completion + 8), memory.publish(completion, expected)
     else { return false }
     let running =
       control & ~(Control.timeoutMask | Control.wideInterrupts) | Control.timeout | Control.eventLog | Control.commandBuffer
+      | (servicesPageRequests
+        ? Control.pageRequestLog | Control.pageRequestInterrupt | Control.pageRequests : 0)
       | (pasidBits != 0 ? Control.guestTranslation : 0)
       | (interruptRemapping ? Control.wideInterrupts : 0)
     r.write64(Reg.control, running)
@@ -277,7 +310,10 @@ public struct AmdViUnit {
     while true {
       let status = r.read64(Reg.status)
       if status == .max { return false }
-      if status & Status.eventsRunning != 0 && status & Status.commandsRunning != 0 { break }
+      let logsRunning = !servicesPageRequests || status & Status.pageRequestsRunning != 0
+      if status & Status.eventsRunning != 0 && status & Status.commandsRunning != 0 && logsRunning {
+        break
+      }
       if r.expired() { return false }
     }
     return execute(.all, nil, registers: &r, memory: &memory)

@@ -39,7 +39,7 @@ enum ObjectModel {
         DocText("Signals and observers").docHeading(1).tocID("signals")
 
         DocText(#"""
-        Every object carries a 32-bit signal word. Signal bits are object-specific state; the object layer neither interprets nor validates them. What the object layer owns is the exact publication and observation machinery: observers are object-owned intrusive slots in arming order, and signal publication is a single edge in which the word update and the arming-order observer delivery happen together under the object lock.
+        Every object carries a 32-bit signal word. The object layer owns two separate halves of that contract. TarwinObjectSignals is the centralized LibTessera vocabulary: bits 0 through 15 are defined per exact object kind, bits 16 through 23 are reserved, and user bits 24 through 31 exist only on Event and EventPair. The model also carries the cross-sectional bits the compact table omits or does not own: Timer, Fence and Interrupt use SIGNALED, Watch includes OVERRUN, and WakeLock uses PEER_CLOSED for policy revocation. Kinds absent from the specification's signal table and cross-sectional rules have an empty vocabulary rather than a permissive one. The ObjectLifetime arming edge applies that vocabulary before an observer occupies capacity, so a foreign or reserved bit is InvalidArgument evidence rather than a permanently dormant observer. Publication and observation remain kind-independent machinery: observers are object-owned intrusive slots in arming order, and signal publication is a single edge in which the word update and the arming-order observer delivery happen together under the object lock.
         """#)
 
         DocText(#"""

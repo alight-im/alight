@@ -307,6 +307,18 @@ public struct JobFreezeController: ~Copyable {
     return slots[i].location
   }
 
+  /// Whether the exact thread identifier already has freeze ownership. This
+  /// is an index lookup, not a scan, and is part of composition admission
+  /// validation because execution-thread identifiers are kernel-global.
+  public func containsThread(_ thread: UInt64) -> Bool {
+    index(of: thread) != nil
+  }
+
+  /// Whether one more fixed registration can be admitted without touching
+  /// the free chain. Compositions use this before execution-state mutation so
+  /// ordinary capacity exhaustion is a pre-mutation refusal.
+  public var hasFreeSlot: Bool { freeHead != -1 }
+
   /// New threads start outside the kernel. Their first entry is also gated
   /// by returnToUser, so freezing a job before Thread.start confers no way
   /// for the thread to reach user space.

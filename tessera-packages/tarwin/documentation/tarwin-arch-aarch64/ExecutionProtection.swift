@@ -58,6 +58,20 @@ enum TarwinAarch64ExecutionProtectionGuide {
         Process-boundary context switches use the barrier form when job identity differs or is unknown. Guest entry and exit use the same evidence-driven overwrite, with the control copied before guest-controlled register state can affect what the host trusts. The overwrite is placed before host state is reloaded so predictor work is not itself ordered after observable host execution.
         """#)
 
+        DocText("Native probe recovery").docHeading(1).tocID("native-probe-recovery")
+
+        DocText(#"""
+        Native probes enter through the same exception machinery as every other kernel trap, but they are neither kernel text nor ordinary userspace faults. The architecture port therefore carries two narrow facts and no probe policy: the dense logical processor number assigned by boot composition, and the CPU-local publication of a contiguous table of helper-frame slots. Hardware MPIDR affinity is never an index into that table. Slot-table validation proves kernel-range membership for the exact 48-bit or 52-bit translation regime, pointer alignment, bounded logical-processor coverage and overflow-free indexing before one per-CPU control word is published.
+        """#)
+
+        DocText(#"""
+        A trap in the current probe image becomes recoverable only after the probe dispatcher has proved ownership. The architecture classifier then gives native-probe recovery precedence over user-copy fixup and panic classification because the faulting program counter belongs to the hit rather than to kernel implementation. Recovery mutation is deliberately exact: ELR receives the validated aligned kernel recovery pad and x0 receives the trampoline state, while every other interrupted register, stack, syndrome and control-flow word remains evidence of the original trap except the pending BTYPE expectation, which is cleared because the recovery pad is not the interrupted indirect branch's dynamic destination. Whether the pad carries the required BTI landing instruction is composition proof; the frame itself cannot inspect instruction bytes.
+        """#)
+
+        DocText(#"""
+        Publication and withdrawal are CPU-local and ordered around the precomputed slot word. The shape of the table appears before the hot slot address during publication, and the slot disappears before stale shape words during withdrawal. This is not a live reconfiguration protocol: boot installs the table before hooks are armed, and teardown withdraws it only after probe entry has been unpublished and drained. The hot helper lookup consequently reads one word and never locks, scans or depends upward on the probe package.
+        """#)
+
         DocText("Vector and floating-point state").docHeading(1).tocID("vector-state")
 
         DocText(#"""

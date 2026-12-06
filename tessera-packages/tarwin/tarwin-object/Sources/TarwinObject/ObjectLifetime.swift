@@ -65,10 +65,12 @@ public enum ObjectLifetime {
   }
 
   /// Arm one observer, evaluated against the signal word current under the
-  /// object lock at the instant of arming. A level-triggered mode that is
-  /// already satisfied completes or posts within this edge exactly as the
-  /// underlying set defines; edge-triggered observers snapshot this word as
-  /// already observed.
+  /// object lock at the instant of arming. The requested mask is first
+  /// validated against the centralized signal vocabulary of the header's exact
+  /// kind; foreign and reserved bits never occupy observer capacity. A
+  /// level-triggered mode that is already satisfied completes or posts within
+  /// this edge exactly as the underlying set defines; edge-triggered observers
+  /// snapshot this word as already observed.
   // Invariant: A port address is an opaque token here: stored, compared with
   // nil and handed back to the caller's callback, never followed.
   @_semantics("tarwin.context.any")
@@ -79,7 +81,9 @@ public enum ObjectLifetime {
     port: UnsafeRawPointer?, key: UInt64,
     post: (SignalPosting) -> Void
   ) -> SignalObserverArm {
-    observers.arm(
+    guard TarwinObjectSignals.waitMaskValid(kind: header.kind, signals: signals)
+    else { return .invalid }
+    return observers.arm(
       signals: signals, mode: mode, port: port, key: key,
       currentSignals: header.signals, post: post)
   }

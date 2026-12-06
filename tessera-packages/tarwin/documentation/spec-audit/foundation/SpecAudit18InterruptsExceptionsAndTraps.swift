@@ -802,7 +802,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             uncorrected errors are always fatal, and that a kernel-mode machine
             check is survived only at a user-copy fixup. The last is narrower
             than "in kernel memory it panics" only in that an error in a
-            *user* page the kernel was copying fails the copy instead of
+            user page the kernel was copying fails the copy instead of
             ending the kernel, which §10.3 and §18.4 already allow. No text
             was changed.
         """#)

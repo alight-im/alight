@@ -2,7 +2,7 @@ import KCore
 
 /// The exception-entry control words as one per-CPU variable (Tarwin §8.4).
 ///
-/// The entry assembly reads and writes these eight words at fixed offsets
+/// The entry assembly reads and writes these thirteen words at fixed offsets
 /// from TPIDR_EL1 (`TARWIN_PERCPU_*` in `TarwinArchAarch64Layout.h`, mirrored
 /// by `ArmPerCPUExceptionLayout`); the stored properties are in that order,
 /// so the type's layout is the assembly's. `ArmPerCPUSection` declares it
@@ -33,11 +33,23 @@ public struct ArmPerCPUControl {
   /// The process PAC bank active at the most recent lower-EL return, zero
   /// before the first user thread. The entry assembly owns this word.
   public var activeUserPACKeyBank: UInt64
+  /// Zero-based dense logical processor number assigned by boot composition.
+  /// It indexes fixed kernel tables and is not the sparse MPIDR affinity
+  /// encoding read from hardware.
+  public var processor: UInt64
+  /// The probe helper-frame slot table publication, or zero/absent before
+  /// native probes are armed. These words are architecture-owned publication
+  /// state; probe dispatch writes only the table entries they point at.
+  public var probeFrameTable: UInt64
+  public var probeFrameSlots: UInt64
+  /// This CPU's precomputed helper-frame slot address, zero before
+  /// publication. It is control evidence, not a frame pointer itself.
+  public var probeFrameSlot: UInt64
 
   @_semantics("tarwin.context.any")
   public init(
     exceptionStackTop: UInt64, speculation: ArmEntrySpeculationControl,
-    threadStackTop: UInt64 = 0
+    threadStackTop: UInt64 = 0, processor: UInt64
   ) {
     self.exceptionStackTop = exceptionStackTop
     exceptionNesting = 0
@@ -48,6 +60,10 @@ public struct ArmPerCPUControl {
     self.threadStackTop = threadStackTop
     exceptionShadowStack = 0
     activeUserPACKeyBank = 0
+    self.processor = processor
+    probeFrameTable = 0
+    probeFrameSlots = 0
+    probeFrameSlot = 0
   }
 
   /// The optional-state word after user GCS publication, or nil when the
@@ -187,6 +203,8 @@ public struct ArmPerCPUSection: Sendable {
       base <= UInt64.max - UInt64(stride),
       value.exceptionStackTop != 0, value.exceptionStackTop & 15 == 0,
       value.threadStackTop & 15 == 0,
+      ArmLogicalProcessor.valid(value.processor),
+      value.probeFrameTable == 0, value.probeFrameSlots == 0, value.probeFrameSlot == 0,
       let slot = unsafe control.slot(inBlockBase: base, section: layout),
       let words = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(base))
     else { return false }
