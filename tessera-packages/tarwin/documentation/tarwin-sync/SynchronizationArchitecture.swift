@@ -66,6 +66,10 @@ enum SynchronizationArchitecture {
         `KernelSemaphore` is the fixed-storage counting composition. It has no owner and therefore no priority inheritance; its correctness contract is exact FIFO permit transfer. Waiting consumes one free permit or commits the caller to a fixed waiter slot. Signaling validates the complete batch against maximum capacity before mutation, grants queued waiters first in FIFO order and publishes only the unclaimed remainder as free permits. Cancellation after a machine timeout is resolved inside the semaphore gate: removing the ticket means timeout won, while failure after a live admission means the permit transfer had already won. There is no partial signal whose direct grants are visible but whose free-count overflow is retracted.
         """#)
 
+        DocText(#"""
+        `KernelBarrier` is the reusable fixed-party rendezvous. A generation commits exactly the configured number of arrivals; the final arrival resets the count, advances the generation and releases the already queued batch in FIFO order inside one gate edge. Cancellation of a still queued arrival retracts its contribution, while failure to cancel a live ticket means generation completion had already won. Ticket serials keep that answer exact even when a fast participant reuses the same fixed slot in a successor generation before the released thread resumes. Like a semaphore, a barrier has no single dependency owner and therefore no priority-inheritance edge.
+        """#)
+
         DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")
 
         DocText(#"""

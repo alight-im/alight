@@ -11,8 +11,9 @@
  * leaves the CPU in the kernel entry state of section 6.6: long mode, paging
  * on with that identity map, interrupts disabled, rdi = physical address of
  * the boot information block.  Control-flow enforcement, supervisor access
- * protections, process-context identifiers and global translations belong
- * to the old kernel and are turned off; the new kernel enables its own.
+ * protections and write enforcement, process-context identifiers and global
+ * translations belong to the old kernel and are turned off; the new kernel
+ * enables its own.
  * Linear Address Space Separation is the one control the copied code cannot
  * clear first: with it armed, even the first low-half fetch of this page
  * faults.  `tarwin_soft_reboot_x64_enter` below is therefore the required
@@ -31,6 +32,11 @@ tarwin_soft_reboot_trampoline:
     endbr64
     cli
     cld
+    /* RFLAGS.AC is the replaced kernel's supervisor aperture into user
+     * memory.  SMAP is Tarwin-mandatory on a machine admitted for the old
+     * kernel, so CLAC is defined here; close the aperture before SMAP itself
+     * is dropped below, while the instruction's control is still active. */
+    clac
     mov %cr4, %rax
     /* LASS (27), PKS (24), CET (23), PKE (22), SMAP (21), SMEP (20),
      * PCIDE (17), UMIP (11) and PGE (7) off. The protection and control-flow
@@ -54,6 +60,15 @@ tarwin_soft_reboot_trampoline:
     btr $11, %rax
     btr $7, %rax
     mov %rax, %cr4
+    /* CR0.WP is likewise the replaced kernel's enforcement of read-only
+     * kernel memory.  Clear it only after CR4.CET has been cleared: CET
+     * architecturally requires WP, so clearing WP first could make the CR0
+     * write fault.  With user execution stopped and interrupts masked, the
+     * few instructions before the entered kernel reinstalls WP perform no
+     * memory write. */
+    mov %cr0, %rax
+    btr $16, %rax
+    mov %rax, %cr0
     mov %rdx, %cr3
     mov %rdi, %rax
     mov %rsi, %rdi

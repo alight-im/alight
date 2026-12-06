@@ -42,7 +42,7 @@ import TarwinArchX64
   snapshot[4] = 0x80000007
   let required = [
     (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
-    (11, [4, 5, 9]),
+    (11, [4, 5, 9, 16]),
     (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
     (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
   ]
@@ -70,6 +70,10 @@ import TarwinArchX64
   let eptCap = (UInt64(1) << 6) | (UInt64(1) << 14)
   let features = read(snapshot)
   #expect(features.nonVirtualizationMandatoryComplete)
+  #expect(features.pageAttributeTable)
+  var withoutPAT = snapshot
+  withoutPAT[11] &= ~(UInt64(1) << 16)
+  #expect(!read(withoutPAT).nonVirtualizationMandatoryComplete)
   #expect(vmxEvidence(pin: pin, primary: primary, secondary: secondary, eptCap: eptCap).vmxMandatory)
   #expect(features.mandatoryComplete(hypervisor: vmxEvidence(
     pin: pin, primary: primary, secondary: secondary, eptCap: eptCap)))
@@ -185,7 +189,7 @@ import TarwinArchX64
     snapshot[4] = 0x80000007
     let required = [
       (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
-      (11, [4, 5, 9]),
+      (11, [4, 5, 9, 16]),
       (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
       (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
     ]

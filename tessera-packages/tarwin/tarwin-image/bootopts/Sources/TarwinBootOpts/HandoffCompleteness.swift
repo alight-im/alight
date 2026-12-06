@@ -1,5 +1,6 @@
 import TarwinBoot
 import TarwinImage
+import TarwinSecurity
 
 // Tarwin Appendix A.1 memory-map types. They are repeated here as names
 // because the handoff validator's rules are stated in terms of them; the
@@ -86,16 +87,27 @@ public enum KernelHandoffRejection: UInt8, Equatable, Sendable, Error {
 
 /// The result of the complete structural admission of one handoff.
 public struct KernelHandoffAdmission: Equatable, Sendable {
-  public let options: KernelBootOptions
+  /// The decoded boot-chain facts and their kernel-visible behavioral
+  /// consequences. Admission constructs this once so no later boot stage
+  /// reinterprets the slot, security byte and option word independently.
+  public let policy: KernelBootPolicy
   /// Index of the kernel virtual base in the §7.6 position set.
   public let kernelVirtualPosition: UInt64
   /// Byte length of the framebuffer aperture, or zero when there is none.
   public let framebufferBytes: UInt64
 
+  /// The admitted command options, retained as a direct property for boot
+  /// stages that need the raw decoded configuration rather than behavior.
+  public var options: KernelBootOptions { policy.options }
+  /// The boot image the chain selected.
+  public var slot: KernelBootedSlot { policy.slot }
+  /// The canonical security state established by the boot chain.
+  public var security: BootSecurityState { policy.security }
+
   public init(
-    options: KernelBootOptions, kernelVirtualPosition: UInt64, framebufferBytes: UInt64
+    policy: KernelBootPolicy, kernelVirtualPosition: UInt64, framebufferBytes: UInt64
   ) {
-    self.options = options
+    self.policy = policy
     self.kernelVirtualPosition = kernelVirtualPosition
     self.framebufferBytes = framebufferBytes
   }
@@ -314,8 +326,10 @@ public func validateKernelHandoffStructure(
   let deviceTreeBytes = info.deviceTree == 0 ? 0 : kernelHandoffDeviceTreeHeaderBytes
   let uefiBytes = info.uefiTable == 0 ? 0 : kernelHandoffUEFISystemTableBytes
 
-  let debugImage = info.security & 2 != 0
-  let decoded = decodeKernelBootOptions(info.options, debugImage: debugImage)
+  guard let security = BootSecurityState(byte: info.security),
+    let slot = KernelBootedSlot(wireValue: info.slot)
+  else { return .failure(.invalidBootInformation) }
+  let decoded = decodeKernelBootOptions(info.options, debugImage: security.debugImage)
   let options: KernelBootOptions
   switch decoded {
   case .success(let value): options = value
@@ -461,7 +475,9 @@ public func validateKernelHandoffStructure(
   else { return .failure(.uncoveredFirmwareTable) }
   guard !framebufferInUsable else { return .failure(.framebufferInUsableMemory) }
 
+  guard let policy = KernelBootPolicy(slot: slot, security: security, options: options)
+  else { return .failure(.debugCommandOptionOnNonDebugImage) }
   return .success(
     KernelHandoffAdmission(
-      options: options, kernelVirtualPosition: position, framebufferBytes: framebufferBytes))
+      policy: policy, kernelVirtualPosition: position, framebufferBytes: framebufferBytes))
 }

@@ -18,6 +18,7 @@ let package = Package(
     .package(name: "TarwinImage", path: ".."),
     .package(path: "../../tarboot"),
     .package(path: "../../tarwin-boot"),
+    .package(path: "../../tarwin-security"),
   ],
   targets: [
     .target(
@@ -25,6 +26,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinImage", package: "TarwinImage"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinBootOptsTests",
@@ -33,6 +35,7 @@ let package = Package(
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinImage", package: "TarwinImage"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
   ]
 )

@@ -111,7 +111,7 @@ public struct SignalRegistry: ~Copyable {
   // does not let the pointer outlive the registry lock under which it asked.
   private func pointer(toLiveListAt index: Int) -> UnsafeMutablePointer<SignalObservers>? {
     guard entries[index].live, observers[index].list != nil else { return nil }
-    return withUnsafeMutablePointer(to: &observers[index].list!) { unsafe $0 }
+    return unsafe withUnsafeMutablePointer(to: &observers[index].list!) { unsafe $0 }
   }
 
   /// The live observer list for an object, or nil when none is registered.

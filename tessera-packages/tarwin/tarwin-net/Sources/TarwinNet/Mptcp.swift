@@ -552,6 +552,16 @@ public struct MpRemoveAddr: Equatable {
     return true
   }
   public subscript(index: Int) -> UInt8 { ids[index] }
+  /// Whether the wire identifier list carries `id`. The list is at most
+  /// thirty-seven octets, so a direct scan is exact and constant-sized.
+  public func contains(_ id: UInt8) -> Bool {
+    var index = 0
+    while index < count {
+      if ids[index] == id { return true }
+      index += 1
+    }
+    return false
+  }
   public static func == (a: MpRemoveAddr, b: MpRemoveAddr) -> Bool {
     guard a.count == b.count else { return false }
     var i = 0

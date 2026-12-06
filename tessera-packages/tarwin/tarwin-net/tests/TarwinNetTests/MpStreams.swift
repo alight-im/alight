@@ -239,6 +239,14 @@ final class MpStreamTests: XCTestCase {
 
   // MARK: Receive
 
+  func testAdjacentPiecesOfOneMappingKeepPositionsAndTheFinCompletesOnce() {
+    let receiver = Receiver(capacity: 16, maxRuns: 4)
+    XCTAssertFalse(receiver.receive(1000, [1, 2, 3]))
+    XCTAssertTrue(receiver.receive(1003, [4, 5], fin: true))
+    XCTAssertEqual(receiver.delivered, [1, 2, 3, 4, 5])
+    XCTAssertEqual(receiver.core.dataAck, 1006)
+  }
+
   func testHeldDataAcrossTheRingEndDeliversInOrder() {
     let receiver = Receiver(capacity: 8)
     var next = 0

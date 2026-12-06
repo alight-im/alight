@@ -20,6 +20,10 @@ enum NativeImageFormatGuide {
         """#)
 
         DocText(#"""
+        The one-gibibyte image-extent ceiling is likewise kernel evidence, not a generic native-image restriction. It exists because every one of the kernel's 2^18 virtual positions must be able to hold the complete measured extent. `NativeImageExtents` therefore models the role-independent ascending protection-class shape without that ceiling; the producer enforces `kernelImageByteLimit` only when metadata names the kernel role and verifies non-kernel artifacts at the same unbounded-by-lattice ceiling that `verifyImageArtifact` uses. Zero-fill memory can make that extent large without making the signed file large, so producer validation still bounds every file extent and relocation write exactly.
+        """#)
+
+        DocText(#"""
         `PT_TLS` is a singular contiguous template when present, not a second load mapping. Its file prefix must be authenticated file bytes at the same image displacement as its memory extent. `PT_GNU_RELRO` ranges are canonical in the Tessera profile: ascending and disjoint in program-header order, with adjacency permitted. The loader refuses ambiguous geometry rather than repairing it.
         """#)
 

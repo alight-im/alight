@@ -1261,6 +1261,27 @@ final class ProviderTests: XCTestCase {
       "counter:[99, 97]:[110, 109]:-5",
       "flow:[99, 97]:[110, 109]:7:2",
     ])
+    // The Appendix A.3 tail hook uses the same fault-recoverable byte copy
+    // as payload fields and writes exact machine words into dispatcher
+    // scratch. Present reference architectures carry these arities directly,
+    // but the provider must stay correct for a narrower entry contract.
+    calls.context.memory.replaceSubrange(0x300..<0x310, with: [
+      0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0,
+      0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+    ])
+    var tail = [UInt64](repeating: 0, count: 2)
+    let copiedTail = tail.withUnsafeMutableBufferPointer {
+      calls.copyUserWords(from: 0x1300, into: $0)
+    }
+    XCTAssertTrue(copiedTail)
+    XCTAssertEqual(tail, [0x1234_5678, 0x0123_4567_89ab_cdef])
+    calls.context.faultAt = 0x1308
+    let refusedTail = tail.withUnsafeMutableBufferPointer {
+      calls.copyUserWords(from: 0x1300, into: $0)
+    }
+    XCTAssertFalse(refusedTail)
+    calls.context.faultAt = nil
+
     // Unknown numbers are Unsupported.
     XCTAssertEqual(invoke(TarwinCall.logWrite, [0x1000, 2]).code, 10)
   }

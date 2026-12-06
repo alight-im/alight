@@ -204,8 +204,8 @@ public struct KernelHeap<Mask: KernelInterruptMask>: ~Copyable {
 /// takes the heap's lock for the allocator's own work and nothing else.
 ///
 /// Each allocation entry is one attempt, whatever its flags say (MM-045);
-/// `allocate(size:alignment:type:flags:waitingOn:)` is the form that waits
-/// for reclamation when the flags allow it.
+/// the `waitingOn` forms of raw, counted, unique and reallocate allocation
+/// wait for reclamation when the flags allow it.
 ///
 /// `release` and `free` run a counted or unique object's destruction
 /// outside the lock (MM-215), so a destructor may release and free what
@@ -347,6 +347,88 @@ public struct KernelHeapHandle<Mask: KernelInterruptMask>: KernelAllocator {
   ) -> UnsafeMutableRawPointer? {
     unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
       unsafe allocate(size: size, alignment: alignment, type: type, flags: flags)
+    }
+  }
+
+  /// Counted-object allocation with the same §14.5 waiting behavior. Every
+  /// retry enters the heap independently, so the heap lock is never held
+  /// across reclamation and no partially published object exists for an
+  /// attempt that cannot allocate storage.
+  // Invariant: as for the raw waiting entry above.
+  public func allocateCounted<Machine: ReclamationWaitMachine & ~Copyable>(
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe allocateCounted(
+        size: size, alignment: alignment, descriptor: descriptor, type: type, flags: flags)
+    }
+  }
+
+  /// Unique-object allocation with the same §14.5 waiting behavior. The
+  /// descriptor is passed unchanged to every finite locked attempt.
+  // Invariant: as for the raw waiting entry above.
+  public func allocateUnique<Machine: ReclamationWaitMachine & ~Copyable>(
+    size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
+    flags: KernelAllocationContext, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe allocateUnique(
+        size: size, alignment: alignment, descriptor: descriptor, type: type, flags: flags)
+    }
+  }
+
+  /// Raw reallocation with §14.5 waiting. Each attempt remains atomic for
+  /// the caller: failure leaves `pointer` and its bytes owned exactly as
+  /// before, while success retires the old allocation once. A sleepable retry
+  /// is made only after the pressure machine reports newly freed memory.
+  // Invariant: as for the raw waiting entry above.
+  public func reallocate<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
+    flags: KernelAllocationContext, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+      unsafe reallocate(pointer, size: size, alignment: alignment, flags: flags)
+    }
+  }
+
+  /// Request-form raw allocation with §14.5 waiting. The request's context
+  /// controls both the immediate allocator attempt and whether waiting is
+  /// permitted at all.
+  // Invariant: as for the raw waiting entry above.
+  public func allocate<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ request: KernelAllocationRequest, waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+      unsafe allocate(
+        size: request.size, alignment: request.alignment, type: request.type,
+        flags: request.context)
+    }
+  }
+
+  /// Request-form counted-object allocation with §14.5 waiting.
+  // Invariant: as for the raw waiting entry above.
+  public func allocateCounted<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer,
+    waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+      unsafe allocateCounted(
+        size: request.size, alignment: request.alignment, descriptor: descriptor,
+        type: request.type, flags: request.context)
+    }
+  }
+
+  /// Request-form unique-object allocation with §14.5 waiting.
+  // Invariant: as for the raw waiting entry above.
+  public func allocateUnique<Machine: ReclamationWaitMachine & ~Copyable>(
+    _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer,
+    waitingOn machine: inout Machine
+  ) -> UnsafeMutableRawPointer? {
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+      unsafe allocateUnique(
+        size: request.size, alignment: request.alignment, descriptor: descriptor,
+        type: request.type, flags: request.context)
     }
   }
 

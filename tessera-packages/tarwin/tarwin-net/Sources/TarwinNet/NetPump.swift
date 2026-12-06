@@ -667,7 +667,7 @@ public final class NetPump {
     if let session = pendingJoinSessions[id] {
       guard let box = sessions[session], !box.pipe.fastClosed,
         table.withConnection(id, {
-          box.pipe.session.permitsPeerJoin(address: $0.path.remote, port: $0.path.remotePort)
+          box.pipe.session.permitsPeerJoin(address: $0.path.remoteAddress, port: $0.path.remotePort)
         }) == true
       else { return false }
     }
@@ -922,16 +922,25 @@ public final class NetPump {
     else { return false }
     guard let identity = table.withConnection(id, { conn in
       let ids = conn.multipathJoinAddressIds
-      return MpSession.Subflow(
-        local: conn.path.local, remote: conn.path.remote,
+      return MpSubflowTuple(
+        local: conn.path.localAddress, remote: conn.path.remoteAddress,
         localPort: conn.path.localPort, remotePort: conn.path.remotePort,
         localAddressId: subflow == 1 ? 0 : ids?.local,
         remoteAddressId: subflow == 1 ? 0 : ids?.remote,
         active: !conn.multipathIsPassive)
-    }), !box.pipe.session.subflows.contains(where: {
-      $0.local == identity.local && $0.remote == identity.remote
-        && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
     }) else { return false }
+    // Duplicate detection consumes the pipe session's fixed tuple table
+    // directly; rendering it to arrays just to compare would be hosted
+    // adaptation inside mechanism composition.
+    var duplicate = false
+    box.pipe.session.forEachSubflow {
+      if $0.local == identity.local && $0.remote == identity.remote
+        && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
+      {
+        duplicate = true
+      }
+    }
+    guard !duplicate else { return false }
     // A registration the pipe's fixed subflow table cannot hold refuses
     // the join here, before anything binds: the peer's handshake simply
     // never completes, exactly as a full connection table refuses.
@@ -943,9 +952,9 @@ public final class NetPump {
     let adopted = table.withConnection(id) { conn in
       if subflow == 1 {
         box.pipe.adoptReceiveBufferLimit(conn.receiveBufferBytes)
-        guard box.pipe.setInitialLocalAddress(conn.path.local) else { return false }
+        guard box.pipe.setInitialLocalAddress(conn.path.localAddress) else { return false }
         if conn.multipathPeerProhibitsSourceJoins {
-          box.pipe.restrictPeerSourceJoins(address: conn.path.remote, port: conn.path.remotePort)
+          box.pipe.restrictPeerSourceJoins(address: conn.path.remoteAddress, port: conn.path.remotePort)
         }
         let sent = conn.bytesSent, received = conn.bytesReceived
         guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
@@ -1102,12 +1111,12 @@ public final class NetPump {
   ) -> UInt64? {
     guard let box = sessions[session], !box.pipe.fastClosed, !box.pipe.fellBackToTcp,
       box.pipe.dssPathValidated,
-      box.pipe.session.permitsPeerJoin(address: path.remote, port: path.remotePort)
+      box.pipe.session.permitsPeerJoin(address: path.remoteAddress, port: path.remotePort)
     else { return nil }
     var stampedPath = path
     stampedPath.checksumOffload = tcpChecksumOffload
     stampedPath.tcpSegmentationFrameBytes = tcpSegmentationFrameBytes
-    guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
+    guard let machine = box.pipe.mintJoin(localAddress: path.localAddress, backup: backup),
       var conn = table.makeConnection(
       path: stampedPath, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
@@ -1219,7 +1228,7 @@ public final class NetPump {
     publish: (NetEgress) -> Bool
   ) -> Bool {
     guard let box = sessions[session], let advertised = address.withPacketBytes({ NetAddress($0) }),
-      box.pipe.reserveLocalAddress(address, id: id)
+      box.pipe.reserveLocalAddress(advertised, id: id)
     else { return false }
     let hmac = mpAddAddrHmac(
       ownKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey, addressId: id,
@@ -1265,7 +1274,7 @@ public final class NetPump {
     // More identifiers than one option holds are refused whole.
     guard !ids.isEmpty, let option = MpRemoveAddr(addressIds: ids) else { return false }
     let sent = emitSessionControl(session, body: option.encode(), at: now, publish: publish)
-    if let box = sessions[session], !box.pipe.withdrawLocalAddresses(Set(ids)).isEmpty {
+    if let box = sessions[session], !box.pipe.withdrawLocalAddresses(option).isEmpty {
       _ = serviceSession(session, at: now, publish: publish)
     }
     return sent

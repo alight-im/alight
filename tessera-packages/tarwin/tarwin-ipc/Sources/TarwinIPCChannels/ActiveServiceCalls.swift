@@ -414,7 +414,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     case .duplicate: return .duplicate
     case .noSpace: return .noSpace
     case .reserved(let reservation):
-      let submission = withUnsafeMutablePointer(to: &receiver) { peer in
+      let submission = unsafe withUnsafeMutablePointer(to: &receiver) { peer in
         unsafe waiters.submitCall(
           service: service, pair: &pair, from: end,
           transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
@@ -451,7 +451,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe reply(
         service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
         message: message, sender: &sender, peer: $0, invalidate: invalidate, retire: retire,
@@ -468,7 +468,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe reply(
         service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
         message: message, sender: &sender, peer: $0, transfers: &transfers,

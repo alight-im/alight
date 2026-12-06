@@ -23,6 +23,23 @@ final class MpControlTests: XCTestCase {
     }
   }
 
+  func testControlBodyWritesAndReadsItsExactInlinePrefix() {
+    var body = MpControlBody()
+    XCTAssertTrue(body.write { writer in
+      writer.append(0x31) && writer.append(7) && writer.append(word: 443)
+    })
+    XCTAssertEqual(body.count, 4)
+    XCTAssertEqual(body.withBytes { $0.count }, 4)
+    XCTAssertEqual(body.withBytes { $0[0] }, 0x31)
+    XCTAssertEqual(body.withBytes { $0[1] }, 7)
+    XCTAssertEqual(body.withBytes { $0[2] }, 1)
+    XCTAssertEqual(body.withBytes { $0[3] }, 0xbb)
+    var full = MpControlBody()
+    XCTAssertTrue(full.write { writer in writer.append(zeros: MpControlBody.capacity) })
+    XCTAssertFalse(full.append(1))
+    XCTAssertEqual(full.count, MpControlBody.capacity)
+  }
+
   func testControlEventsRoundTripInWireOrderAcrossKinds() {
     var removed = MpRemoveAddr()
     XCTAssertTrue(removed.append(9))
@@ -74,6 +91,17 @@ final class MpControlTests: XCTestCase {
         return Array(writer.written.base)
       }
       XCTAssertEqual(emitted, first)
+      var inline: [UInt8] = []
+      XCTAssertNotNil(queue.peek())
+      queue.peek()?.withBytes { body in
+        var index = 0
+        while index < body.count {
+          inline.append(body[index])
+          index += 1
+        }
+      }
+      XCTAssertEqual(inline, first)
+      XCTAssertEqual(queue.count, 2)
       queue.dropFirst()
       room.withUnsafeMutableBytes { raw in
         var writer = PacketWriter(raw)

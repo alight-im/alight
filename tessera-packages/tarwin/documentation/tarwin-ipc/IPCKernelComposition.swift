@@ -55,6 +55,16 @@ enum IPCKernelComposition {
         The calls outstanding on a channel end live in `KernelCallSpace`: an end holds a call table from a fixed pool only while it has calls in flight, so the pool is sized by the ends calling at once, not by the channels that exist, and the table is found from the end's index, never searched for. `KernelCallRouting` joins the space to the ports: every operation on a pair looks, before it lets go of the pair's lock, for a reply at the head of an end with calls outstanding and for an end that was shut, and the port-enter context carries out the call endings of its port. `AsyncCallBenchmarkTests` measures a call made, answered and collected with 16 and with 16,384 other channels and ports open, each of those channels with a call outstanding, and fails when the second costs more.
         """#)
 
+        DocText("The machine's object-lifecycle routing").docHeading(1).tocID("lifecycle-routing")
+
+        DocText(#"""
+        Every kernel machine performs the same fan-out from its call-machine and port-machine hooks to the IPC object spaces: object destruction to the channel, port and timer spaces, handle-name invalidation to the port space's cancellation index, signal changes to the observer space, a port's rearm event to the observer that is evaluated again, operation cancellation to both the observer and timer spaces (each answers only its own operation kind, so exactly one acts), disarming to the observer space, and process termination to the polling space's revocation. `KernelObjectLifecycle` is that routing as production composition, in the same way as `KernelObjectRingBackend` is the production ring backend: a kernel machine constructs it once over its pinned spaces and forwards each hook to it, so a composition cannot wire half the rules or wire them differently. It introduces no lock ordering of its own — each method takes only the locks the space already takes for the same hook — and keeps no table, so the spaces it fans out to carry the scale benchmarks. Asynchronous channel calls are deliberately not routed through cancellation: theirs is parked on the port as work a thread of the caller carries out.
+        """#)
+
+        DocText(#"""
+        The kernel test suite's host machine routes through it, so every behavioral test of the spaces is also a test of the routing. `LifecycleRoutingTests` pins what the suites do not isolate: a foreign object is refused by destruction routing, `Port.cancel` reaches exactly the operation's owner when observers and timers share a port, and termination revokes a dead service's polling grant — or nothing, in a kernel without dedicated polling.
+        """#)
+
         DocText("Validation").docHeading(1).tocID("validation")
 
         DocText(#"""

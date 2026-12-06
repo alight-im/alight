@@ -55,7 +55,7 @@ extension KernelRingPortContext where M: ChannelCallMachine {
   @_semantics("tarwin.context.any")
   public mutating func join(_ routing: KernelCallRouting) {
     self.routing = routing
-    if ports.completionWaits == nil { ports.completionWaits = routing.completionWaits }
+    if unsafe ports.completionWaits == nil { unsafe ports.completionWaits = routing.completionWaits }
     deadlineHook = { machine, deadline in machine.callDeadlineChanged(deadline) }
   }
 }
@@ -110,7 +110,7 @@ extension KernelRingPortContext {
     _ transfers: inout Transfers
   ) -> Bool {
     var words: (UInt64, UInt64, UInt64) = (0, 0, 0)
-    return withUnsafeMutableBytes(of: &words) { scratch in
+    return unsafe withUnsafeMutableBytes(of: &words) { scratch in
       guard let length = unsafe pair.peekPrefix(at: end, into: scratch, transfers: &transfers)
       else { return false }
       return unsafe serviceReplyTransactionValid(
@@ -263,7 +263,7 @@ extension KernelRingPortContext {
       (0, 0, 0, 0, 0, 0, 0, 0)
     var calls = ports.calls
     let range = memory.userRange
-    let parameters = withUnsafeMutableBytes(of: &block) { raw -> ChannelCallParameters? in
+    let parameters = unsafe withUnsafeMutableBytes(of: &block) { raw -> ChannelCallParameters? in
       let words = unsafe raw.bindMemory(to: UInt64.self)
       guard work.operands.0 & 7 == 0, unsafe calls.readWords(from: work.operands.0, into: words),
         let read = unsafe ChannelCallParameters(words: UnsafeBufferPointer(words)),
@@ -331,7 +331,7 @@ extension KernelRingPortContext {
     // own; the kernel routes by it and by nothing else of the request.
     var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
     if copyOnWrite {
-      let read = withUnsafeMutableBytes(of: &head) { raw in
+      let read = unsafe withUnsafeMutableBytes(of: &head) { raw in
         unsafe calls.readWords(from: address, into: raw.bindMemory(to: UInt64.self))
       }
       guard read else { return 1 }
@@ -352,12 +352,12 @@ extension KernelRingPortContext {
           code = 1
           return CallResult()
         }
-        withUnsafeMutableBytes(of: &head) { raw in
+        unsafe withUnsafeMutableBytes(of: &head) { raw in
           unsafe raw.copyMemory(from: UnsafeRawBufferPointer(rebasing: data[0..<24]))
         }
       }
       let transaction = UInt64(littleEndian: head.0)
-      let valid = withUnsafeBytes(of: &head) {
+      let valid = unsafe withUnsafeBytes(of: &head) {
         unsafe serviceRequestTransactionValid($0, transaction: transaction)
       }
       guard valid else {

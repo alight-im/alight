@@ -322,6 +322,31 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: deadline, limit: 1000) { _ in true }, 2)
   }
 
+  func testFixedAddressWithdrawalMarksExactlyTheSubflowsUsingTheRemovedId() {
+    var pipe = makePipe()
+    XCTAssertTrue(pipe.addSubflow(1, mss: 1000, first: true))
+    XCTAssertTrue(pipe.addSubflow(2, mss: 1000))
+    let localA = NetAddress(v4: 0x0a00_0001)
+    let localB = NetAddress(v4: 0x0a00_0002)
+    let remote = NetAddress(v4: 0xc000_0201)
+    XCTAssertTrue(pipe.attachSessionSubflow(
+      MpSubflowTuple(
+        local: localA, remote: remote, localPort: 1000, remotePort: 2000,
+        localAddressId: 7, remoteAddressId: 3, active: true),
+      id: 1))
+    XCTAssertTrue(pipe.attachSessionSubflow(
+      MpSubflowTuple(
+        local: localB, remote: remote, localPort: 1001, remotePort: 2000,
+        localAddressId: 8, remoteAddressId: 3, active: true),
+      id: 2))
+    var removed = MpRemoveAddr()
+    XCTAssertTrue(removed.append(7))
+    let affected = pipe.withdrawLocalAddresses(removed)
+    XCTAssertTrue(affected.contains(1))
+    XCTAssertFalse(affected.contains(2))
+    XCTAssertEqual(affected.count, 1)
+  }
+
   func testPipeReassemblesInOrder() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

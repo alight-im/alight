@@ -39,7 +39,13 @@ final class MemoryKernel: MemoryCallContext {
   private var generator = SystemRandomNumberGenerator()
   func drawPlacementEntropy() -> UInt64? { generator.next() }
 
-  init() {
+  /// The machine page size the memory object space is modeling. Most tests
+  /// use the 4 KiB x64/rv64 granule; the validation-boundary test uses 16
+  /// KiB so a 4 KiB request must reach the kernel to be refused.
+  let memoryPageBytes: UInt64
+
+  init(memoryPageBytes: UInt64 = pageSize) {
+    self.memoryPageBytes = memoryPageBytes
     var held: [UnsafeMutableRawPointer] = []
     func slab<T>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
       let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -48,7 +54,7 @@ final class MemoryKernel: MemoryCallContext {
     }
     let pages = 16
     let bytes = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: pages * Int(pageSize), alignment: Int(pageSize))
+      byteCount: pages * Int(memoryPageBytes), alignment: Int(memoryPageBytes))
     held.append(bytes.baseAddress!)
     let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
     memoryIndex.initialize(to: MemoryObjectSpaceIndex())
@@ -66,7 +72,7 @@ final class MemoryKernel: MemoryCallContext {
     let objects = MemoryObjectSpace(
       objects: slab(MemoryObjectRecord.self, 8), entries: slab(MemoryObjectPage.self, 8 * pages),
       pages: slab(MemoryPageSlot.self, pages), bytes: bytes, index: memoryIndex,
-      pageCapacity: pages, pageSize: Int(pageSize), physicalMemory: physicalMemory)!
+      pageCapacity: pages, pageSize: Int(memoryPageBytes), physicalMemory: physicalMemory)!
     let address = UserAddressSpace(
       mappings: slab(MappingRecord.self, 16), reservations: slab(ReservationRecord.self, 4),
       index: addressIndex, architecture: .x64, userBits: 47)!
@@ -118,7 +124,7 @@ final class MemoryKernel: MemoryCallContext {
   /// can be exercised through the production decoder.
   func makeDeviceMemory() -> (handle: Handle, object: MemoryObjectHandle)? {
     guard let object = memory.objects.create(
-      kind: .physical, pages: 1, physicalBase: 5 * pageSize, physicalUse: .mmioRange),
+      kind: .physical, pages: 1, physicalBase: 5 * memoryPageBytes, physicalUse: .mmioRange),
       let minted = mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
       memory.bind(koid: minted.koid, object: object, options: 0)
     else { return nil }
@@ -423,6 +429,19 @@ private final class StartupFixture {
           base: mappingFloor, length: pageSize, protection: [.read, .write, .execute])
       }?.code == .notEntitled)
     #expect(kernel.entries == entries + 2)
+  }
+}
+
+@Test func machinePageGranularityRemainsTheKernelsJudgment() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel(memoryPageBytes: 4 * pageSize)
+    var tessera = kernel.tessera(isa: isa)
+    let entries = kernel.entries
+    // Four KiB is a whole x64/rv64 page but only a quarter of an aarch64
+    // page. LibTessera cannot refuse it locally as impossible on every
+    // target; the 16 KiB object space must be the authority that rejects it.
+    #expect(failure { try tessera.memoryCreate(size: pageSize) }?.code == .invalidArgument)
+    #expect(kernel.entries == entries + 1)
   }
 }
 

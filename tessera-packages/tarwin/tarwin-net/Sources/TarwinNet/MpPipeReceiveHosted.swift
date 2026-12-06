@@ -64,21 +64,20 @@ struct MpPipeReceivePlane {
     core.discardHeld(from: position, runs: memory.runWords)
   }
 
-  /// Ingest one mapping; true when this call completes the DATA_FIN. The
-  /// array surface is the pipe's remaining hosted adapter: emitted pieces
-  /// are copied synchronously before the stream mutates its run storage,
-  /// while out-of-order reassembly itself never leaves the fixed ring.
+  /// Ingest one mapping; true when this call completes the DATA_FIN.
+  /// Payload and emitted pieces are packet views over memory their caller
+  /// owns for the call: contiguous input may be the subflow receive ring
+  /// itself, and ordered output is appended synchronously before the
+  /// stream mutates its run storage. Out-of-order reassembly never leaves
+  /// the fixed ring.
   @discardableResult
   mutating func receive(
-    dsn: UInt64, payload: ArraySlice<UInt8>, dataFin: Bool,
-    emit: (ArraySlice<UInt8>) -> Void
+    dsn: UInt64, payload: PacketBytes, dataFin: Bool,
+    emit: (PacketBytes) -> Void
   ) -> Bool {
     inputTouched = true
-    return payload.withUnsafeBytes { bytes in
-      core.receive(
-        dsn: dsn, payload: PacketBytes(bytes), dataFin: dataFin,
-        ring: memory.bytes, runs: memory.runWords
-      ) { piece in emit(Array(piece.base)[...]) }
-    }
+    return core.receive(
+      dsn: dsn, payload: payload, dataFin: dataFin,
+      ring: memory.bytes, runs: memory.runWords, emit: emit)
   }
 }

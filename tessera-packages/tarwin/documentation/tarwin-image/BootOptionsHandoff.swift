@@ -23,6 +23,10 @@ enum BootOptionsHandoffGuide {
         Tarboot has a signer-class mirror of the assignment. Boot sets signed by a Tessera release or user-platform signer may request any assigned bit; device, developer and unsigned configurations receive no allowance. The mirror exists only because importing the kernel boot-option package would create a package cycle. Parity tests compare every bit position, every subset admissible under the full signer allowance and the kernel's debug-only decode behavior across the public surfaces.
         """#)
 
+        DocText(#"""
+        Admission does not leave the slot, security byte and options as three independent raw fields for later stages to reinterpret. `KernelHandoffAdmission` carries one `KernelBootPolicy`: the closed Appendix A.1 slot inventory (`a`, `b` or recovery), TarwinSecurity's canonical `BootSecurityState`, and the closed decoded option word. The policy makes behavior explicit. The early console exists only on a debug image and only when it is not suppressed; keeping it applies only after it was established, so suppressing and keeping together is coherent causal evidence rather than a hidden conflict. Recovery, soft reboot, developer mode, installation kind and secure-boot state remain facts rather than being collapsed into the option bits.
+        """#)
+
         DocText("Exact kernel placement").docHeading(1).tocID("exact-kernel-placement")
 
         DocText(#"""

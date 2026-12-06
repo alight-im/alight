@@ -530,7 +530,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceStart {
-    withUnsafeMutablePointer(to: &receiver) {
+    unsafe withUnsafeMutablePointer(to: &receiver) {
       unsafe startCall(
         pair: &pair, from: end, caller: caller, deadline: deadline, message: message,
         output: output, sender: &sender, peer: $0, direct: direct, cpu: &cpu, on: index,

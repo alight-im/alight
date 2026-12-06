@@ -75,12 +75,17 @@ public enum SoftRebootTrampolineEntryControl {
   /// LASS (bit 27) is the kernel's linear-address-space separation policy
   /// and is cleared by the upper-half pre-jump helper because the low-half
   /// trampoline could not even fetch its first instruction with it active.
-  /// The trampoline clears all nine before writing CR3; other architectural
-  /// CR4 bits, such as PAE, are part of long mode rather than old-kernel
-  /// state.
-  public static func x64Neutral(cr4: UInt64) -> Bool {
-    cr4 & ((1 << 27) | (1 << 24) | (1 << 23) | (1 << 22) | (1 << 21) | (1 << 20)
-      | (1 << 17) | (1 << 11) | (1 << 7)) == 0
+  /// CR0.WP (bit 16) enforces read-only kernel memory and RFLAGS.AC (bit
+  /// 18) is the aperture user-copy primitives open through SMAP and LASS.
+  /// Both are therefore the replaced kernel's access policy even though they
+  /// are not CR4 controls. The trampoline closes AC before clearing SMAP,
+  /// clears CET with the other CR4 controls, then clears WP before writing
+  /// CR3; other architectural CR4 and CR0 bits, such as PAE, PE and PG, are
+  /// part of long mode rather than old-kernel state.
+  public static func x64Neutral(cr0: UInt64, cr4: UInt64, rflags: UInt64) -> Bool {
+    cr0 & (1 << 16) == 0 && rflags & (1 << 18) == 0
+      && cr4 & ((1 << 27) | (1 << 24) | (1 << 23) | (1 << 22) | (1 << 21) | (1 << 20)
+        | (1 << 17) | (1 << 11) | (1 << 7)) == 0
   }
 
   /// rv64: whether the inherited control state is neutral.

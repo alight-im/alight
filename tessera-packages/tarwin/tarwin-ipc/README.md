@@ -201,6 +201,35 @@ other ring ports enrolled, and fails when the second costs more.
 `KernelRingChannelPollingBenchmarkTests` does the same for a polled channel
 message (a write and a read submitted, one pass).
 
+## The machine's object-lifecycle routing
+
+Every kernel machine performs the same fan-out from its `CallMachine` and
+`PortCallMachine` hooks to the IPC object spaces: `destroy` to the channel,
+port and timer spaces, `invalidated` to the port space's cancellation index,
+`signalsChanged` to the observer space, a port's `rearm` event to the
+observer that is evaluated again, `cancelOperation` to both the observer
+and timer spaces (each answers only its own operation kind, so exactly one
+acts), `disarmOperation` to the observer space, and `terminated` to the
+polling space's revocation. `KernelObjectLifecycle`
+(`kernel/Sources/TarwinIPCKernel/KernelObjectLifecycle.swift`) is that
+routing as production composition, like `KernelObjectRingBackend` is for
+the ring backend: a kernel machine constructs it once over its pinned
+spaces and forwards each hook to it, so a composition cannot wire half the
+rules or wire them differently. It introduces no lock ordering of its own,
+taking only the locks the space already takes for the same hook, and keeps
+no table, so it has no scale benchmark of its own; the spaces
+it fans out to carry those. Asynchronous channel calls are deliberately not
+routed through `cancelOperation`: their cancellation is parked on the port
+as work a thread of the caller carries out.
+
+The kernel test suite's host machine routes through it
+(`kernel/Tests/TarwinIPCKernelTests/Host.swift`), so every behavioral test
+of the spaces is also a test of the routing. `LifecycleRoutingTests` pins
+what the suites do not isolate: a foreign object is refused by `destroy`,
+`Port.cancel` reaches exactly the operation's owner when observers and
+timers share a port, and termination revokes a dead service's polling grant
+(nothing in a kernel without polling).
+
 ## The kernel's signal observers
 
 `KernelObserverSpace` and `KernelObserverContext`, in the same package, own

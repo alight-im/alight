@@ -1,13 +1,14 @@
 import DocKit
 
 /// Conceptual contract for the advanced synchronization package: race-exact
-/// parking, two-phase edge waits, bounded sequence-lock reads and the
-/// scheduler-boundary blocking adapters.
+/// parking, two-phase edge waits, bounded sequence-lock reads, condition,
+/// once, semaphore and barrier compositions and the scheduler-boundary
+/// blocking adapters.
 @DocPage(title: "Advanced Tarwin synchronization edges", path: "tarwin/sync/advanced")
 enum AdvancedBlocking {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, fixed-storage counting semaphores, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
+        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, mutex/condition-variable composition, fixed-storage counting semaphores, reusable fixed-party barriers, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
         """#)
 
         DocText("Parking is evidence, not a hint").docHeading(1).tocID("parking-evidence")
@@ -74,6 +75,16 @@ enum AdvancedBlocking {
         Semaphores deliberately carry no donation or inheritance interface. A thread that signals is not the owner of permits held by others, so there is no exact dependency owner to boost. Scheduler blocking uses the same exactly-once ticket rule as the sleeping locks: timeout or cancellation first resumes the machine, the adapter retracts the ticket inside the primitive, and failure to retract a live ticket means the permit grant had already won.
         """#)
 
+        DocText("Reusable barrier generations").docHeading(1).tocID("reusable-barriers")
+
+        DocText(#"""
+        `KernelBarrier` is the fixed-party reusable rendezvous. A generation commits exactly the configured number of arrivals: earlier arrivals occupy FIFO fixed storage, the final arrival resets the count and advances the generation in the same edge that releases the queued batch, and exact ticket serials separate a late timeout for the completed generation from reuse of the same slot in a successor generation. The final arrival never parks, so one party cannot be made to sleep merely because it completed the rendezvous.
+        """#)
+
+        DocText(#"""
+        Barrier cancellation is explicit arithmetic rather than a broken-barrier flag. If timeout or cancellation removes a still queued arrival, that arrival no longer counts and the remaining participants keep their exact dependency. If removal fails for a live ticket, generation completion had already won and the blocking adapter reports release even though the machine resumed for timeout. A barrier has no single dependency owner, so it carries no priority-inheritance interface; a composition that needs donation across a rendezvous must represent the missing-participant set in scheduler policy rather than pretending the final arrival owns the others.
+        """#)
+
         DocText("Frozen wake snapshots").docHeading(1).tocID("frozen-wake-snapshots")
 
         DocText(#"""
@@ -99,7 +110,7 @@ enum AdvancedBlocking {
         DocText("Validation evidence").docHeading(1).tocID("validation-evidence")
 
         DocText(#"""
-        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence, semaphore overflow/FIFO grant accounting and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
+        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing, condition queue-before-release signaling, condition reacquisition failure evidence, semaphore overflow/FIFO grant accounting, barrier cancellation/generation reuse and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
         """#)
 
         DocText(#"""

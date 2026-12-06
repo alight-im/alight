@@ -62,6 +62,25 @@ public enum BlockingCompletionEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Completion of a blocking reusable-barrier arrival.
+public enum BlockingBarrierEnd: Equatable, Sendable {
+  /// The caller's generation completed. This includes the final arrival,
+  /// which never parks, and the race in which a timeout or cancellation
+  /// resumed a queued participant after completion had already released it.
+  case released
+  /// The deadline won before generation completion and retracted the exact
+  /// arrival, so it no longer counts toward the generation.
+  case timeout
+  /// Cancellation won before generation completion and retracted the exact
+  /// arrival, so it no longer counts toward the generation.
+  case cancelled
+  /// The arrival did not complete the generation and fixed waiter storage
+  /// had no slot; it was not counted.
+  case full
+  /// The thread identifier was not valid for admission.
+  case invalid
+}
+
 /// Scheduler boundary a blocking `KernelMutex` composition implements.
 ///
 /// `parkMutex` is called without any mutex gate held and returns when this
@@ -1218,6 +1237,103 @@ extension KernelSemaphore {
     signalInterrupts(
       count: count,
       wake: { wake in machine.wakeWait(wake) },
+      mask: mask, restore: restore)
+  }
+}
+
+extension KernelBarrier {
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
+    _ result: BarrierArriveResult,
+    deadline: UInt64,
+    machine: inout M
+  ) -> BlockingBarrierEnd {
+    switch result {
+    case .completed:
+      return .released
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        // A correctly matched barrier wake means generation completion had
+        // already removed this exact ticket before the scheduler resumed it.
+        return .released
+      case .timeout:
+        return cancel(ticket) ? .timeout : .released
+      case .cancelled:
+        return cancel(ticket) ? .cancelled : .released
+      }
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmissionInterrupts<M: WaitQueueBlockingMachine>(
+    _ result: BarrierArriveResult,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingBarrierEnd {
+    switch result {
+    case .completed:
+      return .released
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        return .released
+      case .timeout:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .released
+      case .cancelled:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .released
+      }
+    }
+  }
+
+  /// Arrive at the barrier and sleep until the generation completes, fixed
+  /// waiter storage is full, the monotonic deadline fires or the scheduler
+  /// cancels the wait. The final arrival never parks. When a timeout or
+  /// cancellation wins, the primitive retracts the arrival so the generation
+  /// does not count a participant that is no longer waiting; when completion
+  /// wins first, the result is `.released` even if the scheduler edge that
+  /// resumed the caller was its timeout.
+  @_semantics("tarwin.context.any")
+  public borrowing func arriveBlocking<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M
+  ) -> BlockingBarrierEnd {
+    let result = arrive(
+      thread: thread, context: context,
+      release: { wake in machine.wakeWait(wake) })
+    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+  }
+
+  /// Interrupt-safe form of `arriveBlocking`. Admission, generation
+  /// completion and cancellation are masked primitive edges; the scheduler
+  /// park itself remains unmasked thread-context work.
+  @_semantics("tarwin.context.any")
+  public borrowing func arriveBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingBarrierEnd {
+    let result = arriveInterrupts(
+      thread: thread, context: context,
+      mask: mask, restore: restore,
+      release: { wake in machine.wakeWait(wake) })
+    return finishBlockingAdmissionInterrupts(
+      result, deadline: deadline, machine: &machine,
       mask: mask, restore: restore)
   }
 }

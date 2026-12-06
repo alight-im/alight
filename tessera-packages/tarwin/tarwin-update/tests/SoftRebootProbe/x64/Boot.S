@@ -256,10 +256,13 @@ address_of probe_train, probe_train_table
 /* void probe_enter_trampoline(entry, block, root, trampoline): enter the
  * upper-half x64 helper with clearable register residue in place. rdi, rsi,
  * rdx and rcx already carry its nonzero inputs; the other clearable integer
- * registers are poisoned. Neither this
- * wrapper nor the helper uses memory or returns, so poisoning rsp cannot
- * corrupt the kernel that made the jump. */
+ * registers are poisoned. The wrapper first opens the supervisor user-copy
+ * aperture with STAC, so the entered kernel's AC-clear evidence is positive
+ * rather than observation of reset state. Neither this wrapper nor the
+ * helper uses memory or returns, so poisoning rsp cannot corrupt the kernel
+ * that made the jump. */
 function probe_enter_trampoline
+    stac
     movabs $0x5151515151515151, %rax
     mov %rax, %rbx
     mov %rax, %rbp

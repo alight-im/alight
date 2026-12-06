@@ -1277,6 +1277,24 @@ private func nativeBindingInput(
     }
   }
 
+  @Test func onlyTheKernelRoleBorrowsTheKernelLatticeCeiling() throws {
+    var input = StaticLink(architecture: .x64)
+    input.zeroFillBytes = kernelImageByteLimit
+
+    #expect(throws: KernelLinkError.layout("image exceeds the kernel limit")) {
+      try link(input)
+    }
+
+    var system = metadata(.x64)
+    system.role = .systemExecutable
+    let linked = try linkKernelImage(
+      input.bytes(), architecture: .x64, metadata: system)
+    #expect(linked.layout.extents.imageEnd > kernelImageByteLimit)
+    let verified = try verifyImageArtifact(
+      linked.bytes, architecture: .x64, role: .systemExecutable)
+    #expect(!verified.signed)
+  }
+
   @Test func linkingScalesLinearlyWithRelocationCount() throws {
     // Benchmark: a kernel-sized relocation load (half a million slots).
     var input = StaticLink(architecture: .x64)
