@@ -122,6 +122,7 @@ done
 
 # The same bytes through the adapter's parser and the controller's checkers.
 printf 'check\n' > "$work/build.txt"
+printf '%s\n' "${TARWIN_QEMU_SMP:-4}" > "$work/smp.txt"
 printf '%s\n' "$archs" > "$work/archs.txt"
 (
     export TARWIN_GUEST_EVIDENCE="$work"

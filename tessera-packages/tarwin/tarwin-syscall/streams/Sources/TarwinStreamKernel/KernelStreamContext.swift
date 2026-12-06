@@ -151,6 +151,7 @@ public struct KernelStreamContext<M: StreamCallMachine> {
   func shape(at address: UInt64) -> StreamShape? {
     var words = InlineArray<12, UInt64>(repeating: 0)
     var span = words.mutableSpan
+    // Invariant: The span is the caller's kernel scratch, exactly what `read` is documented to write.
     guard span.withUnsafeMutableBufferPointer({ unsafe read(address, into: $0) }) else {
       return nil
     }
@@ -162,6 +163,7 @@ public struct KernelStreamContext<M: StreamCallMachine> {
   func packet(at address: UInt64) -> InlineArray<4, UInt64>? {
     var words = InlineArray<4, UInt64>(repeating: 0)
     var span = words.mutableSpan
+    // Invariant: The span is the caller's kernel scratch, exactly what `read` is documented to write.
     guard span.withUnsafeMutableBufferPointer({ unsafe read(address, into: $0) }),
       words[3] == 0
     else { return nil }
@@ -179,6 +181,7 @@ public struct KernelStreamContext<M: StreamCallMachine> {
     var names = InlineArray<32, UInt64>(repeating: 0)
     var span = names.mutableSpan
     let copied = span.withUnsafeMutableBufferPointer { all in
+      // Invariant: The span is the caller's kernel scratch, exactly what `read` is documented to write.
       unsafe read(address, into: UnsafeMutableBufferPointer(rebasing: all[0..<count]))
     }
     var buffers = StreamBuffers()
@@ -188,6 +191,7 @@ public struct KernelStreamContext<M: StreamCallMachine> {
     var refusal = StreamOutcome.submitted
     while index < count, refusal == .submitted {
       let name = names[index]
+      // Invariant: The space pointers are the pinned storage the context was promised; object references are dropped once.
       let found = unsafe calls.withRead { reader, lifecycle
         -> (UnsafePointer<ObjectHeader>?, StreamOutcome) in
         switch reader.pinWithinEpoch(name, kind: TarwinKind.memory, need: need) {
@@ -196,16 +200,24 @@ public struct KernelStreamContext<M: StreamCallMachine> {
         case .accessDenied: return (nil, .accessDenied)
         case .found(let grant):
           var result: (UnsafePointer<ObjectHeader>?, StreamOutcome) = (nil, .invalidArgument)
+          // Invariant: The grant pins its object for the table's read epoch; the reference is dropped exactly once here.
           if unsafe machine.streamBuffer(grant.header, bytes: bytes),
+            // Invariant: The grant pins its object for the table's read epoch; the reference is dropped exactly once here.
             unsafe grant.header.pointee.retainIfLive()
           {
+            // Invariant: The grant pins its object for the table's read epoch; the reference is dropped exactly once here.
             unsafe result = (grant.header, .submitted)
           }
+          // Invariant: Pinned kernel storage of the documented extent; no user-controlled index reaches the access.
+          // Invariant: The grant pins its object for the table's read epoch; the reference is dropped exactly once here.
           _ = unsafe grant.drop { unsafe lifecycle.retire($0) }
+          // Invariant: The value forms no pointer and escapes nothing; only the references already accounted move.
           return unsafe result
         }
       }
+      // Invariant: The index stays below the inline array's fixed count, which the slot geometry never exceeds.
       unsafe buffers.headers[index] = found.0
+      // Invariant: The value forms no pointer and escapes nothing; only the references already accounted move.
       refusal = unsafe found.1
       index += 1
     }
@@ -318,13 +330,16 @@ public struct KernelStreamContext<M: StreamCallMachine> {
   {
     let (held, refusal) = hold(name, end: .device, need: TarwinRights.write)
     guard let held else { return failure(refusal) }
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     let streams = unsafe self.streams
     let machine = calls.machine
     var outcome = StreamOutcome.invalidArgument
     if status == 0 || status == 73 || status == 74, let words = self.packet(at: packet) {
+      // Invariant: `streams` is the pinned space storage the context was promised at construction.
       outcome = unsafe streams.pointee.complete(
         held.stream, slot: index, packet: words, status: UInt32(status), now: machine.monotonic())
     }
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     unsafe streams.pointee.settle(held.stream, machine: machine)
     release(held, end: .device)
     return failure(outcome)
@@ -337,8 +352,11 @@ public struct KernelStreamContext<M: StreamCallMachine> {
     guard flags & ~1 == 0, count != 0 || flags != 0 else { return failure(.invalidArgument) }
     let (held, refusal) = hold(name, end: .device, need: TarwinRights.write)
     guard let held else { return failure(refusal) }
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     let streams = unsafe self.streams
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     let outcome = unsafe streams.pointee.lost(held.stream, count: count, requeue: flags & 1 != 0)
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     unsafe streams.pointee.settle(held.stream, machine: calls.machine)
     release(held, end: .device)
     return failure(outcome)
@@ -355,10 +373,12 @@ public struct KernelStreamContext<M: StreamCallMachine> {
     guard status <= UInt64(UInt32.max) else { return failure(.invalidArgument) }
     let (held, refusal) = hold(name, end: .device, need: TarwinRights.manage)
     guard let held else { return failure(refusal) }
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     let streams = unsafe self.streams
     var outcome = StreamOutcome.invalidArgument
     if status != 0 {
       var none = StreamBuffers()
+      // Invariant: `streams` is the pinned space storage the context was promised at construction.
       outcome = unsafe streams.pointee.configure(
         held.stream, shape: nil, buffers: &none, status: UInt32(status))
     } else if let shape = shape(at: descriptor) {
@@ -367,12 +387,14 @@ public struct KernelStreamContext<M: StreamCallMachine> {
         need: Self.bufferNeed(shape))
       outcome = refusal
       if refusal == .submitted {
+        // Invariant: `streams` is the pinned space storage the context was promised at construction.
         outcome = unsafe streams.pointee.configure(
           held.stream, shape: shape, buffers: &buffers, status: 0)
         // The new ring's references on a refusal, the old ring's otherwise.
         discard(buffers)
       }
     }
+    // Invariant: `streams` is the pinned space storage the context was promised at construction.
     unsafe streams.pointee.settle(held.stream, machine: calls.machine)
     release(held, end: .device)
     return failure(outcome)

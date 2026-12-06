@@ -70,7 +70,7 @@ struct CodeImageFixture: @unchecked Sendable {
     put(3, 16, 2)
     put(UInt64(ElfMachine.aarch64), 18, 2)
     put(1, 20, 4)
-    put(framework ? 0 : 0x4000, 24, 8)
+    put(framework ? 0 : 0x4010, 24, 8)
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
@@ -88,6 +88,11 @@ struct CodeImageFixture: @unchecked Sendable {
       put(type == 1 ? 0x4000 : 1, at + 48, 8)
     }
     program(0, 1, 5, 0x4000, 0x4000, 0x100)
+    // `_tarwin_process_start` is a fixed-tag local landing pad, as the
+    // startup ABI requires of a signed executable. The entry itself is at
+    // 0x4010 so the tag inside the same executable segment precedes it.
+    put(UInt64(TarwinProcessEntry.typeTag), 0x400c, 4)
+    put(0xd503_245f, 0x4010, 4)  // AArch64 `bti c`
     let noteProgram = data ? 3 : 1
     let noteStart = data ? 0x14000 : 0x8000
     if data {

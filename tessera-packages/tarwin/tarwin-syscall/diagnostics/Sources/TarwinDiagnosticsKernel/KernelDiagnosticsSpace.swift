@@ -42,16 +42,22 @@ public struct KernelDiagnosticsSpace: ~Copyable {
   private let bitmapBytes: Int
 
   /// The log region, for the Memory object the logger service maps.
+  // Invariant: `log` is the pinned region start and `logBytes` its size,
+  // both fixed at construction, so the buffer covers exactly the region.
   public var logRegion: UnsafeMutableRawBufferPointer {
     unsafe UnsafeMutableRawBufferPointer(start: log, count: logBytes)
   }
   /// The trace region, for the Memory object the trace service maps.
+  // Invariant: `trace` is the pinned region start and `traceBytes` its
+  // size, both fixed at construction.
   public var traceRegion: UnsafeMutableRawBufferPointer {
     unsafe UnsafeMutableRawBufferPointer(start: trace, count: traceBytes)
   }
   /// The enable bitmap: the trace service maps it for writing, every
   /// process for reading. Bit `traceCategoryBit` of a category is set while
   /// someone records it.
+  // Invariant: `bitmap` is the pinned bitmap start and `bitmapBytes` its
+  // size, both fixed at construction.
   public var enableRegion: UnsafeMutableRawBufferPointer {
     unsafe UnsafeMutableRawBufferPointer(start: bitmap, count: bitmapBytes)
   }
@@ -161,7 +167,10 @@ public struct KernelDiagnosticsSpace: ~Copyable {
     return unsafe word.pointee.exchange(0, ordering: .sequentiallyConsistent) != 0
   }
 
+  // Invariant: `log` is a region whose directory page holds the word, as
+  // `takeWaiting` requires.
   func logReaderWaits() -> Bool { unsafe takeWaiting(log, UserLogLayout.waitingOffset) }
+  // Invariant: `trace` is a region whose directory page holds the word.
   func traceReaderWaits() -> Bool { unsafe takeWaiting(trace, UserTraceRingLayout.waitingOffset) }
 }
 
@@ -259,22 +268,27 @@ extension KernelDiagnosticsContext: TraceCallContext {
 
   /// `Trace.begin`. An event without a name is not one a record holds and
   /// is counted as lost, as is one whose arguments do not fit the record.
+  // Invariant: The call's scratch buffers are forwarded unchanged to
+  // `record`, whose contract they already satisfy.
   public mutating func recordBegin(
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, args: UnsafeRawBufferPointer
   ) {
     unsafe record(.begin, value: 0, phase: 0, category: category, name: name, args: args)
   }
 
+  // Invariant: As `recordBegin`; the empty buffers form no pointer.
   public mutating func recordEnd(category: UnsafeRawBufferPointer) {
     unsafe record(.end, value: 0, phase: 0, category: category, name: nothing, args: nothing)
   }
 
+  // Invariant: As `recordBegin`.
   public mutating func recordInstant(
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, args: UnsafeRawBufferPointer
   ) {
     unsafe record(.instant, value: 0, phase: 0, category: category, name: name, args: args)
   }
 
+  // Invariant: As `recordBegin`.
   public mutating func recordCounter(
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, value: Int64
   ) {
@@ -283,6 +297,7 @@ extension KernelDiagnosticsContext: TraceCallContext {
       args: nothing)
   }
 
+  // Invariant: As `recordBegin`.
   public mutating func recordFlow(
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, flowId: UInt64, phase: UInt32
   ) {

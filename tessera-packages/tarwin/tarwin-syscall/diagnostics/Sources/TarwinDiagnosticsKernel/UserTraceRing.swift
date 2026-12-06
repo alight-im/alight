@@ -227,6 +227,8 @@ public struct UserTraceReader {
   /// Events of enabled categories the kernel could not write on `ring`.
   public func lost(ofRing ring: Int) -> UInt64 {
     guard ring >= 0, ring < rings else { return 0 }
+    // Invariant: The checked ring's directory page holds the loss counter
+    // at this offset inside the region.
     return unsafe sharedWord(ringBase(ring), UserTraceRingLayout.lostOffset).pointee.load(
       ordering: .relaxed)
   }
@@ -234,6 +236,8 @@ public struct UserTraceReader {
   /// Say that the service is about to sleep; it then looks at every ring
   /// once more. An event published after this store wakes it.
   public func announceWaiting() {
+    // Invariant: `base` is the directory page the layout gives the waiting
+    // word.
     unsafe sharedWord(base, UserTraceRingLayout.waitingOffset).pointee.store(
       1, ordering: .sequentiallyConsistent)
   }

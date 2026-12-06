@@ -23,8 +23,10 @@ public func guestMain(_ first: UInt, _ second: UInt) {
   #else
     let bootProcessor: UInt = 0
   #endif
+  let machineProcessors = guestProcessorCount()
   let actors = guestStartProcessors(bootProcessor: bootProcessor)
-  guestSuiteRun(build: guestBuild, actors: actors, cases: guestCases())
+  guestSuiteRun(
+    build: guestBuild, machineProcessors: machineProcessors, actors: actors, cases: guestCases())
 }
 
 @_cdecl("guest_secondary")

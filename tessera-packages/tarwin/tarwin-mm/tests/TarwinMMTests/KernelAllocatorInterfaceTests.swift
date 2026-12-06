@@ -284,3 +284,145 @@ private final class KernelAllocatorFixture {
   #expect(fixture.allocator.charged(job: 9) == 0)
   withExtendedLifetime(fixture) {}
 }
+
+private final class AllocatorReclaimControl {
+  var reclaim: () -> Bool = { false }
+}
+
+/// A deterministic reclamation machine for allocator-context behavior tests.
+/// The pressure-thread half of the machine runs synchronously inside the
+/// wait, exactly as a test's stand-in for the separate kernel thread.
+private struct AllocatorWaitMachine: ReclamationWaitMachine {
+  var tickets = ReclamationTickets()
+  let control: AllocatorReclaimControl
+  var waits = 0
+
+  mutating func reclamationMark() -> UInt64 { tickets.mark() }
+
+  mutating func requestReclamation(since mark: UInt64) -> ReclamationTicket {
+    tickets.request(since: mark)
+  }
+
+  mutating func waitForReclamation(_ ticket: ReclamationTicket) -> ReclamationWaitOutcome {
+    waits += 1
+    _ = tickets.answer(through: ticket.number, freed: control.reclaim())
+    return tickets.outcome(ticket) ?? .interrupted
+  }
+}
+
+/// Free fixed small-heap victims and complete the external quarantine epoch
+/// that makes them reusable. The allocator itself performs neither half.
+private func reclaimVictims(_ victims: inout [UnsafeMutableRawPointer], fixture: KernelAllocatorFixture) -> Bool {
+  guard !victims.isEmpty else { return false }
+  for victim in victims { fixture.allocator.free(victim) }
+  victims.removeAll()
+  guard let small = fixture.allocator.beginSmallQuarantine(),
+    fixture.allocator.completeSmallQuarantine(small)
+  else { return false }
+  if let large = fixture.allocator.beginLargeQuarantine(),
+    !fixture.allocator.completeLargeQuarantine(large)
+  { return false }
+  return true
+}
+
+@Test func kernelAllocatorWaitingEntriesApplyContextToEveryAllocationKind() {
+  var victims: [UnsafeMutableRawPointer] = []
+  var destructions = 0
+  let fixture = KernelAllocatorFixture(
+    smallBytes: 8_192,
+    destructor: { _, _, _ in destructions += 1 })
+  guard let fixture else {
+    Issue.record("allocator fixture")
+    return
+  }
+  guard let request = KernelAllocationRequest(
+    size: 48, alignment: 8, type: 82, context: .sleepable),
+    let immediate = KernelAllocationRequest(
+      size: 48, alignment: 8, type: 82, context: .anyContext)
+  else {
+    Issue.record("requests")
+    return
+  }
+  while let victim = fixture.allocator.allocate(immediate) { victims.append(victim) }
+  #expect(!victims.isEmpty)
+
+  let control = AllocatorReclaimControl()
+  var machine = AllocatorWaitMachine(control: control)
+  #expect(fixture.allocator.allocate(immediate, waitingOn: &machine) == nil)
+  #expect(machine.waits == 0)
+
+  control.reclaim = { reclaimVictims(&victims, fixture: fixture) }
+  guard let raw = fixture.allocator.allocate(request, waitingOn: &machine) else {
+    Issue.record("raw sleepable allocation")
+    return
+  }
+  #expect(machine.waits == 1)
+  fixture.allocator.free(raw)
+
+  let descriptorMemory = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+  defer { descriptorMemory.deallocate() }
+  victims = []
+  while let victim = fixture.allocator.allocate(immediate) { victims.append(victim) }
+  guard let counted = fixture.allocator.allocateCounted(
+    request, descriptor: UnsafeRawPointer(descriptorMemory), waitingOn: &machine)
+  else {
+    Issue.record("counted sleepable allocation")
+    return
+  }
+  fixture.allocator.release(counted)
+  #expect(destructions == 1)
+
+  victims = []
+  while let victim = fixture.allocator.allocate(immediate) { victims.append(victim) }
+  guard let unique = fixture.allocator.allocateUnique(
+    request, descriptor: UnsafeRawPointer(descriptorMemory), waitingOn: &machine)
+  else {
+    Issue.record("unique sleepable allocation")
+    return
+  }
+  fixture.allocator.free(unique)
+  #expect(destructions == 2)
+  withExtendedLifetime(fixture) {}
+}
+
+@Test func kernelAllocatorSleepableReallocationRetriesAtomicallyAfterReclamation() {
+  var victims: [UnsafeMutableRawPointer] = []
+  let fixture = KernelAllocatorFixture(
+    smallBytes: 8_192,
+    destructor: { _, _, _ in })
+  guard let fixture else {
+    Issue.record("allocator fixture")
+    return
+  }
+  guard let original = fixture.allocator.allocate(size: 65_537, alignment: 4_096, type: 83, flags: .anyContext)
+  else {
+    Issue.record("original allocation")
+    return
+  }
+  original.storeBytes(of: UInt64(0x5152_5354_5556_5758), as: UInt64.self)
+  while let victim = fixture.allocator.allocate(size: 65_537, alignment: 4_096, type: 83, flags: .anyContext) {
+    victims.append(victim)
+  }
+  #expect(!victims.isEmpty)
+
+  let control = AllocatorReclaimControl()
+  var machine = AllocatorWaitMachine(control: control)
+  #expect(fixture.allocator.reallocate(original, size: 80_000, alignment: 4_096, flags: .anyContext, waitingOn: &machine) == nil)
+  #expect(machine.waits == 0)
+  #expect(original.load(as: UInt64.self) == 0x5152_5354_5556_5758)
+
+  control.reclaim = { reclaimVictims(&victims, fixture: fixture) }
+  guard let grown = fixture.allocator.reallocate(
+    original, size: 80_000, alignment: 4_096, flags: .sleepable, waitingOn: &machine)
+  else {
+    Issue.record("sleepable reallocation")
+    return
+  }
+  #expect(machine.waits == 1)
+  #expect(grown.load(as: UInt64.self) == 0x5152_5354_5556_5758)
+  for offset in 65_537..<80_000 {
+    #expect(grown.load(fromByteOffset: offset, as: UInt8.self) == 0)
+  }
+  fixture.allocator.free(grown)
+  withExtendedLifetime(fixture) {}
+}

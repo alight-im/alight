@@ -14,6 +14,14 @@ enum TarwinSchedulerIdlePorts {
         """#)
 
         DocText(#"""
+        The governor and comparator consume one wake composition, not two independently computed answers. `combinedWakeProgramming` folds the run queue's next tickless slice event with the timer queue's coalesced slack horizon after converting the timer's Boot-clock instant into the CPU's Monotonic comparator domain. That same result bounds the idle prediction, is stored in `IdleGovernorPlan.wakeAt` and is programmed before entry. Unrepresentable or unavailable timer evidence dominates every concrete wake and predicts zero idle time: a CPU may remain in its shallow architectural wait, but it must never enter a state from which a timer it cannot represent would be lost.
+        """#)
+
+        DocText(#"""
+        Tickless means no invented periodic quantum. A lone ordinary thread has no slice-end comparator merely because time passes; events remain for deadline-budget renewal, thermal-cap windows, core-isolation holds and real competition. When no scheduler event and no timer wake exists the plan's wake is `.none` and history alone may justify a deep state. This is why idle-state selection, timer conversion and comparator programming are tested as one behavioral surface rather than as three separate constants.
+        """#)
+
+        DocText(#"""
         Every architecture table has the same ownership rule. The scheduler rows are copied once into caller-pinned contiguous storage for `KernelSchedulerPlatform.idleStates(on:)`; the architecture rows remain pinned beside them. Duplicate architecture states, mismatched storage, overflowing latency arithmetic and, on x64, MONITOR/MWAIT hints contradicted by CPUID evidence are composition failures. They are not filtered into a plausible-looking table because a partial table would make energy and residency measurements describe a different machine than firmware enumerated.
         """#)
 

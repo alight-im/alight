@@ -252,7 +252,10 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   private let slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>
   private let objects: UnsafePointer<MemoryObjectSpace>
   private let space: UnsafePointer<UserAddressSpace>
-  private let layout: UnsafeMutablePointer<StaticTLSLayout>
+  // Internal, never public: composition edges of this module must read the
+  // exact layout the installer reserved into, while callers outside the
+  // module cannot substitute or mutate it behind the installer's back.
+  let layout: UnsafeMutablePointer<StaticTLSLayout>
   private var free = -1
   /// The image installed last and not removed.
   private var newest = -1

@@ -111,16 +111,17 @@ public enum ArmNestedVirtualizationHCR {
   public static let guestExcluded = ArmGuestHypervisorControl.tge | api | apk | fien
 
   /// Compose physical HCR_EL2 for a non-hypervisor-context outer guest.
-  /// `hostControl` is the already admitted outer-run control and
-  /// `guestControl` the virtual HCR the guest hypervisor published. The
-  /// result preserves host trap policy and includes guest policy except the
-  /// excluded bits. When guest NV is set, physical NV2 is forced because
+  /// `hostControl` is the host-owned baseline control admitted for outer
+  /// entry, before any guest policy is composed, and `guestControl` the
+  /// virtual HCR the guest hypervisor published. The result preserves host
+  /// trap policy and includes guest policy except the excluded bits. When
+  /// guest NV is set, physical NV2 is forced because
   /// Tarwin implements only the memory-backed FEAT_NV2 mechanism. As in the
   /// architecture reference behavior, delayed-trap configuration is copied
   /// only when TWE itself is enabled; otherwise it cannot delay host traps
-  /// invisibly. NV1 is not
-  /// rewritten in this context: it is a guest-published translation-control
-  /// bit while the outer world runs below virtual EL2. The physical NV1
+  /// invisibly. NV1 is not rewritten in this context: it is a
+  /// guest-published translation-control bit while the outer world runs
+  /// below virtual EL2. The physical NV1
   /// encoding needed to enter virtual hypervisor context is selected by
   /// `hypervisorContextControlWrite`.
   @_semantics("tarwin.context.any")
@@ -140,7 +141,10 @@ public enum ArmNestedVirtualizationHCR {
   }
 
   /// Compose physical HCR_EL2 while the outer guest is executing in its
-  /// virtual hypervisor context. NV, NV2, AT and TTLB are mandatory host
+  /// virtual hypervisor context. `hostControl` is again the host-owned
+  /// baseline rather than the output of `outerControlWrite`: starting from a
+  /// guest-composed value would let an outer-context NV1 bit leak into a
+  /// virtual-E2H hypervisor context. NV, NV2, AT and TTLB are mandatory host
   /// mechanisms in this context; NV1 is set exactly when the virtual
   /// hypervisor does not use E2H. `guestControl` must already carry the
   /// architectural RES0/RES1 masking applied by the hypervisor composition;
@@ -601,19 +605,5 @@ public struct ArmVNCRWindow: Equatable, Sendable {
   public func address(forSystemRegister encoding: ArmSystemRegisterEncoding) -> UInt64? {
     guard let register = ArmVNCRRegister(systemRegister: encoding) else { return nil }
     return address(of: register)
-  }
-
-  /// Translate the hardware VNCR image into the dense qword slot used by
-  /// Tarwin's architecture-neutral nested control page. Only architecturally
-  /// valid eight-byte offsets within the image are slots; holes are absent.
-  @_semantics("tarwin.context.any")
-  public static func controlSlot(forRegister register: ArmVNCRRegister) -> UInt64 {
-    UInt64(register.rawValue / 8)
-  }
-
-  @_semantics("tarwin.context.any")
-  public static func register(forControlSlot slot: UInt64) -> ArmVNCRRegister? {
-    guard slot < 512, let offset = UInt16(exactly: slot * 8) else { return nil }
-    return ArmVNCRRegister(rawValue: offset)
   }
 }

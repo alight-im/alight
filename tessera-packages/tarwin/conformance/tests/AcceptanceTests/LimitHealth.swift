@@ -9,7 +9,8 @@ func makeLimitCapture(
   lower: String = "64", upper: String = "65536", below: String = "63",
   above: String = "65537", nonPower: String = "96", cleanup: String = "complete",
   partial: String = "none", overrideState: String? = nil,
-  concurrentActors: String = "2", concurrentUse: String = "exercised",
+  machineProcessors: String = "2", concurrentActors: String = "2",
+  concurrentUse: String = "exercised",
   concurrentOvercommit: String = "none", concurrentCleanup: String = "complete",
   terminator: Bool = true
 ) throws {
@@ -18,7 +19,7 @@ func makeLimitCapture(
     key == "limits.threads-policy" || key == "limits.handles-policy"
     || key == "limits.queue-option"
   var lines = [
-    "tarwin-limit-health\tv2\t26.11.1",
+    "tarwin-limit-health\tv3\t26.11.1",
     "collection\t" + (collectionField ?? collection.uuidString),
     "key\t" + key,
     "arch\t" + ref.arch,
@@ -43,6 +44,7 @@ func makeLimitCapture(
     "override\t" + (overrideState ?? (needsOverride ? "exercised" : "not-applicable")),
     "cleanup\t" + cleanup,
     "partial-success\t" + partial,
+    "machine-processors\t" + machineProcessors,
     "concurrent-actors\t" + concurrentActors,
     "concurrent-use\t" + concurrentUse,
     "concurrent-overcommit\t" + concurrentOvercommit,
@@ -105,6 +107,14 @@ private func limitFixture() throws -> (URL, Reference, UUID) {
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
 
   try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentActors: "1")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, machineProcessors: "1")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, machineProcessors: "4097")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+  try makeLimitCapture(
+    root: root, ref: ref, key: key, collection: id, machineProcessors: "4",
+    concurrentActors: "2")
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
   try makeLimitCapture(root: root, ref: ref, key: key, collection: id, concurrentUse: "not-exercised")
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)

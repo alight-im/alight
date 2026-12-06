@@ -86,6 +86,8 @@ public struct CaseContext {
   public let architecture: StaticString
   public let build: StaticString
   public let key: [UInt8]
+  /// Processors the machine was started with.
+  public let machineProcessors: Int
   /// Processors available to run concurrent actors, the caller included.
   public let actors: Int
   public var capture = Capture()
@@ -95,12 +97,14 @@ public struct CaseContext {
   public private(set) var behaviorCompleted = false
 
   public init(
-    collection: [UInt8], architecture: StaticString, build: StaticString, key: [UInt8], actors: Int
+    collection: [UInt8], architecture: StaticString, build: StaticString, key: [UInt8],
+    machineProcessors: Int, actors: Int
   ) {
     self.collection = collection
     self.architecture = architecture
     self.build = build
     self.key = key
+    self.machineProcessors = machineProcessors
     self.actors = actors
   }
 

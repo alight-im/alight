@@ -9,6 +9,7 @@ private func transcript(
   build: String = "train",
   planHash: String,
   definitionsHash: String,
+  machineProcessors: Int = 4, startedProcessors: Int = 4,
   frames: [(String, String, Data)],
   completion: String = "complete"
 ) -> Data {
@@ -19,6 +20,8 @@ private func transcript(
       + "build\t" + build + "\n"
       + "plan-sha256\t" + planHash + "\n"
       + "definitions-sha256\t" + definitionsHash + "\n"
+      + "machine-processors\t" + String(machineProcessors) + "\n"
+      + "started-processors\t" + String(startedProcessors) + "\n"
       + "begin\ttarwin-qemu-suite\n").utf8)
   for (key, result, capture) in frames {
     data.append(Data(("case-begin\t" + key + "\t" + result + "\t" + String(capture.count) + "\n").utf8))
@@ -77,7 +80,7 @@ private func hash(_ text: String) -> String {
     validatedQemuSuiteTranscript(
       parsed, arch: "x64", build: "train", collection: id,
       planKeys: ["ipc.channel", "ipc.port"], planSHA256: hash(planText),
-      definitionsSHA256: hash(definitionsText)))
+      definitionsSHA256: hash(definitionsText), processors: 4))
 }
 
 @Test func transcriptParserRejectsNoiseTruncationWrongOrderAndReplayedInputs() throws {
@@ -97,22 +100,43 @@ private func hash(_ text: String) -> String {
     !validatedQemuSuiteTranscript(
       parsed, arch: "aarch64", build: "train", collection: id,
       planKeys: ["ipc.channel", "ipc.port"], planSHA256: hash(planText),
-      definitionsSHA256: hash(definitionsText)))
+      definitionsSHA256: hash(definitionsText), processors: 4))
   #expect(
     !validatedQemuSuiteTranscript(
       parsed, arch: "x64", build: "other", collection: id,
       planKeys: ["ipc.channel", "ipc.port"], planSHA256: hash(planText),
-      definitionsSHA256: hash(definitionsText)))
+      definitionsSHA256: hash(definitionsText), processors: 4))
   #expect(
     !validatedQemuSuiteTranscript(
       parsed, arch: "x64", build: "train", collection: UUID(),
       planKeys: ["ipc.channel", "ipc.port"], planSHA256: hash(planText),
-      definitionsSHA256: hash(definitionsText)))
+      definitionsSHA256: hash(definitionsText), processors: 4))
   #expect(
     !validatedQemuSuiteTranscript(
       parsed, arch: "x64", build: "train", collection: id,
       planKeys: ["ipc.port", "ipc.channel"], planSHA256: hash(planText),
-      definitionsSHA256: hash(definitionsText)))
+      definitionsSHA256: hash(definitionsText), processors: 4))
+  #expect(
+    !validatedQemuSuiteTranscript(
+      parsed, arch: "x64", build: "train", collection: id,
+      planKeys: ["ipc.channel", "ipc.port"], planSHA256: hash(planText),
+      definitionsSHA256: hash(definitionsText), processors: 3))
+  #expect(
+    parseQemuSuiteTranscript(
+      transcript(
+        collection: id, planHash: hash(planText), definitionsHash: hash(definitionsText),
+        machineProcessors: 0, frames: [("ipc.channel", "pass", Data("one".utf8))])) == nil)
+  #expect(
+    parseQemuSuiteTranscript(
+      transcript(
+        collection: id, planHash: hash(planText), definitionsHash: hash(definitionsText),
+        startedProcessors: 0, frames: [("ipc.channel", "pass", Data("one".utf8))])) == nil)
+  #expect(
+    parseQemuSuiteTranscript(
+      transcript(
+        collection: id, planHash: hash(planText), definitionsHash: hash(definitionsText),
+        machineProcessors: 2, startedProcessors: 3,
+        frames: [("ipc.channel", "pass", Data("one".utf8))])) == nil)
 
   var noise = Data("noise before the header\n".utf8)
   noise.append(valid)
@@ -189,7 +213,7 @@ private func hash(_ text: String) -> String {
   #expect(
     validatedQemuSuiteTranscript(
       parsed, arch: "rv64", build: "train", collection: id, planKeys: ["ipc.channel"],
-      planSHA256: hash(planText), definitionsSHA256: hash(definitionsText)))
+      planSHA256: hash(planText), definitionsSHA256: hash(definitionsText), processors: 4))
 
   // The preamble is bounded, must be whole lines, and never excuses output
   // after the header.

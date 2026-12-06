@@ -198,6 +198,8 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
 
   /// Whether `header` is one of the space's objects. The address is only
   /// compared.
+  // Invariant: `headers` is the slab the space was made over; the address
+  // is only compared against its cells, never dereferenced.
   public func owns(_ header: UnsafePointer<ObjectHeader>) -> Bool {
     unsafe headers.slot(of: UnsafeRawPointer(header)) != nil
   }

@@ -170,6 +170,9 @@ public struct KernelLaunchContext<M: LaunchCallMachine> {
   /// Nil when `name` is the registered `Launch` resource (Tarwin §9.4).
   @_semantics("tarwin.context.any")
   func prove(_ name: UInt64) -> LaunchServiceOutcome? {
+    // Invariant: `tasks` and `calls.process` are the pinned spaces this
+    // context was made over and `calls.machine` is its machine, the exact
+    // contract `KernelTaskContext`'s initializer states.
     let task = unsafe KernelTaskContext(
       tasks: tasks, process: calls.process, thread: 0, machine: calls.machine)
     switch task.proveResource(name, kind: .launch) {

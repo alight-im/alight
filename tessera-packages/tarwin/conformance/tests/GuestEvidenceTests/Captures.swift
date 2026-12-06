@@ -25,6 +25,9 @@ func guestCapturesPassTheAdapterParserAndTheControllerCheckers() throws {
   let build = try String(
     contentsOf: directory.appendingPathComponent("build.txt"), encoding: .utf8
   ).trimmingCharacters(in: .whitespacesAndNewlines)
+  let processors = Int(try String(
+    contentsOf: directory.appendingPathComponent("smp.txt"), encoding: .utf8
+  ).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 4
 
   let root = FileManager.default.temporaryDirectory
     .appendingPathComponent("tarwin-guest-evidence-" + UUID().uuidString)
@@ -45,7 +48,7 @@ func guestCapturesPassTheAdapterParserAndTheControllerCheckers() throws {
     #expect(
       validatedQemuSuiteTranscript(
         transcript, arch: arch, build: build, collection: collection, planKeys: planKeys,
-        planSHA256: sha256Hex(planData), definitionsSHA256: sha256Hex(definitionsData)),
+        planSHA256: sha256Hex(planData), definitionsSHA256: sha256Hex(definitionsData), processors: processors),
       Comment(rawValue: arch))
     #expect(transcript.completion == .complete, Comment(rawValue: arch))
 
@@ -89,6 +92,9 @@ func guestSyscallCoverageMatchesTheRecordedBoundary() throws {
   let build = try String(
     contentsOf: directory.appendingPathComponent("build.txt"), encoding: .utf8
   ).trimmingCharacters(in: .whitespacesAndNewlines)
+  let processors = Int(try String(
+    contentsOf: directory.appendingPathComponent("smp.txt"), encoding: .utf8
+  ).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 4
   let root = FileManager.default.temporaryDirectory
     .appendingPathComponent("tarwin-guest-syscalls-" + UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -108,7 +114,7 @@ func guestSyscallCoverageMatchesTheRecordedBoundary() throws {
     #expect(
       validatedQemuSuiteTranscript(
         transcript, arch: arch, build: build, collection: collection, planKeys: planKeys,
-        planSHA256: sha256Hex(planData), definitionsSHA256: sha256Hex(definitionsData)),
+        planSHA256: sha256Hex(planData), definitionsSHA256: sha256Hex(definitionsData), processors: processors),
       Comment(rawValue: arch))
     #expect(transcript.completion == .complete, Comment(rawValue: arch))
     let serial = "guest-" + arch

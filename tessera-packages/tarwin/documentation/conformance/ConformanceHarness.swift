@@ -17,7 +17,7 @@ enum ConformanceHarness {
         """#)
 
         DocText(#"""
-        QEMU evidence is deliberately narrower. The qemu-suite target exercises the functional catalog on emulator machines and records optional virtualization facilities exactly, but it has no battery, native-storage or physical form-factor inventory and no performance comparators. It never becomes physical acceptance. Hosted macOS runs are stronger development evidence because they execute production compositions, yet they remain user-mode hosted evidence and never satisfy a reference-ISA gate.
+        QEMU evidence is deliberately narrower. The qemu-suite target exercises the functional catalog on emulator machines and records optional virtualization facilities exactly, but it has no battery, native-storage or physical form-factor inventory and no performance comparators. It never becomes physical acceptance. Its versioned transcript also proves machine population before any case frame is admitted: the guest states how many logical processors QEMU configured and how many entered the actor loop, and the adapter requires both counts to equal the machine width it requested. A secondary processor startup failure therefore invalidates the run rather than silently weakening every concurrency case. Hosted macOS runs are stronger development evidence because they execute production compositions, yet they remain user-mode hosted evidence and never satisfy a reference-ISA gate.
         """#)
 
         DocText("Collection invariants").docHeading(1).tocID("collection-invariants")

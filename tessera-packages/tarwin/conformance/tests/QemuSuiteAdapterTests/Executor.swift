@@ -11,7 +11,8 @@ import Testing
 
 private func makeTranscript(
   id: UUID, arch: String, build: String, planText: String, definitionsText: String,
-  keys: [String], completion: String = "complete"
+  keys: [String], completion: String = "complete", machineProcessors: Int = 4,
+  startedProcessors: Int = 4
 ) -> String {
   var text = qemuSuiteProtocolHeader + "\n"
     + "collection\t" + id.uuidString + "\n"
@@ -19,6 +20,8 @@ private func makeTranscript(
     + "build\t" + build + "\n"
     + "plan-sha256\t" + sha256Hex(Data(planText.utf8)) + "\n"
     + "definitions-sha256\t" + sha256Hex(Data(definitionsText.utf8)) + "\n"
+    + "machine-processors\t" + String(machineProcessors) + "\n"
+    + "started-processors\t" + String(startedProcessors) + "\n"
     + "begin\ttarwin-qemu-suite\n"
   for key in keys {
     let capture = "capture for " + key
@@ -62,7 +65,8 @@ private func writeFakeQEMU(directory: URL, arch: String, transcript: String, exi
 }
 
 private func adapterFixture(
-  transcriptArch: String = "x64", completion: String = "complete", qemuExitCode: Int = 0
+  transcriptArch: String = "x64", completion: String = "complete", qemuExitCode: Int = 0,
+  machineProcessors: Int = 4, startedProcessors: Int = 4
 ) throws -> (
   root: URL, cleanup: URL, arguments: [String], environment: [String: String], keys: [String]
 ) {
@@ -91,7 +95,8 @@ private func adapterFixture(
 
   let transcript = makeTranscript(
     id: id, arch: transcriptArch, build: build, planText: planText,
-    definitionsText: definitionsText, keys: keys, completion: completion)
+    definitionsText: definitionsText, keys: keys, completion: completion,
+    machineProcessors: machineProcessors, startedProcessors: startedProcessors)
   _ = try writeFakeQEMU(directory: bin, arch: arch, transcript: transcript, exitCode: qemuExitCode)
   var environment = ProcessInfo.processInfo.environment
   environment["PATH"] = bin.path + ":" + (environment["PATH"] ?? "")
@@ -148,6 +153,22 @@ private func adapterFixture(
   #expect(
     FileManager.default.fileExists(
       atPath: fixture.root.appendingPathComponent("serial1/ipc.channel/tarwin-1.tsv").path))
+}
+
+@Test func adapterRejectsPartialProcessorStartBeforeWritingEvidence() throws {
+  let partial = try adapterFixture(startedProcessors: 3)
+  defer { try? FileManager.default.removeItem(at: partial.cleanup) }
+  #expect(runQemuSuiteAdapter(arguments: partial.arguments, environment: partial.environment) == 1)
+  #expect(
+    !FileManager.default.fileExists(
+      atPath: partial.root.appendingPathComponent("serial1/ipc.channel/tarwin-1.tsv").path))
+
+  let wrongCount = try adapterFixture(machineProcessors: 3, startedProcessors: 3)
+  defer { try? FileManager.default.removeItem(at: wrongCount.cleanup) }
+  #expect(runQemuSuiteAdapter(arguments: wrongCount.arguments, environment: wrongCount.environment) == 1)
+  #expect(
+    !FileManager.default.fileExists(
+      atPath: wrongCount.root.appendingPathComponent("serial1/ipc.channel/tarwin-1.tsv").path))
 }
 
 @Test func adapterRequiresMachineDescriptionToMatchTheSealedPlan() throws {
