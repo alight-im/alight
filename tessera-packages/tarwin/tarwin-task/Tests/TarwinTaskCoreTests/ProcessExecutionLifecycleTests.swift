@@ -68,6 +68,7 @@ private func lifecyclePolicy(maxThreads: UInt32) -> JobPolicy {
 
 private func withLifecycle<T>(
   capacity: Int,
+  mainQoS: UInt8 = 2,
   _ body: (inout ProcessExecutionLifecycle) throws -> T
 ) throws -> T {
   var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: capacity)
@@ -78,7 +79,8 @@ private func withLifecycle<T>(
       job: 2,
       mainThreadID: 1,
       mainThreadContract: lifecycleThread(id: 1),
-      mainThreadRuntime: lifecycleRuntime(id: 1))
+      mainThreadRuntime: lifecycleRuntime(id: 1),
+      mainThreadQoS: mainQoS)
     else { throw LifecycleTestFailure.construction }
     return try body(&lifecycle)
   }
@@ -171,6 +173,77 @@ private func start(
         })
       #expect(commit == .complete)
       #expect(order == [.closeHandles, .releaseMemory, .notifyObservers, .updateJobAccounting])
+    }
+  }
+}
+
+@Test func invalidMainThreadQoSFailsConstructionBeforePublication() {
+  var storage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 1)
+  let invalidRejected = storage.withUnsafeMutableBufferPointer { buffer in
+    guard let lifecycle = ProcessExecutionLifecycle(
+      threadStorage: buffer,
+      process: 44,
+      job: 2,
+      mainThreadID: 1,
+      mainThreadContract: lifecycleThread(id: 1),
+      mainThreadRuntime: lifecycleRuntime(id: 1),
+      mainThreadQoS: 6)
+    else { return true }
+    _ = lifecycle.liveThreadCount
+    return false
+  }
+  #expect(invalidRejected)
+}
+
+@Test func threadInformationUpdatesComposeAtomicallyAndStopAtProcessDeath() throws {
+  try withLifecycle(capacity: 2, mainQoS: 1) { lifecycle in
+    withJobs(maximumThreads: 4) { jobs in
+      #expect(lifecycle.admitThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2),
+        jobs: &jobs, qos: 6
+      ) == .invalidQoS)
+      #expect(lifecycle.liveThreadCount == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .created)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 1)
+      #expect(start(&lifecycle, lifecycle.mainThread))
+
+      let qosAccepted = lifecycle.setThreadRequestedQoS(4, of: lifecycle.mainThread)
+      let chargeAccepted = lifecycle.chargeThreadCPU(29, to: lifecycle.mainThread)
+      let blockAccepted = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
+      #expect(qosAccepted)
+      #expect(chargeAccepted)
+      #expect(blockAccepted)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .blocked)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 29)
+
+      let claim = lifecycle.terminate(.processExit, terminationCode: 3, resources: lifecycleResources())
+      guard case .claimed = claim else {
+        Issue.record("process exit was not accepted")
+        return
+      }
+      let dyingQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread)
+      let dyingBlockedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
+      let dyingUnblockAccepted = lifecycle.setThreadBlocked(false, of: lifecycle.mainThread)
+      let dyingChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
+      #expect(!dyingQoSAccepted)
+      #expect(!dyingBlockedChargeAccepted)
+      #expect(dyingUnblockAccepted)
+      #expect(dyingChargeAccepted)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .running)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 30)
+
+      #expect(lifecycle.completeThreadStop(lifecycle.mainThread, resources: lifecycleResources())
+        == .ended(processEmpty: true, termination: nil))
+      let endedQoSAccepted = lifecycle.setThreadRequestedQoS(1, of: lifecycle.mainThread)
+      let endedChargeAccepted = lifecycle.chargeThreadCPU(1, to: lifecycle.mainThread)
+      let endedBlockAccepted = lifecycle.setThreadBlocked(true, of: lifecycle.mainThread)
+      #expect(!endedQoSAccepted)
+      #expect(!endedChargeAccepted)
+      #expect(!endedBlockAccepted)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.visibleState == .terminated)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.cpuTime == 30)
     }
   }
 }

@@ -234,6 +234,163 @@ private func admit(
   }
 }
 
+@Test func threadInfoTruthTracksQoSBlockingAndExactCPU() {
+  withThreadRegistry(capacity: 1) { registry in
+    let process = registryProcess(.aarch64)
+    let contract = registryThread(.aarch64, tcb: 0x40_0000)
+    let runtime = ThreadRuntimeState(isa: .aarch64, tcb: 0x40_0000)!
+    #expect(registry.admit(id: 8, contract: contract, runtime: runtime, qos: 6) == .invalidQoS)
+    #expect(registry.activeCount == 0)
+
+    guard case .admitted(let token) = registry.admit(
+      id: 8, contract: contract, runtime: runtime, qos: 4)
+    else {
+      Issue.record("valid admission refused")
+      return
+    }
+    #expect(registry.snapshot(of: token)?.visibleState == .created)
+    #expect(registry.snapshot(of: token)?.requestedQoS == 4)
+    #expect(registry.snapshot(of: token)?.cpuTime == 0)
+    let realtimeAccepted = registry.setRequestedQoS(5, of: token)
+    let invalidQoSAccepted = registry.setRequestedQoS(6, of: token)
+    #expect(realtimeAccepted)
+    #expect(!invalidQoSAccepted)
+    #expect(registry.snapshot(of: token)?.requestedQoS == 5)
+    let createdBlockAccepted = registry.setBlocked(true, of: token)
+    let createdChargeAccepted = registry.chargeCPU(1, to: token)
+    #expect(!createdBlockAccepted)
+    #expect(!createdChargeAccepted)
+
+    guard case .started = registry.start(token, process: process) else {
+      Issue.record("start refused")
+      return
+    }
+    #expect(registry.snapshot(of: token)?.visibleState == .running)
+    let firstChargeAccepted = registry.chargeCPU(17, to: token)
+    let zeroChargeAccepted = registry.chargeCPU(0, to: token)
+    #expect(firstChargeAccepted)
+    #expect(!zeroChargeAccepted)
+    #expect(registry.snapshot(of: token)?.cpuTime == 17)
+    let overflowingChargeAccepted = registry.chargeCPU(UInt64.max - 16, to: token)
+    #expect(!overflowingChargeAccepted)
+    #expect(registry.snapshot(of: token)?.cpuTime == 17)
+
+    let blockAccepted = registry.setBlocked(true, of: token)
+    let repeatedBlockAccepted = registry.setBlocked(true, of: token)
+    #expect(blockAccepted)
+    #expect(!repeatedBlockAccepted)
+    #expect(registry.snapshot(of: token)?.visibleState == .blocked)
+    #expect(registry.restoreContract(for: token, process: process) == nil)
+    #expect(registry.firstUse(.sve, of: token) == nil)
+    #expect(registry.threadExited(token, code: 9) == .badState)
+    #expect(registry.endAtException(token) == .badState)
+    let blockedChargeAccepted = registry.chargeCPU(1, to: token)
+    #expect(!blockedChargeAccepted)
+    #expect(registry.snapshot(of: token)?.cpuTime == 17)
+
+    #expect(registry.requestStop(token) == .stopRequested)
+    #expect(registry.snapshot(of: token)?.phase == .stopping)
+    #expect(registry.snapshot(of: token)?.visibleState == .blocked)
+    let stoppingQoSAccepted = registry.setRequestedQoS(1, of: token)
+    let stoppingBlockedChargeAccepted = registry.chargeCPU(11, to: token)
+    let unblockAccepted = registry.setBlocked(false, of: token)
+    let stoppingChargeAccepted = registry.chargeCPU(11, to: token)
+    #expect(!stoppingQoSAccepted)
+    #expect(!stoppingBlockedChargeAccepted)
+    #expect(unblockAccepted)
+    #expect(stoppingChargeAccepted)
+    #expect(registry.snapshot(of: token)?.visibleState == .running)
+    #expect(registry.completeStop(token) == .ended(processEmpty: true))
+    #expect(registry.snapshot(of: token)?.visibleState == .terminated)
+    #expect(registry.snapshot(of: token)?.requestedQoS == 5)
+    #expect(registry.snapshot(of: token)?.cpuTime == 28)
+    #expect(registry.snapshot(of: token)?.exitCode == 0)
+    let endedBlockAccepted = registry.setBlocked(true, of: token)
+    let endedQoSAccepted = registry.setRequestedQoS(1, of: token)
+    let endedChargeAccepted = registry.chargeCPU(1, to: token)
+    #expect(!endedBlockAccepted)
+    #expect(!endedQoSAccepted)
+    #expect(!endedChargeAccepted)
+  }
+}
+
+@Test func qosBlockingAndCPUUpdatesStayExactAcrossALargeThreadPopulation() {
+  // Blocking state, QoS replacement and CPU charging are independent token
+  // lookups. Exercise them across thousands of live generations so treap
+  // lookup and intrusive-chain occupancy remain part of the measured work;
+  // the assertions count exact transitions rather than host time.
+  let threads = 4_096
+  withThreadRegistry(capacity: threads) { registry in
+    measureKernelOperations {
+      let process = registryProcess(.aarch64)
+      var tokens: [ThreadExecutionToken] = []
+      tokens.reserveCapacity(threads)
+      var failures = 0
+      for rawID in 1...UInt64(threads) {
+        let threadControlBlock = 0x40_0000 + rawID * 0x1000
+        let contract = registryThread(.aarch64, tcb: threadControlBlock, stackOrdinal: rawID)
+        let runtime = ThreadRuntimeState(isa: .aarch64, tcb: threadControlBlock)!
+        guard case .admitted(let token) = registry.admit(
+          id: rawID, contract: contract, runtime: runtime, qos: UInt8(rawID % 6)),
+          case .started = registry.start(token, process: process),
+          registry.chargeCPU(rawID % 97 + 1, to: token),
+          registry.setRequestedQoS(UInt8((rawID + 1) % 6), of: token),
+          rawID % 2 != 0 || registry.setBlocked(true, of: token)
+        else {
+          failures += 1
+          continue
+        }
+        tokens.append(token)
+      }
+      #expect(failures == 0)
+      #expect(tokens.count == threads)
+
+      var blocked = 0
+      var running = 0
+      var wrongQoS = 0
+      var uncharged = 0
+      for token in tokens {
+        guard let snapshot = registry.snapshot(of: token) else {
+          failures += 1
+          continue
+        }
+        switch snapshot.visibleState {
+        case .blocked: blocked += 1
+        case .running: running += 1
+        case .created, .terminated: failures += 1
+        }
+        if snapshot.requestedQoS != UInt8((token.id + 1) % 6) { wrongQoS += 1 }
+        if snapshot.cpuTime != token.id % 97 + 1 { uncharged += 1 }
+      }
+      #expect(failures == 0)
+      #expect(blocked == threads / 2)
+      #expect(running == threads / 2)
+      #expect(wrongQoS == 0)
+      #expect(uncharged == 0)
+
+      let sweep = registry.requestStopAll()
+      #expect(sweep.visited == threads)
+      #expect(sweep.stopRequests == threads)
+      var completions = 0
+      for token in tokens {
+        if registry.completeStop(token) == .ended(processEmpty: token.id == UInt64(threads)) {
+          completions += 1
+        }
+      }
+      #expect(completions == threads)
+      #expect(registry.activeCount == 0)
+
+      var retired = 0
+      while registry.nextEndedForTeardown() != nil {
+        let drain = registry.drainEnded(maximum: 1_024) { _ in true }
+        retired += drain.retired
+      }
+      #expect(retired == threads)
+      #expect(registry.occupiedCount == 0)
+    }
+  }
+}
+
 @Test func maximumThreadPopulationAdmissionStopAndRetirementStayExact() {
   // §32's creator-selected maximum width for one process. The registry is
   // fixed backing: admission fills it exactly, one more is refused, process

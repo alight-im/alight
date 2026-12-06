@@ -26,6 +26,19 @@ public enum ThreadExecutionPhase: UInt8, Equatable, Sendable {
   case ended
 }
 
+/// The user-visible execution state of LibTessera `ThreadInfo`. Internal
+/// stopping ownership is deliberately not a fifth state: until the safe point
+/// ends execution the thread still reports the runnable or blocked state it
+/// had when kill authority was accepted. Suspended means the created-not-yet
+/// started state; there is no user-visible suspended-after-start state in the
+/// thread API.
+public enum ThreadExecutionVisibleState: UInt8, Equatable, Sendable {
+  case created = 0
+  case running = 1
+  case blocked = 2
+  case terminated = 3
+}
+
 /// First exact end claimant for an execution slot. A thread that is killed
 /// while still suspended never runs; a launch rollback uses
 /// `discardedBeforeStart` instead because no kill authority was exercised.
@@ -46,6 +59,7 @@ public enum ThreadExecutionEndCause: UInt8, Equatable, Sendable {
 public enum ThreadAdmissionOutcome: Equatable, Sendable {
   case admitted(ThreadExecutionToken)
   case invalidThread
+  case invalidQoS
   case inconsistentMachineState
   case duplicateIdentifier
   case capacityExhausted
@@ -94,11 +108,24 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
   /// stores its exact caller-supplied code, while kill, exception-directed
   /// termination and creation rollback store zero because no user exit ran.
   public let exitCode: Int64
+  /// Exact execution truth for `ThreadInfo.state`. This is derived from the
+  /// generationed registry state rather than a parallel user-info copy that
+  /// could diverge at a kill, wake or retirement edge.
+  public let visibleState: ThreadExecutionVisibleState
+  /// The QoS class last requested for this thread. Values are LibTessera's
+  /// zero-through-five classes; ceiling and realtime entitlement enforcement
+  /// remain with the job and object owners.
+  public let requestedQoS: UInt8
+  /// CPU nanoseconds charged to this exact execution generation. Charging is
+  /// cumulative, monotonic and fail-closed on overflow; the scheduler must
+  /// charge an execution boundary before the generation ends.
+  public let cpuTime: UInt64
 
   public init(
     token: ThreadExecutionToken, phase: ThreadExecutionPhase,
     endCause: ThreadExecutionEndCause?, isa: TaskISA, threadPointer: UInt64,
-    exitCode: Int64
+    exitCode: Int64, visibleState: ThreadExecutionVisibleState,
+    requestedQoS: UInt8, cpuTime: UInt64
   ) {
     self.token = token
     self.phase = phase
@@ -106,6 +133,9 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
     self.isa = isa
     self.threadPointer = threadPointer
     self.exitCode = exitCode
+    self.visibleState = visibleState
+    self.requestedQoS = requestedQoS
+    self.cpuTime = cpuTime
   }
 }
 
@@ -148,6 +178,9 @@ public struct ThreadExecutionSlot {
   fileprivate var phase: ThreadExecutionPhase = .ended
   fileprivate var endCause: ThreadExecutionEndCause?
   fileprivate var exitCode: Int64 = 0
+  fileprivate var blocked = false
+  fileprivate var requestedQoS: UInt8 = 2
+  fileprivate var cpuTime: UInt64 = 0
   fileprivate var contract: ThreadCreateContract?
   fileprivate var runtime: ThreadRuntimeState?
   /// Channel object identifier of this thread's first synchronous-exception
@@ -391,11 +424,16 @@ public struct ProcessThreadRegistry: ~Copyable {
   /// validated by their own types. Admission additionally proves that the two
   /// contracts describe the same ISA and thread pointer; otherwise a thread
   /// could enter the registry with lazy-vector state that its creation frame
-  /// can never restore.
+  /// can never restore. `qos` is the class selected at creation; callers use
+  /// the default LibTessera class when the create options inherit one. Job
+  /// ceiling and realtime entitlement decisions happen before this edge in
+  /// their owning layers, while the registry owns exact later observation.
   public mutating func admit(
-    id: UInt64, contract: ThreadCreateContract, runtime: ThreadRuntimeState
+    id: UInt64, contract: ThreadCreateContract, runtime: ThreadRuntimeState,
+    qos: UInt8 = 2
   ) -> ThreadAdmissionOutcome {
     guard id != 0 else { return .invalidThread }
+    guard qos <= 5 else { return .invalidQoS }
     guard contract.isa == runtime.isa, contract.tcb == runtime.threadPointerValue() else {
       return .inconsistentMachineState
     }
@@ -406,6 +444,9 @@ public struct ProcessThreadRegistry: ~Copyable {
     slots[slot].phase = .suspended
     slots[slot].endCause = nil
     slots[slot].exitCode = 0
+    slots[slot].blocked = false
+    slots[slot].requestedQoS = qos
+    slots[slot].cpuTime = 0
     // Admission is the birth edge of a new execution generation. Even though
     // normal retirement zeroes the slot, lane identity must be initialized
     // here rather than inherited as an accidental consequence of teardown.
@@ -448,9 +489,68 @@ public struct ProcessThreadRegistry: ~Copyable {
 
   public func snapshot(of token: ThreadExecutionToken) -> ThreadExecutionSnapshot? {
     guard let slot = exactIndex(of: token), let contract = slots[slot].contract else { return nil }
+    let visibleState: ThreadExecutionVisibleState
+    switch slots[slot].phase {
+    case .suspended:
+      visibleState = .created
+    case .running, .stopping:
+      visibleState = slots[slot].blocked ? .blocked : .running
+    case .ended:
+      visibleState = .terminated
+    }
     return ThreadExecutionSnapshot(
       token: token, phase: slots[slot].phase, endCause: slots[slot].endCause,
-      isa: contract.isa, threadPointer: contract.tcb, exitCode: slots[slot].exitCode)
+      isa: contract.isa, threadPointer: contract.tcb, exitCode: slots[slot].exitCode,
+      visibleState: visibleState, requestedQoS: slots[slot].requestedQoS,
+      cpuTime: slots[slot].cpuTime)
+  }
+
+  /// Mark the exact generation blocked or runnable at a scheduler wait/wake
+  /// boundary. A thread can make that transition only while it is running or
+  /// stopping: a created thread has never become runnable, and an ended one
+  /// cannot wake. Repeating the current state is refused because it is not a
+  /// transition evidence edge.
+  @discardableResult
+  public mutating func setBlocked(_ blocked: Bool, of token: ThreadExecutionToken) -> Bool {
+    guard let slot = exactIndex(of: token),
+      slots[slot].phase == .running || slots[slot].phase == .stopping,
+      slots[slot].blocked != blocked
+    else { return false }
+    slots[slot].blocked = blocked
+    return true
+  }
+
+  /// Replace the requested QoS class while the generation can still execute.
+  /// The job ceiling, realtime entitlement and thermal lowering decision are
+  /// validated by their policy owners; this registry refuses only structurally
+  /// invalid classes and threads whose kill/end edge already makes a new
+  /// execution policy meaningless.
+  @discardableResult
+  public mutating func setRequestedQoS(_ qos: UInt8, of token: ThreadExecutionToken) -> Bool {
+    guard qos <= 5, let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running
+    else { return false }
+    slots[slot].requestedQoS = qos
+    return true
+  }
+
+  /// Charge CPU nanoseconds to this exact execution generation. Charging is
+  /// atomic and monotonic: zero is not an execution boundary, overflow refuses
+  /// the whole charge, and ended generations cannot accrue new time. Running
+  /// and stopping generations both accept charges because a kill safe point
+  /// can itself consume CPU before execution ends. A generation currently
+  /// marked blocked cannot simultaneously be consuming CPU; the scheduler
+  /// must charge the running boundary before publishing the block edge or
+  /// after wake evidence makes it runnable again.
+  @discardableResult
+  public mutating func chargeCPU(_ nanoseconds: UInt64, to token: ThreadExecutionToken) -> Bool {
+    guard nanoseconds != 0, let slot = exactIndex(of: token),
+      slots[slot].phase == .running || slots[slot].phase == .stopping,
+      !slots[slot].blocked,
+      nanoseconds <= UInt64.max - slots[slot].cpuTime
+    else { return false }
+    slots[slot].cpuTime += nanoseconds
+    return true
   }
 
   /// Install or clear the first exception lane owned by this exact thread
@@ -478,12 +578,15 @@ public struct ProcessThreadRegistry: ~Copyable {
 
   /// Machine-restore evidence for a dispatch of this exact live thread. A
   /// suspended thread has no dispatch evidence because start is the edge that
-  /// makes it runnable; an ended thread must never be restored again.
+  /// makes it runnable, a blocked thread is not dispatchable until scheduler
+  /// wake evidence clears that state, and an ended thread must never be
+  /// restored again.
   public func restoreContract(
     for token: ThreadExecutionToken, process: ProcessLaunchContract
   ) -> MachineContextRestoreContract? {
     guard let slot = exactIndex(of: token),
       slots[slot].phase == .running || slots[slot].phase == .stopping,
+      !slots[slot].blocked,
       let contract = slots[slot].contract,
       let runtime = slots[slot].runtime
     else { return nil }
@@ -497,6 +600,7 @@ public struct ProcessThreadRegistry: ~Copyable {
     _ unit: ExtendedVectorUnit, of token: ThreadExecutionToken
   ) -> ExtendedFirstUse? {
     guard let slot = exactIndex(of: token), slots[slot].phase == .running,
+      !slots[slot].blocked,
       var runtime = slots[slot].runtime
     else { return nil }
     let result = runtime.firstUse(unit)
@@ -530,8 +634,10 @@ public struct ProcessThreadRegistry: ~Copyable {
   public mutating func threadExited(_ token: ThreadExecutionToken, code: Int64) -> ThreadEndOutcome {
     guard let slot = exactIndex(of: token) else { return .invalidToken }
     switch slots[slot].phase {
-    case .running:
+    case .running where !slots[slot].blocked:
       return .ended(processEmpty: end(slot, cause: .exited, exitCode: code))
+    case .running:
+      return .badState
     case .suspended:
       return .badState
     case .stopping:
@@ -551,8 +657,10 @@ public struct ProcessThreadRegistry: ~Copyable {
   public mutating func endAtException(_ token: ThreadExecutionToken) -> ThreadEndOutcome {
     guard let slot = exactIndex(of: token) else { return .invalidToken }
     switch slots[slot].phase {
-    case .running:
+    case .running where !slots[slot].blocked:
       return .ended(processEmpty: end(slot, cause: .exceptionTerminated))
+    case .running:
+      return .badState
     case .suspended:
       return .badState
     case .stopping:
