@@ -350,6 +350,11 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   private let network: HostedNetwork
   /// For streams: the peer. For datagrams: the connected peer, if any.
   public let remote: NetAddress?
+  /// Broker tuple-ownership reservation made before binding, when this
+  /// endpoint is a listener or datagram binding with a concrete port.
+  /// Accepted streams and unbound connect sources do not own the listener's
+  /// tuple reservation.
+  private let tupleOwner: UInt64?
   private let closed = Atomic(false)
   private let memberships = Mutex(Set<MulticastMembership>())
   private let byteCounts = Mutex((sent: UInt64(0), received: UInt64(0)))
@@ -361,7 +366,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   init(
     kind: Kind, app: String, creatorBackground: Bool = false, fd: Int32,
     family: NetAddress.Family, dualStack: Bool = false, remote: NetAddress?,
-    network: HostedNetwork
+    network: HostedNetwork, tupleOwner: UInt64? = nil
   ) {
     self.kind = kind
     self.app = app
@@ -371,12 +376,23 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     self.dualStack = dualStack && family == .v6
     self.remote = remote
     self.network = network
+    self.tupleOwner = tupleOwner
   }
   deinit { close() }
+
+  /// Endpoint-surface spelling of a tuple arriving from the host socket.
+  /// IPv4 traffic owned by a dual-stack IPv6 endpoint is spelled in
+  /// IPv4-mapped form even though its wire transport is IPv4. Native-family
+  /// tuples and tuples of a non-dual endpoint are already exact.
+  private func surfaceAddress(wire: NetAddress) -> NetAddress {
+    if dualStack, wire.family == .v4, let mapped = wire.ipv4Mapped { return mapped }
+    return wire
+  }
 
   public func close() {
     guard !closed.exchange(true, ordering: .acquiringAndReleasing) else { return }
     _ = systemClose(fd)
+    if let tupleOwner { network.releaseTupleClaims(owner: tupleOwner) }
     network.release(app)
   }
   public var isClosed: Bool { closed.load(ordering: .acquiring) }
@@ -387,7 +403,10 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     let rc = withUnsafeMutablePointer(to: &ss) {
       $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
     }
-    return rc == 0 ? withUnsafePointer(to: &ss) { NetAddress(storage: $0) } : nil
+    guard rc == 0, let wire = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }) else {
+      return nil
+    }
+    return surfaceAddress(wire: wire)
   }
 
   /// For a stream that is still connecting: nil while in progress, then the
@@ -678,6 +697,66 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       fd, level: Int32(IPPROTO_TCP), option: TCP_KEEPCNT, set: nil))
   }
 
+  /// Tarwin's TcpUserTimeout option in milliseconds, mapped to Linux's
+  /// TCP_USER_TIMEOUT transport mechanism. Darwin has no socket option with
+  /// that semantics (its retransmission knobs are different policies), so the
+  /// hosted endpoint fails closed with ENOPROTOOPT rather than silently
+  /// accepting a timeout it will not enforce.
+  public func setTcpUserTimeout(milliseconds: UInt32) throws {
+    try requireStream()
+    #if os(Linux)
+    _ = try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: Int32(TCP_USER_TIMEOUT),
+      set: positiveSocketValue(milliseconds))
+    #else
+    throw NetError.host(ENOPROTOOPT)
+    #endif
+  }
+
+  /// The stream's user timeout in milliseconds when the host implements the
+  /// exact mechanism. Darwin reports ENOPROTOOPT as absence of mechanism.
+  public func tcpUserTimeout() throws -> UInt32 {
+    try requireStream()
+    #if os(Linux)
+    return UInt32(bitPattern: try socketIntOption(
+      fd, level: Int32(IPPROTO_TCP), option: Int32(TCP_USER_TIMEOUT), set: nil))
+    #else
+    throw NetError.host(ENOPROTOOPT)
+    #endif
+  }
+
+  private func bindToInterfaceSocketOption() -> (level: Int32, option: Int32) {
+    #if os(macOS)
+    return family == .v4
+      ? (Int32(IPPROTO_IP), IP_BOUND_IF) : (Int32(IPPROTO_IPV6), IPV6_BOUND_IF)
+    #else
+    // Linux's numeric-interface bind is stable kernel ABI 62. Unlike
+    // SO_BINDTODEVICE it never requires an interface-name lookup.
+    return (SOL_SOCKET, 62)
+    #endif
+  }
+
+  /// Bind emitted packets to one numeric host interface index. Zero clears
+  /// the constraint. This is the hosted composition's transport mechanism
+  /// for Tarwin's interface constraint; interface existence and naming are
+  /// composition facts, and no name lookup is performed here.
+  public func setBindToInterface(interfaceIndex: UInt32) throws {
+    try requirePacketEndpoint()
+    guard interfaceIndex <= UInt32(Int32.max) else { throw NetError.host(EINVAL) }
+    let option = bindToInterfaceSocketOption()
+    _ = try socketIntOption(
+      fd, level: option.level, option: option.option, set: Int32(interfaceIndex))
+  }
+
+  /// The numeric interface constraint, or zero when the endpoint is not
+  /// interface-bound.
+  public func bindToInterface() throws -> UInt32 {
+    try requirePacketEndpoint()
+    let option = bindToInterfaceSocketOption()
+    return UInt32(bitPattern: try socketIntOption(
+      fd, level: option.level, option: option.option, set: nil))
+  }
+
   private func trafficClass() throws -> UInt8 {
     try requirePacketEndpoint()
     let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
@@ -776,8 +855,9 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
         if errno == EINTR || errno == ECONNABORTED { continue }
         throw errno == EAGAIN ? NetError.wouldBlock : .host(errno)
       }
-      guard let peer = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }),
-        network.policy.check(NetFlow(app: app, proto: .tcp, direction: .inbound, address: peer))
+      guard let wirePeer = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }),
+        network.policy.check(NetFlow(
+          app: app, proto: .tcp, direction: .inbound, address: wirePeer.unmapped))
           == .allow
       else {
         _ = systemClose(c)
@@ -791,7 +871,8 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       HostedNetwork.configure(c)
       return HostedSocketEndpoint(
         kind: .stream, app: app, creatorBackground: creatorBackground, fd: c,
-        family: peer.family, dualStack: dualStack, remote: peer, network: network)
+        family: family, dualStack: dualStack, remote: surfaceAddress(wire: wirePeer),
+        network: network)
     }
   }
 
@@ -804,8 +885,17 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
     // Tarwin's endpoint surface keeps an IPv4 peer of a dual-stack IPv6
     // endpoint in mapped IPv6 spelling. The host dual-mode socket expects
-    // that same spelling, while policy judges the IPv4 flow it names.
-    let socketPeer = dualStack && family == .v6 && peer.isIPv4Mapped ? peer : peer.unmapped
+    // that same spelling, while policy judges the IPv4 flow it names. A
+    // non-dual endpoint keeps the existing normalization of an unscoped
+    // mapped spelling to the IPv4 transport it names.
+    let socketPeer: NetAddress
+    if dualStack {
+      guard peer.family == .v6 else { throw NetError.host(EAFNOSUPPORT) }
+      if peer.isIPv4Mapped && peer.zone != 0 { throw NetError.host(EINVAL) }
+      socketPeer = peer
+    } else {
+      socketPeer = peer.unmapped
+    }
     let policyPeer = peer.unmapped
     if let remote, socketPeer != remote { throw NetError.host(EISCONN) }
     if policyPeer.isLimitedBroadcast, !broadcastEgressAllowed.load(ordering: .acquiring) {
@@ -1039,12 +1129,17 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     _ group: NetAddress, interfaceIndex: UInt32
   ) throws -> (group: NetAddress, interfaceIndex: UInt32) {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
+    if dualStack, group.family != .v6 { throw NetError.host(EAFNOSUPPORT) }
     let unmappedGroup = group.unmapped
-    guard unmappedGroup.family == family else { throw NetError.host(EAFNOSUPPORT) }
+    guard dualStack || unmappedGroup.family == family else { throw NetError.host(EAFNOSUPPORT) }
     guard unmappedGroup.isMulticast else { throw NetError.host(EINVAL) }
     // A multicast group is an address, not a transport endpoint: the port
     // callers may carry in NetAddress is normalized away before keying or
-    // reaching the host membership API.
+    // reaching the host membership API. On a dual-stack IPv6 endpoint the
+    // mapped spelling is surface syntax; membership itself belongs to the
+    // IPv4 group it names. Some hosted kernels cannot join an IPv4 group
+    // through an AF_INET6 socket; the setsockopt failure then remains an
+    // explicit fail-closed error rather than pretending membership exists.
     guard let wireGroup = NetAddress(unmappedGroup.bytes, port: 0, zone: unmappedGroup.zone)
     else { throw NetError.host(EINVAL) }
     var index = interfaceIndex
@@ -1116,15 +1211,17 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
         if errno == EAGAIN { return nil }
         throw NetError.host(errno)
       }
-      guard let peer = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }) else { continue }
-      if network.replied(app, peer)
+      guard let wirePeer = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }) else { continue }
+      let policyPeer = wirePeer.unmapped
+      if network.replied(app, policyPeer)
         || network.policy.check(NetFlow(
-          app: app, proto: .udp, direction: .inbound, address: peer,
-          local: received.metadata.destination)) == .allow
+          app: app, proto: .udp, direction: .inbound, address: policyPeer,
+          local: received.metadata.destination?.unmapped)) == .allow
       {
         byteCounts.withLock { $0.received += UInt64(n) }
         return HostedDatagramReception(
-          transferred: n, source: peer, destination: received.metadata.destination,
+          transferred: n, source: surfaceAddress(wire: wirePeer),
+          destination: received.metadata.destination.map { surfaceAddress(wire: $0) },
           timestampNanoseconds: received.metadata.timestampNanoseconds,
           truncated: received.truncated)
       }
@@ -1195,12 +1292,55 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
 public final class HostedNetwork: @unchecked Sendable {
   public let policy: NetPolicy
   public let perAppLimit: Int
+
+  /// Exact local tuple ownership key. The port and zone remain inside the
+  /// address because they are part of endpoint tuple identity.
+  private struct TupleKey: Hashable {
+    let address: NetAddress
+  }
+
+  /// Family/port aggregation key used for wildcard overlap. Tarwin's worker
+  /// owns `(local, port)` tuples rather than splitting TCP and UDP into two
+  /// independent ownership namespaces. Exact distinct addresses in the same
+  /// port namespace do not overlap one another, but every one overlaps a
+  /// wildcard holder.
+  private struct TuplePortFamily: Hashable {
+    let family: NetAddress.Family
+    let port: UInt16
+  }
+
+  private struct TupleClaimSpec {
+    let address: NetAddress
+    let reuse: Bool
+  }
+
+  private struct TupleClaim {
+    let address: NetAddress
+    let reuse: Bool
+    let owner: UInt64
+
+    var wildcard: Bool { address.isUnspecified && address.zone == 0 }
+  }
+
   private struct State {
     var open: [String: Int] = [:]
     var peers: [String: Set<NetAddress>] = [:]
     var denied = 0
+    var claimsByOwner: [UInt64: [TupleClaim]] = [:]
+    var exactOwners: [TupleKey: Set<UInt64>] = [:]
+    var wildcardOwners: [TuplePortFamily: Set<UInt64>] = [:]
+    var portOwnerCounts: [TuplePortFamily: Int] = [:]
+    var exactNonReuseCounts: [TupleKey: Int] = [:]
+    var wildcardNonReuseCounts: [TuplePortFamily: Int] = [:]
+    var portNonReuseCounts: [TuplePortFamily: Int] = [:]
+    var nextTupleOwner: UInt64 = 1
   }
   private let state = Mutex(State())
+  /// Serializes endpoint creation while a host-selected ephemeral tuple is
+  /// bound, read back and atomically entered into ownership state. Without
+  /// this narrow serialization two creates could interleave in the gap
+  /// between a port-zero host bind and its concrete tuple becoming known.
+  private let tupleCreation = Mutex(())
 
   public init(policy: NetPolicy, perAppLimit: Int = 1024) {
     self.policy = policy
@@ -1235,6 +1375,170 @@ public final class HostedNetwork: @unchecked Sendable {
     state.withLock { $0.peers[app]?.contains(peer.unmapped) == true || $0.peers[app]?.contains(peer) == true }
   }
 
+  /// The exact wire-family local claims of one endpoint binding. A
+  /// dual-stack IPv6 wildcard or explicitly mapped binding also claims its
+  /// IPv4 shadow. Native IPv6 addresses never alias into IPv4 ownership.
+  /// Port zero has no pre-bind tuple to compare; creation reads back the
+  /// concrete ephemeral tuple and passes it through the same claim path.
+  private func tupleClaimSpecs(
+    proto: NetProtocol, local: NetAddress, dualStack: Bool, reuse: Bool
+  ) -> [TupleClaimSpec] {
+    guard local.port != 0 else { return [] }
+    var specs = [TupleClaimSpec(address: local, reuse: reuse)]
+    guard dualStack, local.family == .v6 else { return specs }
+    if local.isUnspecified, local.zone == 0 {
+      specs.append(TupleClaimSpec(address: .any(.v4, port: local.port), reuse: reuse))
+    } else if local.zone == 0, local.isIPv4Mapped {
+      specs.append(TupleClaimSpec(address: local.unmapped, reuse: reuse))
+    }
+    return specs
+  }
+
+  /// Reserve tuple ownership before the host bind. Checking and insertion
+  /// are one locked operation so the direction of two simultaneous binds
+  /// cannot decide whether a dual-stack shadow conflicts. UDP tuple sharing
+  /// requires every overlapping participant to have ReuseAddress, matching
+  /// the native worker's wildcard-overlap rule; TCP listeners never share
+  /// ownership.
+  private func acquireTupleClaims(proto: NetProtocol, specs: [TupleClaimSpec]) -> UInt64? {
+    guard !specs.isEmpty else { return nil }
+    return state.withLock { s in
+      for spec in specs {
+        let portFamily = TuplePortFamily(
+          family: spec.address.family, port: spec.address.port)
+        let key = TupleKey(address: spec.address)
+        let wildcard = spec.address.isUnspecified && spec.address.zone == 0
+        let overlappingOwners: Int
+        let nonReuseOverlaps: Int
+        if wildcard {
+          // A wildcard overlaps the whole family/port namespace. Aggregate
+          // holder and non-reuse counts keep that admission decision constant
+          // time even when many exact local addresses share the port.
+          overlappingOwners = s.portOwnerCounts[portFamily] ?? 0
+          nonReuseOverlaps = s.portNonReuseCounts[portFamily] ?? 0
+        } else {
+          // An exact tuple overlaps holders of the same exact tuple plus all
+          // wildcard holders of its family/port, never distinct exact tuples.
+          overlappingOwners = (s.exactOwners[key]?.count ?? 0)
+            + (s.wildcardOwners[portFamily]?.count ?? 0)
+          nonReuseOverlaps = (s.exactNonReuseCounts[key] ?? 0)
+            + (s.wildcardNonReuseCounts[portFamily] ?? 0)
+        }
+        if overlappingOwners != 0 {
+          let sharedDatagram = proto == .udp && spec.reuse && nonReuseOverlaps == 0
+          guard sharedDatagram else { return nil }
+        }
+      }
+      let owner = s.nextTupleOwner
+      s.nextTupleOwner = s.nextTupleOwner &+ 1
+      if s.nextTupleOwner == 0 { s.nextTupleOwner = 1 }
+      var claims: [TupleClaim] = []
+      for spec in specs {
+        let claim = TupleClaim(address: spec.address, reuse: spec.reuse, owner: owner)
+        let portFamily = TuplePortFamily(
+          family: spec.address.family, port: spec.address.port)
+        let key = TupleKey(address: spec.address)
+        let wildcard = spec.address.isUnspecified && spec.address.zone == 0
+        s.portOwnerCounts[portFamily, default: 0] += 1
+        if !spec.reuse { s.portNonReuseCounts[portFamily, default: 0] += 1 }
+        if wildcard {
+          s.wildcardOwners[portFamily, default: []].insert(owner)
+          if !spec.reuse { s.wildcardNonReuseCounts[portFamily, default: 0] += 1 }
+        } else {
+          s.exactOwners[key, default: []].insert(owner)
+          if !spec.reuse { s.exactNonReuseCounts[key, default: 0] += 1 }
+        }
+        claims.append(claim)
+      }
+      s.claimsByOwner[owner] = claims
+      return owner
+    }
+  }
+
+  private func socketLocalAddress(_ fd: Int32) -> NetAddress? {
+    var ss = sockaddr_storage()
+    var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let rc = withUnsafeMutablePointer(to: &ss) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+    }
+    guard rc == 0 else { return nil }
+    return withUnsafePointer(to: &ss) { NetAddress(storage: $0) }
+  }
+
+  /// Claim the concrete tuple selected by a port-zero host bind. The caller
+  /// holds `tupleCreation`, so this read-back and insertion are atomic with
+  /// respect to every other broker-mediated bind. If another live endpoint
+  /// already owns the tuple or its wildcard shadow, the just-bound host
+  /// socket is closed and creation fails instead of leaking split ownership.
+  private func acquireBoundTupleClaim(
+    fd: Int32, proto: NetProtocol, dualStack: Bool, reuse: Bool, app: String
+  ) throws -> UInt64? {
+    var ss = sockaddr_storage()
+    var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let rc = withUnsafeMutablePointer(to: &ss) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+    }
+    guard rc == 0, let bound = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }) else {
+      let e = errno
+      _ = systemClose(fd)
+      release(app)
+      throw NetError.host(rc == 0 ? EINVAL : e)
+    }
+    let specs = tupleClaimSpecs(proto: proto, local: bound, dualStack: dualStack, reuse: reuse)
+    guard !specs.isEmpty else { return nil }
+    guard let owner = acquireTupleClaims(proto: proto, specs: specs) else {
+      _ = systemClose(fd)
+      release(app)
+      throw NetError.host(EADDRINUSE)
+    }
+    return owner
+  }
+
+  func releaseTupleClaims(owner: UInt64) {
+    state.withLock { s in
+      guard let claims = s.claimsByOwner.removeValue(forKey: owner) else { return }
+      for claim in claims {
+        let portFamily = TuplePortFamily(
+          family: claim.address.family, port: claim.address.port)
+        let key = TupleKey(address: claim.address)
+        if let count = s.portOwnerCounts[portFamily] {
+          if count <= 1 { s.portOwnerCounts[portFamily] = nil }
+          else { s.portOwnerCounts[portFamily] = count - 1 }
+        }
+        if !claim.reuse, let count = s.portNonReuseCounts[portFamily] {
+          if count <= 1 { s.portNonReuseCounts[portFamily] = nil }
+          else { s.portNonReuseCounts[portFamily] = count - 1 }
+        }
+        if claim.wildcard {
+          if var owners = s.wildcardOwners[portFamily] {
+            owners.remove(owner)
+            if owners.isEmpty { s.wildcardOwners[portFamily] = nil }
+            else { s.wildcardOwners[portFamily] = owners }
+          }
+          if !claim.reuse, let count = s.wildcardNonReuseCounts[portFamily] {
+            if count <= 1 { s.wildcardNonReuseCounts[portFamily] = nil }
+            else { s.wildcardNonReuseCounts[portFamily] = count - 1 }
+          }
+        } else {
+          if var owners = s.exactOwners[key] {
+            owners.remove(owner)
+            if owners.isEmpty { s.exactOwners[key] = nil }
+            else { s.exactOwners[key] = owners }
+          }
+          if !claim.reuse, let count = s.exactNonReuseCounts[key] {
+            if count <= 1 { s.exactNonReuseCounts[key] = nil }
+            else { s.exactNonReuseCounts[key] = count - 1 }
+          }
+        }
+      }
+    }
+  }
+
+  private func releaseCreationFailure(app: String, tupleOwner: UInt64?) {
+    if let tupleOwner { releaseTupleClaims(owner: tupleOwner) }
+    release(app)
+  }
+
   static func configure(_ fd: Int32) {
     #if os(macOS)
     var one: Int32 = 1
@@ -1254,11 +1558,12 @@ public final class HostedNetwork: @unchecked Sendable {
     guard reserve(f.app) else { throw NetError.limit }
   }
   private func socket(
-    _ family: NetAddress.Family, _ type: Int32, _ app: String, dualStack: Bool = false
+    _ family: NetAddress.Family, _ type: Int32, _ app: String, dualStack: Bool = false,
+    tupleOwner: UInt64? = nil
   ) throws -> Int32 {
     let fd = systemSocket(family == .v4 ? AF_INET : AF_INET6, type, 0)
     guard fd >= 0 else {
-      release(app)
+      releaseCreationFailure(app: app, tupleOwner: tupleOwner)
       throw NetError.host(errno)
     }
     Self.configure(fd)
@@ -1271,7 +1576,7 @@ public final class HostedNetwork: @unchecked Sendable {
       guard setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &only, 4) == 0 else {
         let e = errno
         _ = systemClose(fd)
-        release(app)
+        releaseCreationFailure(app: app, tupleOwner: tupleOwner)
         throw NetError.host(e)
       }
     }
@@ -1287,18 +1592,38 @@ public final class HostedNetwork: @unchecked Sendable {
   /// When `dualStack` is true the endpoint is an IPv6 endpoint: a peer in
   /// unscoped IPv4-mapped spelling keeps that spelling on the endpoint while
   /// policy sees the IPv4 flow it names, matching the native DualStack rule.
+  /// A scoped mapped tuple is invalid because an IPv4 wire flow has no IPv6 zone.
   public func connect(
     app: String, on local: NetAddress? = nil, to peer: NetAddress,
     background: Bool = false, dualStack: Bool = false
   ) throws -> HostedSocketEndpoint {
+    let socketPeer: NetAddress
+    let surfacePeer: NetAddress
+    let endpointFamily: NetAddress.Family
+    let socketLocal: NetAddress?
     if dualStack {
-      guard peer.family == .v6, local?.family != .v4 else { throw NetError.host(EAFNOSUPPORT) }
+      // The endpoint surface is IPv6, so both native and IPv4-mapped peers
+      // must arrive in that family. The host AF_INET6 socket also expects
+      // the mapped spelling; only policy and flow accounting unmap it to
+      // the IPv4 wire tuple it names.
+      guard peer.family == .v6 else { throw NetError.host(EAFNOSUPPORT) }
+      if let local, local.family != .v6 { throw NetError.host(EAFNOSUPPORT) }
+      if peer.isIPv4Mapped && peer.zone != 0 { throw NetError.host(EINVAL) }
+      if let local, local.isIPv4Mapped && local.zone != 0 { throw NetError.host(EINVAL) }
+      socketPeer = peer
+      surfacePeer = peer
+      endpointFamily = .v6
+      socketLocal = local
+    } else {
+      socketPeer = peer.unmapped
+      surfacePeer = socketPeer
+      endpointFamily = socketPeer.family
+      socketLocal = local?.unmapped
+      if let socketLocal, socketLocal.family != endpointFamily {
+        throw NetError.host(EAFNOSUPPORT)
+      }
     }
-    let mappedDualPeer = dualStack && peer.zone == 0 && peer.isIPv4Mapped
-    let socketPeer = mappedDualPeer ? peer : peer.unmapped
     let policyPeer = peer.unmapped
-    let endpointFamily: NetAddress.Family = dualStack ? .v6 : socketPeer.family
-    let socketLocal = dualStack ? local : local?.unmapped
     try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: policyPeer))
     let fd = try socket(endpointFamily, streamSocketType, app, dualStack: dualStack)
     // Tarwin stream endpoints begin with NoDelay false, exercising the
@@ -1327,7 +1652,7 @@ public final class HostedNetwork: @unchecked Sendable {
         throw NetError.host(e)
       }
     }
-    let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
+    let rc = socketPeer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 || errno == EINPROGRESS else {
       let e = errno
       _ = systemClose(fd)
@@ -1336,28 +1661,55 @@ public final class HostedNetwork: @unchecked Sendable {
     }
     return HostedSocketEndpoint(
       kind: .stream, app: app, creatorBackground: background, fd: fd,
-      family: wirePeer.family, remote: wirePeer, network: self)
+      family: endpointFamily, dualStack: dualStack, remote: surfacePeer, network: self)
   }
 
   /// Start a TCP listener. `background` is the service endpoint's immutable
   /// QoS attribution; streams accepted from it inherit that attribution,
   /// exactly as native worker listener promotion inherits its listener's.
+  /// When `dualStack` is true the listener is an IPv6 endpoint whose
+  /// wildcard or explicitly mapped binding also owns its IPv4 wire shadow;
+  /// accepted IPv4 streams keep IPv4-mapped endpoint-surface tuples while
+  /// policy judges the IPv4 flow. The host socket is put in dual mode before
+  /// bind, so the mode is creation lifecycle state rather than a retrofit.
   public func listen(
-    app: String, on local: NetAddress, backlog: Int32 = 128, background: Bool = false
+    app: String, on local: NetAddress, backlog: Int32 = 128, background: Bool = false,
+    dualStack: Bool = false
   ) throws -> HostedSocketEndpoint {
-    try gate(NetFlow(app: app, proto: .tcp, direction: .listen, address: local))
-    let fd = try socket(local.family, streamSocketType, app)
+    try tupleCreation.withLock { _ in
+    if dualStack, local.family != .v6 { throw NetError.host(EAFNOSUPPORT) }
+    if dualStack, local.isIPv4Mapped, local.zone != 0 { throw NetError.host(EINVAL) }
+    let policyLocal = dualStack ? local.unmapped : local
+    try gate(NetFlow(app: app, proto: .tcp, direction: .listen, address: policyLocal))
+    let specs = tupleClaimSpecs(proto: .tcp, local: local, dualStack: dualStack, reuse: false)
+    var tupleOwner: UInt64?
+    if specs.isEmpty {
+      tupleOwner = nil
+    } else if let owner = acquireTupleClaims(proto: .tcp, specs: specs) {
+      tupleOwner = owner
+    } else {
+      release(app)
+      throw NetError.host(EADDRINUSE)
+    }
+    let fd = try socket(
+      local.family, streamSocketType, app, dualStack: dualStack, tupleOwner: tupleOwner)
     var one: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, 4)
     guard local.withSockaddr({ bind(fd, $0, $1) }) == 0, systemListen(fd, backlog) == 0 else {
       let e = errno
       _ = systemClose(fd)
-      release(app)
+      releaseCreationFailure(app: app, tupleOwner: tupleOwner)
       throw NetError.host(e)
+    }
+    if local.port == 0 {
+      tupleOwner = try acquireBoundTupleClaim(
+        fd: fd, proto: .tcp, dualStack: dualStack, reuse: false, app: app)
     }
     return HostedSocketEndpoint(
       kind: .listener, app: app, creatorBackground: background, fd: fd,
-      family: local.family, remote: nil, network: self)
+      family: local.family, dualStack: dualStack, remote: nil, network: self,
+      tupleOwner: tupleOwner)
+    }
   }
 
   /// Configure and bind one datagram socket. The host requires SO_BROADCAST
@@ -1367,9 +1719,10 @@ public final class HostedNetwork: @unchecked Sendable {
   /// binding so every received datagram can carry destination evidence.
   /// `reuseAddress` is the hosted rendering of the endpoint creation bit:
   /// it is chosen before the bind, never inferred from a later operation,
-  /// and same-tuple sharing requires every participant to carry it.
+  /// and overlapping-tuple sharing requires every participant to carry it.
   private func bindDatagramSocket(
-    _ fd: Int32, local: NetAddress, app: String, reuseAddress: Bool
+    _ fd: Int32, local: NetAddress, app: String, reuseAddress: Bool,
+    tupleOwner: UInt64? = nil
   ) throws {
     var broadcast: Int32 = 1
     var packetInfo: Int32 = 1
@@ -1390,7 +1743,7 @@ public final class HostedNetwork: @unchecked Sendable {
     else {
       let e = errno
       _ = systemClose(fd)
-      release(app)
+      releaseCreationFailure(app: app, tupleOwner: tupleOwner)
       throw NetError.host(e)
     }
   }
@@ -1399,24 +1752,52 @@ public final class HostedNetwork: @unchecked Sendable {
   /// loopback with a fixed port is a listen and needs `server`.
   /// `background` is immutable creation-time QoS attribution, not a
   /// per-datagram precedence mutable by the application. `reuseAddress`
-  /// mirrors Tarwin's endpoint creation bit: two datagram endpoints may
-  /// share one exact tuple only when both were created with it. The broker
+  /// mirrors Tarwin's endpoint creation bit: overlapping datagram tuples may
+  /// share a port only when both endpoints were created with it. The broker
   /// does not retrofit the option after a bind, where host socket semantics
-  /// can no longer express that lifecycle honestly.
+  /// can no longer express that lifecycle honestly. When `dualStack` is
+  /// true the endpoint is IPv6 and its wildcard or explicitly mapped binding
+  /// also owns the corresponding IPv4 wire shadow; IPv4 traffic appears in
+  /// IPv4-mapped endpoint-surface spelling while policy judges the IPv4
+  /// flow it names. A scoped mapped tuple is invalid because an IPv4 wire
+  /// flow has no IPv6 zone.
   public func datagram(
-    app: String, on local: NetAddress, background: Bool = false, reuseAddress: Bool = false
+    app: String, on local: NetAddress, background: Bool = false, reuseAddress: Bool = false,
+    dualStack: Bool = false
   ) throws -> HostedSocketEndpoint {
-    let listening = local.port != 0 && !local.isLoopback
+    try tupleCreation.withLock { _ in
+    if dualStack, local.family != .v6 { throw NetError.host(EAFNOSUPPORT) }
+    if dualStack, local.isIPv4Mapped, local.zone != 0 { throw NetError.host(EINVAL) }
+    let policyLocal = dualStack ? local.unmapped : local
+    let listening = policyLocal.port != 0 && !policyLocal.isLoopback
     if listening {
-      try gate(NetFlow(app: app, proto: .udp, direction: .listen, address: local))
+      try gate(NetFlow(app: app, proto: .udp, direction: .listen, address: policyLocal))
     } else {
       guard reserve(app) else { throw NetError.limit }
     }
-    let fd = try socket(local.family, datagramSocketType, app)
-    try bindDatagramSocket(fd, local: local, app: app, reuseAddress: reuseAddress)
+    let specs = tupleClaimSpecs(proto: .udp, local: local, dualStack: dualStack, reuse: reuseAddress)
+    var tupleOwner: UInt64?
+    if specs.isEmpty {
+      tupleOwner = nil
+    } else if let owner = acquireTupleClaims(proto: .udp, specs: specs) {
+      tupleOwner = owner
+    } else {
+      release(app)
+      throw NetError.host(EADDRINUSE)
+    }
+    let fd = try socket(
+      local.family, datagramSocketType, app, dualStack: dualStack, tupleOwner: tupleOwner)
+    try bindDatagramSocket(
+      fd, local: local, app: app, reuseAddress: reuseAddress, tupleOwner: tupleOwner)
+    if local.port == 0 {
+      tupleOwner = try acquireBoundTupleClaim(
+        fd: fd, proto: .udp, dualStack: dualStack, reuse: reuseAddress, app: app)
+    }
     return HostedSocketEndpoint(
       kind: .datagram, app: app, creatorBackground: background, fd: fd,
-      family: local.family, remote: nil, network: self)
+      family: local.family, dualStack: dualStack, remote: nil, network: self,
+      tupleOwner: tupleOwner)
+    }
   }
 
   /// A UDP endpoint whose peer is fixed by endpointConnect semantics. The
@@ -1427,30 +1808,71 @@ public final class HostedNetwork: @unchecked Sendable {
   /// connected UDP endpoint's fixed peer does. `background` is immutable
   /// creation-time QoS attribution carried by every datagram operation.
   /// `reuseAddress` has the same creation-time tuple-sharing contract as
-  /// an unconnected datagram endpoint.
+  /// an unconnected datagram endpoint, including wildcard/specific overlap.
+  /// When `dualStack` is true the fixed
+  /// peer is an IPv6 endpoint-surface tuple: IPv4 destinations are spelled
+  /// in mapped form, the host AF_INET6 socket uses that spelling, and policy
+  /// sees the IPv4 wire flow it names. Scoped mapped tuples are invalid because
+  /// IPv4 wire flows have no IPv6 zone.
   public func connectDatagram(
     app: String, on local: NetAddress? = nil, to peer: NetAddress,
-    background: Bool = false, reuseAddress: Bool = false
+    background: Bool = false, reuseAddress: Bool = false, dualStack: Bool = false
   ) throws -> HostedSocketEndpoint {
-    let wirePeer = peer.unmapped
-    let wireLocal = (local ?? .any(wirePeer.family)).unmapped
-    try gate(NetFlow(app: app, proto: .udp, direction: .outbound, address: wirePeer))
-    guard wireLocal.family == wirePeer.family else {
-      release(app)
-      throw NetError.host(EAFNOSUPPORT)
+    try tupleCreation.withLock { _ in
+    let socketPeer: NetAddress
+    let surfacePeer: NetAddress
+    let socketLocal: NetAddress
+    let endpointFamily: NetAddress.Family
+    if dualStack {
+      guard peer.family == .v6 else { throw NetError.host(EAFNOSUPPORT) }
+      if let local, local.family != .v6 { throw NetError.host(EAFNOSUPPORT) }
+      if peer.isIPv4Mapped && peer.zone != 0 { throw NetError.host(EINVAL) }
+      if let local, local.isIPv4Mapped && local.zone != 0 { throw NetError.host(EINVAL) }
+      socketPeer = peer
+      surfacePeer = peer
+      endpointFamily = .v6
+      socketLocal = local ?? .any(.v6)
+    } else {
+      socketPeer = peer.unmapped
+      surfacePeer = socketPeer
+      endpointFamily = socketPeer.family
+      socketLocal = (local ?? .any(endpointFamily)).unmapped
+      guard socketLocal.family == endpointFamily else { throw NetError.host(EAFNOSUPPORT) }
     }
-    let fd = try socket(wirePeer.family, datagramSocketType, app)
-    try bindDatagramSocket(fd, local: wireLocal, app: app, reuseAddress: reuseAddress)
-    let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
+    if dualStack, socketLocal.isIPv4Mapped, socketLocal.zone != 0 { throw NetError.host(EINVAL) }
+    let flowPeer = peer.unmapped
+    try gate(NetFlow(app: app, proto: .udp, direction: .outbound, address: flowPeer))
+    let specs = tupleClaimSpecs(
+      proto: .udp, local: socketLocal, dualStack: dualStack, reuse: reuseAddress)
+    var tupleOwner: UInt64?
+    if specs.isEmpty {
+      tupleOwner = nil
+    } else if let owner = acquireTupleClaims(proto: .udp, specs: specs) {
+      tupleOwner = owner
+    } else {
+      release(app)
+      throw NetError.host(EADDRINUSE)
+    }
+    let fd = try socket(
+      endpointFamily, datagramSocketType, app, dualStack: dualStack, tupleOwner: tupleOwner)
+    try bindDatagramSocket(
+      fd, local: socketLocal, app: app, reuseAddress: reuseAddress, tupleOwner: tupleOwner)
+    if socketLocal.port == 0 {
+      tupleOwner = try acquireBoundTupleClaim(
+        fd: fd, proto: .udp, dualStack: dualStack, reuse: reuseAddress, app: app)
+    }
+    let rc = socketPeer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 else {
       let e = errno
       _ = systemClose(fd)
-      release(app)
+      releaseCreationFailure(app: app, tupleOwner: tupleOwner)
       throw NetError.host(e)
     }
-    remember(app, wirePeer)
+    remember(app, flowPeer)
     return HostedSocketEndpoint(
       kind: .datagram, app: app, creatorBackground: background, fd: fd,
-      family: wirePeer.family, remote: wirePeer, network: self)
+      family: endpointFamily, dualStack: dualStack, remote: surfacePeer, network: self,
+      tupleOwner: tupleOwner)
+    }
   }
 }

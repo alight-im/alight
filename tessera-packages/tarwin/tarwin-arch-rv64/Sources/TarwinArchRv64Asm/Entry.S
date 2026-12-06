@@ -2636,6 +2636,74 @@ tarwin_rv64_guest_run:
     ret
 .size tarwin_rv64_guest_run, . - tarwin_rv64_guest_run
 
+
+/* Hypervisor-control publication and capture.
+ *
+ * Both functions take a pointer to the ten-word Rv64HypervisorControlLayout
+ * image. The writer publishes htimedelta, hstatus, delegation, counter,
+ * environment and guest-external controls before hgatp, then executes a full
+ * G-stage fence. The full fence is deliberate: changing hgatp may retire one
+ * VMID and activate another on the same hart, and no operand pair can name
+ * both halves of that transition. It is an ownership transition, not a hot
+ * invalidation path. The caller has interrupts disabled, owns the hart's
+ * current guest slot and has validated every word; malformed state must be
+ * refused before reaching this primitive.
+ *
+ * Capture is exact architectural evidence. Readback can differ from the
+ * requested control on WARL hardware, so composition compares the capture
+ * with the intended validated image instead of assuming publication.
+ */
+.globl tarwin_rv64_write_hypervisor_control
+tarwin_rv64_write_hypervisor_control:
+    lpad 0
+    ld t0, 72(a0)              /* htimedelta */
+    csrw htimedelta, t0
+    ld t0, 8(a0)               /* hedeleg */
+    csrw hedeleg, t0
+    ld t0, 16(a0)              /* hideleg */
+    csrw hideleg, t0
+    ld t0, 24(a0)              /* hie */
+    csrw hie, t0
+    ld t0, 32(a0)              /* hvip */
+    csrw hvip, t0
+    ld t0, 40(a0)              /* hcounteren */
+    csrw hcounteren, t0
+    ld t0, 48(a0)              /* henvcfg */
+    csrw henvcfg, t0
+    ld t0, 56(a0)              /* hgeie */
+    csrw hgeie, t0
+    ld t0, 0(a0)               /* hstatus */
+    csrw hstatus, t0
+    ld t0, 64(a0)              /* hgatp */
+    csrw hgatp, t0
+    hfence.gvma zero, zero
+    ret
+
+.globl tarwin_rv64_read_hypervisor_control
+tarwin_rv64_read_hypervisor_control:
+    lpad 0
+    csrr t0, hstatus
+    sd t0, 0(a0)
+    csrr t0, hedeleg
+    sd t0, 8(a0)
+    csrr t0, hideleg
+    sd t0, 16(a0)
+    csrr t0, hie
+    sd t0, 24(a0)
+    csrr t0, hvip
+    sd t0, 32(a0)
+    csrr t0, hcounteren
+    sd t0, 40(a0)
+    csrr t0, henvcfg
+    sd t0, 48(a0)
+    csrr t0, hgeie
+    sd t0, 56(a0)
+    csrr t0, hgatp
+    sd t0, 64(a0)
+    csrr t0, htimedelta
+    sd t0, 72(a0)
+    ret
+
 .section .bss.tarwin_rv64_boot_stack,"aw",@nobits
 .balign 16
 .globl tarwin_rv64_boot_stack

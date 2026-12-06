@@ -69,6 +69,38 @@ enum TarwinArchRv64ControlFlowHypervisor {
         The same model implements the rv64 indirect-register access rules used by VS-mode software. Bitmap accesses are even/odd register pairs, odd selectors are invalid, reserved identity zero is read-only zero and writes outside the configured end are ignored in exactly the way implemented hardware bits require. Host tests compare these operations against the architectural priority and TOPEI encodings so integration code can rely on behavior rather than duplicating bit-level IMSIC knowledge.
         """#)
 
+        DocText("Guest system and vector state").docHeading(1).tocID("guest-system-vector-state")
+
+        DocText(#"""
+        A stopped rv64 vCPU has more architectural state than its integer registers and program counter. The package now represents the per-vCPU VS-mode control state as a fixed sixteen-word architecture format: `vsstatus`, `vsie`, `vstvec`, `vsscratch`, `vsepc`, `vscause`, `vstval`, `vsip`, `vsatp`, `vstimecmp`, `htimedelta` and five zero-reserved growth words. This is deliberately not a dump of hypervisor policy. `hstatus`, delegation, `hgatp`, environment configuration and interrupt-file ownership stay with machine composition, while the VS image is the per-vCPU state migration must preserve underneath that policy.
+        """#)
+
+        DocText(#"""
+        Validation is capability-driven and fail-closed. `vsstatus` must carry the mandatory 64-bit UXL form, zero WPRI fields, zero unsupported big-endian/custom-extension/double-trap state, and an SD bit that agrees with the FS/VS dirty summary hardware would expose. VS interrupt images admit only the defined virtual software, timer, external and delegated counter-overflow positions. `vstvec` rejects reserved modes, `vsepc` rejects the impossible low bit, and `vsatp` is checked against the machine's implemented ASID width, guest-physical width and optional Sv57 evidence. `vsscratch`, `vscause` and `vstval` remain exact WARL/WLRL state because no portable reserved bits exist in their 64-bit images; inventing field restrictions there would make snapshots less faithful, not safer.
+        """#)
+
+        DocText(#"""
+        Scalar floating-point and RVV state share a separate self-describing image because their ownership and sizing rules differ from control registers. The image carries f0 through f31, `fcsr`, `vtype`, `vl`, `vstart`, `vcsr`, embedded `vlenb` evidence and exactly thirty-two vector registers for the machine's uniform width. There is no maximum fixed buffer pretending every hart has the same VLEN: the byte count is a pure function of admitted machine evidence, and migration refuses a target whose uniform `vlenb` differs.
+        """#)
+
+        DocText(#"""
+        Vector validation is architectural rather than byte-pattern filtering. Every f-register and vector-register bit pattern is legal data, including NaN payloads and agnostic lanes, so the format proof is exact size plus control-state consistency. `fcsr` and `vcsr` reject reserved control bits. `vtype` accepts either a valid SEW/LMUL/agnostic encoding or exactly the canonical `vill` illegal-setting form. Valid settings enforce the vector architecture's SEW less-than-or-equal LMUL-times-ELEN rule, compute VLMAX by exact power-of-two arithmetic, require `vl` not to exceed it and reserve every nonzero `vstart` outside it. This gives the future register-set implementation a state boundary that cannot silently normalize a vCPU into a different vector machine.
+        """#)
+
+        DocText("Hypervisor-control words").docHeading(1).tocID("hypervisor-control-words")
+
+        DocText(#"""
+        The guest-entry assembly cannot itself infer hypervisor control. Before control reaches it, the run path owes the hart exact `hstatus`, `hedeleg`, `hideleg`, `hie`, `hvip`, `hcounteren`, `henvcfg`, `hgeie`, `hgatp` and `htimedelta` state. Tarwin treats those words as one validated architectural image: malformed state is refused as a whole before publication, not CSR by CSR after a partially programmed guest has become observable. The image is not a machine-wide policy object; several fields are per-vCPU controls, while the machine capabilities that bound them remain hart-admission evidence.
+        """#)
+
+        DocText(#"""
+        Validation is architectural rather than a bit-count check. `hgatp` admits only the ratified Bare, Sv39x4, Sv48x4 and capability-proven Sv57x4 modes, checks VMID evidence and requires the root PPN to correspond to an aligned implemented physical address. Bare carries no hidden VMID or root. `hstatus` requires little-endian VS-mode, XLEN=64, implemented VGEIN evidence and zero WPRI fields while retaining GVA, SPV and SPVP as trap-transition state. `hedeleg` rejects causes that the privileged architecture owns for the host, and `hideleg` is confined to the portable virtual software, timer and external positions rather than implementation-defined platform causes. Shlcofideleg evidence independently admits the counter-overflow delegation bit instead of treating it as universally present or universally impossible.
+        """#)
+
+        DocText(#"""
+        Environment configuration is capability-aware. Cache maintenance, landing-pad, shadow-stack, pointer-masking, Svpbmt and Sstc controls come from the mandatory rv64 closure; Svadu and double-trap evidence remain explicit optional inputs. Reserved CBIE and pointer-masking encodings are malformed even when all other bits are valid. `hideleg` bit thirteen is capability-gated Shlcofideleg evidence rather than assumed counter-overflow routing. `hie` retains only the portable virtual and implemented guest-external enable positions; `hvip` is the writable injection source, while read-only `hip` summary state is never mistaken for an input. Counter enables retain their architectural thirty-two-bit shape, and guest external enables cannot exceed GEILEN. Exact publication readback remains the composition's proof that implemented WARL hardware accepted the validated control, because this package never normalizes a dropped control into a new one. The architecture primitive publishes the image only after the value boundary has admitted it, writes `hgatp` last in the control sequence and executes a full G-stage fence before returning: the transition can retire one VMID while activating another, so no single-address or single-VMID fence is honest evidence for it. Capture reads the same canonical ten words back. Exact publish/capture comparison is machine admission; hardware that drops a required control bit fails rather than silently running a weaker guest.
+        """#)
+
         DocText("Boundary discipline").docHeading(1).tocID("boundary-discipline")
 
         DocText(#"""

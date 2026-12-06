@@ -47,6 +47,8 @@ for symbol in \
   tarwin_rv64_sinval_vma \
   tarwin_rv64_hfence_gvma \
   tarwin_rv64_hfence_vvma \
+  tarwin_rv64_write_hypervisor_control \
+  tarwin_rv64_read_hypervisor_control \
   tarwin_rv64_guest_run \
   tarwin_rv64_write_satp \
   tarwin_rv64_read_satp \
@@ -156,6 +158,45 @@ PY
 (grep -q sinval.vma "$out/disassembly" || grep -Eq '^[[:space:]]*[0-9a-f]+:[[:space:]]+16b50073' "$out/disassembly")
 grep -q hfence.gvma "$out/disassembly"
 grep -q hfence.vvma "$out/disassembly"
+# Hypervisor-control publication must preserve the canonical layout, put the
+# translation-control write last in the CSR sequence and fence the complete
+# ownership transition before returning. Capture must read every word back in
+# the same order so WARL evidence is comparable bit for bit.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+def body(symbol):
+    start = text.index(symbol + ':') + len(symbol) + 1
+    ends = [i for i in [text.find('.globl ', start), text.find('.section ', start)] if i >= 0]
+    end = min(ends)
+    result = []
+    for raw in text[start:end].splitlines():
+        line = raw.split('/*')[0].strip()
+        if not line or line.endswith(':'):
+            continue
+        result.append(' '.join(line.split()))
+    return result
+write = body('tarwin_rv64_write_hypervisor_control')
+expected_write = ['lpad 0']
+for offset, csr in [
+    (72, 'htimedelta'), (8, 'hedeleg'), (16, 'hideleg'), (24, 'hie'), (32, 'hvip'),
+    (40, 'hcounteren'), (48, 'henvcfg'), (56, 'hgeie'), (0, 'hstatus'), (64, 'hgatp'),
+]:
+    expected_write += [f'ld t0, {offset}(a0)', f'csrw {csr}, t0']
+expected_write += ['hfence.gvma zero, zero', 'ret']
+if write != expected_write:
+    raise SystemExit('hypervisor-control publication is not the exact layout plus full G-stage fence')
+read = body('tarwin_rv64_read_hypervisor_control')
+expected_read = ['lpad 0']
+for offset, csr in [
+    (0, 'hstatus'), (8, 'hedeleg'), (16, 'hideleg'), (24, 'hie'), (32, 'hvip'),
+    (40, 'hcounteren'), (48, 'henvcfg'), (56, 'hgeie'), (64, 'hgatp'), (72, 'htimedelta'),
+]:
+    expected_read += [f'csrr t0, {csr}', f'sd t0, {offset}(a0)']
+expected_read += ['ret']
+if read != expected_read:
+    raise SystemExit('hypervisor-control capture does not read the canonical image exactly')
+PY
 # Hypervisor fence wildcards are register-number forms, never zero values in
 # general registers: each primitive must carry all four x0/non-x0 encodings.
 python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'

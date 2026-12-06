@@ -165,6 +165,40 @@ protocol field), test the behavior that depends on it, through the
 contract, not the literal. When you find a test that only restates a
 constant, delete it or rewrite it to test behavior.
 
+## Shared-machine stability
+
+Ordinary KiOS fleet agents must not boot or indirectly spawn the iOS
+Simulator runtime, run booted-simulator tests, run `xcrun simctl`, or use
+`xcrun -sdk iphonesimulator` compile or test probes. Runtime simulator
+validation is orchestrator-owned positive-priority KCode validation only.
+Static inspection and extraction of Apple reference artifacts remains
+allowed. This rule overrides any interpretation of parity-evidence guidance
+that would otherwise encourage simulator booting on fleet lanes.
+
+ABI, runtime, Objective-C, and dyld-cache inspection must be bounded: use
+streaming reads, explicit byte/page/object budgets, and targeted
+class/protocol/method extraction. Never recursively materialize object
+graphs or whole caches, and never use ad-hoc shell or Python tooling for
+this inspection. When tooling is needed, implement it as a small Swift
+package or tool.
+
+Any validation or inspection process whose memory use grows without bound
+must be stopped, and the underlying memory complexity fixed, before it is
+retried.
+
+## Apple reference material
+
+Before implementing or updating a KiOS framework spec, agents must read the
+relevant `apple-decompile/Inputs/<AppleFramework>` reference material.
+Extract only the targeted files and records needed for the API or behavior
+being verified; never bulk-copy the corpus into every fleet workspace. On
+the shared fleet machine, `/Users/devin/apple-reference` is the central
+path-limited materialized workspace for machine-local reference access.
+This operational location is instruction-only: repository code, manifests,
+scripts and configs must still not hard-code it. Verified behavior learned
+from the reference material must be documented in the package's `SPEC.md`
+or `Specs/` as part of the same work.
+
 ## Agent area workspaces
 
 `WORKSPACES.md` assigns long-lived area workspaces under `/Users/priamc/Dev`.

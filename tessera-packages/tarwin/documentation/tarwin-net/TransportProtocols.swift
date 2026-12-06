@@ -47,6 +47,10 @@ enum TarwinNetTransportGuide {
         ICMP and ICMPv6 errors are decoded from the wire and demultiplexed by their embedded tuple. TCP uses them for path-MTU reduction and hardens suitable SYN-SENT unreachables into connect failure. UDP records fatal or extended errors for endpoint error reporting. Echo requests receive paced replies under anti-smurf restrictions, unclaimed TCP input can generate resets, and UDP port-unreachable generation is wired. ICMP errors never answer multicast or broadcast destinations.
         """#)
 
+        DocText(#"""
+        RFC 6724 source and destination selection are shared policy-table consumers. `IPv6AddressPolicyTable` is fixed configuration memory whose rows are canonical prefixes sorted longest-first; replacement, removal and move are atomic at whole-row granularity, and absent custom rows fall back to the RFC default table rather than silently dropping default policy. Source selection applies the RFC's same-address, appropriate-scope, deprecation, mobility, outgoing-interface, next-hop-prefix, label, temporary-address and longest-prefix rules. Destination selection orders usable destination/source pairs through matching scope, source deprecation, mobility, matching label, destination precedence, native transport, smaller destination scope, longest prefix and stable input order. IPv4 candidates participate in mapped spelling exactly as the RFC requires; interface or transition-mechanism facts are supplied by composition because they are not inferable from the address bytes.
+        """#)
+
         DocText("Multicast").docHeading(1).tocID("multicast")
 
         DocText(#"""

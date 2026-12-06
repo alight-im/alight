@@ -39,6 +39,21 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
   }
 
+  func testMarkdownTransformationRejectsUnbulletedRows() {
+    var verifier = SystemsSpecAuditVerifier()
+
+    let nodes = verifier.transformBody([
+      "- top requirement",
+      "unindented evidence outside the bullet",
+    ], firstSourceLine: 10)
+
+    XCTAssertTrue(
+      nodes.count == 2 && nodes[1].level == -1
+        && verifier.failures.contains { $0.check == "node-boundary" },
+      failureText(verifier)
+    )
+  }
+
   func testPayloadExtractionReadsStructuralAndProvenanceMetadata() {
     let source = ##"""
         DocMarkdown(#"""
@@ -196,6 +211,33 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     )
   }
 
+  func testVerificationCensusRejectsStalePayloadTotals() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let verificationText = """
+      exactly 1 `audit-list-level` attributes at level `0`, 2 at level `1` and 3 at level `2`, exactly 7 `audit-node-index`/`audit-node-source-lines` pairs and exactly 5 `audit-continuation-level` attributes on the 5 parent continuation blocks.
+      The verified systems conversion carries 1 top-level audit ledger entries and 5 nested audit list rows: 2 first-level rows and 3 second-level rows. Those bullets start 6 payload nodes; 5 parent continuation blocks that resume after nested lists are separate unlisted payload nodes, giving 6 payload nodes and 7 nonblank transformed payload lines across the seventeen section pages.
+      §19 Device access and the kernel side of DeviceKit: 1 entries, 7 payload lines, 6 payload nodes.
+      """
+    try verificationText.write(
+      toFile: (temporaryRoot as NSString).appendingPathComponent("SystemsSpecAuditConversionVerification.swift"),
+      atomically: true,
+      encoding: .utf8
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    verifier.checkVerificationCensus(
+      shardDirectory: temporaryRoot,
+      levelCensus: [0: 1, 1: 2, 2: 3],
+      continuationCount: 5,
+      totalNodes: 7,
+      totalLines: 8,
+      perSection: [19: (topLevelEntries: 1, lines: 7, nodes: 6)]
+    )
+
+    XCTAssertEqual(verifier.failures.filter { $0.check == "verification-census" }.count, 2)
+  }
+
   func testSectionCheckAcceptsExactSyntheticConversion() throws {
     let temporaryRoot = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
@@ -239,6 +281,75 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
 
     XCTAssertTrue(
       verifier.failures.contains { $0.check == "ledger" },
+      failureText(verifier)
+    )
+  }
+
+  func testSectionCheckRejectsStaleSourceDigest() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let markdownLines = syntheticMarkdownLines()
+    try writeSyntheticSection35Page(
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory,
+      transform: { page in
+        let correctDigest = SystemsSpecAuditVerifier().sourceSpanDigest(
+          markdownLines: markdownLines,
+          start: 1,
+          end: 8
+        )
+        return page.replacingOccurrences(
+          of: correctDigest,
+          with: String(repeating: "0", count: 64)
+        )
+      }
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    _ = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "source-digest" },
+      failureText(verifier)
+    )
+  }
+
+  func testSectionCheckRejectsIncorrectNodeSourceLines() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let markdownLines = syntheticMarkdownLines()
+    try writeSyntheticSection35Page(
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory,
+      transform: { page in
+        page.replacingOccurrences(
+          of: #"docAttribute("audit-node-source-lines", "2-3")"#,
+          with: #"docAttribute("audit-node-source-lines", "2-2")"#
+        )
+      }
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    _ = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "node-provenance" },
       failureText(verifier)
     )
   }

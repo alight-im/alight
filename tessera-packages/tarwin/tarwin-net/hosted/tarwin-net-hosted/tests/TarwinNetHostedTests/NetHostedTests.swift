@@ -113,6 +113,201 @@ final class NetHostedTests: XCTestCase {
     ) { XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT)) }
   }
 
+  func testDualStackStreamKeepsIPv4PeersInMappedEndpointSurface() throws {
+    let n = net(server: true)
+    let listener = try n.listen(app: "app", on: .any(.v6), dualStack: true)
+    XCTAssertTrue(listener.dualStack)
+    let port = try XCTUnwrap(listener.local?.port)
+    let mapped = NetAddress("::ffff:127.0.0.1", port: port)!
+    let client = try n.connect(app: "app", to: mapped, dualStack: true)
+    XCTAssertEqual(client.family, .v6)
+    XCTAssertTrue(client.dualStack)
+    XCTAssertEqual(client.remote, mapped)
+
+    wait(listener.fd)
+    let server = try listener.accept()
+    XCTAssertEqual(server.family, .v6)
+    XCTAssertTrue(server.dualStack)
+    XCTAssertEqual(server.remote?.family, .v6)
+    XCTAssertTrue(server.remote?.isIPv4Mapped == true)
+    XCTAssertEqual(server.remote?.unmapped.family, .v4)
+    XCTAssertTrue(server.remote?.unmapped.isLoopback == true)
+    wait(client.fd, write: true)
+    XCTAssertEqual(client.connectResult(), .some(nil))
+
+    XCTAssertEqual(Array("d4".utf8).withUnsafeBytes { client.send($0) }, .bytes(2))
+    wait(server.fd)
+    var input = [UInt8](repeating: 0, count: 4)
+    XCTAssertEqual(input.withUnsafeMutableBytes { server.receive(into: $0) }, .bytes(2))
+    XCTAssertEqual(Array(input.prefix(2)), Array("d4".utf8))
+  }
+
+  func testDualStackExplicitlyMappedListenerAdmitsIPv4AndOwnsItsShadow() throws {
+    let n = net(server: true)
+    let probe = try n.listen(app: "app", on: .loopback(.v4))
+    let port = try XCTUnwrap(probe.local?.port)
+    probe.close()
+    let mappedLocal = NetAddress("::ffff:127.0.0.1", port: port)!
+    let listener = try n.listen(app: "app", on: mappedLocal, dualStack: true)
+    XCTAssertEqual(listener.local, mappedLocal)
+    XCTAssertThrowsError(try n.listen(app: "app", on: .loopback(.v4, port: port))) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE))
+    }
+
+    let client = try n.connect(app: "app", to: .loopback(.v4, port: port))
+    wait(listener.fd)
+    let server = try listener.accept()
+    XCTAssertTrue(server.remote?.isIPv4Mapped == true)
+    XCTAssertEqual(server.local, mappedLocal)
+    wait(client.fd, write: true)
+    XCTAssertEqual(client.connectResult(), .some(nil))
+  }
+
+  func testDualStackDatagramUsesMappedSurfaceForIPv4WireTraffic() throws {
+    let n = net(server: true)
+    let receiver = try n.datagram(app: "app", on: .any(.v6), dualStack: true)
+    XCTAssertTrue(receiver.dualStack)
+    let port = try XCTUnwrap(receiver.local?.port)
+    let mapped = NetAddress("::ffff:127.0.0.1", port: port)!
+    let sender = try n.connectDatagram(
+      app: "app", on: .any(.v6), to: mapped, dualStack: true)
+    XCTAssertEqual(sender.family, .v6)
+    XCTAssertTrue(sender.dualStack)
+    XCTAssertEqual(sender.remote, mapped)
+
+    let payload = Array("mapped-udp".utf8)
+    XCTAssertEqual(payload.withUnsafeBytes { sender.send(vector: [$0]) }, .bytes(payload.count))
+    wait(receiver.fd)
+    var input = [UInt8](repeating: 0, count: 32)
+    let received = try input.withUnsafeMutableBytes {
+      try receiver.receiveDatagramDetailed(vector: [$0])
+    }
+    XCTAssertEqual(received?.transferred, payload.count)
+    XCTAssertEqual(received?.source.family, .v6)
+    XCTAssertTrue(received?.source.isIPv4Mapped == true)
+    XCTAssertEqual(received?.source.unmapped.family, .v4)
+    let destination = try XCTUnwrap(received?.destination,
+      "packet information carries the destination evidence of the IPv4 wire datagram")
+    XCTAssertEqual(destination.family, .v6)
+    XCTAssertTrue(destination.isIPv4Mapped)
+    XCTAssertEqual(destination.unmapped.family, .v4)
+    XCTAssertEqual(Array(input.prefix(payload.count)), payload)
+  }
+
+  func testDualStackEndpointsRefuseDirectIPv4SurfaceTuples() throws {
+    let n = net(server: true)
+    let v4Peer = NetAddress.loopback(.v4, port: 9)
+    XCTAssertThrowsError(try n.connect(app: "app", to: v4Peer, dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT))
+    }
+    XCTAssertThrowsError(try n.connectDatagram(app: "app", to: v4Peer, dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT))
+    }
+    let endpoint = try n.datagram(app: "app", on: .any(.v6), dualStack: true)
+    XCTAssertThrowsError(
+      try Array("x".utf8).withUnsafeBytes { try endpoint.sendDatagram($0, to: v4Peer) }
+    ) {
+      XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT))
+    }
+  }
+
+  func testDualStackRejectsScopedMappedTuples() throws {
+    let n = net(server: true)
+    let scopedPeer = NetAddress("::ffff:127.0.0.1%1", port: 9)!
+    XCTAssertThrowsError(try n.connect(app: "app", to: scopedPeer, dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try n.connectDatagram(app: "app", to: scopedPeer, dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try n.listen(app: "app", on: scopedPeer, dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try n.datagram(app: "app", on: scopedPeer, dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    let endpoint = try n.datagram(app: "app", on: .any(.v6), dualStack: true)
+    XCTAssertThrowsError(
+      try Array("x".utf8).withUnsafeBytes { try endpoint.sendDatagram($0, to: scopedPeer) }
+    ) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+  }
+
+  func testDualStackListenerOwnsIPv4ShadowInEitherBindOrder() throws {
+    let n = net(server: true)
+    let first = try n.listen(app: "app", on: .any(.v4))
+    let port = try XCTUnwrap(first.local?.port)
+    XCTAssertThrowsError(try n.listen(app: "app", on: .any(.v6, port: port), dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE))
+    }
+    first.close()
+
+    let dual = try n.listen(app: "app", on: .any(.v6, port: port), dualStack: true)
+    XCTAssertThrowsError(try n.listen(app: "app", on: .any(.v4, port: port))) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE))
+    }
+    dual.close()
+    let replacement = try n.listen(app: "app", on: .any(.v4, port: port))
+    replacement.close()
+  }
+
+  func testDualStackDatagramOwnsIPv4ShadowInEitherBindOrder() throws {
+    let n = net(server: true)
+    let first = try n.datagram(app: "app", on: .any(.v4))
+    let port = try XCTUnwrap(first.local?.port)
+    XCTAssertThrowsError(try n.datagram(app: "app", on: .any(.v6, port: port), dualStack: true)) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE))
+    }
+    first.close()
+
+    let dual = try n.datagram(app: "app", on: .any(.v6, port: port), dualStack: true)
+    XCTAssertThrowsError(try n.datagram(app: "app", on: .any(.v4, port: port))) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE))
+    }
+    dual.close()
+    let replacement = try n.datagram(app: "app", on: .any(.v4, port: port))
+    replacement.close()
+  }
+
+  func testDualStackDatagramShadowSharingFollowsReuseAddress() throws {
+    let n = net(server: true)
+    let probe = try n.datagram(app: "app", on: .loopback(.v4))
+    let port = try XCTUnwrap(probe.local?.port)
+    probe.close()
+    let wireTuple = NetAddress.loopback(.v4, port: port)
+    let mappedTuple = NetAddress("::ffff:127.0.0.1", port: port)!
+    let first = try n.datagram(app: "app", on: wireTuple, reuseAddress: true)
+    let dual = try n.datagram(
+      app: "app", on: mappedTuple, reuseAddress: true, dualStack: true)
+    XCTAssertEqual(dual.local, mappedTuple,
+      "when both endpoints carry ReuseAddress the IPv4 tuple and its dual shadow share the port")
+    first.close()
+    dual.close()
+
+    let exclusive = try n.datagram(app: "app", on: wireTuple)
+    XCTAssertThrowsError(
+      try n.datagram(app: "app", on: mappedTuple, reuseAddress: true, dualStack: true)
+    ) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE),
+        "reuse remains bilateral across the dual-stack shadow boundary")
+    }
+    exclusive.close()
+  }
+
+  func testDualStackIPv4MulticastJoinFailsClosedWhenHostCannotRepresentIt() throws {
+    #if os(macOS)
+    let n = net(server: true)
+    let endpoint = try n.datagram(app: "app", on: .any(.v6), dualStack: true)
+    let group = NetAddress("::ffff:224.0.0.251", port: 0)!
+    XCTAssertThrowsError(try endpoint.joinMulticast(group)) { error in
+      guard let netError = error as? NetError, case .host = netError else {
+        return XCTFail("expected a fail-closed host error, got \(error)")
+      }
+    }
+    #endif
+  }
+
   func testPolicyOrderAndEntitlements() {
     let p = NetPolicy(rules: [
       NetRule(.deny, app: "app", prefix: NetPrefix("192.168.0.0/16")),
@@ -269,6 +464,15 @@ final class NetHostedTests: XCTestCase {
     XCTAssertThrowsError(try client.setKeepAliveIdle(seconds: 0)) {
       XCTAssertEqual($0 as? NetError, .host(EINVAL))
     }
+    #if os(Linux)
+    try client.setTcpUserTimeout(milliseconds: 1500)
+    XCTAssertEqual(try client.tcpUserTimeout(), 1500)
+    #else
+    XCTAssertThrowsError(try client.setTcpUserTimeout(milliseconds: 1500)) {
+      XCTAssertEqual($0 as? NetError, .host(ENOPROTOOPT),
+        "Darwin has no TCP_USER_TIMEOUT mechanism, so the option fails closed")
+    }
+    #endif
 
     try client.setHopLimit(37)
     XCTAssertEqual(try client.hopLimit(), 37)
@@ -285,6 +489,11 @@ final class NetHostedTests: XCTestCase {
     }
 
     let datagram = try n.datagram(app: "app", on: v4)
+    try datagram.setBindToInterface(interfaceIndex: 1)
+    XCTAssertEqual(try datagram.bindToInterface(), 1,
+      "the numeric interface constraint round-trips without a host interface-name lookup")
+    try datagram.setBindToInterface(interfaceIndex: 0)
+    XCTAssertEqual(try datagram.bindToInterface(), 0)
     try datagram.setHopLimit(19)
     XCTAssertEqual(try datagram.hopLimit(), 19)
     try datagram.setTypeOfService(7)
@@ -443,7 +652,7 @@ final class NetHostedTests: XCTestCase {
   }
 
   func testDatagramReuseAddressRequiresBothEndpoints() throws {
-    let n = net()
+    let n = net(server: true)
 
     let exclusive = try n.datagram(app: "app", on: v4)
     let exclusivePort = try XCTUnwrap(exclusive.local?.port)
@@ -471,6 +680,11 @@ final class NetHostedTests: XCTestCase {
       try payload.withUnsafeBytes { try peer.sendDatagram($0, to: tuple) }, .bytes(payload.count))
     XCTAssertTrue(ready(first.fd, timeout: 500) || ready(second.fd, timeout: 500),
       "the shared tuple remains a live datagram binding rather than a merely tolerated bind")
+    let overlapping = try n.datagram(
+      app: "app", on: .any(.v4, port: port), reuseAddress: true)
+    XCTAssertEqual(overlapping.local?.port, port,
+      "with ReuseAddress on both endpoints the native wildcard/specific overlap is shared")
+    overlapping.close()
 
     let first6 = try n.datagram(app: "app", on: .loopback(.v6), reuseAddress: true)
     let port6 = try XCTUnwrap(first6.local?.port)
@@ -482,6 +696,43 @@ final class NetHostedTests: XCTestCase {
     let second6 = try n.datagram(app: "app", on: tuple6, reuseAddress: true)
     XCTAssertEqual(second6.local, tuple6,
       "ReuseAddress is transport-independent datagram endpoint state")
+  }
+
+  func testStreamAndDatagramBindingsShareOneTarwinPortNamespace() throws {
+    let n = net(server: true)
+    let datagram = try n.datagram(app: "app", on: .loopback(.v4))
+    let port = try XCTUnwrap(datagram.local?.port)
+    XCTAssertThrowsError(try n.listen(app: "app", on: .loopback(.v4, port: port))) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE),
+        "Tarwin ownership is a (local, port) claim rather than host-independent TCP and UDP namespaces")
+    }
+    datagram.close()
+
+    let listener = try n.listen(app: "app", on: .loopback(.v4, port: port))
+    XCTAssertThrowsError(try n.datagram(app: "app", on: .loopback(.v4, port: port))) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE))
+    }
+    listener.close()
+  }
+
+  func testConnectedDatagramBindingParticipatesInTupleOwnership() throws {
+    let n = net()
+    let peer = NetAddress.loopback(.v4, port: 9)
+    let probe = try n.datagram(app: "app", on: .loopback(.v4))
+    let port = try XCTUnwrap(probe.local?.port)
+    probe.close()
+    let tuple = NetAddress.loopback(.v4, port: port)
+    let first = try n.connectDatagram(
+      app: "app", on: tuple, to: peer, reuseAddress: true)
+    XCTAssertEqual(first.local, tuple)
+    XCTAssertThrowsError(try n.datagram(app: "app", on: tuple)) {
+      XCTAssertEqual($0 as? NetError, .host(EADDRINUSE),
+        "a connected datagram binding owns its local tuple like an unconnected binding")
+    }
+    let second = try n.connectDatagram(
+      app: "app", on: tuple, to: NetAddress.loopback(.v4, port: 10), reuseAddress: true)
+    XCTAssertEqual(second.local, tuple,
+      "the exact tuple can still be shared when both connected bindings carry ReuseAddress")
   }
 
   func testDatagramBroadcastOptionAndMulticastMembership() throws {

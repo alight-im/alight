@@ -72,6 +72,102 @@ final class TcpFastOpenCookieStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one worker's endpoint binding table storage
+/// (decision NET-135). Kernel composition measures `EndpointBindingTable`
+/// inside its fixed worker image; this owner exists so hosted composition
+/// uses the same admission, exact-key and removal behavior rather than a
+/// growing dictionary.
+final class EndpointBindingStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointBindingTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointBindingTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointBindingTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one worker's endpoint metadata table (decision
+/// NET-137). Creation identity and the pre-bind IPv6-only override occupy
+/// fixed exact-key memory bounded by endpoint admission rather than growing
+/// dictionaries behind the worker's back.
+final class EndpointMetadataStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointMetadataTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointMetadataTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointMetadataTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one worker's reverse endpoint indexes (decision
+/// NET-136). The connection and session indexes admit at most one association
+/// per endpoint object; the listener index admits two because one dual-stack
+/// listener endpoint owns a primary IPv6 listener and its IPv4 shadow. Kernel
+/// composition measures `EndpointReverseTable` storage inside its fixed
+/// worker image; this owner lets hosted composition use the same exact-key
+/// fixed-memory attribution rather than dictionaries.
+final class EndpointReverseStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let connections: EndpointReverseTable
+  let sessions: EndpointReverseTable
+  let listeners: EndpointReverseTable
+
+  init?(endpointLimit: Int) {
+    guard endpointLimit > 0, endpointLimit <= Int.max / 2,
+      let connectionWords = EndpointReverseTable.storageWords(capacity: endpointLimit),
+      let sessionWords = EndpointReverseTable.storageWords(capacity: endpointLimit),
+      let listenerWords = EndpointReverseTable.storageWords(capacity: endpointLimit * 2)
+    else { return nil }
+    guard connectionWords <= Int.max - sessionWords,
+      connectionWords + sessionWords <= Int.max - listenerWords
+    else { return nil }
+    let total = connectionWords + sessionWords + listenerWords
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: total)
+    guard let base = words.baseAddress else {
+      words.deallocate()
+      return nil
+    }
+    let connectionStorage = UnsafeMutableBufferPointer<UInt64>(
+      start: base, count: connectionWords)
+    let sessionStorage = UnsafeMutableBufferPointer<UInt64>(
+      start: base.advanced(by: connectionWords), count: sessionWords)
+    let listenerStorage = UnsafeMutableBufferPointer<UInt64>(
+      start: base.advanced(by: connectionWords + sessionWords), count: listenerWords)
+    guard let connections = EndpointReverseTable(
+      formatting: connectionStorage, capacity: endpointLimit),
+      let sessions = EndpointReverseTable(formatting: sessionStorage, capacity: endpointLimit),
+      let listeners = EndpointReverseTable(formatting: listenerStorage, capacity: endpointLimit * 2)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.connections = connections
+    self.sessions = sessions
+    self.listeners = listeners
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's loopback reinjection memory (decision
 /// NET-133). Kernel composition formats `LoopbackQueue` in memory measured
 /// and supplied by the owner graph; this owner lets the hosted pump use the

@@ -14,22 +14,10 @@ import TarwinNetWire
 /// semantics.
 public final class NetWorker {
   /// Endpoint object binding states (WORKER.md §2.1). Keyed by object koid.
-  public enum Binding {
-    /// Fresh from endpointCreate; options settable, nothing else.
-    case unbound
-    /// Listening: the pump listener id.
-    case listener(UInt64)
-    /// A stream: the pump connection id, plus the MPTCP session id when
-    /// the connection adopted or was created with one.
-    case stream(connection: UInt64, session: UInt64?)
-    /// A datagram endpoint: the mailbox koid is the key itself.
-    case datagram
-    /// A raw or ICMP network-layer endpoint: the raw mailbox koid is the key itself.
-    case raw
-    /// A VPN tunnel endpoint: selected inner packets queue for the
-    /// application and decapsulated packets re-enter input through it.
-    case tunnel
-  }
+  /// The fixed-memory representation is `EndpointBindingTable`; this alias
+  /// keeps the established worker-facing type name while the mechanism type
+  /// remains usable independently of the unconverted worker class.
+  public typealias Binding = EndpointBinding
 
   /// One outstanding asynchronous operation. `poll` returns true once the
   /// operation completed — the worker drops it then. Completion posting is
@@ -75,20 +63,27 @@ public final class NetWorker {
   /// Every route, passive-open path and hardware-segmentation decision uses
   /// this same link fact until the epoch ends.
   public let linkMtu: UInt32
-  /// Endpoint object koid → binding.
-  private(set) var endpoints: [UInt64: Binding] = [:]
+  /// Endpoint object koid → binding, in fixed owner memory (decision
+  /// NET-135). The hosted store below only retains the measured words.
+  private let endpointBindingStore: EndpointBindingStore
+  let endpoints: EndpointBindingTable
+  /// Maximum simultaneous endpoint objects this worker generation admits.
+  /// This is explicit memory geometry, not transport policy.
+  public let endpointLimit: Int
+  /// Owner of the fixed words behind the three reverse indexes below.
+  private let endpointReverseStore: EndpointReverseStore
   /// Reverse index for stream endpoints. Pump adoption notifications name
   /// connection ids; resolving them directly keeps a pass independent of how
   /// many unrelated endpoints exist.
-  private var streamEndpointByConnection: [UInt64: UInt64] = [:]
+  private let streamEndpointByConnection: EndpointReverseTable
   /// Reverse index for multipath session endpoints. Joined subflows are
   /// internal transport objects, so their input invalidates the session's
   /// owning endpoint through this index rather than an endpoint-table scan.
-  private var streamEndpointBySession: [UInt64: UInt64] = [:]
+  private let streamEndpointBySession: EndpointReverseTable
   /// Reverse index for listener endpoints. Listener input events name pump
   /// listener ids; resolving the owning endpoint directly keeps readiness
   /// rendering independent of unrelated endpoint count.
-  private var listenerEndpointById: [UInt64: UInt64] = [:]
+  private let listenerEndpointById: EndpointReverseTable
   /// Dual-stack listener composition: primary v6 listener id → shadow v4
   /// listener id, and shadow id → primary id. Both pump objects are one
   /// endpoint; accept promotions canonicalize to the primary.
@@ -192,11 +187,28 @@ public final class NetWorker {
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
     rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
     interfaceOffloads: InterfaceOffloads? = nil,
-    interfaceAddressLimit: Int = InterfaceAddressList.limitBound
+    interfaceAddressLimit: Int = InterfaceAddressList.limitBound,
+    endpointLimit requestedEndpointLimit: Int? = nil
   ) {
-    // Invariant: the fixed composition capacity below is positive and far
-    // under the table's arithmetic bound, so its measured storage formats.
+    // Invariant: the fixed composition capacities below are positive and far
+    // under their tables' arithmetic bounds, so their measured storage formats.
     fastOpenCookieStore = TcpFastOpenCookieStore(capacity: Self.fastOpenCookieLimit)!
+    let endpointLimit = requestedEndpointLimit ?? max(1024, capacity * 4)
+    guard let endpointBindingStore = EndpointBindingStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint binding memory does not format") }
+    self.endpointBindingStore = endpointBindingStore
+    endpoints = endpointBindingStore.table
+    self.endpointLimit = endpointLimit
+    guard let endpointReverseStore = EndpointReverseStore(endpointLimit: endpointLimit)
+    else { preconditionFailure("endpoint reverse memory does not format") }
+    self.endpointReverseStore = endpointReverseStore
+    streamEndpointByConnection = endpointReverseStore.connections
+    streamEndpointBySession = endpointReverseStore.sessions
+    listenerEndpointById = endpointReverseStore.listeners
+    guard let endpointMetadataStore = EndpointMetadataStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint metadata memory does not format") }
+    self.endpointMetadataStore = endpointMetadataStore
+    endpointMetadata = endpointMetadataStore.table
     guard let interfaceAddressStore = InterfaceAddressStore(limit: interfaceAddressLimit)
     else { preconditionFailure("interface-address memory does not format") }
     self.interfaceAddressStore = interfaceAddressStore
@@ -275,7 +287,8 @@ public final class NetWorker {
     capacity: Int, registration: NetInterface, linkMtu: UInt32,
     bridge: NetTxBridge? = nil, entropy: @escaping () -> (UInt32, UInt32?),
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
-    fastOpenCookieLifetime: UInt64 = 900_000_000_000
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000,
+    endpointLimit: Int? = nil
   ) {
     // IPv4 total length and the non-jumbogram IPv6 wire format used by this
     // stack both cap packets at 65535 bytes; a larger link MTU is not a
@@ -292,7 +305,7 @@ public final class NetWorker {
       fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
       rssIngress: steering, loopback: registration.kind == .loopback,
       linkMtu: linkMtu, interfaceOffloads: registration.offloads,
-      interfaceAddressLimit: registration.addressLimit)
+      interfaceAddressLimit: registration.addressLimit, endpointLimit: endpointLimit)
     // A NetInterface's own fixed list enforces the same limit as it is
     // mutated, so this initial replacement cannot fail.
     _ = updateInterfaceAddresses(registration.addresses)
@@ -647,15 +660,10 @@ public final class NetWorker {
   /// pre-topic surface source-compatible; the provider always passes them.
   /// dualStack is meaningful only for IPv6 TCP/UDP endpoints: IPv4-mapped
   /// surface addresses are normalized to IPv4 wire tuples inside the stack.
-  private struct EndpointMeta {
-    var family: UInt32
-    var proto: UInt32
-    var dualStack: Bool
-  }
-  private var endpointMeta: [UInt64: EndpointMeta] = [:]
-  /// Last IpV6Only mutation before binding. nil means the creation-time
-  /// DualStack flag remains authoritative.
-  private var ipv6OnlyOverrides: [UInt64: Bool] = [:]
+  /// Owner of fixed endpoint metadata memory. The table stores creation
+  /// family/protocol/dual-stack identity and the pre-bind IpV6Only override.
+  private let endpointMetadataStore: EndpointMetadataStore
+  private let endpointMetadata: EndpointMetadataTable
 
   /// Endpoints a `Background` thread created (§21.5). Everything such an
   /// endpoint sends is marked, so the transmit queue serves it after other
@@ -672,11 +680,12 @@ public final class NetWorker {
     koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0, dualStack: Bool = false,
     application: UInt64 = 0, background: Bool = false
   ) -> Bool {
-    guard endpoints[koid] == nil else { return false }
-    endpoints[koid] = .unbound
+    guard endpoints[koid] == nil, endpoints.canInsert(koid),
+      endpoints.set(.unbound, for: koid)
+    else { return false }
     applicationPolicy.attribute(koid, to: application)
     if background { backgroundEndpoints.insert(koid) }
-    endpointMeta[koid] = EndpointMeta(
+    endpointMetadata[koid] = EndpointMetadata(
       family: family, proto: proto, dualStack: family == 1 && proto <= 1 && dualStack)
     markSignalDirty(koid)
     return true
@@ -686,8 +695,8 @@ public final class NetWorker {
   /// flag or an explicit pre-bind IpV6Only(false) enables it; an explicit
   /// IpV6Only(true) disables it. IPv4 endpoints never widen.
   public func endpointDualStack(_ koid: UInt64) -> Bool {
-    guard let meta = endpointMeta[koid], meta.family == 1, meta.proto <= 1 else { return false }
-    if let only = ipv6OnlyOverrides[koid] { return !only }
+    guard let meta = endpointMetadata[koid], meta.family == 1, meta.proto <= 1 else { return false }
+    if let only = meta.ipV6OnlyOverride { return !only }
     return meta.dualStack
   }
 
@@ -695,17 +704,17 @@ public final class NetWorker {
   /// tuple exists would silently change ownership of already-admitted traffic.
   @discardableResult
   public func setIpV6Only(_ koid: UInt64, _ only: Bool) -> EndpointError? {
-    guard let meta = endpointMeta[koid] else { return .unknownEndpoint }
+    guard let meta = endpointMetadata[koid] else { return .unknownEndpoint }
     guard meta.family == 1, meta.proto <= 1 else { return .invalidTuple }
     guard case .unbound? = endpoints[koid] else { return .wrongState }
-    ipv6OnlyOverrides[koid] = only
+    guard endpointMetadata.setIpV6OnlyOverride(only, for: koid) else { return .unknownEndpoint }
     return nil
   }
 
   /// Readback follows the effective dual-stack state, inverted into the
   /// option's positive-only spelling.
   public func ipV6Only(_ koid: UInt64) -> Bool? {
-    guard endpointMeta[koid]?.family == 1 else { return nil }
+    guard endpointMetadata[koid]?.family == 1 else { return nil }
     return !endpointDualStack(koid)
   }
 
@@ -713,12 +722,12 @@ public final class NetWorker {
   /// their listener's family even when their wire peer is merely evidence of
   /// that family's address shape; family is object identity, not inference.
   public func endpointFamily(_ koid: UInt64) -> UInt32? {
-    endpointMeta[koid]?.family
+    endpointMetadata[koid]?.family
   }
 
   /// §15.2 protocol the endpoint was created with — bind branches on it.
   public func endpointProtocol(_ koid: UInt64) -> UInt32? {
-    endpointMeta[koid]?.proto
+    endpointMetadata[koid]?.proto
   }
 
   // MARK: - VPN tunnel endpoints (Tarwin §21.3.3)
@@ -848,9 +857,9 @@ public final class NetWorker {
   /// Occupancy lasts from endpointCreate until object destruction removes
   /// the binding, regardless of bind, connect or shutdown state.
   public func forEachEndpointRecord(_ body: (UInt64, UInt64) -> Void) {
-    for (koid, _) in endpoints {
+    endpoints.forEach { koid, binding in
       let stream: Bool
-      if case .stream? = endpoints[koid] { stream = true } else { stream = false }
+      if case .stream = binding { stream = true } else { stream = false }
       body(
         koid,
         Self.endpointRecordBytes(
@@ -891,7 +900,7 @@ public final class NetWorker {
       if let alternate = listenerAlternates.removeValue(forKey: listener) {
         pump.removeListener(alternate)
         canonicalListeners.removeValue(forKey: alternate)
-        listenerEndpointById.removeValue(forKey: alternate)
+        listenerEndpointById[alternate] = nil
       }
     case .datagram?:
       pump.leaveAllGroups(
@@ -908,15 +917,15 @@ public final class NetWorker {
       break
     }
     if case .stream(let connection, let session)? = binding {
-      streamEndpointByConnection.removeValue(forKey: connection)
-      if let session { streamEndpointBySession.removeValue(forKey: session) }
+      streamEndpointByConnection[connection] = nil
+      if let session { streamEndpointBySession[session] = nil }
     }
     if case .listener(let listener)? = binding {
-      listenerEndpointById.removeValue(forKey: listener)
+      listenerEndpointById[listener] = nil
     }
     dirtySignalEndpoints.remove(koid)
     endpoints[koid] = nil
-    endpointMeta[koid] = nil
+    endpointMetadata[koid] = nil
     backgroundEndpoints.remove(koid)
     applicationPolicy.forget(koid)
     if let tuple = boundTuples.removeValue(forKey: koid) {
@@ -925,7 +934,6 @@ public final class NetWorker {
     if let shadow = shadowPortClaims.removeValue(forKey: koid) {
       unclaimPort(koid, local: shadow.local, port: shadow.port)
     }
-    ipv6OnlyOverrides[koid] = nil
     lastSignaled[koid] = nil
     readShutEndpoints.remove(koid)
     timestampEndpoints.remove(koid)
@@ -1017,7 +1025,7 @@ public final class NetWorker {
       if let alternate = listenerAlternates.removeValue(forKey: listener) {
         pump.removeListener(alternate)
         canonicalListeners.removeValue(forKey: alternate)
-        listenerEndpointById.removeValue(forKey: alternate)
+        listenerEndpointById[alternate] = nil
       }
     case .datagram?:
       pump.leaveAllGroups(koid, interface: UInt64(interface), at: clock, publish: nil)
@@ -1075,11 +1083,11 @@ public final class NetWorker {
   /// for the syscall surface slices that implement them.
   func rebind(_ koid: UInt64, to binding: Binding) {
     if case .stream(let old, let oldSession)? = endpoints[koid] {
-      streamEndpointByConnection.removeValue(forKey: old)
-      if let oldSession { streamEndpointBySession.removeValue(forKey: oldSession) }
+      streamEndpointByConnection[old] = nil
+      if let oldSession { streamEndpointBySession[oldSession] = nil }
     }
     if case .listener(let old)? = endpoints[koid] {
-      listenerEndpointById.removeValue(forKey: old)
+      listenerEndpointById[old] = nil
     }
     endpoints[koid] = binding
     let background = backgroundEndpoints.contains(koid)
@@ -1354,7 +1362,7 @@ public final class NetWorker {
   /// architected exception, and even it widens only explicit IPv4-mapped
   /// spellings rather than every IPv6 endpoint.
   private func endpointAddressWidth(_ koid: UInt64) -> Int? {
-    guard let family = endpointMeta[koid]?.family else { return nil }
+    guard let family = endpointMetadata[koid]?.family else { return nil }
     return family == 1 ? 16 : 4
   }
 
@@ -1939,7 +1947,7 @@ public final class NetWorker {
   public func endpointInfo(_ koid: UInt64) -> [UInt8]? {
     adoptSession(for: koid)
     guard let binding = endpoints[koid] else { return nil }
-    let meta = endpointMeta[koid] ?? EndpointMeta(family: 0, proto: 0, dualStack: false)
+    let meta = endpointMetadata[koid] ?? EndpointMetadata(family: 0, proto: 0, dualStack: false)
     var state: UInt32 = 0
     var local: (bytes: [UInt8], port: UInt16) = ([], 0)
     var peer: (bytes: [UInt8], port: UInt16) = ([], 0)
@@ -2576,7 +2584,7 @@ public final class NetWorker {
     }
     guard entitlements & Self.networkRaw != 0 else { return .denied }
     guard let proto = endpointProtocol(koid), proto == 2 || proto == 3,
-      let endpointFamily = endpointMeta[koid]?.family
+      let endpointFamily = endpointMetadata[koid]?.family
     else { return .unknownEndpoint }
     let family: IpFamily = endpointFamily == 1 ? .v6 : .v4
     let width = family == .v4 ? 4 : 16
@@ -3194,7 +3202,7 @@ public final class NetWorker {
       // is dirty exactly once. This initialization scan is not part of the
       // per-pass hot loop.
       if oldValue == nil, signalSink != nil {
-        for koid in endpoints.keys { markSignalDirty(koid) }
+        endpoints.forEach { koid, _ in markSignalDirty(koid) }
       }
     }
   }
