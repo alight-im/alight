@@ -166,3 +166,41 @@ final class DebugBreakBenchmarks: XCTestCase {
     XCTAssertLessThan(costs[1], costs[0] * 4)
   }
 }
+
+/// Exception-event wire encoding at scale: cost is linear in the words the
+/// event carries and independent of unrelated exception state.
+final class ExceptionWireBenchmarks: XCTestCase {
+  func testLargeEventCostPerWordStaysLinearBenchmark() {
+    func measure(registers: Int, backtrace: Int) -> Double {
+      let registerWords = [UInt64](repeating: 0x11, count: registers)
+      let frames = [UInt64](repeating: 0x22, count: backtrace)
+      return registerWords.withUnsafeBufferPointer { registerSlice in
+        frames.withUnsafeBufferPointer { frameSlice in
+          let message = ExceptionMessage(
+            cause: .pageNotMapped, threadKoid: 1, processKoid: 2, faultingAddress: 3,
+            registers: registerSlice, backtrace: frameSlice)!
+          let count = exceptionWireByteCount(registers: registers, backtrace: backtrace)!
+          let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 8)
+          defer { storage.deallocate() }
+          let rounds = 2_000
+          var valid = 0
+          let ns = perOperation(rounds) {
+            for round in 0..<rounds {
+              if encodeExceptionMessage(
+                message, exchange: UInt64(round + 1), lane: .systemCrashHandler,
+                into: storage) == count,
+                decodeExceptionMessage(bytes: UnsafeRawBufferPointer(storage)) != nil
+              { valid += 1 }
+            }
+          }
+          XCTAssertEqual(valid, rounds * 5)
+          return ns / Double(registers + backtrace)
+        }
+      }
+    }
+    let small = measure(registers: 4, backtrace: 1)
+    let large = measure(registers: 512, backtrace: 1_024)
+    print("ExceptionWireBenchmarks: small \(small) ns/word, large \(large) ns/word")
+    XCTAssertLessThan(large, small * 4)
+  }
+}

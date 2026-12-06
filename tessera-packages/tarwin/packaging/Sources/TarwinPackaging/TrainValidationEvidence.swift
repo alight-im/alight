@@ -47,13 +47,18 @@ import TarwinUpdateAuthority
 //
 // Operations are 1 train package validation, 2 complete release-layout
 // validation, 3 macOS ZIP64 transport validation, 4 macOS UDIF transport
-// validation and 5 release-bundle validation. For single artifacts the
-// subject is the artifact's whole byte object. For directory layouts the
-// subject is the canonical inventory object whose digests bind the tree:
-// TRL1 for a release layout and TRB1 for a release bundle. A tree can
-// therefore be audited without a second large-object pass, while validation
-// itself still performs the complete byte and authentication checks before
-// evidence is made.
+// validation, 5 release-bundle validation, 6 bootable recovery volume-image
+// validation, 7 physical recovery disk-image validation and 8 exact local
+// mirror-layout validation. For single artifacts the subject is the artifact's
+// whole byte object. For directory layouts the subject is the canonical
+// inventory object whose digests bind the tree: TRL1 for a release layout and
+// TRB1 for a release bundle. A mirror object payload has no inventory object,
+// so its subject is the canonical extracted-tree transcript whose digest
+// extraction established while writing and validation carried across exact
+// byte comparison; its byte count is the aggregate compared object bytes. A
+// tree can therefore be audited without a second large-object pass, while
+// validation itself still performs the complete byte and authentication checks
+// before evidence is made.
 
 /// The offline packaging validation operation a TVV1 record attests.
 public enum TrainValidationEvidenceOperation: UInt64, Equatable, Sendable {
@@ -62,6 +67,11 @@ public enum TrainValidationEvidenceOperation: UInt64, Equatable, Sendable {
   case macOSArchive = 3
   case macOSDiskImage = 4
   case releaseBundle = 5
+  case recoveryVolumeImage = 6
+  case recoveryDiskImage = 7
+  case mirrorLayout = 8
+  case carriedRecoveryMedia = 9
+  case bootableRecoveryMedia = 10
 }
 
 /// The fixed canonical size of a format-version-1 validation evidence record.
@@ -318,6 +328,32 @@ private struct EvidenceOutcomeWriter {
     word(UInt64(inventory.count))
     bytes.append(contentsOf: inventory)
   }
+
+  mutating func bootableMedia(_ report: BootableRecoveryMediaReport) throws {
+    try publication(report.train)
+    try recovery(report.bootSet)
+  }
+
+  mutating func mirrorLayout(_ report: TrainMirrorLayoutReport) throws {
+    try publication(report.train)
+    word(UInt64(report.objects))
+    word(report.bytes)
+    digest(report.treeDigest)
+  }
+
+  mutating func carriedRecoveryMedia(_ report: TrainRecoveryMediaValidationReport) throws {
+    try publication(report.train)
+    word(report.mediaBytes)
+    digest(report.mediaDigest)
+  }
+
+  mutating func bootableRecoveryMediaArtifact(
+    _ report: BootableRecoveryMediaValidationReport
+  ) throws {
+    try bootableMedia(report.media)
+    word(report.mediaBytes)
+    digest(report.mediaDigest)
+  }
 }
 
 private func publicationOutcomeDigest(
@@ -354,6 +390,45 @@ private func bundleOutcomeDigest(
   var writer = EvidenceOutcomeWriter()
   writer.word(TrainValidationEvidenceOperation.releaseBundle.rawValue)
   try writer.releaseBundle(report)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func mirrorLayoutOutcomeDigest(
+  report: TrainMirrorLayoutReport
+) throws -> Digest256 {
+  var writer = EvidenceOutcomeWriter()
+  writer.word(TrainValidationEvidenceOperation.mirrorLayout.rawValue)
+  try writer.mirrorLayout(report)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func carriedMediaOutcomeDigest(
+  report: TrainRecoveryMediaValidationReport
+) throws -> Digest256 {
+  var writer = EvidenceOutcomeWriter()
+  writer.word(TrainValidationEvidenceOperation.carriedRecoveryMedia.rawValue)
+  try writer.carriedRecoveryMedia(report)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func bootableMediaArtifactOutcomeDigest(
+  report: BootableRecoveryMediaValidationReport
+) throws -> Digest256 {
+  var writer = EvidenceOutcomeWriter()
+  writer.word(TrainValidationEvidenceOperation.bootableRecoveryMedia.rawValue)
+  try writer.bootableRecoveryMediaArtifact(report)
+  return evidenceSHA256(writer.bytes)
+}
+
+private func recoveryImageOutcomeDigest(
+  operation: TrainValidationEvidenceOperation, media: BootableRecoveryMediaReport,
+  imageBytes: UInt64, imageDigest: Digest256
+) throws -> Digest256 {
+  var writer = EvidenceOutcomeWriter()
+  writer.word(operation.rawValue)
+  try writer.bootableMedia(media)
+  writer.word(imageBytes)
+  writer.digest(imageDigest)
   return evidenceSHA256(writer.bytes)
 }
 
@@ -498,6 +573,91 @@ public func makeTrainReleaseBundleValidationEvidence(
     operation: .releaseBundle, report: report.release.train,
     subject: releaseBundleSubject(report),
     outcomeDigest: bundleOutcomeDigest(report: report),
+    options: options)
+}
+
+/// Construct evidence for successful exact local mirror-layout validation.
+/// The subject is the canonical object-tree transcript extraction hashed in
+/// the same pass that wrote the authenticated publication; validation proved
+/// the mirror namespace exact and every mirrored byte equal to that extraction,
+/// so the digest binds the served upload tree rather than merely the package
+/// container that carried it.
+public func makeTrainMirrorLayoutValidationEvidence(
+  report: TrainMirrorLayoutReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  try makeEvidence(
+    operation: .mirrorLayout, report: report.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.bytes, digest: report.treeDigest),
+    outcomeDigest: mirrorLayoutOutcomeDigest(report: report),
+    options: options)
+}
+
+/// Construct evidence for successful carried-media validation. The subject
+/// is the canonical transcript of the exact ten train objects compared byte
+/// for byte, and its outcome is bound to both the authenticated publication
+/// and that transcript.
+public func makeTrainRecoveryMediaValidationEvidence(
+  report: TrainRecoveryMediaValidationReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  try makeEvidence(
+    operation: .carriedRecoveryMedia, report: report.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.mediaBytes, digest: report.mediaDigest),
+    outcomeDigest: carriedMediaOutcomeDigest(report: report),
+    options: options)
+}
+
+/// Construct evidence for successful bootable recovery-media validation. Its
+/// subject is the canonical transcript of the recovery pair plus every train
+/// object compared byte for byte, and its outcome is bound to the
+/// authenticated train, recovery boot set and transcript.
+public func makeBootableRecoveryMediaValidationEvidence(
+  report: BootableRecoveryMediaValidationReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  try makeEvidence(
+    operation: .bootableRecoveryMedia, report: report.media.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.mediaBytes, digest: report.mediaDigest),
+    outcomeDigest: bootableMediaArtifactOutcomeDigest(report: report),
+    options: options)
+}
+
+/// Construct evidence for successful deterministic recovery volume-image
+/// validation. The subject is the complete image byte object whose digest
+/// validation accumulated while comparing it with the canonical reproduction
+/// of its authenticated inputs.
+public func makeBootableRecoveryVolumeImageValidationEvidence(
+  report: BootableRecoveryVolumeImageValidationReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  try makeEvidence(
+    operation: .recoveryVolumeImage, report: report.media.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.imageBytes, digest: report.imageDigest),
+    outcomeDigest: recoveryImageOutcomeDigest(
+      operation: .recoveryVolumeImage, media: report.media,
+      imageBytes: report.imageBytes, imageDigest: report.imageDigest),
+    options: options)
+}
+
+/// Construct evidence for successful deterministic physical recovery
+/// disk-image validation. The subject is the complete GPT disk byte object
+/// whose digest validation accumulated during exact reproduction comparison.
+public func makeBootableRecoveryDiskImageValidationEvidence(
+  report: BootableRecoveryDiskImageValidationReport,
+  options: TrainPublicationValidationOptions
+) throws -> TrainValidationEvidence {
+  try makeEvidence(
+    operation: .recoveryDiskImage, report: report.media.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.imageBytes, digest: report.imageDigest),
+    outcomeDigest: recoveryImageOutcomeDigest(
+      operation: .recoveryDiskImage, media: report.media,
+      imageBytes: report.imageBytes, imageDigest: report.imageDigest),
     options: options)
 }
 

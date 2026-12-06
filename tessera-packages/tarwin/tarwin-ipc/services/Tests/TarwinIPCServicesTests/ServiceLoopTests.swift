@@ -10,6 +10,7 @@ private struct LoopRequest {
   var body: [UInt8] = []
   var handles: [UInt64] = []
   var byteCount: Int? = nil
+  var transportTransaction: UInt64? = nil
 }
 
 private final class ScriptedLoopChannel: ServiceLoopChannel {
@@ -58,7 +59,7 @@ private final class ScriptedLoopChannel: ServiceLoopChannel {
       message[24 + index] = request.body[index]
     }
     for index in request.handles.indices { outputHandles[index] = request.handles[index] }
-    return (request.transaction, byteCount, request.handles.count)
+    return (request.transportTransaction ?? request.transaction, byteCount, request.handles.count)
   }
 
   func receive(
@@ -126,6 +127,19 @@ private struct EchoLoopHandler: ServiceLoopHandler {
   }
 }
 
+private struct InvalidAnswerLoopHandler: ServiceLoopHandler {
+  mutating func handle(
+    ordinal: UInt64,
+    version: UInt32,
+    requestBody: UnsafeRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<UInt64>,
+    responseBody: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceLoopAnswer {
+    .reply(bodyBytes: responseBody.count + 1, handles: 1)
+  }
+}
+
 private struct ErrorLoopHandler: ServiceLoopHandler {
   mutating func handle(
     ordinal: UInt64,
@@ -136,6 +150,22 @@ private struct ErrorLoopHandler: ServiceLoopHandler {
     responseHandles: UnsafeMutableBufferPointer<UInt64>
   ) -> ServiceLoopAnswer {
     .error(ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0))
+  }
+}
+
+private struct InvalidErrorLoopHandler: ServiceLoopHandler {
+  mutating func handle(
+    ordinal: UInt64,
+    version: UInt32,
+    requestBody: UnsafeRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<UInt64>,
+    responseBody: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceLoopAnswer {
+    // ShouldWait is retryable by definition and has no detail word. Both
+    // facts are omitted here, making the body ambiguous on the wire even
+    // though its fields physically fit.
+    .error(ServiceWireError(code: 24, subsystem: 2, flags: 0, detail: 1))
   }
 }
 
@@ -247,6 +277,28 @@ final class ServiceLoopTests: XCTestCase {
     }
   }
 
+  func testTransportTransactionMismatchIsNeverDispatchedOrReplied() {
+    loopBuffers { message, handles in
+      var channel = ScriptedLoopChannel(requests: [
+        LoopRequest(
+          transaction: 100, ordinal: 7, version: 2, body: [1], handles: [44],
+          transportTransaction: 101),
+        LoopRequest(
+          transaction: 102, ordinal: 7, version: 2, body: [5], handles: []),
+      ])
+      var handler = EchoLoopHandler()
+      let report = ServiceLoop.run(
+        channel: &channel, handler: &handler, message: message, handles: handles)
+
+      XCTAssertEqual(report.received, 2)
+      XCTAssertEqual(report.malformed, 1)
+      XCTAssertEqual(report.replies, 1)
+      XCTAssertEqual(channel.closedHandles, [44])
+      XCTAssertEqual(handler.requestBodies, [[5]])
+      XCTAssertEqual(channel.replyTransactions, [102])
+    }
+  }
+
   func testErrorAnswerIsExactlyOneStructuredErrorAndKeepsRequestIdentity() {
     loopBuffers { message, handles in
       var channel = ScriptedLoopChannel(requests: [
@@ -268,6 +320,60 @@ final class ServiceLoopTests: XCTestCase {
         XCTAssertEqual(
           serviceResponseError(bytes),
           ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0))
+      }
+      XCTAssertEqual(channel.responseHandles[0], [])
+    }
+  }
+
+  func testInvalidStructuredErrorCannotBePublishedAsTheServiceError() {
+    loopBuffers { message, handles in
+      var channel = ScriptedLoopChannel(requests: [
+        LoopRequest(transaction: 100, ordinal: 9, version: 3, body: [1], handles: [])
+      ])
+      var handler = InvalidErrorLoopHandler()
+      let report = ServiceLoop.run(
+        channel: &channel, handler: &handler, message: message, handles: handles)
+
+      XCTAssertEqual(report.errors, 1)
+      XCTAssertEqual(report.replies, 1)
+      XCTAssertEqual(channel.responses.count, 1)
+      let response = channel.responses[0]
+      XCTAssertEqual(response.count, 40)
+      XCTAssertEqual(littleEndian64(response, at: 0), 100)
+      XCTAssertEqual(littleEndian64(response, at: 8), 9)
+      response.withUnsafeBytes { bytes in
+        // The malformed generated error never reaches the wire. The exact
+        // substitute is Unsupported, the same refusal as every other handler
+        // answer that violates the loop's output contract.
+        XCTAssertEqual(
+          serviceResponseError(bytes),
+          ServiceWireError(code: 10, subsystem: 0, flags: 0, detail: 0))
+      }
+      XCTAssertEqual(channel.responseHandles[0], [])
+    }
+  }
+
+  func testInvalidHandlerAnswerCannotPublishMalformedResponse() {
+    loopBuffers { message, handles in
+      var channel = ScriptedLoopChannel(requests: [
+        LoopRequest(transaction: 100, ordinal: 9, version: 3, body: [1], handles: [])
+      ])
+      var handler = InvalidAnswerLoopHandler()
+      let report = ServiceLoop.run(
+        channel: &channel, handler: &handler, message: message, handles: handles)
+
+      XCTAssertEqual(report.errors, 1)
+      XCTAssertEqual(report.replies, 1)
+      XCTAssertEqual(channel.responses.count, 1)
+      let response = channel.responses[0]
+      XCTAssertEqual(response.count, 40)
+      XCTAssertEqual(littleEndian64(response, at: 0), 100)
+      XCTAssertEqual(littleEndian64(response, at: 8), 9)
+      XCTAssertEqual(littleEndian32(response, at: 16), 3)
+      response.withUnsafeBytes { bytes in
+        XCTAssertEqual(
+          serviceResponseError(bytes),
+          ServiceWireError(code: 10, subsystem: 0, flags: 0, detail: 0))
       }
       XCTAssertEqual(channel.responseHandles[0], [])
     }

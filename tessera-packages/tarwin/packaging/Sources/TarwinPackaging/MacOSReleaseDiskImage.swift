@@ -26,9 +26,10 @@ public struct MacOSReleaseDiskImageReport: Equatable {
 
 /// What end-to-end validation of a macOS release disk image established about
 /// the artifact itself in addition to the authenticated release it carries.
-/// `imageDigest` is produced in the same ordered media/XML/trailer pass whose
-/// bytes transport validation checked, so audit evidence never reopens the
-/// mutable image after validation to rediscover its subject.
+/// `imageDigest` is accumulated while exact validation compares the presented
+/// artifact with the deterministic reproduction of its authenticated release,
+/// so audit evidence never reopens the mutable image after validation to
+/// rediscover its subject.
 public struct MacOSReleaseDiskImageValidationReport: Equatable {
   public var release: TrainReleaseLayoutReport
   public var imageBytes: UInt64
@@ -486,19 +487,15 @@ private func checkedMacOSDiskImageRange(
 
 private func validateMacOSUDIFContainer(
   medium: RecoveryVolumeImageFile, path: String
-) throws -> (mediaBytes: UInt64, sectorCount: UInt64, xmlLength: UInt64, imageDigest: Digest256) {
+) throws -> (mediaBytes: UInt64, sectorCount: UInt64, xmlLength: UInt64) {
   let range = try checkedMacOSDiskImageRange(medium: medium, path: path)
   var crc = MacOSDiskCRC32()
-  var imageHash = SHA256()
   var position: UInt64 = 0
   while position < range.mediaBytes {
     let amount = min(UInt64(macOSDiskCopyChunkBytes), range.mediaBytes - position)
     guard let bytes = medium.read(at: position, count: Int(amount)), UInt64(bytes.count) == amount
     else { throw MacOSReleaseDiskImageError.unreadable(path) }
-    bytes.withUnsafeBytes { raw in
-      crc.update(raw)
-      imageHash.update(raw)
-    }
+    bytes.withUnsafeBytes { crc.update($0) }
     position += amount
   }
   let mediaCRC = crc.finish()
@@ -512,7 +509,6 @@ private func validateMacOSUDIFContainer(
   guard xml == expectedXML else {
     throw MacOSReleaseDiskImageError.malformedImage("noncanonical UDIF block table")
   }
-  xml.withUnsafeBytes { imageHash.update($0) }
   let trailer = medium.read(
     at: medium.byteCount - UInt64(macOSUDIFTrailerBytes), count: macOSUDIFTrailerBytes) ?? []
   let expectedTrailer = macOSUDIFTrailer(
@@ -522,8 +518,7 @@ private func validateMacOSUDIFContainer(
   guard trailer == expectedTrailer else {
     throw MacOSReleaseDiskImageError.malformedImage("UDIF checksums or trailer")
   }
-  trailer.withUnsafeBytes { imageHash.update($0) }
-  return (range.mediaBytes, range.sectorCount, range.xmlLength, imageHash.finish())
+  return (range.mediaBytes, range.sectorCount, range.xmlLength)
 }
 
 private func requireZeroMacOSDiskBytes(
@@ -675,6 +670,29 @@ private func checkMacOSDiskImageGeometry(
   else { throw MacOSReleaseDiskImageError.malformedImage("noncanonical disk geometry") }
 }
 
+/// Reproduce the deterministic UDIF image implied by the authenticated
+/// release tree and require the presented artifact to be exactly those bytes.
+/// Container, partition, FAT and namespace validation prove consumability;
+/// this comparison closes the remaining namespace for foreign slack,
+/// allocation-order or metadata bytes that a merely equivalent filesystem
+/// image could carry. The digest returned by the comparison is therefore the
+/// digest of the artifact validation itself accepted.
+private func checkExactMacOSReleaseDiskImage(
+  _ image: String, release root: URL, inventory: TrainReleaseInventory
+) throws -> (bytes: UInt64, digest: Digest256) {
+  let work = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: work) }
+  do { try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true) }
+  catch { throw MacOSReleaseDiskImageError.unwritable(work.path) }
+  let reproduced = work.appendingPathComponent("release.dmg")
+  _ = try writeMacOSReleaseDiskImage(release: root, inventory: inventory, output: reproduced.path)
+  guard let facts = exactPackagingFileBytesAndDigest(
+    reproduced, URL(fileURLWithPath: image, isDirectory: false))
+  else { throw MacOSReleaseDiskImageError.malformedImage("non-canonical deterministic bytes") }
+  return facts
+}
+
 /// Stage a complete release layout as a canonical read-only macOS UDIF
 /// disk image. Validation of the release finishes before the staging file is
 /// created, and each artifact's digest is recomputed in the same pass that
@@ -708,8 +726,10 @@ func stageMacOSTrainReleaseDiskImage(
 
 /// Validate a canonical macOS UDIF release disk image end to end. The UDIF
 /// structure and checksums are exact, the MBR and zero padding are canonical,
-/// the FAT structure and root namespace are exact, and the extracted release
-/// then passes the complete installation-trust release validation.
+/// the FAT structure and root namespace are exact, the extracted release
+/// passes the complete installation-trust release validation, and the whole
+/// presented artifact byte-for-byte equals the deterministic image that
+/// authenticated release implies.
 @discardableResult
 public func validateMacOSTrainReleaseDiskImage(
   path: String, options: TrainPublicationValidationOptions
@@ -727,8 +747,10 @@ public func validateMacOSTrainReleaseDiskImage(
   let report = try validateTrainReleaseLayout(release: extraction.path, options: options)
   try checkMacOSDiskImageGeometry(
     medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
+  let artifact = try checkExactMacOSReleaseDiskImage(
+    path, release: extraction, inventory: report.inventory)
   return MacOSReleaseDiskImageValidationReport(
-    release: report, imageBytes: medium.byteCount, imageDigest: range.imageDigest)
+    release: report, imageBytes: artifact.bytes, imageDigest: artifact.digest)
 }
 
 /// Disk-image validation with an already composed authority and recovery
@@ -753,16 +775,19 @@ func validateMacOSTrainReleaseDiskImage(
     authenticateRecovery: authenticateRecovery)
   try checkMacOSDiskImageGeometry(
     medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
+  let artifact = try checkExactMacOSReleaseDiskImage(
+    path, release: extraction, inventory: report.inventory)
   return MacOSReleaseDiskImageValidationReport(
-    release: report, imageBytes: medium.byteCount, imageDigest: range.imageDigest)
+    release: report, imageBytes: artifact.bytes, imageDigest: artifact.digest)
 }
 
 /// Materialize a canonical macOS UDIF release disk image as its release
 /// layout. The image's container, partition, FAT volume and object namespace
 /// are validated while it is copied into a private sibling of `output`; that
-/// exact tree then authenticates end to end and the canonical disk geometry
-/// is checked against its authenticated inventory before the tree is
-/// synchronized and renamed into place.
+/// exact tree then authenticates end to end, the canonical disk geometry is
+/// checked against its authenticated inventory, and the presented artifact
+/// must reproduce the deterministic bytes that tree implies before the tree
+/// is synchronized and renamed into place.
 @discardableResult
 public func materializeMacOSTrainReleaseDiskImage(
   path: String, output: String, options: TrainPublicationValidationOptions
@@ -782,6 +807,8 @@ public func materializeMacOSTrainReleaseDiskImage(
       let report = try validateTrainReleaseLayout(release: $0, options: options)
       try checkMacOSDiskImageGeometry(
         medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
+      _ = try checkExactMacOSReleaseDiskImage(
+        path, release: URL(fileURLWithPath: $0, isDirectory: true), inventory: report.inventory)
       return report
     })
 }
@@ -810,6 +837,8 @@ func materializeMacOSTrainReleaseDiskImage(
         authenticateRecovery: authenticateRecovery)
       try checkMacOSDiskImageGeometry(
         medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
+      _ = try checkExactMacOSReleaseDiskImage(
+        path, release: URL(fileURLWithPath: $0, isDirectory: true), inventory: report.inventory)
       return report
     })
 }

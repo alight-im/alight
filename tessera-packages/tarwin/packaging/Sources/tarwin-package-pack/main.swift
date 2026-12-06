@@ -56,7 +56,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack bootimagecheck --package <archive> --image <volume-image>
+         tarwin-package-pack bootimagecheck --package <archive> --image <volume-image> [--evidence <tvv>]
            --recovery-boot-set <archive> --recovery-signature <signature>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
@@ -68,7 +68,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack bootdiskcheck --package <archive> --image <disk-image>
+         tarwin-package-pack bootdiskcheck --package <archive> --image <disk-image> [--evidence <tvv>]
            --recovery-boot-set <archive> --recovery-signature <signature>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
@@ -129,7 +129,10 @@ let usageText = """
          tarwin-package-pack evidencecheck --evidence <tvv>
            (--package <archive> | --release <release-directory> |
             --release-archive <zip> | --release-disk-image <release.dmg> |
-            --release-bundle <bundle>)
+            --release-bundle <bundle> |
+            --image <recovery-image> --package <archive>
+            --recovery-boot-set <archive> --recovery-signature <signature> |
+            --package <archive> --mirror <mirror-root>)
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -139,7 +142,7 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
-         tarwin-package-pack mirrorlayoutcheck --package <archive> --mirror <mirror-root>
+         tarwin-package-pack mirrorlayoutcheck --package <archive> --mirror <mirror-root> [--evidence <tvv>]
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -401,18 +404,29 @@ if pendingMirrorReleasePrefix != nil {
 if evidencePath != nil,
   ![
     "validate", "releasecheck", "macosarchivecheck", "macosimagecheck",
-    "releasebundlecheck", "evidencecheck",
+    "releasebundlecheck", "bootimagecheck", "bootdiskcheck", "mirrorlayoutcheck",
+    "mediacheck", "bootmediacheck", "evidencecheck",
   ].contains(mode)
 {
   stop(2, "--evidence is valid only for offline artifact validation commands")
 }
 if mode == "evidencecheck" {
-  let subjects = [
-    package != nil, releasePath != nil, releaseArchivePath != nil,
-    releaseDiskImagePath != nil, releaseBundlePath != nil,
-  ]
-  guard subjects.filter({ $0 }).count == 1 else {
+  let subjects = imagePath == nil
+    ? [
+      package != nil, releasePath != nil, releaseArchivePath != nil,
+      releaseDiskImagePath != nil, releaseBundlePath != nil,
+    ]
+    : [
+      releasePath != nil, releaseArchivePath != nil,
+      releaseDiskImagePath != nil, releaseBundlePath != nil,
+    ]
+  guard subjects.filter({ $0 }).count == (imagePath == nil ? 1 : 0) else {
     stop(2, "evidencecheck needs exactly one validation subject")
+  }
+  if imagePath != nil,
+    package == nil || recoveryBootSetPath == nil || recoverySignaturePath == nil
+  {
+    stop(2, "recovery image evidencecheck needs its package and recovery boot-set inputs")
   }
 }
 
@@ -466,6 +480,11 @@ func operationName(_ operation: TrainValidationEvidenceOperation) -> String {
   case .macOSArchive: return "macOS ZIP64 transport"
   case .macOSDiskImage: return "macOS UDIF transport"
   case .releaseBundle: return "release bundle"
+  case .recoveryVolumeImage: return "recovery volume image"
+  case .recoveryDiskImage: return "recovery disk image"
+  case .mirrorLayout: return "mirror layout"
+  case .carriedRecoveryMedia: return "carried recovery media"
+  case .bootableRecoveryMedia: return "bootable recovery media"
   }
 }
 
@@ -554,6 +573,7 @@ func printMirrorLayoutReport(_ report: TrainMirrorLayoutReport) {
   printReport(report.train)
   print("mirror objects \(report.objects)")
   print("mirror bytes \(report.bytes)")
+  print("mirror tree digest \(hex(report.treeDigest))")
 }
 
 func printMirrorReleaseReport(_ report: TrainMirrorReleaseReport) {
@@ -678,8 +698,17 @@ do {
       try stageTrainRecoveryMedia(package: package, output: output, options: validationOptions()))
   case "mediacheck":
     guard let package, let mediaPath else { usage() }
-    printReport(
-      try validateTrainRecoveryMedia(package: package, media: mediaPath, options: validationOptions()))
+    let options = validationOptions()
+    if evidencePath != nil {
+      let report = try validateTrainRecoveryMediaArtifact(
+        package: package, media: mediaPath, options: options)
+      printReport(report.train)
+      try emitRequestedEvidence(
+        makeTrainRecoveryMediaValidationEvidence(report: report, options: options))
+    } else {
+      printReport(
+        try validateTrainRecoveryMedia(package: package, media: mediaPath, options: options))
+    }
   case "bootmedia":
     guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
@@ -691,11 +720,22 @@ do {
   case "bootmediacheck":
     guard let package, let mediaPath, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
-    printBootableReport(
-      try validateBootableRecoveryMedia(
+    let options = validationOptions()
+    if evidencePath != nil {
+      let report = try validateBootableRecoveryMediaArtifact(
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, media: mediaPath,
-        options: validationOptions()))
+        options: options)
+      printBootableReport(report.media)
+      try emitRequestedEvidence(
+        makeBootableRecoveryMediaValidationEvidence(report: report, options: options))
+    } else {
+      printBootableReport(
+        try validateBootableRecoveryMedia(
+          package: package, recoveryBootSet: recoveryBootSetPath,
+          recoverySignature: recoverySignaturePath, media: mediaPath,
+          options: options))
+    }
   case "bootimage":
     guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
@@ -707,11 +747,22 @@ do {
   case "bootimagecheck":
     guard let package, let imagePath, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
-    printBootableReport(
-      try validateBootableRecoveryVolumeImage(
+    let options = validationOptions()
+    if evidencePath != nil {
+      let report = try validateBootableRecoveryVolumeImageArtifact(
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, image: imagePath,
-        options: validationOptions()))
+        options: options)
+      printBootableReport(report.media)
+      try emitRequestedEvidence(
+        makeBootableRecoveryVolumeImageValidationEvidence(report: report, options: options))
+    } else {
+      printBootableReport(
+        try validateBootableRecoveryVolumeImage(
+          package: package, recoveryBootSet: recoveryBootSetPath,
+          recoverySignature: recoverySignaturePath, image: imagePath,
+          options: options))
+    }
   case "bootdisk":
     guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
@@ -723,11 +774,22 @@ do {
   case "bootdiskcheck":
     guard let package, let imagePath, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
-    printBootableReport(
-      try validateBootableRecoveryDiskImage(
+    let options = validationOptions()
+    if evidencePath != nil {
+      let report = try validateBootableRecoveryDiskImageArtifact(
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, image: imagePath,
-        options: validationOptions()))
+        options: options)
+      printBootableReport(report.media)
+      try emitRequestedEvidence(
+        makeBootableRecoveryDiskImageValidationEvidence(report: report, options: options))
+    } else {
+      printBootableReport(
+        try validateBootableRecoveryDiskImage(
+          package: package, recoveryBootSet: recoveryBootSetPath,
+          recoverySignature: recoverySignaturePath, image: imagePath,
+          options: options))
+    }
   case "release":
     guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
@@ -810,7 +872,7 @@ do {
     let expected: TrainValidationEvidence
     switch retained.operation {
     case .trainPackage:
-      guard let package else { usage() }
+      guard imagePath == nil, let package else { usage() }
       let report = try validateTrainPackageArtifact(path: package, options: options)
       expected = try makeTrainPackageValidationEvidence(report: report, options: options)
     case .releaseLayout:
@@ -829,6 +891,40 @@ do {
       guard let releaseBundlePath else { usage() }
       let report = try validateTrainReleaseBundle(bundle: releaseBundlePath, options: options)
       expected = try makeTrainReleaseBundleValidationEvidence(report: report, options: options)
+    case .recoveryVolumeImage:
+      guard let imagePath, let package, let recoveryBootSetPath, let recoverySignaturePath
+      else { usage() }
+      let report = try validateBootableRecoveryVolumeImageArtifact(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, image: imagePath, options: options)
+      expected = try makeBootableRecoveryVolumeImageValidationEvidence(
+        report: report, options: options)
+    case .recoveryDiskImage:
+      guard let imagePath, let package, let recoveryBootSetPath, let recoverySignaturePath
+      else { usage() }
+      let report = try validateBootableRecoveryDiskImageArtifact(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, image: imagePath, options: options)
+      expected = try makeBootableRecoveryDiskImageValidationEvidence(
+        report: report, options: options)
+    case .mirrorLayout:
+      guard imagePath == nil, let package, let mirrorLayoutPath else { usage() }
+      let report = try validateTrainMirrorLayout(
+        package: package, mirror: mirrorLayoutPath, options: options)
+      expected = try makeTrainMirrorLayoutValidationEvidence(report: report, options: options)
+    case .carriedRecoveryMedia:
+      guard imagePath == nil, let package, let mediaPath else { usage() }
+      let report = try validateTrainRecoveryMediaArtifact(
+        package: package, media: mediaPath, options: options)
+      expected = try makeTrainRecoveryMediaValidationEvidence(report: report, options: options)
+    case .bootableRecoveryMedia:
+      guard imagePath == nil, let package, let mediaPath,
+        let recoveryBootSetPath, let recoverySignaturePath
+      else { usage() }
+      let report = try validateBootableRecoveryMediaArtifact(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, media: mediaPath, options: options)
+      expected = try makeBootableRecoveryMediaValidationEvidence(report: report, options: options)
     }
     printValidationEvidence(try checkTrainValidationEvidence(path: evidencePath, expected: expected))
   case "mirrorstage":
@@ -838,9 +934,14 @@ do {
         package: package, output: output, options: validationOptions()))
   case "mirrorlayoutcheck":
     guard let package, let mirrorLayoutPath else { usage() }
-    printMirrorLayoutReport(
-      try validateTrainMirrorLayout(
-        package: package, mirror: mirrorLayoutPath, options: validationOptions()))
+    let options = validationOptions()
+    let report = try validateTrainMirrorLayout(
+      package: package, mirror: mirrorLayoutPath, options: options)
+    printMirrorLayoutReport(report)
+    if evidencePath != nil {
+      try emitRequestedEvidence(
+        makeTrainMirrorLayoutValidationEvidence(report: report, options: options))
+    }
   case "mirrorrelease":
     guard let output else { usage() }
     printMirrorReleaseReport(

@@ -695,6 +695,7 @@ final class MirrorValidationTests: XCTestCase {
       package: fixture.archive, output: output, authority: fixture.authority)
     XCTAssertEqual(staged.objects, 16)
     XCTAssertEqual(staged.bytes, fixture.objectBytes)
+    XCTAssertNotEqual(staged.treeDigest, .zero)
     XCTAssertEqual(try mirrorTreeFiles(URL(fileURLWithPath: output)), fixture.objects)
 
     let checked = try validateTrainMirrorLayout(

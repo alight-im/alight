@@ -469,6 +469,49 @@ func checkBootableDiskImage(
     recoveryArchive: recoveryArchive, recoverySignature: recoverySignature)
 }
 
+/// What end-to-end validation of a deterministic physical recovery disk
+/// image established about the artifact itself in addition to the
+/// authenticated train and recovery boot set it carries. The digest is
+/// accumulated by the exact reproduction comparison pass rather than by a
+/// later unbound read of the mutable image path.
+public struct BootableRecoveryDiskImageValidationReport: Equatable {
+  public var media: BootableRecoveryMediaReport
+  public var imageBytes: UInt64
+  public var imageDigest: Digest256
+
+  public init(
+    media: BootableRecoveryMediaReport, imageBytes: UInt64, imageDigest: Digest256
+  ) {
+    self.media = media
+    self.imageBytes = imageBytes
+    self.imageDigest = imageDigest
+  }
+}
+
+/// Reproduce the deterministic GPT disk image implied by authenticated
+/// inputs and require the presented artifact to be exactly those bytes. The
+/// structural GPT/FAT check proves consumability; this comparison closes the
+/// remaining namespace for foreign slack, allocation-order or metadata bytes
+/// that a merely equivalent filesystem image could carry.
+private func checkExactRecoveryDiskImage(
+  _ image: String, against publication: URL,
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8]), systemRoot: Digest256
+) throws -> (bytes: UInt64, digest: Digest256) {
+  let work = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: work) }
+  do { try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true) }
+  catch { throw TrainRecoveryMediaError.unwritable(work.path) }
+  let reproduced = work.appendingPathComponent("recovery-disk.img")
+  try stageRecoveryDiskImage(
+    from: publication, output: reproduced.path, recoveryBootSet: recoveryBootSet,
+    systemRoot: systemRoot)
+  guard let facts = exactPackagingFileBytesAndDigest(
+    reproduced, URL(fileURLWithPath: image, isDirectory: false))
+  else { throw TrainRecoveryMediaError.invalidDiskImage("non-canonical deterministic bytes") }
+  return facts
+}
+
 /// Stage a complete physical recovery disk image. The partition is the
 /// authenticated recovery volume of `bootimage`, but firmware reaches it as
 /// an EFI system partition of a whole disk rather than as a bare volume.
@@ -490,13 +533,17 @@ public func stageBootableRecoveryDiskImage(
   }
 }
 
-/// Validate a complete physical recovery disk image end to end.
+/// Validate a complete physical recovery disk image end to end and return
+/// the artifact facts established by validation. Besides authenticating the
+/// inputs and checking the GPT, partition and recovery namespace, validation
+/// requires the presented image to reproduce the exact deterministic bytes
+/// those authenticated inputs imply.
 @discardableResult
-public func validateBootableRecoveryDiskImage(
+public func validateBootableRecoveryDiskImageArtifact(
   package path: String, recoveryBootSet archivePath: String,
   recoverySignature signaturePath: String, image: String,
   options: TrainPublicationValidationOptions
-) throws -> BootableRecoveryMediaReport {
+) throws -> BootableRecoveryDiskImageValidationReport {
   let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
@@ -510,8 +557,26 @@ public func validateBootableRecoveryDiskImage(
       medium: medium, image: image, against: extraction,
       recoveryArchive: input.archive, recoverySignature: input.signature,
       recoveryBootSet: input, systemRoot: report.systemRoot)
-    return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
+    let artifact = try checkExactRecoveryDiskImage(
+      image, against: extraction, recoveryBootSet: input, systemRoot: report.systemRoot)
+    return BootableRecoveryDiskImageValidationReport(
+      media: BootableRecoveryMediaReport(train: report, bootSet: bootSet),
+      imageBytes: artifact.bytes, imageDigest: artifact.digest)
   }
+}
+
+/// Validate a complete physical recovery disk image end to end. This is the
+/// media report form of `validateBootableRecoveryDiskImageArtifact` for
+/// callers that do not retain artifact-validation evidence.
+@discardableResult
+public func validateBootableRecoveryDiskImage(
+  package path: String, recoveryBootSet archivePath: String,
+  recoverySignature signaturePath: String, image: String,
+  options: TrainPublicationValidationOptions
+) throws -> BootableRecoveryMediaReport {
+  try validateBootableRecoveryDiskImageArtifact(
+    package: path, recoveryBootSet: archivePath, recoverySignature: signaturePath,
+    image: image, options: options).media
 }
 
 /// Disk-image staging with an already composed train authority and
@@ -536,15 +601,15 @@ func stageBootableRecoveryDiskImage(
   }
 }
 
-/// Disk-image validation with an already composed train authority and
-/// authentication boundary.
+/// Disk-image artifact validation with an already composed train authority
+/// and authentication boundary.
 @discardableResult
-func validateBootableRecoveryDiskImage(
+func validateBootableRecoveryDiskImageArtifact(
   package path: String, recoveryBootSet archivePath: String,
   recoverySignature signaturePath: String, image: String,
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
   authenticateRecovery: RecoveryBootSetAuthentication
-) throws -> BootableRecoveryMediaReport {
+) throws -> BootableRecoveryDiskImageValidationReport {
   let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
@@ -558,6 +623,25 @@ func validateBootableRecoveryDiskImage(
       medium: medium, image: image, against: extraction,
       recoveryArchive: input.archive, recoverySignature: input.signature,
       recoveryBootSet: input, systemRoot: report.systemRoot)
-    return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
+    let artifact = try checkExactRecoveryDiskImage(
+      image, against: extraction, recoveryBootSet: input, systemRoot: report.systemRoot)
+    return BootableRecoveryDiskImageValidationReport(
+      media: BootableRecoveryMediaReport(train: report, bootSet: bootSet),
+      imageBytes: artifact.bytes, imageDigest: artifact.digest)
   }
+}
+
+/// Disk-image validation with an already composed train authority and
+/// authentication boundary.
+@discardableResult
+func validateBootableRecoveryDiskImage(
+  package path: String, recoveryBootSet archivePath: String,
+  recoverySignature signaturePath: String, image: String,
+  authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
+  authenticateRecovery: RecoveryBootSetAuthentication
+) throws -> BootableRecoveryMediaReport {
+  try validateBootableRecoveryDiskImageArtifact(
+    package: path, recoveryBootSet: archivePath, recoverySignature: signaturePath,
+    image: image, authority: authority, securityFloor: securityFloor,
+    authenticateRecovery: authenticateRecovery).media
 }

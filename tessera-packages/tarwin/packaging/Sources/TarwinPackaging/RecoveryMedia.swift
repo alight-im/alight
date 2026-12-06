@@ -79,6 +79,40 @@ public struct BootableRecoveryMediaReport: Equatable {
   }
 }
 
+/// What end-to-end carried-media validation established about the exact media
+/// object tree in addition to the authenticated train. The digest is over a
+/// canonical transcript of every contract object path, size and byte in the
+/// order validation compares them; ignored macOS metadata never enters it.
+public struct TrainRecoveryMediaValidationReport: Equatable {
+  public var train: TrainPublicationReport
+  public var mediaBytes: UInt64
+  public var mediaDigest: Digest256
+
+  public init(train: TrainPublicationReport, mediaBytes: UInt64, mediaDigest: Digest256) {
+    self.train = train
+    self.mediaBytes = mediaBytes
+    self.mediaDigest = mediaDigest
+  }
+}
+
+/// What end-to-end bootable-media validation established about the exact
+/// recovery object tree in addition to the authenticated train and recovery
+/// boot set. The digest is the canonical transcript of the recovery pair and
+/// all ten train objects validation compared byte for byte.
+public struct BootableRecoveryMediaValidationReport: Equatable {
+  public var media: BootableRecoveryMediaReport
+  public var mediaBytes: UInt64
+  public var mediaDigest: Digest256
+
+  public init(
+    media: BootableRecoveryMediaReport, mediaBytes: UInt64, mediaDigest: Digest256
+  ) {
+    self.media = media
+    self.mediaBytes = mediaBytes
+    self.mediaDigest = mediaDigest
+  }
+}
+
 /// The first way staging or checking carried media fails its layout
 /// contract.
 public enum TrainRecoveryMediaError: Error, Equatable, CustomStringConvertible {
@@ -304,7 +338,54 @@ private func macOSMediaMetadata(_ name: String) -> Bool {
   name == ".DS_Store" || name.hasPrefix("._")
 }
 
-private func exactFileBytes(_ first: URL, _ second: URL) -> Bool {
+/// Canonical transcript builder for exact recovery-media validation. The
+/// transcript is domain-separated from package and mirror digests, frames the
+/// object count, then frames every path and declared size before streaming
+/// that object's bytes into the same digest. It exists only while validation
+/// is succeeding, so bytes read before a later mismatch never become evidence.
+private final class RecoveryMediaTranscript {
+  private var hash = SHA256()
+  private let objectCount: UInt64
+  private var objects: UInt64 = 0
+  private(set) var bytes: UInt64 = 0
+
+  init(domain: String, objectCount: Int) {
+    self.objectCount = UInt64(objectCount)
+    appendBytes(Array(domain.utf8))
+    appendWord(self.objectCount)
+  }
+
+  private func appendWord(_ value: UInt64) {
+    var frame = [UInt8](repeating: 0, count: 8)
+    for index in 0..<8 { frame[index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
+    appendBytes(frame)
+  }
+
+  private func appendBytes(_ bytes: [UInt8]) {
+    bytes.withUnsafeBytes { hash.update($0) }
+  }
+
+  func beginObject(path: String, size: UInt64) {
+    let pathBytes = Array(path.utf8)
+    appendWord(UInt64(pathBytes.count))
+    appendBytes(pathBytes)
+    appendWord(size)
+    objects += 1
+  }
+
+  func appendObjectBytes(_ piece: Data) {
+    piece.withUnsafeBytes { hash.update($0) }
+    bytes += UInt64(piece.count)
+  }
+
+  func finish() -> (bytes: UInt64, digest: Digest256) {
+    (bytes, hash.finish())
+  }
+}
+
+private func exactFileBytes(
+  _ first: URL, _ second: URL, transcript: RecoveryMediaTranscript
+) -> Bool {
   guard let firstSize = objectSize(first), let secondSize = objectSize(second),
     firstSize == secondSize,
     let left = try? FileHandle(forReadingFrom: first),
@@ -321,13 +402,16 @@ private func exactFileBytes(_ first: URL, _ second: URL) -> Bool {
     else { return false }
     if leftPiece.isEmpty { return true }
     if leftPiece != rightPiece { return false }
+    transcript.appendObjectBytes(leftPiece)
   }
 }
 
 /// Compare a carried object with the exact authenticated input bytes in one
 /// streaming pass. Recovery boot-set objects are small enough for release
 /// tools to hold as inputs, while the large train images stay file-to-file.
-private func exactFileContents(_ file: URL, _ expected: [UInt8]) -> Bool {
+private func exactFileContents(
+  _ file: URL, _ expected: [UInt8], transcript: RecoveryMediaTranscript
+) -> Bool {
   guard let size = objectSize(file), size == UInt64(expected.count),
     let handle = try? FileHandle(forReadingFrom: file)
   else { return false }
@@ -338,6 +422,7 @@ private func exactFileContents(_ file: URL, _ expected: [UInt8]) -> Bool {
     guard let piece = try? readChunk(handle, count: amount), piece.count == amount
     else { return false }
     if [UInt8](piece) != Array(expected[offset..<(offset + amount)]) { return false }
+    transcript.appendObjectBytes(piece)
     offset += amount
   }
   return true
@@ -347,7 +432,9 @@ private func exactFileContents(_ file: URL, _ expected: [UInt8]) -> Bool {
 /// ignoring only the metadata names macOS is known to add, and that every
 /// object is byte-identical to the authenticated publication extracted from
 /// the package.
-private func checkMediaTree(_ media: URL, against publication: URL) throws {
+private func checkMediaTree(
+  _ media: URL, against publication: URL, transcript: RecoveryMediaTranscript
+) throws {
   let train = mediaTrainURL(media)
   guard regularDirectory(train),
     let names = try? FileManager.default.contentsOfDirectory(atPath: train.path)
@@ -379,7 +466,9 @@ private func checkMediaTree(_ media: URL, against publication: URL) throws {
     guard carriedSize <= trainRecoveryMediaMaximumFileBytes else {
       throw TrainRecoveryMediaError.objectTooLarge(path)
     }
-    guard exactFileBytes(publication.appendingPathComponent(name), carried)
+    transcript.beginObject(path: path, size: carriedSize)
+    guard exactFileBytes(
+      publication.appendingPathComponent(name), carried, transcript: transcript)
     else { throw TrainRecoveryMediaError.objectMismatch(path) }
   }
 }
@@ -390,7 +479,8 @@ private func checkMediaTree(_ media: URL, against publication: URL) throws {
 /// names may appear.
 private func checkBootableMediaTree(
   _ media: URL, against publication: URL,
-  recoveryArchive: [UInt8], recoverySignature: [UInt8]
+  recoveryArchive: [UInt8], recoverySignature: [UInt8],
+  transcript: RecoveryMediaTranscript
 ) throws {
   let tarwin = mediaTarwinURL(media)
   guard regularDirectory(tarwin),
@@ -428,7 +518,8 @@ private func checkBootableMediaTree(
   guard archiveSize <= trainRecoveryMediaMaximumFileBytes else {
     throw TrainRecoveryMediaError.objectTooLarge(recoveryBootSetArchiveMediaPath)
   }
-  guard exactFileContents(archiveURL, recoveryArchive) else {
+  transcript.beginObject(path: recoveryBootSetArchiveMediaPath, size: archiveSize)
+  guard exactFileContents(archiveURL, recoveryArchive, transcript: transcript) else {
     throw TrainRecoveryMediaError.objectMismatch(recoveryBootSetArchiveMediaPath)
   }
   let signatureURL = mediaObjectURL(media, recoveryBootSetSignatureMediaPath)
@@ -438,10 +529,11 @@ private func checkBootableMediaTree(
   guard signatureSize <= trainRecoveryMediaMaximumFileBytes else {
     throw TrainRecoveryMediaError.objectTooLarge(recoveryBootSetSignatureMediaPath)
   }
-  guard exactFileContents(signatureURL, recoverySignature) else {
+  transcript.beginObject(path: recoveryBootSetSignatureMediaPath, size: signatureSize)
+  guard exactFileContents(signatureURL, recoverySignature, transcript: transcript) else {
     throw TrainRecoveryMediaError.objectMismatch(recoveryBootSetSignatureMediaPath)
   }
-  try checkMediaTree(media, against: publication)
+  try checkMediaTree(media, against: publication, transcript: transcript)
 }
 
 private func mediaInputBytes(_ path: String) throws -> [UInt8] {
@@ -493,6 +585,28 @@ public func stageTrainRecoveryMedia(
   }
 }
 
+/// Validate carried media against a train package end to end and return the
+/// authenticated train together with size and canonical digest evidence for
+/// the exact object tree that validation compared byte for byte. macOS Finder
+/// metadata names in that directory are ignored because recovery never
+/// interprets them; every other foreign object is rejected before evidence
+/// can be produced.
+@discardableResult
+public func validateTrainRecoveryMediaArtifact(
+  package path: String, media: String, options: TrainPublicationValidationOptions
+) throws -> TrainRecoveryMediaValidationReport {
+  try withValidatedTrainPackage(path: path, options: options) { extraction, report in
+    let transcript = RecoveryMediaTranscript(
+      domain: "TARWIN-carried-recovery-media\u{0}", objectCount: trainRecoveryMediaObjectNames.count)
+    try checkMediaTree(
+      URL(fileURLWithPath: media, isDirectory: true), against: extraction,
+      transcript: transcript)
+    let subject = transcript.finish()
+    return TrainRecoveryMediaValidationReport(
+      train: report, mediaBytes: subject.bytes, mediaDigest: subject.digest)
+  }
+}
+
 /// Validate carried media against a train package end to end: the archive
 /// authenticates, and the media's train directory contains exactly the whole
 /// image objects of both slots byte for byte. macOS Finder metadata names in
@@ -502,10 +616,7 @@ public func stageTrainRecoveryMedia(
 public func validateTrainRecoveryMedia(
   package path: String, media: String, options: TrainPublicationValidationOptions
 ) throws -> TrainPublicationReport {
-  try withValidatedTrainPackage(path: path, options: options) { extraction, report in
-    try checkMediaTree(URL(fileURLWithPath: media, isDirectory: true), against: extraction)
-    return report
-  }
+  try validateTrainRecoveryMediaArtifact(package: path, media: media, options: options).train
 }
 
 /// Stage a complete bootable recovery medium: the authenticated recovery
@@ -529,6 +640,36 @@ public func stageBootableRecoveryMedia(
   }
 }
 
+/// Validate a complete bootable recovery medium end to end and return the
+/// authenticated train and recovery boot set together with size and canonical
+/// digest evidence for the exact media object tree. The supplied recovery
+/// pair authenticates under the same installation trust as the package, and
+/// every byte of the medium's recovery pair and train layout must equal those
+/// authenticated inputs before evidence can be produced.
+@discardableResult
+public func validateBootableRecoveryMediaArtifact(
+  package path: String, recoveryBootSet archivePath: String,
+  recoverySignature signaturePath: String, media: String,
+  options: TrainPublicationValidationOptions
+) throws -> BootableRecoveryMediaValidationReport {
+  let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
+  return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
+    let bootSet = try authenticateRecoveryBootSet(
+      archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
+    let transcript = RecoveryMediaTranscript(
+      domain: "TARWIN-bootable-recovery-media\u{0}", objectCount: trainRecoveryMediaObjectNames.count + 2)
+    try checkBootableMediaTree(
+      URL(fileURLWithPath: media, isDirectory: true), against: extraction,
+      recoveryArchive: input.archive, recoverySignature: input.signature,
+      transcript: transcript)
+    let subject = transcript.finish()
+    return BootableRecoveryMediaValidationReport(
+      media: BootableRecoveryMediaReport(train: report, bootSet: bootSet),
+      mediaBytes: subject.bytes, mediaDigest: subject.digest)
+  }
+}
+
 /// Validate a complete bootable recovery medium end to end. The supplied
 /// recovery pair authenticates under the same installation trust as the
 /// package, and every byte of the medium's recovery pair and train layout
@@ -539,16 +680,9 @@ public func validateBootableRecoveryMedia(
   recoverySignature signaturePath: String, media: String,
   options: TrainPublicationValidationOptions
 ) throws -> BootableRecoveryMediaReport {
-  let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
-  return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
-    let bootSet = try authenticateRecoveryBootSet(
-      archive: input.archive, signature: input.signature, options: options, train: report.train)
-    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
-    try checkBootableMediaTree(
-      URL(fileURLWithPath: media, isDirectory: true), against: extraction,
-      recoveryArchive: input.archive, recoverySignature: input.signature)
-    return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
-  }
+  try validateBootableRecoveryMediaArtifact(
+    package: path, recoveryBootSet: archivePath, recoverySignature: signaturePath,
+    media: media, options: options).media
 }
 
 /// Staging with an already composed train authority. Tests and release
@@ -567,18 +701,37 @@ func stageTrainRecoveryMedia(
   }
 }
 
+/// Carried-media artifact validation with an already composed train
+/// authority. This is the same exact tree comparison and transcript
+/// construction as the public operation, with the authority seam explicit for
+/// tests and release automation.
+@discardableResult
+func validateTrainRecoveryMediaArtifact(
+  package path: String, media: String, authority: TrainPackageAuthority,
+  securityFloor: UInt64 = 0
+) throws -> TrainRecoveryMediaValidationReport {
+  try withValidatedTrainPackage(
+    path: path, authority: authority, securityFloor: securityFloor
+  ) { extraction, report in
+    let transcript = RecoveryMediaTranscript(
+      domain: "TARWIN-carried-recovery-media\u{0}", objectCount: trainRecoveryMediaObjectNames.count)
+    try checkMediaTree(
+      URL(fileURLWithPath: media, isDirectory: true), against: extraction,
+      transcript: transcript)
+    let subject = transcript.finish()
+    return TrainRecoveryMediaValidationReport(
+      train: report, mediaBytes: subject.bytes, mediaDigest: subject.digest)
+  }
+}
+
 /// Carried-media validation with an already composed train authority.
 @discardableResult
 func validateTrainRecoveryMedia(
   package path: String, media: String, authority: TrainPackageAuthority,
   securityFloor: UInt64 = 0
 ) throws -> TrainPublicationReport {
-  try withValidatedTrainPackage(
-    path: path, authority: authority, securityFloor: securityFloor
-  ) { extraction, report in
-    try checkMediaTree(URL(fileURLWithPath: media, isDirectory: true), against: extraction)
-    return report
-  }
+  try validateTrainRecoveryMediaArtifact(
+    package: path, media: media, authority: authority, securityFloor: securityFloor).train
 }
 
 /// Bootable-media staging with an already composed train authority and a
@@ -602,6 +755,35 @@ func stageBootableRecoveryMedia(
   }
 }
 
+/// Bootable-media artifact validation with an already composed train
+/// authority and a recovery-boot-set authentication boundary supplied by the
+/// caller. The result carries the exact tree transcript needed for offline
+/// validation evidence.
+@discardableResult
+func validateBootableRecoveryMediaArtifact(
+  package path: String, recoveryBootSet archivePath: String,
+  recoverySignature signaturePath: String, media: String,
+  authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
+  authenticateRecovery: RecoveryBootSetAuthentication
+) throws -> BootableRecoveryMediaValidationReport {
+  let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
+  return try withValidatedTrainPackage(
+    path: path, authority: authority, securityFloor: securityFloor
+  ) { extraction, report in
+    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    let transcript = RecoveryMediaTranscript(
+      domain: "TARWIN-bootable-recovery-media\u{0}", objectCount: trainRecoveryMediaObjectNames.count + 2)
+    try checkBootableMediaTree(
+      URL(fileURLWithPath: media, isDirectory: true), against: extraction,
+      recoveryArchive: input.archive, recoverySignature: input.signature,
+      transcript: transcript)
+    let subject = transcript.finish()
+    return BootableRecoveryMediaValidationReport(
+      media: BootableRecoveryMediaReport(train: report, bootSet: bootSet),
+      mediaBytes: subject.bytes, mediaDigest: subject.digest)
+  }
+}
+
 /// Bootable-media validation with an already composed train authority and a
 /// recovery-boot-set authentication boundary supplied by the caller.
 @discardableResult
@@ -611,14 +793,8 @@ func validateBootableRecoveryMedia(
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
   authenticateRecovery: RecoveryBootSetAuthentication
 ) throws -> BootableRecoveryMediaReport {
-  let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
-  return try withValidatedTrainPackage(
-    path: path, authority: authority, securityFloor: securityFloor
-  ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
-    try checkBootableMediaTree(
-      URL(fileURLWithPath: media, isDirectory: true), against: extraction,
-      recoveryArchive: input.archive, recoverySignature: input.signature)
-    return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
-  }
+  try validateBootableRecoveryMediaArtifact(
+    package: path, recoveryBootSet: archivePath, recoverySignature: signaturePath,
+    media: media, authority: authority, securityFloor: securityFloor,
+    authenticateRecovery: authenticateRecovery).media
 }

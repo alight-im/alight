@@ -1,0 +1,52 @@
+import DocKit
+
+/// Conceptual guide to Debug-resource exception-lane control and exact
+/// exchange answers.
+@DocPage(title: "Tarwin exception control", path: "tarwin/syscall/exception-control")
+enum ExceptionControlGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Tarwin routes an exception through lanes in a fixed order: the faulting thread, its process, each owning or enclosing job upward, and finally the system crash handler. A lane is useful only when a handler channel is attached to it. The train-private Debug control calls are that attachment boundary: they turn object authority into an exception route without introducing a second public exception object type.
+        """#)
+
+        DocText("Authority and lane selection").docHeading(1).tocID("authority")
+
+        DocText(#"""
+        `Debug.bindException` and `Debug.unbindException` are authorized by object identity: the first handle must be the registered Debug resource, not merely any resource or a handle with the right shape. The subject handle names the lane directly. A thread subject attaches the thread lane, a process subject attaches the process lane and a job subject attaches that job lane. There is no mode integer because an integer could disagree with the object and would need to be checked against the same identity anyway.
+        """#)
+
+        DocText(#"""
+        The subject needs Inspect: the Debug resource is the observability authority, while Inspect proves that the caller names the subject through a handle it may know. The exception channel needs Write because the kernel writes exception offers through it. Replacing a lane is atomic and drops the previous handler reference through the normal object-retirement path; detaching an absent lane is NotFound rather than success.
+        """#)
+
+        DocText("Exact exchanges").docHeading(1).tocID("exchanges")
+
+        DocText(#"""
+        `Debug.answerException` is deliberately separate from the authority-bearing bind operation. The binder has already selected the handler object; the answerer proves it holds that object by presenting a handle with Read. It also presents the faulting thread koid, the never-reused exchange serial and a response. All three pieces of evidence must match one open exchange in the kernel's fixed exchange table. This is what makes answers exactly once under handle duplication, stale messages, concurrent unbind and handler replacement.
+        """#)
+
+        DocText(#"""
+        Response zero means unhandled, one means resume the thread and two means terminate the thread. Any other response word is malformed input before the exchange machinery runs. An unhandled answer is not delivery failure: routing resumes at the next lane in Tarwin's order. A missing or already answered exchange is NotFound, while exhaustion of the bounded lane or exchange slabs is OutOfMemory rather than a handle-table error.
+        """#)
+
+        DocText("Ownership boundaries").docHeading(1).tocID("ownership")
+
+        DocText(#"""
+        The provider validates wire arity, response encoding and error numbering. `KernelTaskContext` resolves handles atomically enough to keep type and rights tied to one publication, constructs the lane from the pinned subject object and delegates all lane and exchange ownership to `KernelExceptionSpace`. The space owns reference counting, replacement, destruction-time removal, sleeping and waking. No operation scans unrelated lanes, processes or exchanges: cost is a constant number of handle lookups plus hashed lane or exchange lookup.
+        """#)
+
+        DocText(#"""
+        The system crash-handler lane is not part of this Debug interface. Boot binds it as a kernel entry because its authority is the kernel's own failure policy, not a user-held Debug resource. `Crash.setReporter` likewise remains the process fatal-fault reporting path: it may observe a crash after exception routing, but it is not a debugger attachment and cannot resume or terminate the faulting thread.
+        """#)
+
+        DocText("Exception event wire contract").docHeading(1).tocID("wire-contract")
+
+        DocText(#"""
+        An offer placed on a lane's channel is a channel wire-format-v1 event named `TarwinException/offer`. Its transaction word is the never-reused exchange serial, the same evidence later presented to `Debug.answerException`. The body carries the cause, lane, optional TIR runtime code, faulting thread and process identities, faulting address, lane subject, architectural register snapshot and frame-pointer return PCs. It carries no handles.
+        """#)
+
+        DocText(#"""
+        The encoding has one spelling for each logical exception. A TIR trap carries its nonzero trap code; machine faults that section 11.4 maps to runtime integrity checks carry that code; untagged machine faults carry zero. Reserved bits, trailing bytes, inconsistent cause/code pairs and lane subjects that disagree with the lane kind are malformed input, not alternate interpretations. This exactness lets a debugger treat decoding failure as evidence of corruption rather than silently answering the wrong exchange.
+        """#)
+    }
+}

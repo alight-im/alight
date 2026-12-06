@@ -103,6 +103,7 @@ enum MirrorDistributionGuide {
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack mirrorlayoutcheck --package <archive> --mirror <mirror-root> \
+          [--evidence <validation.tvv>] \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
           [--trust certified|standard] [--revocations <revocation member>] \
@@ -110,7 +111,7 @@ enum MirrorDistributionGuide {
         """#, language: "sh")
 
         DocText(#"""
-        The output root must not exist: staging never merges into a tree that may carry stale objects. `mirrorlayoutcheck` authenticates the package again, then requires exactly the authenticated publication namespace and compares every object byte for byte in streaming passes. Missing, truncated, overlong or changed objects fail, as do foreign files or directories, links and other non-regular entries. The tree is deliberately exact rather than tolerant of `.DS_Store` or `._*` spill: it is the machine contract for what will be uploaded, so host metadata must be excluded before upload rather than carried into the mirror namespace. The multi-megabyte staging and validation benchmark in `MirrorValidationTests` prints both operation durations, so release CI has an operation-level performance signal for the pre-upload gate.
+        The output root must not exist: staging never merges into a tree that may carry stale objects. `mirrorlayoutcheck` authenticates the package again, then requires exactly the authenticated publication namespace and compares every object byte for byte in streaming passes. Extraction hashes one canonical object-tree transcript in the same pass that writes the authenticated objects — every path and declared size framed before its bytes in canonical archive order — and exact comparison carries that digest to the mirror tree. Validation evidence can therefore bind the upload payload itself rather than merely the package container. Missing, truncated, overlong or changed objects fail, as do foreign files or directories, links and other non-regular entries. The tree is deliberately exact rather than tolerant of `.DS_Store` or `._*` spill: it is the machine contract for what will be uploaded, so host metadata must be excluded before upload rather than carried into the mirror namespace. The multi-megabyte staging and validation benchmark in `MirrorValidationTests` prints both operation durations, so release CI has an operation-level performance signal for the pre-upload gate.
         """#)
 
         DocText("Complete mirror release document trees").docHeading(1).tocID("mirror-release-trees")

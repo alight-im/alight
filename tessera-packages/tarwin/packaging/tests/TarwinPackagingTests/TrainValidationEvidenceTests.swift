@@ -32,6 +32,16 @@ private func evidenceOptions(now: Int64 = 1_800_000_000) -> TrainPublicationVali
     now: now, securityFloor: 3)
 }
 
+private func evidenceBootableMedia() throws -> BootableRecoveryMediaReport {
+  let publication = try evidencePublication()
+  return BootableRecoveryMediaReport(
+    train: publication,
+    bootSet: RecoveryBootSetReport(
+      securityVersion: publication.securityVersion,
+      systemRoot: publication.systemRoot, kernelDigest: publication.kernelDigest,
+      kernelOptions: 0, debugImage: false, kernelArchitecture: .aarch64))
+}
+
 final class TrainValidationEvidenceTests: XCTestCase {
   func testEvidenceRoundTripsThroughCanonicalBytes() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -94,6 +104,63 @@ final class TrainValidationEvidenceTests: XCTestCase {
     XCTAssertEqual(evidence.subject.bytes, UInt64(inventoryBytes.count))
     XCTAssertEqual(evidence.subject.digest, evidenceDigest(inventoryBytes))
     XCTAssertNotEqual(evidence.subject.digest, zeroObject.digest)
+  }
+
+  func testMirrorLayoutEvidenceBindsTheExactObjectTreeTranscript() throws {
+    let publication = try evidencePublication()
+    let treeDigest = evidenceDigest([6, 1])
+    let report = TrainMirrorLayoutReport(
+      train: publication, objects: 16, bytes: 2_048, treeDigest: treeDigest)
+    let evidence = try makeTrainMirrorLayoutValidationEvidence(
+      report: report, options: evidenceOptions())
+
+    XCTAssertEqual(evidence.operation, .mirrorLayout)
+    XCTAssertEqual(evidence.subject.bytes, 2_048)
+    XCTAssertEqual(evidence.subject.digest, treeDigest)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(evidence)), evidence)
+
+    var changedReport = report
+    changedReport.treeDigest = evidenceDigest([6, 2])
+    let changed = try makeTrainMirrorLayoutValidationEvidence(
+      report: changedReport, options: evidenceOptions())
+    XCTAssertNotEqual(changed.outcomeDigest, evidence.outcomeDigest)
+    XCTAssertNotEqual(changed.subject.digest, evidence.subject.digest)
+
+    var changedPopulation = report
+    changedPopulation.objects += 1
+    let changedOutcome = try makeTrainMirrorLayoutValidationEvidence(
+      report: changedPopulation, options: evidenceOptions())
+    XCTAssertNotEqual(changedOutcome.outcomeDigest, evidence.outcomeDigest)
+  }
+
+  func testRecoveryImageEvidenceBindsTheArtifactReportValidationProduced() throws {
+    let media = try evidenceBootableMedia()
+    let volumeDigest = evidenceDigest([8, 1])
+    let volume = try makeBootableRecoveryVolumeImageValidationEvidence(
+      report: BootableRecoveryVolumeImageValidationReport(
+        media: media, imageBytes: 513, imageDigest: volumeDigest),
+      options: evidenceOptions())
+    XCTAssertEqual(volume.operation, .recoveryVolumeImage)
+    XCTAssertEqual(volume.subject.bytes, 513)
+    XCTAssertEqual(volume.subject.digest, volumeDigest)
+    XCTAssertEqual(try decodeTrainValidationEvidence(encodeTrainValidationEvidence(volume)), volume)
+
+    let diskDigest = evidenceDigest([8, 2])
+    let disk = try makeBootableRecoveryDiskImageValidationEvidence(
+      report: BootableRecoveryDiskImageValidationReport(
+        media: media, imageBytes: 1025, imageDigest: diskDigest),
+      options: evidenceOptions())
+    XCTAssertEqual(disk.operation, .recoveryDiskImage)
+    XCTAssertEqual(disk.subject.bytes, 1025)
+    XCTAssertEqual(disk.subject.digest, diskDigest)
+
+    var changedMedia = media
+    changedMedia.bootSet.kernelOptions = 1
+    let changed = try makeBootableRecoveryVolumeImageValidationEvidence(
+      report: BootableRecoveryVolumeImageValidationReport(
+        media: changedMedia, imageBytes: 513, imageDigest: volumeDigest),
+      options: evidenceOptions())
+    XCTAssertNotEqual(changed.outcomeDigest, volume.outcomeDigest)
   }
 
   func testPolicyDigestChangesWithEveryPolicyInput() throws {

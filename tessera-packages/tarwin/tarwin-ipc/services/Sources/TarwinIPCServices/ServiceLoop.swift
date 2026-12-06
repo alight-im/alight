@@ -182,17 +182,19 @@ public enum ServiceLoop {
   }
 
   /// Run a service until its channel stops yielding requests. `message` is
-  /// caller-pinned storage of at least 24 bytes and at most the channel's
+  /// caller-pinned storage of at least 40 bytes — the largest fixed response
+  /// shape, a header plus one structured error — and at most the channel's
   /// 65,536-byte message limit; `handles` is caller-pinned response/request
   /// handle storage. Both survive the whole loop and are never allocated or
   /// retained by it.
   ///
   /// Every valid request is answered exactly once unless the transport
-  /// itself fails first. A request whose header is not a request (too short,
-  /// transaction zero, or RESPONSE/ERROR/EVENT already set) is not sent to
-  /// the implementation and cannot be answered because its transaction and
-  /// protocol identity are not trustworthy; its delivered handles are closed
-  /// and the loop continues with the next message.
+  /// itself fails first. A request whose transport evidence and header do not
+  /// form one request (too short, transaction zero or mismatched, or
+  /// RESPONSE/ERROR/EVENT already set) is not sent to the implementation and
+  /// cannot be answered because its transaction and protocol identity are not
+  /// trustworthy; its delivered handles are closed and the loop continues
+  /// with the next message.
   @_semantics("tarwin.context.any")
   public static func run<Channel: ServiceLoopChannel & ~Copyable, Handler: ServiceLoopHandler>(
     channel: inout Channel,
@@ -200,7 +202,7 @@ public enum ServiceLoop {
     message: UnsafeMutableRawBufferPointer,
     handles: UnsafeMutableBufferPointer<UInt64>
   ) -> ServiceLoopReport {
-    precondition(message.count >= 24 && message.count <= 65_536)
+    precondition(message.count >= 40 && message.count <= 65_536)
     precondition(handles.count <= 64)
 
     var report = ServiceLoopReport()
@@ -213,7 +215,24 @@ public enum ServiceLoop {
 
     while let request = pending {
       report.received &+= 1
-      let byteCount = min(request.bytes, message.count)
+      // The transport's counts and transaction are evidence about the bytes
+      // it actually delivered. They are not part of the request's wire
+      // identity until they agree with the header; trusting either half by
+      // itself would let a mismatched transport or malformed sender execute
+      // one transaction while the reply names another.
+      guard request.bytes >= 0, request.bytes <= message.count,
+        request.handles >= 0, request.handles <= handles.count
+      else {
+        report.malformed &+= 1
+        let closable = max(0, min(request.handles, handles.count))
+        unsafe channel.closeUndispatchedHandles(handles, count: closable)
+        guard let next = unsafe channel.receive(into: message, handles: handles) else {
+          return report
+        }
+        pending = next
+        continue
+      }
+      let byteCount = request.bytes
       let requestBytes = unsafe UnsafeRawBufferPointer(start: message.baseAddress, count: byteCount)
       guard byteCount >= 24 else {
         report.malformed &+= 1
@@ -225,11 +244,12 @@ public enum ServiceLoop {
         continue
       }
 
-      let transaction = unsafe serviceLoopUInt64(requestBytes, at: 0)
+      let wireTransaction = unsafe serviceLoopUInt64(requestBytes, at: 0)
+      let transaction = request.transaction
       let ordinal = unsafe serviceLoopUInt64(requestBytes, at: 8)
       let flags = unsafe serviceLoopUInt32(requestBytes, at: 16)
       let version = unsafe serviceLoopUInt32(requestBytes, at: 20)
-      guard transaction != 0, flags & 7 == 0 else {
+      guard transaction != 0, wireTransaction == transaction, flags & 7 == 0 else {
         report.malformed &+= 1
         unsafe channel.closeUndispatchedHandles(handles, count: request.handles)
         guard let next = unsafe channel.receive(into: message, handles: handles) else {
@@ -275,8 +295,17 @@ public enum ServiceLoop {
         responseBytes = 24 + bodyBytes
         responseHandles = handleCount
       case .error(let error):
+        // A handler's error is untrusted wire data like its byte count. A
+        // malformed structured error cannot be published merely because it
+        // fits the 16-byte body: clients and Channel.call's completion
+        // mapping rely on exact ownership, flags and detail shape. Report
+        // the implementation defect as the exact service-visible refusal
+        // instead, without inventing a second error channel.
+        let exact = error.isWireExact
+          ? error
+          : ServiceWireError(code: 10, subsystem: 0, flags: 0, detail: 0)
         unsafe writeError(
-          error, into: message, transaction: transaction, ordinal: ordinal,
+          exact, into: message, transaction: transaction, ordinal: ordinal,
           version: version)
         responseBytes = 40
         responseHandles = 0

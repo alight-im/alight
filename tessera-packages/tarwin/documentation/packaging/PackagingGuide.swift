@@ -172,6 +172,7 @@ enum PackagingGuide {
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack bootimagecheck --package <archive> --image <volume-image> \
+          [--evidence <validation.tvv>] \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
@@ -180,7 +181,7 @@ enum PackagingGuide {
         """#, language: "sh")
 
         DocText(#"""
-        The package and recovery boot set authenticate before the output file is created. The image is formatted and populated under a temporary sibling name, synchronized through the FAT implementation's own clean-volume ordering and moved into place only when complete. Because allocation order, timestamps, volume serial, file order and geometry are fixed by the authenticated input, packing the same release on any host produces the same image bytes. `bootimagecheck` authenticates the inputs again, validates the image's whole FAT structure with Tarwin's read-only implementation, requires exactly the recovery namespace and compares every object byte for byte. Foreign files, a dirty or malformed volume, a changed object and an existing output path all fail closed.
+        The package and recovery boot set authenticate before the output file is created. The image is formatted and populated under a temporary sibling name, synchronized through the FAT implementation's own clean-volume ordering and moved into place only when complete. Because allocation order, timestamps, volume serial, file order and geometry are fixed by the authenticated input, packing the same release on any host produces the same image bytes. `bootimagecheck` authenticates the inputs again, validates the image's whole FAT structure with Tarwin's read-only implementation, requires exactly the recovery namespace and compares every object byte for byte. It then reproduces the deterministic image implied by the authenticated inputs and requires the presented artifact to be exactly those bytes, so foreign slack, allocation-order bytes or a merely equivalent foreign FAT spelling cannot pass. The comparison pass itself establishes the artifact digest validation evidence binds.
         """#)
 
         DocText("Partitioned physical recovery disk images").docHeading(1).tocID("recovery-disk-images")
@@ -197,6 +198,7 @@ enum PackagingGuide {
           [--trust certified|standard] [--revocations <revocation member>] \
           [--now <unix seconds>] [--security-floor <version>]
         tarwin-package-pack bootdiskcheck --package <archive> --image <disk-image> \
+          [--evidence <validation.tvv>] \
           --recovery-boot-set <archive> --recovery-signature <signature> \
           (--release-root <root certificate DER> | --platform-root <der>)... \
           --boot-driver <archive member path>... \
@@ -209,7 +211,7 @@ enum PackagingGuide {
         """#)
 
         DocText(#"""
-        `bootdiskcheck` authenticates the inputs again, requires the exact disk size, protective MBR, primary and backup headers and entry arrays, rejects nonzero padding or foreign partition-table bytes, validates the inner FAT structure and compares every recovery object byte for byte. A valid but non-canonical partition table is therefore not the release artifact, and foreign boot code or an extra partition cannot hide in a passing image.
+        `bootdiskcheck` authenticates the inputs again, requires the exact disk size, protective MBR, primary and backup headers and entry arrays, rejects nonzero padding or foreign partition-table bytes, validates the inner FAT structure and compares every recovery object byte for byte. It then reproduces the deterministic GPT image implied by the authenticated inputs and requires exact byte equality, so a valid but non-canonical partition table or volume spelling is not the release artifact and foreign boot code, an extra partition or filesystem slack cannot hide in a passing image.
         """#)
     }
 }

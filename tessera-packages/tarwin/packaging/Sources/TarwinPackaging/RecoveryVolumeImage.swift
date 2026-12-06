@@ -2,6 +2,7 @@ import Foundation
 import TarwinFAT
 import TarwinFsWire
 import TarwinReadOnlyFS
+import TarwinUpdate
 
 // Bootable recovery volume images. The carried-media directory contract is
 // what recovery reads, but release automation ships one artifact rather than a
@@ -644,6 +645,50 @@ func checkBootableVolumeImage(
     recoveryArchive: recoveryArchive, recoverySignature: recoverySignature)
 }
 
+/// What end-to-end validation of a deterministic recovery volume image
+/// established about the artifact itself in addition to the authenticated
+/// train and recovery boot set it carries. The digest is accumulated by the
+/// exact reproduction comparison pass, so validation evidence never needs a
+/// second unbound read of the mutable image path.
+public struct BootableRecoveryVolumeImageValidationReport: Equatable {
+  public var media: BootableRecoveryMediaReport
+  public var imageBytes: UInt64
+  public var imageDigest: Digest256
+
+  public init(
+    media: BootableRecoveryMediaReport, imageBytes: UInt64, imageDigest: Digest256
+  ) {
+    self.media = media
+    self.imageBytes = imageBytes
+    self.imageDigest = imageDigest
+  }
+}
+
+/// Reproduce the deterministic volume image implied by authenticated inputs
+/// and require the presented artifact to be exactly those bytes. Semantic FAT
+/// validation proves the image can be consumed; this pass proves it is the
+/// canonical release artifact rather than a merely equivalent container with
+/// foreign slack, allocation-order or metadata bytes. Comparison is streaming
+/// and bounded even though reproduction necessarily writes one temporary
+/// artifact image.
+private func checkExactRecoveryVolumeImage(
+  _ image: String, against publication: URL,
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8])
+) throws -> (bytes: UInt64, digest: Digest256) {
+  let work = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: work) }
+  do { try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true) }
+  catch { throw TrainRecoveryMediaError.unwritable(work.path) }
+  let reproduced = work.appendingPathComponent("recovery.img")
+  try stageRecoveryVolumeImage(
+    from: publication, output: reproduced.path, recoveryBootSet: recoveryBootSet)
+  guard let facts = exactPackagingFileBytesAndDigest(
+    reproduced, URL(fileURLWithPath: image, isDirectory: false))
+  else { throw TrainRecoveryMediaError.invalidVolumeImage("non-canonical deterministic bytes") }
+  return facts
+}
+
 /// Stage a complete bootable recovery medium as one raw FAT volume image.
 /// The image starts at the volume's boot sector (the whole-disk layout
 /// tarboot's UEFI recovery media uses), contains exactly the authenticated
@@ -665,16 +710,18 @@ public func stageBootableRecoveryVolumeImage(
   }
 }
 
-/// Validate a bootable recovery volume image end to end. The package and
+/// Validate a bootable recovery volume image end to end and return the
+/// complete artifact facts established by validation. The package and
 /// recovery pair authenticate first; the image then has to mount as a clean
-/// FAT volume, carry exactly the recovery namespace and return every object
-/// byte-for-byte equal to its authenticated input.
+/// FAT volume, carry exactly the recovery namespace, return every object
+/// byte-for-byte equal to its authenticated input and reproduce the exact
+/// deterministic artifact bytes those inputs imply.
 @discardableResult
-public func validateBootableRecoveryVolumeImage(
+public func validateBootableRecoveryVolumeImageArtifact(
   package path: String, recoveryBootSet archivePath: String,
   recoverySignature signaturePath: String, image: String,
   options: TrainPublicationValidationOptions
-) throws -> BootableRecoveryMediaReport {
+) throws -> BootableRecoveryVolumeImageValidationReport {
   let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
@@ -683,8 +730,26 @@ public func validateBootableRecoveryVolumeImage(
     try checkBootableVolumeImage(
       image, against: extraction,
       recoveryArchive: input.archive, recoverySignature: input.signature)
-    return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
+    let artifact = try checkExactRecoveryVolumeImage(
+      image, against: extraction, recoveryBootSet: input)
+    return BootableRecoveryVolumeImageValidationReport(
+      media: BootableRecoveryMediaReport(train: report, bootSet: bootSet),
+      imageBytes: artifact.bytes, imageDigest: artifact.digest)
   }
+}
+
+/// Validate a bootable recovery volume image end to end. This is the media
+/// report form of `validateBootableRecoveryVolumeImageArtifact` for callers
+/// that do not retain artifact-validation evidence.
+@discardableResult
+public func validateBootableRecoveryVolumeImage(
+  package path: String, recoveryBootSet archivePath: String,
+  recoverySignature signaturePath: String, image: String,
+  options: TrainPublicationValidationOptions
+) throws -> BootableRecoveryMediaReport {
+  try validateBootableRecoveryVolumeImageArtifact(
+    package: path, recoveryBootSet: archivePath, recoverySignature: signaturePath,
+    image: image, options: options).media
 }
 
 /// Image staging with an already composed train authority and authentication
@@ -707,6 +772,31 @@ func stageBootableRecoveryVolumeImage(
   }
 }
 
+/// Image artifact validation with an already composed train authority and
+/// authentication boundary.
+@discardableResult
+func validateBootableRecoveryVolumeImageArtifact(
+  package path: String, recoveryBootSet archivePath: String,
+  recoverySignature signaturePath: String, image: String,
+  authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
+  authenticateRecovery: RecoveryBootSetAuthentication
+) throws -> BootableRecoveryVolumeImageValidationReport {
+  let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
+  return try withValidatedTrainPackage(
+    path: path, authority: authority, securityFloor: securityFloor
+  ) { extraction, report in
+    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
+    try checkBootableVolumeImage(
+      image, against: extraction,
+      recoveryArchive: input.archive, recoverySignature: input.signature)
+    let artifact = try checkExactRecoveryVolumeImage(
+      image, against: extraction, recoveryBootSet: input)
+    return BootableRecoveryVolumeImageValidationReport(
+      media: BootableRecoveryMediaReport(train: report, bootSet: bootSet),
+      imageBytes: artifact.bytes, imageDigest: artifact.digest)
+  }
+}
+
 /// Image validation with an already composed train authority and
 /// authentication boundary.
 @discardableResult
@@ -716,14 +806,8 @@ func validateBootableRecoveryVolumeImage(
   authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
   authenticateRecovery: RecoveryBootSetAuthentication
 ) throws -> BootableRecoveryMediaReport {
-  let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
-  return try withValidatedTrainPackage(
-    path: path, authority: authority, securityFloor: securityFloor
-  ) { extraction, report in
-    let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
-    try checkBootableVolumeImage(
-      image, against: extraction,
-      recoveryArchive: input.archive, recoverySignature: input.signature)
-    return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
-  }
+  try validateBootableRecoveryVolumeImageArtifact(
+    package: path, recoveryBootSet: archivePath, recoverySignature: signaturePath,
+    image: image, authority: authority, securityFloor: securityFloor,
+    authenticateRecovery: authenticateRecovery).media
 }
