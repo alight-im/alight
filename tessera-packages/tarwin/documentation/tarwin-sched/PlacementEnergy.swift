@@ -1,0 +1,54 @@
+import DocKit
+
+/// Conceptual contract for SMP placement, energy-aware selection, frequency
+/// control, idle selection and thermal reaction.
+@DocPage(title: "Tarwin scheduling placement and energy", path: "tarwin/sched/placement-energy")
+enum TarwinSchedulerPlacementEnergy {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Placement is a proof about the machine's published facts, not a heuristic scan. A candidate CPU must be online, have every instruction feature the thread requires, satisfy the job-isolation rule for vulnerable sibling hardware threads, satisfy the Background-to-efficiency-core rule and satisfy the Utility idle-plus-thermal-headroom rule before rank is considered. Realtime admission and migration also require the destination run queue and destination cluster deadline ledger to admit the exact reservation. A failure is a refusal with evidence; it is never converted into a lower-priority admission.
+        """#)
+
+        DocText(#"""
+        The scalable placement board groups CPUs with identical static placement properties into contiguous classes. A wake first chooses the best class tier and then probes only a bounded number of unloaded members, falling back to a bounded rotating sample of loaded members. This keeps one wake proportional to the class and machine constants rather than the whole CPU count. Idle pull and periodic cluster balance repair what a bounded sample cannot see; they are part of the design, not an optional optimization layered over an unbounded wake.
+        """#)
+
+        DocText("Capacity and frequency").docHeading(1).tocID("capacity-and-frequency")
+
+        DocText(#"""
+        Firmware capacity is normalized to parts per billion of the fastest invariant-work CPU in the machine. Frequency-point capacity is normalized inside its coordinated domain, while energy cost is microwatts per machine-reference CPU of throughput so heterogeneous clusters remain comparable. Rounding is directionally conservative: capacity is rounded down and energy cost up. Contradictory or unrepresentable firmware evidence rejects the whole model rather than producing an energy-optimal-looking fiction.
+        """#)
+
+        DocText(#"""
+        A frequency domain can contain CPUs with different maximum capacities. Utilization therefore weights every execution window by that CPU's machine-reference capacity in both numerator and denominator. The exact aggregate is computed with wide fixed-point arithmetic; equal capacities cancel exactly to the homogeneous measure. A busy little CPU does not demand the same frequency as a busy big CPU merely because both are busy for the same nanoseconds.
+        """#)
+
+        DocText(#"""
+        The frequency governor combines measured utilization, the maximum QoS boost currently running in the cluster and active WorkInterval demand, then chooses the least-energy coordinated point that meets demand. If none meets it, the greatest capacity is chosen. Hardware is asked at most once per pass and only when the wanted point differs from the last accepted point. A refusal records no acceptance and is retried; it is never treated as enforcement evidence.
+        """#)
+
+        DocText("Energy-aware wake ranking").docHeading(1).tocID("energy-aware-wake-ranking")
+
+        DocText(#"""
+        The energy package refines static capacity and energy facts with normalized per-state tables. CPUs belong to one placement class only when the evaluation inputs are equivalent, including the content of their normalized tables rather than merely equal storage positions. One representative is evaluated per class; dynamic facts such as online state, load, idle state and sibling occupation remain per-member decisions. This separation is what keeps exact energy evidence compatible with large-machine scheduling cost.
+        """#)
+
+        DocText(#"""
+        For a demand and thermal ceiling, the least-energy state that meets the demand wins. If no state meets it, the greatest capacity wins; ties use lower energy and then lower frequency. If every state is above the ceiling, the slowest state is the least damaging fallback because hardware cannot honor the ceiling exactly. An unmodelled CPU is explicitly marked unmodelled and uses its published static energy rather than a fabricated operating table.
+        """#)
+
+        DocText("Idle and thermal pressure").docHeading(1).tocID("idle-and-thermal-pressure")
+
+        DocText(#"""
+        Idle selection uses the next programmed wake evidence and the latency tolerance of the thread classes resident on the processor. A deeper state must fit both the predicted idle interval and its target residency; local timer stop and context loss are machine facts, not values the governor invents. With no suitable state the CPU uses the shallowest architectural wait. There is no periodic idle tick.
+        """#)
+
+        DocText(#"""
+        Thermal pressure is applied in the protection order of section 26.4. The cluster frequency ceiling is lowered and hardware is asked first; Background, Utility and UserInitiated runtime caps are then installed in every run queue of the cluster under the same scheduler serialization. A missing or refused frequency-enforcement proof escalates enforcement toward Critical without changing the measured pressure processes observe. Recovery uses the reverse publication order: frequency may rise while old class caps still hold, after which the caps are removed.
+        """#)
+
+        DocText(#"""
+        Placement reads headroom from the same reaction object that enforced thermal policy. Headroom exists only for an unconstrained nominal reaction with positive evidence that an accepted frequency point is in force at or below the ceiling. A request attempt, unknown boot frequency or hardware refusal is not headroom. This prevents discretionary Utility work from being moved onto performance cores on the strength of merely attempted thermal control.
+        """#)
+    }
+}

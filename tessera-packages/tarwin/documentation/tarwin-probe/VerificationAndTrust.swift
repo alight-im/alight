@@ -1,0 +1,47 @@
+import DocKit
+
+/// Conceptual guide to verified probe admission and train trust.
+@DocPage(title: "Tarwin probe verification and trust", path: "tarwin/probes/verification-trust")
+enum ProbeVerificationAndTrust {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Verification at attach time is a composition of cryptographic authentication, device provenance, train revocation and canonical parsing. None of these facts is self-authenticating inside the probe. The trusted public-key halves come from the device-key custody chain, locality comes from secure-element or TPM evidence established outside the artifact, and revocation comes from the current validated train revocation member.
+        """#)
+
+        DocText("Authentication before structure").docHeading(1).tocID("authentication-before-structure")
+
+        DocText(#"""
+        `Probe.attach` copies the wire image and detached signature once into pinned kernel memory. The image half is authenticated before ELF or manifest structure is trusted, and parsing then reads that same immutable copy. This ordering closes the time-of-check/time-of-use gap: user memory cannot change the bytes after verification, and unauthenticated bytes never become a parser's authority.
+        """#)
+
+        DocText(#"""
+        `ProbeSignatureVerifier` owns one fixed verification workspace per kernel composition. It computes the BLAKE3-256 build identifier before either cryptographic primitive, checks device-key revocation and exact-image revocation, proves the image, signature, public keys, canonicalization scratch and ML-DSA work area disjoint, and only then invokes Ed25519 and ML-DSA-65 verification. A workspace already in use answers busy rather than sleeping in the attach path.
+        """#)
+
+        DocText("Train trust").docHeading(1).tocID("train-trust")
+
+        DocText(#"""
+        Live trust is a two-slot canonical-wire revocation directory. An authenticated train update is copied into the inactive slot, validated in that exact copy, required to be a permitted monotone update of the published member and atomically published. Lookups binary-search canonical bytes and do not parse revocations into a heap representation or scan probe history. Before the first train installs, lookup is fail-closed.
+        """#)
+
+        DocText(#"""
+        `ProbeTrainVerificationTrust` joins that directory to pinned probe-role public-key halves, the exact device-key certificate serial and externally established device locality. The train admitted for probe verification follows the installed revocation train. Copying key halves through `copyProbeDeviceVerificationKeys` is the boundary at which keyring-held key material becomes immutable public verification evidence; private halves never leave the keyring.
+        """#)
+
+        DocText("Backing protection").docHeading(1).tocID("backing-protection")
+
+        DocText(#"""
+        Authentication does not itself make memory safe to execute. `ProbeVerifiedBackingStore` reserves fixed range and pin slots before invoking platform primitives, refuses overlapping executable ranges, synchronizes instruction fetch before writable-to-executable transition, installs the helper vector byte-for-byte and seals it read-only before sealing text, and requires exact live spans or nonzero pin tokens for unseal and unpin. Failure leaves text unsealed or rolls the vector seal back atomically from the caller's view.
+        """#)
+
+        DocText(#"""
+        The helper vector is part of the sandbox, not an optimization. Signed probe text reaches kernel helpers only through the read-only vector page directly below the text. Comparing the installed vector before sealing catches corruption or partial installation before the sandbox boundary is armed.
+        """#)
+
+        DocText("Remaining integration evidence").docHeading(1).tocID("remaining-integration-evidence")
+
+        DocText(#"""
+        These mechanisms are production-shaped kernel surfaces, but host tests alone do not prove end-to-end attach on a booted reference kernel. Complete evidence additionally requires the kernel composition to construct the probe space and verifier, use the lifecycle-integrated call machine and provider, arm the per-CPU instruction meter before attachment, register hook sites, forward architecture trap recovery, and attach armed filters through the trace and network services.
+        """#)
+    }
+}

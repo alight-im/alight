@@ -8,9 +8,9 @@
 # under the time calls), compiled as the kernel compiles them (Embedded
 # Swift for each of the three ISAs), to the kernel profile: TARWIN-K0001
 # context discipline, TARWIN-K0003 unsafe invariants, the floating-point
-# rule and the recursion bound (decisions EX-131 and EX-214). The
-# aarch64-only first-entry frame constructor TarwinArmBootstrap is held on
-# its architecture. TarwinIPC and TarwinIPCChannels are compiled only as
+# rule and the recursion bound (decisions EX-131, EX-214 and EX-220). Each
+# architecture's first-entry frame constructor is held on its own target.
+# TarwinIPC and TarwinIPCChannels are compiled only as
 # module interfaces; tarwin-ipc's own script holds them to the profile.
 # `kcore/tests/check-kernel-profile.sh` proves the tool's refusals. Each
 # aarch64 object is also disassembled: no instruction may name a
@@ -129,9 +129,12 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   imported "$target" TarwinIPC "$tarwin/tarwin-ipc/Sources/TarwinIPC"
   imported "$target" TarwinIPCChannels "$tarwin/tarwin-ipc/Sources/TarwinIPCChannels"
   held "$target" TarwinChannelCalls "$root/channel-calls/Sources/TarwinChannelCalls"
-  # The first user entry frame is aarch64-only kernel composition code.
-  if [ "$target" = aarch64-none-none-elf ]; then
-    held "$target" TarwinArmBootstrap "$root/first-entry/Sources/TarwinArmBootstrap"
-  fi
+  # The first user entry frame is architecture-specific kernel composition
+  # code; each target compiles its own constructor (decision EX-220).
+  case $target in
+    aarch64-*) held "$target" TarwinArmBootstrap "$root/first-entry/Sources/TarwinArmBootstrap" ;;
+    x86_64-*) held "$target" TarwinX64Bootstrap "$root/first-entry/Sources/TarwinX64Bootstrap" ;;
+    *) held "$target" TarwinRvBootstrap "$root/first-entry/Sources/TarwinRvBootstrap" ;;
+  esac
 done
 echo "tarwin-syscall kernel profile holds"

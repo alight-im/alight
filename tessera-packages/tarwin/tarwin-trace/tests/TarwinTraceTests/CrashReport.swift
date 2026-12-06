@@ -112,3 +112,70 @@ func crashReportValidationRejectsNoncanonicalOrderAndInconsistentFrameCounts() {
   #expect(rewriteCommitted)
   #expect(crashReportSize(106, { inconsistent[Int($0)] }) == 0)
 }
+
+@Test
+func crashReportValidationDecodesItsWholeCanonicalShapeAndPayloadAccessors() {
+  var bytes = [UInt8](repeating: 0, count: 106)
+  #expect(captureCrashReport(
+    CrashFixture(), capacity: 106, put: { bytes[Int($0)] = $1 }, persist: {}))
+  let validation = validateCrashReport(106, { bytes[Int($0)] })
+  #expect(
+    validation != nil && validation?.length == 106 && validation?.process == 77
+      && validation?.thread == 88 && validation?.runtimeCode == 12
+      && validation?.faultAddress == 0x1122_3344_5566_7788
+      && validation?.signingSource == 2 && validation?.developerMode == false
+      && validation?.truncated == false
+      && validation?.applicationOffset == 62 && validation?.applicationBytes == 4
+      && validation?.teamOffset == 71 && validation?.teamBytes == 3
+      && validation?.registerOffset == 79 && validation?.registerBytes == 2
+      && validation?.frameOffset == 90 && validation?.frameCount == 2
+      && validation?.storedFrameCount == 2
+      && validation.map { crashReportApplicationByte($0, 0, { bytes[Int($0)] }) } == 97
+      && validation.map { crashReportApplicationByte($0, 3, { bytes[Int($0)] }) } == 100
+      && validation.map { crashReportTeamByte($0, 0, { bytes[Int($0)] }) } == 120
+      && validation.map { crashReportRegisterByte($0, 1, { bytes[Int($0)] }) } == 41
+      && validation.flatMap { crashReportFrame($0, 0, { bytes[Int($0)] }) } == 0x1000
+      && validation.flatMap { crashReportFrame($0, 1, { bytes[Int($0)] }) } == 0x1020)
+}
+
+@Test
+func crashReportPayloadAccessorsDoNotReadOutsideTheirSections() {
+  var bytes = [UInt8](repeating: 0, count: 106)
+  #expect(captureCrashReport(
+    CrashFixture(), capacity: 106, put: { bytes[Int($0)] = $1 }, persist: {}))
+  guard let validation = validateCrashReport(106, { bytes[Int($0)] }) else {
+    Issue.record("canonical report did not validate")
+    return
+  }
+  #expect(
+    crashReportApplicationByte(validation, 4, { bytes[Int($0)] }) == nil
+      && crashReportTeamByte(validation, 3, { bytes[Int($0)] }) == nil
+      && crashReportRegisterByte(validation, 2, { bytes[Int($0)] }) == nil
+      && crashReportFrame(validation, 2, { bytes[Int($0)] }) == nil)
+}
+
+@Test
+func crashReportValidationCarriesExplicitFrameTruncation() {
+  var bytes = [UInt8](repeating: 0, count: 98)
+  #expect(captureCrashReport(
+    CrashFixture(), capacity: 98, put: { bytes[Int($0)] = $1 }, persist: {}))
+  let validation = validateCrashReport(98, { bytes[Int($0)] })
+  #expect(
+    validation?.truncated == true && validation?.frameCount == 2
+      && validation?.storedFrameCount == 1
+      && validation.flatMap { crashReportFrame($0, 0, { bytes[Int($0)] }) } == 0x1000
+      && validation.flatMap { crashReportFrame($0, 1, { bytes[Int($0)] }) } == nil)
+}
+
+@Test
+func crashReportValidationNeverReadsBeyondTheCommittedLength() {
+  var bytes = [UInt8](repeating: 0, count: 128)
+  #expect(captureCrashReport(
+    CrashFixture(), capacity: 106, put: { bytes[Int($0)] = $1 }, persist: {}))
+  var highestRead: UInt64 = 0
+  let validation = validateCrashReport(128, {
+    highestRead = max(highestRead, $0)
+    return bytes[Int($0)]
+  })
+  #expect(validation?.length == 106 && highestRead == 105)
+}

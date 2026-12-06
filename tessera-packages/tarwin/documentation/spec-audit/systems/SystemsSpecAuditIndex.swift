@@ -1,0 +1,84 @@
+import DocKit
+
+/// Index of the systems portion of the Tarwin specification audit.
+///
+/// This shard index is local to the §19–§35 conversion; the central documentation index is owned separately.
+@DocPage(title: "Tarwin specification audit — systems", path: "tarwin/spec-audit/systems")
+enum SystemsSpecAuditIndex {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, evidence citations, mechanism or partial-mechanism status and every unresolved gap.
+        """#)
+
+        DocText("Audit pages").docHeading(1).tocID("audit-pages")
+
+        DocText(#"""
+        §19 Device access and the kernel side of DeviceKit — Partial. DocKit path `tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`.
+        """#)
+
+        DocText(#"""
+        §20 Storage — Partial. DocKit path `tarwin/spec-audit/systems/20-storage`.
+        """#)
+
+        DocText(#"""
+        §21 Networking — Partial. DocKit path `tarwin/spec-audit/systems/21-networking`.
+        """#)
+
+        DocText(#"""
+        §22 GPU and accelerator support — Partial. DocKit path `tarwin/spec-audit/systems/22-gpu-and-accelerator-support`.
+        """#)
+
+        DocText(#"""
+        §23 The hypervisor — Partial. DocKit path `tarwin/spec-audit/systems/23-the-hypervisor`.
+        """#)
+
+        DocText(#"""
+        §24 The reference virtual machine monitor — Partial. DocKit path `tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor`.
+        """#)
+
+        DocText(#"""
+        §25 Security — Partial. DocKit path `tarwin/spec-audit/systems/25-security`.
+        """#)
+
+        DocText(#"""
+        §26 Power and thermal management — Mechanism. DocKit path `tarwin/spec-audit/systems/26-power-and-thermal-management`.
+        """#)
+
+        DocText(#"""
+        §27 Probes — Partial. DocKit path `tarwin/spec-audit/systems/27-probes`.
+        """#)
+
+        DocText(#"""
+        §28 Observability and debugging — Partial. DocKit path `tarwin/spec-audit/systems/28-observability-and-debugging`.
+        """#)
+
+        DocText(#"""
+        §29 Updates and soft reboot — Mechanism. DocKit path `tarwin/spec-audit/systems/29-updates-and-soft-reboot`.
+        """#)
+
+        DocText(#"""
+        §30 Panics, watchdogs and recovery — Partial. DocKit path `tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery`.
+        """#)
+
+        DocText(#"""
+        §31 LibTessera on Tarwin — Partial. DocKit path `tarwin/spec-audit/systems/31-libtessera-on-tarwin`.
+        """#)
+
+        DocText(#"""
+        §32 Limits — Partial. DocKit path `tarwin/spec-audit/systems/32-limits`.
+        """#)
+
+        DocText(#"""
+        §33 Versioning — Mechanism. DocKit path `tarwin/spec-audit/systems/33-versioning`.
+        """#)
+
+        DocText(#"""
+        §34 Conformance and performance — Gap. DocKit path `tarwin/spec-audit/systems/34-conformance-and-performance`.
+        """#)
+
+        DocText(#"""
+        §35 Diagnostics — Partial. DocKit path `tarwin/spec-audit/systems/35-diagnostics`.
+        """#)
+
+    }
+}

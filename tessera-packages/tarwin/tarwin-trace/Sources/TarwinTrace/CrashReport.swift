@@ -10,6 +10,99 @@ public enum CrashReportLayout {
   public static let version: UInt8 = 2
 }
 
+/// The validated shape of one committed crash report.
+///
+/// A value of this type exists only after the complete container has passed
+/// canonical validation: commit marker, version, CRC, required TLV order,
+/// cross-field identity lengths, register and frame payload shapes, frame
+/// truncation agreement and the absence of trailing bytes. The offsets name
+/// payload bytes inside the report, not their five-byte TLV headers. Nothing
+/// in the value is a projection of untrusted bytes that were merely assumed
+/// to be well formed.
+///
+/// The validation deliberately carries positions rather than copying payload
+/// bytes. Kernel and service consumers can therefore inspect a report in
+/// fixed memory, a mapped object or a streaming byte-range reader without an
+/// allocation or a second private parser.
+public struct CrashReportValidation: Equatable, Sendable {
+  /// Total committed byte count, including the twelve-byte container header.
+  public let length: UInt64
+  /// Process KOID the crashing thread belonged to.
+  public let process: UInt64
+  /// KOID of the crashing thread.
+  public let thread: UInt64
+  /// The complete 32-bit LibTessera crash reason/runtime code.
+  public let runtimeCode: UInt32
+  /// Faulting address reported by the exception path.
+  public let faultAddress: UInt64
+  /// Signing-source byte of the crashed image, as defined by LibTessera.
+  public let signingSource: UInt8
+  /// Whether the process was running in developer mode.
+  public let developerMode: Bool
+  /// Whether the capacity forced the frame chain to be truncated.
+  public let truncated: Bool
+  /// Payload offset of the application identifier.
+  public let applicationOffset: UInt64
+  /// Byte count of the application identifier.
+  public let applicationBytes: UInt64
+  /// Payload offset of the developer-team identifier, or zero length when
+  /// the process had none.
+  public let teamOffset: UInt64
+  /// Byte count of the developer-team identifier.
+  public let teamBytes: UInt64
+  /// Payload offset of the architecture register bytes.
+  public let registerOffset: UInt64
+  /// Byte count of the architecture register payload.
+  public let registerBytes: UInt64
+  /// Offset of the first stored eight-byte little-endian frame PC.
+  public let frameOffset: UInt64
+  /// Number of frames the exception walker found before truncation.
+  public let frameCount: UInt64
+  /// Number of complete frame PCs stored in the report.
+  public let storedFrameCount: UInt64
+}
+
+/// Read one application-identifier byte from a validated report. Nil means
+/// the offset is outside the identifier; callers therefore cannot confuse
+/// padding or the following section with identity evidence.
+public func crashReportApplicationByte(
+  _ validation: CrashReportValidation, _ offset: UInt64, _ get: (UInt64) -> UInt8
+) -> UInt8? {
+  guard offset < validation.applicationBytes else { return nil }
+  return get(validation.applicationOffset + offset)
+}
+
+/// Read one developer-team identifier byte from a validated report. Nil
+/// means the offset is outside the identifier; a zero-length team correctly
+/// produces nil at every offset.
+public func crashReportTeamByte(
+  _ validation: CrashReportValidation, _ offset: UInt64, _ get: (UInt64) -> UInt8
+) -> UInt8? {
+  guard offset < validation.teamBytes else { return nil }
+  return get(validation.teamOffset + offset)
+}
+
+/// Read one byte of the captured architecture register set. The byte order
+/// and register layout are the architecture composition's; this container
+/// preserves them unchanged.
+public func crashReportRegisterByte(
+  _ validation: CrashReportValidation, _ offset: UInt64, _ get: (UInt64) -> UInt8
+) -> UInt8? {
+  guard offset < validation.registerBytes else { return nil }
+  return get(validation.registerOffset + offset)
+}
+
+/// Read one stored frame PC. `index` is zero-based in capture order: the
+/// first frame is the frame closest to the fault. Nil means the frame was
+/// not stored, whether because the index is beyond the chain or because the
+/// report's explicit truncation bit records that capacity ended the chain.
+public func crashReportFrame(
+  _ validation: CrashReportValidation, _ index: UInt64, _ get: (UInt64) -> UInt8
+) -> UInt64? {
+  guard index < validation.storedFrameCount else { return nil }
+  return crashInteger(get, validation.frameOffset + index * 8, 8)
+}
+
 func littleEndian(_ value: UInt64, _ index: UInt64, _ bytes: UInt64) -> UInt8 {
   if index >= bytes { return 0 }
   return UInt8((value >> (index * 8)) & 255)
@@ -185,12 +278,29 @@ public func captureCrashReport(
   return writer.commit(put, persist)
 }
 
-public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
+/// Validate one committed crash report and return its exact decoded shape.
+///
+/// `capacity` is the byte range the caller may read and `get` reads one byte
+/// in that range. Validation is deliberately whole-report: commit marker,
+/// container version, length, CRC, required TLV order, fixed-header identity
+/// lengths, register payload and frame counts, truncation agreement and the
+/// absence of trailing bytes must all agree before any field is returned. A
+/// malformed report yields nil rather than a partial process, register or
+/// backtrace fact. The byte accessor is never asked outside the committed
+/// length declared by the header.
+///
+/// This is the only crash-report parser a consumer needs. Archival,
+/// rendering and service hand-off code must derive fields through the
+/// returned validation and its accessors rather than reimplementing offsets
+/// beside the format owner.
+public func validateCrashReport(
+  _ capacity: UInt64, _ get: (UInt64) -> UInt8
+) -> CrashReportValidation? {
   if capacity < CrashReportLayout.header || get(0) != CrashReportLayout.committed
     || get(1) != CrashReportLayout.version
     || get(2) != 0 || get(3) != 0
   {
-    return 0
+    return nil
   }
   var length: UInt64 = 0
   var expected: UInt64 = 0
@@ -203,7 +313,7 @@ public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UIn
   if length <= CrashReportLayout.header || length > capacity
     || length > CrashReportLayout.maxBytes
   {
-    return 0
+    return nil
   }
   var crc: UInt32 = 0xffff_ffff
   i = CrashReportLayout.header
@@ -211,55 +321,75 @@ public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UIn
     crc = crcByte(crc, get(i))
     i += 1
   }
-  if UInt64(crc ^ 0xffff_ffff) != expected { return 0 }
+  if UInt64(crc ^ 0xffff_ffff) != expected { return nil }
   // Canonical reports are not merely a set of TLVs: every required section is
   // in capture order, with the identity lengths in the fixed header defining
   // the following section lengths exactly.
   i = CrashReportLayout.header
   guard let fixedLength = crashTLVLength(length, i, get),
     get(i) == 1 && fixedLength == 40
-  else { return 0 }
+  else { return nil }
   let fixed = i + 5
   let developerMode = get(fixed + 5)
   let truncated = get(fixed + 6)
   if developerMode > 1 || truncated > 1 || get(fixed + 7) != 0
     || crashInteger(get, fixed + 36, 4) != 0
   {
-    return 0
+    return nil
   }
   let process = crashInteger(get, fixed + 8, 8)
   let thread = crashInteger(get, fixed + 16, 8)
   let application = crashInteger(get, fixed + 32, 2)
   let team = crashInteger(get, fixed + 34, 2)
   if process == 0 || thread == 0 || application == 0 || application > 128 || team > 128 {
-    return 0
+    return nil
   }
   i += 45
 
   guard let applicationLength = crashTLVLength(length, i, get),
     get(i) == 2 && applicationLength == application
-  else { return 0 }
+  else { return nil }
+  let applicationOffset = i + 5
   i += 5 + applicationLength
   guard let teamLength = crashTLVLength(length, i, get),
     get(i) == 3 && teamLength == team
-  else { return 0 }
+  else { return nil }
+  let teamOffset = i + 5
   i += 5 + teamLength
   guard let registerLength = crashTLVLength(length, i, get),
     get(i) == 4 && registerLength != 0 && registerLength <= 4096
-  else { return 0 }
+  else { return nil }
+  let registerOffset = i + 5
   i += 5 + registerLength
 
   guard let frameLength = crashTLVLength(length, i, get),
     get(i) == 5 && frameLength >= 4 && (frameLength - 4) % 8 == 0
-  else { return 0 }
+  else { return nil }
   let framePayload = i + 5
   let frames = crashInteger(get, framePayload, 2)
   let storedFrames = crashInteger(get, framePayload + 2, 2)
   if frames > 256 || storedFrames > frames || storedFrames != (frameLength - 4) / 8
     || (truncated == 0) != (storedFrames == frames)
   {
-    return 0
+    return nil
   }
   i += 5 + frameLength
-  return i == length ? length : 0
+  guard i == length else { return nil }
+  return CrashReportValidation(
+    length: length, process: process, thread: thread,
+    runtimeCode: UInt32(truncatingIfNeeded: crashInteger(get, fixed, 4)),
+    faultAddress: crashInteger(get, fixed + 24, 8), signingSource: get(fixed + 4),
+    developerMode: developerMode == 1, truncated: truncated == 1,
+    applicationOffset: applicationOffset, applicationBytes: applicationLength,
+    teamOffset: teamOffset, teamBytes: teamLength,
+    registerOffset: registerOffset, registerBytes: registerLength,
+    frameOffset: framePayload + 4, frameCount: frames, storedFrameCount: storedFrames)
+}
+
+/// Validate a crash report and return only its committed byte count. This is
+/// the compatibility projection of `validateCrashReport` for consumers that
+/// need to split concatenated evidence before decoding it; new consumers use
+/// the structured validation directly.
+public func crashReportSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
+  validateCrashReport(capacity, get)?.length ?? 0
 }

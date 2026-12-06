@@ -188,8 +188,10 @@ private let readOnlyBit = UInt64(1) << 7
 
   // The AP transition is evidence consumption, not loss of the page's
   // writable-private-data role. Exact physical ownership still has to match.
-  #expect(tables.mapsPrivateDataPage(va, physical: pa))
-  #expect(!tables.mapsPrivateDataPage(va, physical: pa + 16384))
+  let exactPage = tables.mapsPrivateDataPage(va, physical: pa)
+  let wrongPage = tables.mapsPrivateDataPage(va, physical: pa + 16384)
+  #expect(exactPage)
+  #expect(!wrongPage)
 }
 
 @Test func userTranslationRefusesImpossibleDirtyTracking() throws {
