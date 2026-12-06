@@ -97,6 +97,22 @@ final class RoundWorld {
       staging: staging.memory, store: &store, record: record, authority: world.authority)!
   }
 
+  /// Complete a transfer, store it as a round would, and cut power before
+  /// the installation that the next round performs.
+  func completeThenPowerCut() {
+    var transport = ModelTransport(fixture)
+    #expect(
+      download.advance(
+        transport: &transport, authority: world.authority, running: running,
+        holding: fixture.baseRoot, chunk: 4096) == .complete)
+    #expect(store.storeStaged(0..<staging.memory.count))
+    #expect(download.checkpoint(into: record))
+    #expect(
+      store.storeRecord(
+        UnsafeRawBufferPointer(rebasing: record[0..<trainDownloadCheckpointBytes])))
+    restartService()
+  }
+
   func round(
     _ transport: inout ModelTransport, interval: UInt64 = 700, refetches: Int = 2
   ) -> UpdateRoundEnd {
@@ -106,6 +122,24 @@ final class RoundWorld {
       &download, transport: &transport, store: &store, record: record, running: &running,
       authority: world.authority, drivers: world.drivers, snapshots: &snapshots,
       bootSets: &world.bootSets, slots: &world.slots, live: &live, platform: &platform,
+      chunk: 512, interval: interval, refetches: refetches)
+  }
+
+  /// The same round composed with the switch the lifecycle service makes.
+  /// A caller seeds the model platform with the boot-set bytes installation
+  /// is separately tested to write; this helper composes the two operations.
+  func roundAndSwitch(
+    _ transport: inout ModelTransport, platform: inout ModelRebootPlatform,
+    interval: UInt64 = 700, refetches: Int = 2
+  ) -> TrainUpdateRoundResult {
+    var snapshots = world.volumes
+    var livePlatform = TrfsLivePlatform(disk: world.diskB, machine: machine)
+    let carried = carriedBootInfo(running.kernelTrain)
+    return continueTrainUpdateAndSwitch(
+      &download, transport: &transport, store: &store, record: record, running: &running,
+      authority: world.authority, drivers: world.drivers, snapshots: &snapshots,
+      bootSets: &world.bootSets, slots: &world.slots, live: &live, platform: &livePlatform,
+      carried: carried, terminationBudget: 5_000, switchPlatform: &platform,
       chunk: 512, interval: interval, refetches: refetches)
   }
 
@@ -148,6 +182,73 @@ final class RoundWorld {
     #expect(device.armedForB)
     #expect(device.running.train == device.fixture.running.train)
     #expect(device.store.record == nil)
+  }
+
+  @Test func aComposedRoundDownloadsInstallsAndSoftReboots() {
+    let device = RoundWorld(makeFixture())
+    var transport = ModelTransport(device.fixture)
+    var platform = ModelRebootPlatform()
+    // The model stands for the platform's ESP read: installation is tested
+    // to write exactly these signed objects, and the switch loads them.
+    platform.stored = device.fixture.bootSet
+    platform.storedSignature = device.fixture.bootSetSignature
+    let result = device.roundAndSwitch(&transport, platform: &platform)
+    #expect(result.end == .finished(.installed(slot: .b, path: .softReboot)))
+    #expect(result.transition == .entered)
+    #expect(device.download.completedManifest?.train == device.fixture.decoded.train)
+    #expect(platform.events.last == "enter")
+    #expect(platform.events.filter { $0 == "terminate" }.count == 1)
+    #expect(!platform.events.contains("restart") && !platform.events.contains("reset"))
+    #expect(device.store.record == nil)
+  }
+
+  @Test func completedEvidenceSurvivesAPowerCutBetweenDownloadAndSwitch() {
+    let device = RoundWorld(makeFixture())
+    device.completeThenPowerCut()
+    #expect(device.download.completedManifest?.train == device.fixture.decoded.train)
+    var transport = ModelTransport(device.fixture)
+    var platform = ModelRebootPlatform()
+    platform.stored = device.fixture.bootSet
+    platform.storedSignature = device.fixture.bootSetSignature
+    let result = device.roundAndSwitch(&transport, platform: &platform)
+    #expect(result.end == .finished(.installed(slot: .b, path: .softReboot)))
+    #expect(result.transition == .entered)
+    #expect(transport.requests.isEmpty)
+  }
+
+  @Test func aComposedRoundRestartsThroughFirmwareForAFirmwareTrain() {
+    var fixture = makeFixture()
+    fixture.remanifest { $0.firmwareChanged = true }
+    let device = RoundWorld(fixture)
+    var transport = ModelTransport(fixture)
+    var platform = ModelRebootPlatform()
+    let result = device.roundAndSwitch(&transport, platform: &platform)
+    #expect(result.end == .finished(.installed(slot: .b, path: .fullReboot)))
+    #expect(result.transition == .restarting(.train))
+    #expect(device.download.completedManifest?.train == fixture.decoded.train)
+    #expect(platform.events == ["terminate", "restart"])
+  }
+
+  @Test func aComposedRoundDoesNotTouchTheSwitchBeforeOrAfterLiveActivation() {
+    let device = RoundWorld(makeFixture(kernelChanged: false))
+    var transport = ModelTransport(device.fixture)
+    var platform = ModelRebootPlatform()
+    let result = device.roundAndSwitch(&transport, platform: &platform)
+    #expect(result.end == .finished(.activated(slot: .b)))
+    #expect(result.transition == nil)
+    #expect(platform.events.isEmpty)
+
+    let interrupted = RoundWorld(makeFixture())
+    var first = ModelTransport(interrupted.fixture)
+    first.readsBeforeDrop = 1
+    var switchPlatform = ModelRebootPlatform()
+    let waiting = interrupted.roundAndSwitch(&first, platform: &switchPlatform)
+    #expect(waiting.transition == nil)
+    guard case .waiting = waiting.end else {
+      Issue.record("an interrupted transfer did not wait: \(waiting.end)")
+      return
+    }
+    #expect(switchPlatform.events.isEmpty)
   }
 
   @Test func aPowerCutAnywhereInTheTransferCostsAtMostOneInterval() {

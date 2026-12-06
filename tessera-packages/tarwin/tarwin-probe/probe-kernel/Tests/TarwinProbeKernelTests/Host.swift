@@ -34,6 +34,7 @@ final class Host: @unchecked Sendable {
   var nextToken: UInt64 = 1
   var sealed: Set<UnsafeMutableRawPointer> = []
   var standing: ProbeImageStanding? = nil
+  var armedInstructionMeters: UInt64 = 0
   let debug: UnsafePointer<ObjectHeader>
   let probe: UnsafePointer<ObjectHeader>
 
@@ -77,6 +78,7 @@ final class Host: @unchecked Sendable {
       architecture: .x64, hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
       train: ProbeTrainVersion(year: 26, month: 11, week: 2), cpus: UInt64(cpuCount),
       byteQuota: byteQuota)
+    armedInstructionMeters = cpuCount >= 64 ? UInt64.max : (UInt64(1) << UInt64(cpuCount)) - 1
     let debugHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     let probeHeader = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     debug = UnsafePointer(debugHeader)
@@ -346,6 +348,11 @@ final class Host: @unchecked Sendable {
       XCTAssertNotNil(host.pinned.removeValue(forKey: token), "unpinned a map that was not pinned")
     }
     func probeMapKey() -> (UInt64, UInt64) { (0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321) }
+    func probeInstructionMetersArmed(cpus: UInt64) -> Bool {
+      guard cpus <= 64 else { return false }
+      let mask = cpus == 64 ? UInt64.max : (UInt64(1) << cpus) - 1
+      return host.armedInstructionMeters & mask == mask
+    }
     // The task half: these tests run no thread calls.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
     func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}

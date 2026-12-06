@@ -17,8 +17,9 @@ public enum SCMIProtocolID {
   public static let clock: UInt8 = 0x14
   public static let reset: UInt8 = 0x16
   public static let voltage: UInt8 = 0x17
-  public static let pinControl: UInt8 = 0x19
   public static let performance: UInt8 = 0x13
+  public static let sensor: UInt8 = 0x15
+  public static let pinControl: UInt8 = 0x19
 }
 
 /// What the platform says it is.
@@ -188,6 +189,7 @@ struct SCMIPlatform: Sendable {
   let domains: Family?
   let pinControl: PinResources?
   let performance: PerformanceResources?
+  let sensors: Family?
   /// The states firmware gives the pin controller, after the device-tree
   /// resource names have been resolved to the platform's numbers. The
   /// protocol itself does not know device-tree state nodes.
@@ -202,6 +204,11 @@ struct SCMIPlatform: Sendable {
   private var pinGroupDescriptions: [Int: PinGroupDescription] = [:]
   private var pinFunctionDescriptions: [Int: PinFunctionDescription] = [:]
   private var performanceDescriptions: [Int: PerformanceDomainWireDescription] = [:]
+  /// Sensor discovery is immutable for the platform epoch. It is internal
+  /// rather than private because the wire implementation is split into the
+  /// sensor source file; only that extension mutates it.
+  var sensorDescriptions: [Int: PlatformSensorDescription] = [:]
+  var sensorDescriptionsComplete = false
   /// Reverse resource-name indexes. Device-tree states name resources by
   /// string while the protocol has no name lookup command, so the first state
   /// that uses a kind enumerates that kind once and later states use the
@@ -342,6 +349,7 @@ struct SCMIPlatform: Sendable {
     } else {
       performance = nil
     }
+    sensors = try family(SCMIProtocolID.sensor)
     self.unusable = unusable
     self.channel = channel
   }
@@ -359,7 +367,7 @@ struct SCMIPlatform: Sendable {
 
   /// A resource's name: the long one when the platform says there is one
   /// and gives it, the sixteen characters of its attributes otherwise.
-  private mutating func name(
+  mutating func name(
     _ protocolID: UInt8, _ id: UInt32, short: ArraySlice<UInt32>, extended: Bool, command: UInt8,
     extraParameters: [UInt32] = []
   ) throws(DriverError) -> String {

@@ -143,7 +143,7 @@ final class RecordingBackedDeviceTests: XCTestCase {
   /// the scale shape catches accidental rescanning or revalidation per access.
   func testRecordingBackedAccessBenchmarkAtRecordingScale() {
     let iterations = 4_096
-    let events = (0..<iterations).map { index in
+    let events: [DeviceRecordingEvent] = (0..<iterations).map { index in
       event(
         UInt64(index + 1), UInt64(100 + index),
         .mmioWrite(

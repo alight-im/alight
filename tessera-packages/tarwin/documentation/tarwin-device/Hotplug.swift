@@ -50,6 +50,10 @@ enum TarwinDeviceHotplugGuide {
         `DeviceKitHotplugReconciliation` closes the whole batch. Registry publication is inert until the removal barrier; when the barrier completes, supervision retirement precedes mirror application, stable-identity policy is installed before first match, and parent-first probe actions are emitted only after that. Malformed policy fails closed before addition mutation, while already removed hardware still leaves the registry because removal has priority.
         """#)
 
+        DocText(#"""
+        The manager shell should not reimplement that ordering as switch statements over effect arrays. `DeviceKitHotplugShellExecutor` is the canonical adapter: exact tokened prepare and stop invocations reach driver transport, a transport retry is retokened before invocation, stale answers invoke nothing, and lifecycle retirement, probes, process actions, health pings and restart timers are dispatched only from the transaction's serialized outcomes. Capabilities remain the shell-owned process, channel, DeviceRoot and timer implementations; invocation never doubles as completion evidence.
+        """#)
+
         DocText("Partial failure").docHeading(1).tocID("partial-failure")
 
         DocText(#"""

@@ -110,7 +110,12 @@ private func everyByte(_ count: Int) -> [UInt8] {
     defer { close(stream.descriptor) }
     var after = cable.settings
     var reference = termios()
-    #expect(cfsetspeed(&reference, speed_t(115_200)) == 0)
+    #if canImport(Darwin)
+      let baud = speed_t(115_200)
+    #else
+      let baud = speed_t(B115200)
+    #endif
+    #expect(cfsetspeed(&reference, baud) == 0)
     #expect(cfgetospeed(&after) == cfgetospeed(&reference))
     #expect(cfgetispeed(&after) == cfgetispeed(&reference))
     #expect(cfgetospeed(&before) != cfgetospeed(&reference))

@@ -51,6 +51,11 @@ public protocol ProbeCallMachine: CallMachine {
   func unpinProbeMap(_ token: UInt64)
   /// Two words of entropy: the key of a hash-table map's keyed hash.
   func probeMapKey() -> (UInt64, UInt64)
+  /// Whether every CPU below `cpus` has its exact kernel-mode retired-
+  /// instruction meter armed. Meters are boot-time reservations and are never
+  /// disarmed while probes can be attached; false is fail-closed because a
+  /// hit whose before and after readings are both zero has no enforced bound.
+  func probeInstructionMetersArmed(cpus: UInt64) -> Bool
 }
 
 /// The facts of the running kernel a signed manifest must match, and the

@@ -1,0 +1,421 @@
+import TarwinFsWire
+import TarwinReadOnlyFS
+
+/// A writable A.5 volume backed by a 9P2000 network file server.
+///
+/// `NinePVolume` is the network-file-system server implementation required
+/// for §20.5: it is not a kernel filesystem and it does not translate whole
+/// paths. It maintains 9P fids for volume-local nodes and answers the A.5
+/// `WritableVolume` operations, so `WritableRequestHandler` can put it on a
+/// file-system ring exactly like FAT or exFAT. The byte transport is supplied
+/// by the hosting process; this type has no socket, DNS or credential policy.
+/// Because the abstraction has no reconnect/replay boundary, transport or
+/// framing loss is terminal for the mount: the outcome of the in-flight
+/// transaction cannot be known and the volume never guesses that it failed.
+///
+/// 9P fid rules shape the implementation. Attached and walked fids are kept
+/// unopened so they can be walked again. Every file or directory data access
+/// clones a fid with a zero-component walk and opens the clone, then clunks
+/// it. `create` consumes a cloned directory fid because 9P creates in-place;
+/// the volume then reacquires an unopened fid for the new node.
+///
+/// The base 9P2000 protocol has no statfs, fsync, hard-link, symlink-create
+/// or extended-attribute transaction. Those A.5 requests therefore remain
+/// unsupported instead of being represented dishonestly. A same-directory
+/// rename is issued as `wstat(name)`, the only atomic name-change primitive
+/// base 9P has; a cross-directory rename is unsupported. Servers using the
+/// common 9P2000.u `DMSYMLINK` bit are reported accurately in attributes,
+/// but base 9P still has no readlink transaction.
+public final class NinePVolume: WritableVolume {
+  public private(set) var broken = false
+  public var wrote = false
+
+  /// Root node id answered to the mount. The root is always nonzero even if
+  /// a server uses zero as its root qid path.
+  public let root: UInt64 = 1
+
+  private struct Node {
+    var fid: UInt32
+    var parent: UInt64
+    var name: [UInt8]
+    var qid: NinePQid
+  }
+
+  private let client: NinePClient
+  private var nodes: [UInt64: Node] = [:]
+  private var idsByPath: [UInt64: UInt64] = [:]
+  private var nextFid: UInt32 = 2
+  private var nextSyntheticId: UInt64 = 0x8000_0000_0000_0000
+  private var directoryCache: [UInt64: [FsEntry]] = [:]
+
+  /// Attaches `tree` as `user` and negotiates the connection version. The
+  /// client must not have been used by another attachment.
+  public init(client: NinePClient, user: [UInt8], tree: [UInt8] = [], maximumMessageBytes: Int = 64 * 1024)
+    throws
+  {
+    self.client = client
+    try client.version(maximumBytes: maximumMessageBytes)
+    let qid = try client.attach(fid: 1, user: user, tree: tree)
+    nodes[root] = Node(fid: 1, parent: 0, name: [], qid: qid)
+    if qid.path != 0 { idsByPath[qid.path] = root }
+  }
+
+  public func fail() { broken = true }
+  public func trim() {}
+
+  private func failure(_ error: Error) -> FsFailure {
+    if let clientError = error as? NinePClientError {
+      switch clientError {
+      case .remote(let bytes):
+        let text = (String(validating: bytes, as: UTF8.self) ?? "").lowercased()
+        if text.contains("not found") || text.contains("does not exist")
+          || text.contains("no such")
+        { return FsFailure(.notFound) }
+        if text.contains("not a directory") { return FsFailure(.notDirectory) }
+        if text.contains("not empty") { return FsFailure(.notEmpty) }
+        if text.contains("exist") { return FsFailure(.exists) }
+        if text.contains("permission") || text.contains("denied") { return FsFailure(.denied) }
+        if text.contains("unsupported") || text.contains("not supported") {
+          return FsFailure(.unsupported)
+        }
+        if text.contains("space") { return FsFailure(.noSpace) }
+        return FsFailure(.io)
+      case .partialWalk: return FsFailure(.notFound)
+      case .invalid: return FsFailure(.invalid)
+      case .transport, .malformed, .versionMismatch: return FsFailure(.io)
+      }
+    }
+    return FsFailure(.io)
+  }
+
+  private func convert<T>(_ body: () throws -> T) throws -> T {
+    do { return try body() } catch let failure as FsFailure {
+      throw failure
+    } catch {
+      // A stream or framing failure makes the outcome of any in-flight 9P
+      // transaction unknowable and this transport abstraction has no
+      // reconnect/replay boundary. Stop the mount rather than continuing as
+      // though the remote namespace were certainly unchanged.
+      if let clientError = error as? NinePClientError,
+        clientError == .transport || clientError == .malformed || clientError == .versionMismatch
+      { fail() }
+      throw failure(error)
+    }
+  }
+
+  private func allocateFid() throws -> UInt32 {
+    let used = Set(nodes.values.map(\.fid))
+    for _ in 0..<(UInt32.max - 2) {
+      let fid = nextFid
+      nextFid = nextFid &+ 1
+      if nextFid == NineP.noFid || nextFid == 0 { nextFid = 2 }
+      if !used.contains(fid) { return fid }
+    }
+    throw FsFailure(.noSpace)
+  }
+
+  private func node(_ id: UInt64) throws -> Node {
+    guard let node = nodes[id] else { throw FsFailure(.notFound) }
+    return node
+  }
+
+  /// Answers the A.5 identity for a server qid. Qid paths are stable object
+  /// identities in 9P; a zero path cannot be an A.5 node id, so a synthetic
+  /// high-bit identity is allocated for such a server object.
+  private func identity(for qid: NinePQid) -> UInt64 {
+    if qid.path != 0, let existing = idsByPath[qid.path] { return existing }
+    let id: UInt64
+    if qid.path != 0 && idsByPath[qid.path] == nil {
+      id = qid.path
+      idsByPath[qid.path] = id
+    } else {
+      id = nextSyntheticId
+      nextSyntheticId += 1
+    }
+    return id
+  }
+
+  private func remember(qid: NinePQid, fid: UInt32, parent: UInt64, name: [UInt8]) -> UInt64 {
+    let id = identity(for: qid)
+    if let old = nodes[id] {
+      // Another fid can already name this object through a hard link in the
+      // exported tree. Keep one live fid and discard the duplicate.
+      if old.fid != fid { try? client.clunk(fid) }
+      return id
+    }
+    nodes[id] = Node(fid: fid, parent: parent, name: name, qid: qid)
+    return id
+  }
+
+  private func cloneForOpen(_ id: UInt64, mode: UInt8) throws -> (UInt32, NinePOpened) {
+    let source = try node(id)
+    let fid = try allocateFid()
+    do {
+      _ = try client.walk(fid: source.fid, newfid: fid, components: [])
+      let opened = try client.open(fid, mode: mode)
+      return (fid, opened)
+    } catch {
+      try? client.clunk(fid)
+      throw error
+    }
+  }
+
+  private func entry(for stat: NinePStat, id: UInt64, name: [UInt8]) -> FsEntry? {
+    let type: FsNodeType
+    if stat.mode & NineP.dmDir != 0 { type = .directory } else if stat.mode & NineP.dmSymlink != 0 {
+      type = .symlink
+    } else { type = .file }
+    return FsEntry(id: id, size: stat.length, type: type, name: name)
+  }
+
+  public func lookup(parent: UInt64, name: [UInt8]) throws -> UInt64 {
+    try convert {
+      guard !name.isEmpty, name.count <= FsEntry.maximumNameBytes, !name.contains(0),
+        !name.contains(0x2f), name != [46], name != [46, 46]
+      else { throw FsFailure(.invalid) }
+      let base = try node(parent)
+      let fid = try allocateFid()
+      do {
+        let qids = try client.walk(fid: base.fid, newfid: fid, components: [name])
+        guard let qid = qids.last else { throw FsFailure(.notFound) }
+        return remember(qid: qid, fid: fid, parent: parent, name: name)
+      } catch {
+        try? client.clunk(fid)
+        throw error
+      }
+    }
+  }
+
+  public func attributes(_ id: UInt64) throws -> FsEntry {
+    try convert {
+      let node = try node(id)
+      let stat = try client.stat(node.fid)
+      guard let entry = entry(for: stat, id: id, name: node.name) else {
+        throw FsFailure(.invalid)
+      }
+      return entry
+    }
+  }
+
+  /// Reads a whole directory through a cloned read fid and decodes 9P's
+  /// packed stat records. The cache is invalidated by every mutation under
+  /// the directory. Remote servers do not provide change notifications in
+  /// base 9P, so this cache is a performance cache rather than a coherence
+  /// protocol and may be bypassed by constructing a fresh server/volume.
+  private func scan(_ id: UInt64) throws -> [FsEntry] {
+    if let cached = directoryCache[id] { return cached }
+    let directory = try node(id)
+    let stat = try client.stat(directory.fid)
+    guard stat.mode & NineP.dmDir != 0 else { throw FsFailure(.notDirectory) }
+    let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
+    defer { try? client.clunk(fid) }
+    let chunk = max(
+      1, min(client.maximumMessageBytes - 11, opened.ioUnit == 0 ? 8192 : Int(opened.ioUnit)))
+    var offset: UInt64 = 0
+    var entries: [FsEntry] = []
+    while true {
+      let bytes = try client.read(fid: fid, offset: offset, count: chunk)
+      if bytes.isEmpty { break }
+      offset += UInt64(bytes.count)
+      var at = 0
+      while at < bytes.count {
+        let (item, used) = try NinePWire.statFromDirectory(bytes, at: at)
+        at += used
+        // 9P servers may export dot entries. They are navigation artifacts,
+        // not A.5 names, so they are omitted rather than surfacing as
+        // malformed entries.
+        if item.name != [46], item.name != [46, 46] {
+          let nodeId = identity(for: item.qid)
+          if let entry = entry(for: item, id: nodeId, name: item.name) {
+            entries.append(entry)
+          }
+        }
+      }
+      guard at == bytes.count else { throw FsFailure(.io) }
+    }
+    directoryCache[id] = entries
+    return entries
+  }
+
+  public func entry(parent: UInt64, index: UInt64) throws -> FsEntry? {
+    try convert {
+      let entries = try scan(parent)
+      guard index < UInt64(entries.count) else { return nil }
+      return entries[Int(index)]
+    }
+  }
+
+  public func read(_ id: UInt64, offset: UInt64, count: Int) throws -> [UInt8] {
+    try convert {
+      guard count >= 0 else { throw FsFailure(.invalid) }
+      let stat = try client.stat(node(id).fid)
+      guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
+      if offset >= stat.length { return [] }
+      let wanted = min(UInt64(count), stat.length - offset)
+      let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
+      defer { try? client.clunk(fid) }
+      let messageLimit = UInt64(max(1, client.maximumMessageBytes - 11))
+      let ioLimit = opened.ioUnit == 0 ? wanted : UInt64(opened.ioUnit)
+      var result: [UInt8] = []
+      while UInt64(result.count) < wanted {
+        let remaining = wanted - UInt64(result.count)
+        let maximum = min(messageLimit, ioLimit, remaining)
+        guard maximum != 0 else { break }
+        let piece = try client.read(
+          fid: fid, offset: offset + UInt64(result.count), count: Int(maximum))
+        if piece.isEmpty { break }
+        result += piece
+        // A short nonzero 9P read is not defined as EOF. Continue while it
+        // makes progress; only an empty read ends the answer early.
+      }
+      return result
+    }
+  }
+
+  public func write(_ id: UInt64, offset writeOffset: UInt64, bytes: [UInt8]) throws -> Int {
+    try convert {
+      let stat = try client.stat(node(id).fid)
+      guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
+      guard writeOffset == .max || bytes.isEmpty || UInt64(bytes.count - 1) <= .max - writeOffset
+      else { throw FsFailure(.invalid) }
+      let at = writeOffset == .max ? stat.length : writeOffset
+      let (fid, opened) = try cloneForOpen(id, mode: NineP.oWrite)
+      defer { try? client.clunk(fid) }
+      let room = max(1, client.maximumMessageBytes - 23)
+      let maximum = max(1, min(room, opened.ioUnit == 0 ? Int.max : Int(opened.ioUnit)))
+      if writeOffset == .max, bytes.count > maximum {
+        // A.5 append is one atomic server mutation. Base 9P has no writev
+        // transaction, so splitting this input would publish an append
+        // prefix. Refuse before the first byte instead.
+        throw FsFailure(.noSpace)
+      }
+      var done = 0
+      while done < bytes.count {
+        let count = min(maximum, bytes.count - done)
+        let piece = Array(bytes[done..<(done + count)])
+        let written = try client.write(
+          fid: fid, offset: writeOffset == .max ? at : at + UInt64(done), bytes: piece)
+        guard written != 0 else { throw FsFailure(.io) }
+        done += written
+        if written < piece.count { break }
+        if writeOffset == .max { break }
+      }
+      wrote = wrote || done != 0
+      return done
+    }
+  }
+
+  public func resize(_ id: UInt64, to size: UInt64) throws {
+    try convert {
+      let stat = try client.stat(node(id).fid)
+      guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
+      try client.wstat(node(id).fid, stat: .resizeOnly(to: size))
+      wrote = true
+    }
+  }
+
+  public func create(parent: UInt64, name: [UInt8], directory: Bool) throws -> UInt64 {
+    try convert {
+      guard !name.isEmpty, name.count <= FsEntry.maximumNameBytes, !name.contains(0),
+        !name.contains(0x2f), name != [46], name != [46, 46]
+      else { throw FsFailure(.invalid) }
+      let base = try node(parent)
+      let baseStat = try client.stat(base.fid)
+      guard baseStat.mode & NineP.dmDir != 0 else { throw FsFailure(.notDirectory) }
+      do {
+        _ = try lookup(parent: parent, name: name)
+        throw FsFailure(.exists)
+      } catch let failure as FsFailure {
+        guard failure.status == .notFound else { throw failure }
+      }
+
+      let createFid = try allocateFid()
+      do {
+        _ = try client.walk(fid: base.fid, newfid: createFid, components: [])
+        let permissions = directory ? NineP.dmDir | 0o755 : 0o644
+        let opened = try client.create(
+          fid: createFid, name: name, permissions: permissions,
+          mode: directory ? NineP.oRead : NineP.oReadWrite)
+        let qid = opened.qid
+        // The create fid is now open. Close it, then acquire the normal
+        // unopened fid representation used throughout this volume.
+        try client.clunk(createFid)
+        let fid = try allocateFid()
+        do {
+          _ = try client.walk(fid: base.fid, newfid: fid, components: [name])
+          let id = remember(qid: qid, fid: fid, parent: parent, name: name)
+          directoryCache[parent] = nil
+          wrote = true
+          return id
+        } catch {
+          try? client.clunk(fid)
+          throw error
+        }
+      } catch {
+        try? client.clunk(createFid)
+        throw error
+      }
+    }
+  }
+
+  public func remove(parent: UInt64, name: [UInt8]) throws {
+    try convert {
+      let id = try lookup(parent: parent, name: name)
+      let target = try node(id)
+      try client.remove(target.fid)
+      nodes.removeValue(forKey: id)
+      if target.qid.path != 0 { idsByPath.removeValue(forKey: target.qid.path) }
+      directoryCache[parent] = nil
+      wrote = true
+    }
+  }
+
+  public func rename(
+    parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8], mode: FsRenameMode
+  ) throws {
+    try convert {
+      guard parent == destination else { throw FsFailure(.unsupported) }
+      guard !newName.isEmpty, newName.count <= FsEntry.maximumNameBytes, !newName.contains(0),
+        !newName.contains(0x2f), newName != [46], newName != [46, 46]
+      else { throw FsFailure(.invalid) }
+      if mode == .exchange { throw FsFailure(.unsupported) }
+      let id = try lookup(parent: parent, name: name)
+      if let existing = try? lookup(parent: destination, name: newName) {
+        if existing == id { return }
+        if mode == .noReplace { throw FsFailure(.exists) }
+        // Base 9P wstat refuses an existing final name. Removing it first
+        // would create a client-side window in which neither name referred
+        // to the destination, so replace cannot be emulated atomically.
+        throw FsFailure(.unsupported)
+      }
+      // Base 9P expresses rename as wstat of the final component. The
+      // operation is executed by the file server as one metadata operation;
+      // there is no client-side copy/remove partial-change window.
+      try client.wstat(node(id).fid, stat: .renameOnly(to: newName))
+      nodes[id]?.name = newName
+      directoryCache[parent] = nil
+      wrote = true
+    }
+  }
+
+  public func sync() throws {
+    // 9P's all-no-touch Twstat can commit one associated file, but A.5
+    // flush/sync is a volume operation covering everything written so far.
+    // Base 9P has no volume-wide fsync, and this client keeps no write cache
+    // of its own, so unsupported is the truthful answer.
+    throw FsFailure(.unsupported)
+  }
+
+  public func statistics() throws -> FsVolumeStatistics {
+    // Base 9P2000 cannot query capacity or free space. Zero or invented
+    // capacity would violate the A.5 statistics contract, so unsupported is
+    // the truthful answer.
+    throw FsFailure(.unsupported)
+  }
+}
+
+/// A.5 request handler/server aliases for one mounted 9P network volume.
+/// The transport owner decides authentication, encryption, reconnect and
+/// network endpoint policy before constructing the volume.
+public typealias NinePRequestHandler = WritableRequestHandler<NinePVolume>
+public typealias NinePFileServer = FsRequestServer<NinePRequestHandler>

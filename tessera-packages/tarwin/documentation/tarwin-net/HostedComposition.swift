@@ -29,6 +29,16 @@ enum TarwinNetHostedGuide {
         UDP reply authority is narrow. Only a datagram the host actually accepted for emission creates authority for a reply from that peer; a blocked or failed send does not. A denied inbound datagram is dropped before the application sees it. For multicast discovery, destination packet information is evidence: a unicast source can answer into an authorized multicast destination, and the destination evidence distinguishes that flow from ordinary unicast reception.
         """#)
 
+        DocText("Endpoint operations").docHeading(1).tocID("endpoint-operations")
+
+        DocText(#"""
+        TCP connect can carry the endpoint's pre-connect local bind. That bind fixes the source tuple but admits no peer by itself, so it remains client authority rather than becoming listen authority. UDP has the same composition distinction: `connectDatagram` fixes one peer with endpointConnect semantics. Plain vector send then uses that association, explicit sendTo of the same peer is accepted as the same operation, and sendTo of another peer is refused instead of silently weakening the association. The host connected socket filters input to the peer, so even a non-loopback local bind does not become unsolicited server authority.
+        """#)
+
+        DocText(#"""
+        Scatter/gather is endpoint ABI rather than a copying convenience. A stream send's vector list is one write and a datagram send's vector list is exactly one datagram across odd vector boundaries; receive uses the matching ordered scatter fill. The broker does not concatenate vectored datagrams in order to send them. Datagram batches are an ordered prefix of independent messages even on hosts without a batch syscall: every entry keeps its own destination, source, scatter list and transferred count, and spare receive capacity is never filled by a following datagram. EndpointInfo is maintained beside those operations: stream and datagram payload accepted for emission and payload delivered to the application are counted independently for each endpoint, while listeners remain listening endpoints rather than aggregating the byte state of children they have not yet accepted.
+        """#)
+
         DocText("Endpoint options").docHeading(1).tocID("endpoint-options")
 
         DocText(#"""
@@ -42,7 +52,7 @@ enum TarwinNetHostedGuide {
         DocText("Memory and readiness").docHeading(1).tocID("memory-and-readiness")
 
         DocText(#"""
-        Datagram receive uses fixed inline ancillary-data room rather than allocating control storage per packet. The endpoint exposes its descriptor solely so tarwind's event queue can register readiness; all protocol and policy operations remain broker calls. Accepted sockets enter the same per-application endpoint accounting as explicitly created sockets, and closing an endpoint releases exactly one reservation.
+        Datagram receive uses fixed inline ancillary-data room rather than allocating control storage per packet. Vector tables are temporary call-scoped storage, so scatter/gather does not concatenate payloads or retain endpoint-owned copies. The endpoint exposes its descriptor solely so tarwind's event queue can register readiness; all protocol and policy operations remain broker calls. Accepted sockets enter the same per-application endpoint accounting as explicitly created sockets, and closing an endpoint releases exactly one reservation.
         """#)
 
         DocText("Native worker boundary").docHeading(1).tocID("native-worker-boundary")

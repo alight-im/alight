@@ -25,7 +25,9 @@ public protocol RecoveryHostStream {
 /// (`RecoveryHostStream`) and, for a recovery kernel that runs as a process,
 /// the device's (`RecoveryLink`).
 ///
-/// The descriptor is the caller's to close.
+/// The stream puts the descriptor in non-blocking mode so that a full
+/// transmit buffer cannot outwait `waitMilliseconds` behind a blocking write.
+/// The descriptor remains the caller's to close.
 public struct FileDescriptorStream: RecoveryHostStream, RecoveryLink {
   public let descriptor: Int32
   /// How long a read or a blocked write waits for the other end.
@@ -36,6 +38,8 @@ public struct FileDescriptorStream: RecoveryHostStream, RecoveryLink {
   public init(descriptor: Int32, waitMilliseconds: Int32) {
     self.descriptor = descriptor
     self.waitMilliseconds = waitMilliseconds
+    let flags = fcntl(descriptor, F_GETFL)
+    if flags >= 0 { _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }
     #if canImport(Darwin)
       var on: Int32 = 1
       _ = setsockopt(
@@ -139,13 +143,46 @@ public enum RecoveryDeviceOpenFailure: Error, Equatable, Sendable {
   case pathTooLong
 }
 
+/// The `termios` speed value for `bitsPerSecond`, or nil when the platform's
+/// serial API has no such speed. Darwin encodes rates numerically; Linux and
+/// musl encode them as the `B…` constants, so passing the rate itself would
+/// program garbage or be refused even though both systems call the result a
+/// `speed_t`.
+func termiosBaudValue(_ bitsPerSecond: UInt32) -> speed_t? {
+  #if canImport(Darwin)
+    return bitsPerSecond == 0 ? nil : speed_t(bitsPerSecond)
+  #else
+    switch bitsPerSecond {
+    case 50: return speed_t(B50)
+    case 75: return speed_t(B75)
+    case 110: return speed_t(B110)
+    case 134: return speed_t(B134)
+    case 150: return speed_t(B150)
+    case 200: return speed_t(B200)
+    case 300: return speed_t(B300)
+    case 600: return speed_t(B600)
+    case 1_200: return speed_t(B1200)
+    case 1_800: return speed_t(B1800)
+    case 2_400: return speed_t(B2400)
+    case 4_800: return speed_t(B4800)
+    case 9_600: return speed_t(B9600)
+    case 19_200: return speed_t(B19200)
+    case 38_400: return speed_t(B38400)
+    case 57_600: return speed_t(B57600)
+    case 115_200: return speed_t(B115200)
+    default: return nil
+    }
+  #endif
+}
+
 /// Open the cable to a device.
 ///
 /// `path` is a character device (a serial port, a USB serial function), put
 /// into raw 8-bit mode with no flow control and, when `speed` is given, that
 /// speed in bits per second; or `unix:` followed by the path of a Unix
 /// stream socket (an emulator's serial port, a recovery kernel running as a
-/// process). The caller closes the stream's descriptor.
+/// process). A speed the platform cannot express is refused before the
+/// terminal is changed. The caller closes the stream's descriptor.
 public func openRecoveryDevice(
   _ path: String, speed: UInt32? = nil, waitMilliseconds: Int32
 ) throws(RecoveryDeviceOpenFailure) -> FileDescriptorStream {
@@ -185,7 +222,14 @@ public func openRecoveryDevice(
       cfmakeraw(&settings)
       settings.c_cflag |= tcflag_t(CLOCAL | CREAD)
       settings.c_cflag &= ~tcflag_t(CRTSCTS)
-      if let speed { ok = cfsetspeed(&settings, speed_t(speed)) == 0 }
+      if let speed {
+        if let baud = termiosBaudValue(speed) {
+          ok = cfsetspeed(&settings, baud) == 0
+        } else {
+          errno = EINVAL
+          ok = false
+        }
+      }
     }
     if ok { ok = tcsetattr(descriptor, TCSANOW, &settings) == 0 }
     guard ok else {

@@ -483,6 +483,197 @@ final class NetHostedTests: XCTestCase {
     try endpoint.leaveMulticast(loopbackGroup)
   }
 
+  func testVectoredTcpIOAndEndpointInfo() throws {
+    let n = net()
+    let listener = try n.listen(app: "app", on: v4)
+    let port = try XCTUnwrap(listener.local?.port)
+    // Bind the client to a real local tuple before connecting. The port is
+    // obtained from the host and released before use rather than hard-coded.
+    let probe = try n.listen(app: "app", on: v4)
+    let clientPort = try XCTUnwrap(probe.local?.port)
+    probe.close()
+    let client = try n.connect(
+      app: "app", on: .loopback(.v4, port: clientPort), to: .loopback(.v4, port: port))
+    wait(listener.fd)
+    let server = try listener.accept()
+    XCTAssertEqual(server.remote?.port, clientPort,
+      "the pre-connect bind fixes the source tuple visible to the peer")
+    wait(client.fd, write: true)
+    XCTAssertEqual(client.connectResult(), .some(nil))
+
+    let first = Array("he".utf8)
+    let second = Array("llo".utf8)
+    let sent = first.withUnsafeBytes { firstBytes in
+      second.withUnsafeBytes { secondBytes in
+        client.send(vector: [firstBytes, secondBytes])
+      }
+    }
+    XCTAssertEqual(sent, .bytes(first.count + second.count))
+    wait(server.fd)
+    var head = [UInt8](repeating: 0, count: 2)
+    var tail = [UInt8](repeating: 0, count: 8)
+    let received = head.withUnsafeMutableBytes { headBytes in
+      tail.withUnsafeMutableBytes { tailBytes in
+        server.receive(vector: [headBytes, tailBytes])
+      }
+    }
+    XCTAssertEqual(received, .bytes(first.count + second.count))
+    XCTAssertEqual(head + Array(tail.prefix(second.count)), first + second)
+
+    let clientInfo = client.info()
+    XCTAssertEqual(clientInfo.proto, .tcp)
+    XCTAssertEqual(clientInfo.state, .connected)
+    XCTAssertEqual(clientInfo.peer, .loopback(.v4, port: port))
+    XCTAssertEqual(clientInfo.bytesSent, UInt64(first.count + second.count))
+    let serverInfo = server.info()
+    XCTAssertEqual(serverInfo.bytesReceived, UInt64(first.count + second.count))
+    XCTAssertEqual(listener.info().state, .listening)
+  }
+
+  func testConnectedIPv6DatagramAndScatterGather() throws {
+    let n = net()
+    let server = try n.datagram(app: "app", on: .loopback(.v6))
+    let serverAddress = try XCTUnwrap(server.local)
+    let client = try n.connectDatagram(app: "app", on: .loopback(.v6), to: serverAddress)
+    XCTAssertEqual(client.remote, serverAddress)
+    XCTAssertEqual(client.info().state, .connected)
+    XCTAssertEqual(client.info().proto, .udp)
+
+    let first = Array("odd".utf8)
+    let second = Array("-bound".utf8)
+    let explicit = try first.withUnsafeBytes { firstBytes in
+      try second.withUnsafeBytes { secondBytes in
+        try client.sendDatagram(vector: [firstBytes, secondBytes], to: serverAddress)
+      }
+    }
+    XCTAssertEqual(explicit, .bytes(first.count + second.count))
+    let third = Array("-gather".utf8)
+    let implicit = third.withUnsafeBytes { client.send(vector: [$0]) }
+    XCTAssertEqual(implicit, .bytes(third.count))
+
+    wait(server.fd)
+    var head = [UInt8](repeating: 0, count: 2)
+    var tail = [UInt8](repeating: 0, count: 16)
+    let one = try head.withUnsafeMutableBytes { headBytes in
+      try tail.withUnsafeMutableBytes { tailBytes in
+        try server.receiveDatagram(vector: [headBytes, tailBytes])
+      }
+    }
+    XCTAssertEqual(one?.0, first.count + second.count)
+    XCTAssertEqual(
+      Array(head.prefix(2)) + Array(tail.prefix(first.count + second.count - 2)),
+      first + second,
+      "one datagram is scattered in vector order across an odd boundary")
+
+    wait(server.fd)
+    var single = [UInt8](repeating: 0, count: 16)
+    let two = try single.withUnsafeMutableBytes { try server.receiveDatagram(into: $0) }
+    XCTAssertEqual(two?.0, third.count)
+    XCTAssertEqual(Array(single.prefix(third.count)), third)
+
+    XCTAssertThrowsError(
+      try Array("x".utf8).withUnsafeBytes {
+        try client.sendDatagram($0, to: .loopback(.v6, port: 9))
+      }
+    ) { XCTAssertEqual($0 as? NetError, .host(EISCONN)) }
+
+    let clientAddress = try XCTUnwrap(client.local)
+    let reply = Array("reply".utf8)
+    XCTAssertEqual(
+      try reply.withUnsafeBytes { try server.sendDatagram($0, to: clientAddress) },
+      .bytes(reply.count))
+    wait(client.fd)
+    var inbound = [UInt8](repeating: 0, count: 8)
+    let answer = try inbound.withUnsafeMutableBytes { try client.receiveDatagram(into: $0) }
+    XCTAssertEqual(answer?.0, reply.count)
+    XCTAssertEqual(answer?.1, serverAddress)
+
+    let info = client.info()
+    XCTAssertEqual(info.bytesSent, UInt64(first.count + second.count + third.count))
+    XCTAssertEqual(info.bytesReceived, UInt64(reply.count))
+    XCTAssertEqual(info.peer, serverAddress)
+
+    let unconnected = try n.datagram(app: "app", on: .loopback(.v6))
+    XCTAssertEqual(Array("x".utf8).withUnsafeBytes { unconnected.send(vector: [$0]) }, .closed,
+      "plain send has no meaning before UDP connect fixes a peer")
+  }
+
+  func testDatagramBatchPreservesMessageBoundaries() throws {
+    let n = net()
+    let server = try n.datagram(app: "app", on: .loopback(.v4))
+    let serverAddress = try XCTUnwrap(server.local)
+    let client = try n.datagram(app: "app", on: .loopback(.v4))
+
+    let first = Array("alpha".utf8)
+    let second = Array("beta-and-gamma".utf8)
+    let sent = try first.withUnsafeBytes { firstBytes in
+      try second.withUnsafeBytes { secondBytes in
+        var outgoing = [
+          HostedDatagramSendMessage(buffers: [firstBytes], peer: serverAddress),
+          HostedDatagramSendMessage(buffers: [secondBytes], peer: serverAddress),
+        ]
+        let count = try client.sendDatagrams(&outgoing)
+        return (count, outgoing[0].transferred, outgoing[1].transferred)
+      }
+    }
+    XCTAssertEqual(sent.0, 2)
+    XCTAssertEqual(sent.1, first.count)
+    XCTAssertEqual(sent.2, second.count)
+
+    wait(server.fd)
+    var firstIn = [UInt8](repeating: 0, count: 64)
+    var secondIn = [UInt8](repeating: 0, count: 64)
+    var thirdIn = [UInt8](repeating: 0, count: 64)
+    let received = try firstIn.withUnsafeMutableBytes { firstBytes in
+      try secondIn.withUnsafeMutableBytes { secondBytes in
+        try thirdIn.withUnsafeMutableBytes { thirdBytes in
+          var incoming = [
+            HostedDatagramReceiveMessage(buffers: [firstBytes]),
+            HostedDatagramReceiveMessage(buffers: [secondBytes]),
+            HostedDatagramReceiveMessage(buffers: [thirdBytes]),
+          ]
+          let count = try server.receiveDatagrams(&incoming)
+          return (
+            count,
+            incoming[0].transferred, Array(firstBytes.prefix(incoming[0].transferred)),
+            incoming[1].transferred, Array(secondBytes.prefix(incoming[1].transferred)),
+            incoming[2].transferred
+          )
+        }
+      }
+    }
+    XCTAssertTrue(received.0 == 1 || received.0 == 2,
+      "a nonblocking batch returns the prefix already queued; UDP does not promise both sends are visible at one instant")
+    XCTAssertEqual(received.1, first.count)
+    XCTAssertEqual(received.2, first)
+    XCTAssertEqual(received.5, 0,
+      "a batch receive never coalesces or duplicates a following datagram")
+    if received.0 == 2 {
+      XCTAssertEqual(received.3, second.count)
+      XCTAssertEqual(received.4, second)
+    } else {
+      wait(server.fd)
+      let later = try secondIn.withUnsafeMutableBytes { try server.receiveDatagram(into: $0) }
+      XCTAssertEqual(later?.0, second.count)
+      XCTAssertEqual(later.map { Array(secondIn.prefix($0.0)) }, second)
+    }
+    XCTAssertEqual(client.info().bytesSent, UInt64(first.count + second.count))
+    XCTAssertEqual(server.info().bytesReceived, UInt64(first.count + second.count))
+  }
+
+  func testEmptyConnectedDatagramIsAValidMessage() throws {
+    let n = net()
+    let server = try n.datagram(app: "app", on: .loopback(.v4))
+    let client = try n.connectDatagram(
+      app: "app", on: .loopback(.v4), to: try XCTUnwrap(server.local))
+    XCTAssertEqual(client.send(vector: []), .bytes(0),
+      "zero is a valid UDP payload length, not end-of-stream")
+    wait(server.fd)
+    var inbound = [UInt8](repeating: 0, count: 1)
+    let received = try inbound.withUnsafeMutableBytes { try server.receiveDatagram(into: $0) }
+    XCTAssertEqual(received?.0, 0)
+  }
+
   func testPerAppLimit() throws {
     let p = NetPolicy()
     p.setEntitlements(NetEntitlements(client: true), for: "app")

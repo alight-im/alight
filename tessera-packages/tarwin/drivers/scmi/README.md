@@ -17,7 +17,10 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   the platform has SCMI's pin-control protocol. `Performance`
   (`PerformanceController`) is the pace of the platform's performance
   domains: the levels each can run at with what they cost, the level it
-  runs at and the limits it is kept inside.
+  runs at and the limits it is kept inside. `PlatformSensor`
+  (`PlatformSensorController`) is the platform's sensor resources: exact
+  measurement type and decimal scale, scalar or multi-axis samples,
+  timestamps, update-interval configuration and trip points.
 - `SCMIChannel` is one channel to the platform over the shared memory
   transport: a command is written into the area, the area is handed over,
   the doorbell is rung, and the answer is read when the platform hands the
@@ -30,7 +33,7 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   command is never written over one the platform still holds.
 - `SCMIPlatform` is the protocols: base (what the platform is and which
   protocols it has), clock, voltage domain, reset domain, power domain,
-  pin control and performance, in the versions of SCMI 1.0 to 4.0.
+  pin control, performance and sensors, in the versions of SCMI 1.0 to 4.0.
   Operations are small,
   bounded command sequences rather than scans of every resource. What a
   resource is (its name, long names included, its rates, levels or pin
@@ -58,7 +61,7 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   bad parameters are `invalidRequest`; the rest is `hardware`.
 - `SCMIDriver` is the DeviceKit `Driver`: it matches `arm,scmi` and
   `arm,scmi-smc`, asks the platform what it is, registers a family for
-  each of the six protocols the platform has, refuses commands while
+  each of the seven protocols the platform has, refuses commands while
   suspended (the platform keeps what it was asked) and ends the families
   on stop and removal. `SCMIEnvironment` is what it needs from the
   driver's process: the area, the doorbell (`SCMIDoorbell`: a mailbox, or
@@ -78,9 +81,12 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 
 ## Evidence
 
-`tests/SCMITests` runs the driver on the model: `FamilyTests` the six
-families, with a seeded run of every operation checked against what the
-test keeps; `DescriptionTests` the flattened-device-tree pin states;
+`tests/SCMITests` runs the driver on the model: `FamilyTests` the original
+six families, with a seeded run of every operation checked against what the
+test keeps; `SensorTests` sparse sensor identifiers, exact measurement
+representation, scalar and multi-axis readings, timestamps, configuration,
+trip points, version 2 behavior and malformed inventory evidence;
+`DescriptionTests` the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
 misbehaves; `ScaleTests` what each operation costs the platform, the same
 with 2 and with 60,000 resources of each kind, pin-control operations
@@ -96,7 +102,7 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 - Delayed responses and notifications, which need the platform's own
   channel to the agent: commands are the synchronous ones, and a power
   domain the platform only changes after answering is `unsupported`.
-- The other protocols (sensors, system power and powercap), other
+- The other protocols (system power and powercap), other
   transports (virtio, OP-TEE, ACPI PCC), per-protocol channels, and a
   clock's parents and duty cycle. The performance protocol's fastchannels,
   its statistics region and its change notifications: levels and limits

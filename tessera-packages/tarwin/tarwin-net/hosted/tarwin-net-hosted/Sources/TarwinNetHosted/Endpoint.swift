@@ -172,6 +172,56 @@ public enum NetIO: Equatable {
   case closed
 }
 
+/// The hosted rendering of Tarwin's endpoint information topic. Unlike the
+/// fixed kernel wire record this is a Swift value; the facts and state names
+/// mirror it so tarwind can publish the native topic without reinterpreting
+/// transport state.
+public struct HostedEndpointInfo: Sendable, Equatable {
+  public enum State: Sendable, Equatable {
+    case unbound, bound, listening, connecting, connected, closed
+  }
+  public let family: NetAddress.Family
+  public let proto: NetProtocol
+  public let state: State
+  public let local: NetAddress?
+  public let peer: NetAddress?
+  public let bytesSent: UInt64
+  public let bytesReceived: UInt64
+}
+
+/// One outbound message in a hosted datagram batch. The buffers are the
+/// message's scatter list, `peer` is the explicit destination for an
+/// unconnected socket, and `transferred` is written by the batch operation
+/// just as the native endpoint writes the per-message done field. Buffers
+/// must remain valid for the synchronous hosted call.
+public struct HostedDatagramSendMessage {
+  public var buffers: [UnsafeRawBufferPointer]
+  public var peer: NetAddress?
+  public var transferred: Int
+
+  public init(buffers: [UnsafeRawBufferPointer], peer: NetAddress? = nil) {
+    self.buffers = buffers
+    self.peer = peer
+    self.transferred = 0
+  }
+}
+
+/// One inbound message in a hosted datagram batch. Each entry keeps message
+/// boundaries: at most one datagram is scattered into its buffer list, the
+/// source is written beside it, and no following datagram is coalesced into
+/// spare capacity.
+public struct HostedDatagramReceiveMessage {
+  public var buffers: [UnsafeMutableRawBufferPointer]
+  public var source: NetAddress?
+  public var transferred: Int
+
+  public init(buffers: [UnsafeMutableRawBufferPointer]) {
+    self.buffers = buffers
+    self.source = nil
+    self.transferred = 0
+  }
+}
+
 /// One Tarwin network endpoint backed by one BSD socket owned by tarwind.
 /// Sockets are non-blocking, close-on-exec and never raise SIGPIPE; `fd`
 /// is for readiness registration in tarwind's event queue only.
@@ -185,6 +235,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   public let remote: NetAddress?
   private let closed = Atomic(false)
   private let memberships = Mutex(Set<MulticastMembership>())
+  private let byteCounts = Mutex((sent: UInt64(0), received: UInt64(0)))
 
   init(
     kind: Kind, app: String, fd: Int32, family: NetAddress.Family, remote: NetAddress?,
@@ -236,18 +287,146 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS ? .wouldBlock : .closed
   }
 
+  private func countSent(_ outcome: NetIO) -> NetIO {
+    if case .bytes(let count) = outcome {
+      byteCounts.withLock { $0.sent += UInt64(count) }
+    }
+    return outcome
+  }
+
+  private func countReceived(_ outcome: NetIO) -> NetIO {
+    if case .bytes(let count) = outcome {
+      byteCounts.withLock { $0.received += UInt64(count) }
+    }
+    return outcome
+  }
+
+  /// Construct exactly one message vector table. A logically empty datagram
+  /// still needs one zero-length vector because a zero vector count is not a
+  /// packet on the host socket API.
+  private func withInputVectors<R>(
+    _ buffers: [UnsafeRawBufferPointer],
+    _ body: (UnsafeMutablePointer<iovec>, Int) -> R
+  ) -> R {
+    let capacity = max(buffers.count, 1)
+    return withUnsafeTemporaryAllocation(of: iovec.self, capacity: capacity) { vectors in
+      if buffers.isEmpty {
+        vectors[0] = iovec(iov_base: nil, iov_len: 0)
+      } else {
+        for index in buffers.indices {
+          vectors[index] = iovec(
+            iov_base: UnsafeMutableRawPointer(mutating: buffers[index].baseAddress),
+            iov_len: buffers[index].count)
+        }
+      }
+      guard let base = vectors.baseAddress else { preconditionFailure() }
+      return body(base, vectors.count)
+    }
+  }
+
+  private func withOutputVectors<R>(
+    _ buffers: [UnsafeMutableRawBufferPointer],
+    _ body: (UnsafeMutablePointer<iovec>, Int) -> R
+  ) -> R {
+    let capacity = max(buffers.count, 1)
+    return withUnsafeTemporaryAllocation(of: iovec.self, capacity: capacity) { vectors in
+      if buffers.isEmpty {
+        vectors[0] = iovec(iov_base: nil, iov_len: 0)
+      } else {
+        for index in buffers.indices {
+          vectors[index] = iovec(iov_base: buffers[index].baseAddress, iov_len: buffers[index].count)
+        }
+      }
+      guard let base = vectors.baseAddress else { preconditionFailure() }
+      return body(base, vectors.count)
+    }
+  }
+
+  /// Emit one gather list as one stream write or one datagram. When `peer`
+  /// is present it is the datagram destination; otherwise the socket's
+  /// established peer is used. The broker never concatenates or splits the
+  /// caller's vectors itself: scatter/gather is the endpoint ABI, not a copy
+  /// optimization layered above it.
+  private func sendVector(_ buffers: [UnsafeRawBufferPointer], to peer: NetAddress?) -> Int {
+    withInputVectors(buffers) { vectors, count in
+      var message = msghdr(
+        msg_name: nil, msg_namelen: 0, msg_iov: vectors, msg_iovlen: Int32(count),
+        msg_control: nil, msg_controllen: 0, msg_flags: 0)
+      guard let peer else { return sendmsg(fd, &message, noSignalSendFlags) }
+      return peer.withSockaddr { address, length in
+        message.msg_name = UnsafeMutableRawPointer(mutating: UnsafeRawPointer(address))
+        message.msg_namelen = length
+        return sendmsg(fd, &message, noSignalSendFlags)
+      }
+    }
+  }
+
+  /// Tarwin stream send and connected-datagram send over a scatter list.
+  /// Streams treat the list as one write; connected datagram sockets treat it
+  /// as exactly one datagram. An unconnected datagram has no default peer and
+  /// therefore cannot use this operation.
+  public func send(vector buffers: [UnsafeRawBufferPointer]) -> NetIO {
+    guard kind == .stream || (kind == .datagram && remote != nil), !isClosed else { return .closed }
+    if kind == .datagram || buffers.contains(where: { !$0.isEmpty }) {
+      let n = sendVector(buffers, to: nil)
+      // Zero is end-of-stream on a stream but a valid empty datagram on UDP.
+      return countSent(kind == .datagram && n >= 0 ? .bytes(n) : Self.io(n))
+    }
+    return .bytes(0)
+  }
+
   public func send(_ bytes: UnsafeRawBufferPointer) -> NetIO {
     guard kind == .stream, !isClosed else { return .closed }
     if bytes.isEmpty { return .bytes(0) }
-    return Self.io(systemSend(fd, bytes.baseAddress, bytes.count, noSignalSendFlags))
+    return countSent(Self.io(systemSend(fd, bytes.baseAddress, bytes.count, noSignalSendFlags)))
   }
+
+  /// Receive a stream into its scatter list. The host's `readv` performs the
+  /// same ordered scatter fill the endpoint ABI describes; a short stream
+  /// read is ordinary stream behavior rather than truncation of a message.
+  public func receive(vector buffers: [UnsafeMutableRawBufferPointer]) -> NetIO {
+    guard kind == .stream, !isClosed, buffers.contains(where: { !$0.isEmpty }) else { return .closed }
+    let outcome = withOutputVectors(buffers) { vectors, count in
+      readv(fd, vectors, Int32(count))
+    }
+    return countReceived(Self.io(outcome))
+  }
+
   public func receive(into buf: UnsafeMutableRawBufferPointer) -> NetIO {
     guard kind == .stream, !isClosed, !buf.isEmpty else { return .closed }
-    return Self.io(recv(fd, buf.baseAddress, buf.count, 0))
+    return countReceived(Self.io(recv(fd, buf.baseAddress, buf.count, 0)))
   }
   public func shutdown(read: Bool, write: Bool) {
     guard read || write else { return }
     _ = systemShutdown(fd, Int32(read && write ? SHUT_RDWR : (read ? SHUT_RD : SHUT_WR)))
+  }
+
+  /// Current endpoint facts in the shape tarwind publishes as EndpointInfo.
+  /// Byte counts are application payload accepted for emission or delivered
+  /// to the application, matching the native endpoint counters; listener
+  /// sockets do not inherit the counters of the streams they accept.
+  public func info() -> HostedEndpointInfo {
+    let counts = byteCounts.withLock { $0 }
+    let state: HostedEndpointInfo.State
+    if isClosed {
+      state = .closed
+    } else {
+      switch kind {
+      case .listener:
+        state = .listening
+      case .datagram:
+        state = remote == nil ? .bound : .connected
+      case .stream:
+        if let completed = connectResult() {
+          state = completed == nil ? .connected : .closed
+        } else {
+          state = .connecting
+        }
+      }
+    }
+    return HostedEndpointInfo(
+      family: family, proto: kind == .datagram ? .udp : .tcp, state: state,
+      local: local, peer: remote, bytesSent: counts.sent, bytesReceived: counts.received)
   }
 
   /// Refuse listener sockets for transport endpoint options. A hosted
@@ -420,10 +599,15 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     }
   }
 
-  /// Datagram send; every destination is filtered before sendto().
-  public func sendDatagram(_ bytes: UnsafeRawBufferPointer, to peer: NetAddress) throws -> NetIO {
+  /// Datagram send of a gather list; every destination is filtered before
+  /// the host message call. The whole list is one datagram, including across
+  /// odd vector boundaries. On a connected datagram endpoint an explicit
+  /// destination must be the fixed peer: sending to another peer would
+  /// silently weaken the association endpointConnect created.
+  public func sendDatagram(vector buffers: [UnsafeRawBufferPointer], to peer: NetAddress) throws -> NetIO {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
     let wirePeer = peer.unmapped
+    if let remote, wirePeer != remote { throw NetError.host(EISCONN) }
     let verdict = network.policy.check(
       NetFlow(app: app, proto: .udp, direction: .outbound, address: wirePeer))
     guard verdict == .allow else {
@@ -432,13 +616,61 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       throw NetError.denied("")
     }
     guard wirePeer.family == family else { throw NetError.host(EAFNOSUPPORT) }
-    let n = wirePeer.withSockaddr { sa, len in
-      sendto(fd, bytes.baseAddress, bytes.count, noSignalSendFlags, sa, len)
-    }
+    // On a connected socket use the association itself even when the caller
+    // spelled the same peer explicitly: some hosts reject any destination on
+    // sendmsg() once UDP connect fixed it, while Tarwin's sendTo of the fixed
+    // peer is the same operation as the connected send.
+    let n = sendVector(buffers, to: remote == nil ? wirePeer : nil)
     // Only a datagram the host accepted creates reply authority; a blocked
     // or failed emission must not admit a later stranger as a reply.
     if n >= 0 { network.remember(app, wirePeer) }
-    return n >= 0 ? .bytes(n) : Self.io(n)
+    return countSent(n >= 0 ? .bytes(n) : Self.io(n))
+  }
+
+  /// Datagram send; every destination is filtered before sendto().
+  public func sendDatagram(_ bytes: UnsafeRawBufferPointer, to peer: NetAddress) throws -> NetIO {
+    try sendDatagram(vector: [bytes], to: peer)
+  }
+
+  /// Sends a datagram batch while preserving one-message-per-entry
+  /// boundaries. An empty batch is invalid, matching the native ABI. On
+  /// hosts without a vectored batch syscall the broker still
+  /// must not concatenate payloads; it performs ordered per-message I/O and
+  /// reports the prefix completely accepted. Would-block or an error after a
+  /// partial prefix ends the batch at that prefix, while the same condition
+  /// on the first message is reported directly. Every explicit destination
+  /// still passes the same policy and connected-peer checks as a singleton
+  /// sendTo.
+  @discardableResult
+  public func sendDatagrams(_ messages: inout [HostedDatagramSendMessage]) throws -> Int {
+    guard kind == .datagram, !isClosed else { throw NetError.closed }
+    guard !messages.isEmpty else { throw NetError.host(EINVAL) }
+    var complete = 0
+    for index in messages.indices {
+      messages[index].transferred = 0
+      let outcome: NetIO
+      if let peer = messages[index].peer {
+        do {
+          outcome = try sendDatagram(vector: messages[index].buffers, to: peer)
+        } catch {
+          if complete == 0 { throw error }
+          return complete
+        }
+      } else {
+        guard remote != nil else {
+          if complete == 0 { throw NetError.host(EINVAL) }
+          return complete
+        }
+        outcome = send(vector: messages[index].buffers)
+      }
+      guard case .bytes(let count) = outcome else {
+        if complete == 0, outcome == .closed { throw NetError.closed }
+        return complete
+      }
+      messages[index].transferred = count
+      complete += 1
+    }
+    return complete
   }
 
   /// Joins one any-source multicast group on this datagram endpoint.
@@ -635,12 +867,13 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     }
   }
 
-  /// Receives one datagram. Datagrams from sources the filter denies are
-  /// dropped; replies from peers this app sent to are allowed. The receive
-  /// is `recvmsg` rather than `recvfrom` because the destination address is
-  /// evidence: a multicast response usually has a unicast source, and only
-  /// the destination proves that it belongs to an authorized discovery group.
-  public func receiveDatagram(into buf: UnsafeMutableRawBufferPointer) throws -> (Int, NetAddress)? {
+  /// Receives one datagram into its scatter list. Datagrams from sources
+  /// the filter denies are dropped; replies from peers this app sent to are
+  /// allowed. The receive is `recvmsg` rather than `recvfrom` because the
+  /// destination address is evidence: a multicast response usually has a
+  /// unicast source, and only the destination proves that it belongs to an
+  /// authorized discovery group.
+  public func receiveDatagram(vector buffers: [UnsafeMutableRawBufferPointer]) throws -> (Int, NetAddress)? {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
     while true {
       var ss = sockaddr_storage()
@@ -649,13 +882,12 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
         controlBytes in
         withUnsafeMutablePointer(to: &ss) { storage in
           storage.withMemoryRebound(to: sockaddr.self, capacity: 1) { source in
-            var iov = iovec(iov_base: buf.baseAddress, iov_len: buf.count)
-            return withUnsafeMutablePointer(to: &iov) { iovPointer in
+            withOutputVectors(buffers) { vectors, count in
               var message = msghdr(
                 msg_name: source,
                 msg_namelen: socklen_t(MemoryLayout<sockaddr_storage>.size),
-                msg_iov: iovPointer,
-                msg_iovlen: 1,
+                msg_iov: vectors,
+                msg_iovlen: Int32(count),
                 msg_control: controlBytes.baseAddress,
                 msg_controllen: ControlLength(controlBytes.count),
                 msg_flags: 0)
@@ -682,10 +914,47 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
           app: app, proto: .udp, direction: .inbound, address: peer, local: received.destination))
           == .allow
       {
+        byteCounts.withLock { $0.received += UInt64(n) }
         return (n, peer)
       }
       network.count(denied: true)
     }
+  }
+
+  /// Receives a datagram batch as an ordered prefix. An empty batch is an
+  /// invalid endpoint operation, matching the native ABI; once at least one
+  /// packet was transferred, ordinary non-blocking exhaustion simply ends
+  /// the batch.
+  /// Denied packets are consumed and dropped inside each singleton receive,
+  /// so they neither become visible entries nor make a later permitted packet
+  /// appear before them.
+  @discardableResult
+  public func receiveDatagrams(_ messages: inout [HostedDatagramReceiveMessage]) throws -> Int {
+    guard kind == .datagram, !isClosed else { throw NetError.closed }
+    guard !messages.isEmpty else { throw NetError.host(EINVAL) }
+    var complete = 0
+    for index in messages.indices {
+      messages[index].transferred = 0
+      messages[index].source = nil
+      let received: (Int, NetAddress)?
+      do {
+        received = try receiveDatagram(vector: messages[index].buffers)
+      } catch {
+        if complete == 0 { throw error }
+        return complete
+      }
+      guard let one = received else { return complete }
+      messages[index].transferred = one.0
+      messages[index].source = one.1
+      complete += 1
+    }
+    return complete
+  }
+
+  /// Receives one datagram. Datagrams from sources the filter denies are
+  /// dropped; replies from peers this app sent to are allowed.
+  public func receiveDatagram(into buf: UnsafeMutableRawBufferPointer) throws -> (Int, NetAddress)? {
+    try receiveDatagram(vector: [buf])
   }
 }
 
@@ -775,8 +1044,15 @@ public final class HostedNetwork: @unchecked Sendable {
   }
 
   /// Starts a non-blocking TCP connect; poll `connectResult()` on writability.
-  public func connect(app: String, to peer: NetAddress) throws -> HostedSocketEndpoint {
+  /// `local` is the endpoint's pre-connect bind when supplied. It chooses
+  /// source tuple only: unlike `listen`, a bound but unconnected stream
+  /// admits no peer, so this remains client authority rather than server
+  /// authority.
+  public func connect(app: String, on local: NetAddress? = nil, to peer: NetAddress) throws
+    -> HostedSocketEndpoint
+  {
     let wirePeer = peer.unmapped
+    let wireLocal = local?.unmapped
     try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: wirePeer))
     let fd = try socket(wirePeer.family, streamSocketType, app)
     // Tarwin stream endpoints begin with NoDelay false, exercising the
@@ -791,6 +1067,19 @@ public final class HostedNetwork: @unchecked Sendable {
       _ = systemClose(fd)
       release(app)
       throw NetError.host(e)
+    }
+    if let wireLocal {
+      guard wireLocal.family == wirePeer.family else {
+        _ = systemClose(fd)
+        release(app)
+        throw NetError.host(EAFNOSUPPORT)
+      }
+      guard wireLocal.withSockaddr({ bind(fd, $0, $1) }) == 0 else {
+        let e = errno
+        _ = systemClose(fd)
+        release(app)
+        throw NetError.host(e)
+      }
     }
     let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 || errno == EINPROGRESS else {
@@ -820,19 +1109,12 @@ public final class HostedNetwork: @unchecked Sendable {
       kind: .listener, app: app, fd: fd, family: local.family, remote: nil, network: self)
   }
 
-  /// A UDP endpoint bound to `local` (port 0 picks one). Binding beyond
-  /// loopback with a fixed port is a listen and needs `server`.
-  public func datagram(app: String, on local: NetAddress) throws -> HostedSocketEndpoint {
-    let listening = local.port != 0 && !local.isLoopback
-    if listening {
-      try gate(NetFlow(app: app, proto: .udp, direction: .listen, address: local))
-    } else {
-      guard reserve(app) else { throw NetError.limit }
-    }
-    let fd = try socket(local.family, datagramSocketType, app)
-    // The host requires SO_BROADCAST before a limited-broadcast send. The
-    // option is mechanism, not authority: policy still filters every
-    // destination before sendto(), and no entitlement implies broadcast.
+  /// Configure and bind one datagram socket. The host requires SO_BROADCAST
+  /// before a limited-broadcast send. That option is mechanism, not
+  /// authority: policy still filters every destination before sendmsg(), and
+  /// no entitlement implies broadcast. Packet information is enabled before
+  /// binding so every received datagram can carry destination evidence.
+  private func bindDatagramSocket(_ fd: Int32, local: NetAddress, app: String) throws {
     var broadcast: Int32 = 1
     var packetInfo: Int32 = 1
     let packetInfoEnabled = local.family == .v4
@@ -846,7 +1128,50 @@ public final class HostedNetwork: @unchecked Sendable {
       release(app)
       throw NetError.host(e)
     }
+  }
+
+  /// A UDP endpoint bound to `local` (port 0 picks one). Binding beyond
+  /// loopback with a fixed port is a listen and needs `server`.
+  public func datagram(app: String, on local: NetAddress) throws -> HostedSocketEndpoint {
+    let listening = local.port != 0 && !local.isLoopback
+    if listening {
+      try gate(NetFlow(app: app, proto: .udp, direction: .listen, address: local))
+    } else {
+      guard reserve(app) else { throw NetError.limit }
+    }
+    let fd = try socket(local.family, datagramSocketType, app)
+    try bindDatagramSocket(fd, local: local, app: app)
     return HostedSocketEndpoint(
       kind: .datagram, app: app, fd: fd, family: local.family, remote: nil, network: self)
+  }
+
+  /// A UDP endpoint whose peer is fixed by endpointConnect semantics. The
+  /// association is client authority: the host socket itself filters input
+  /// to the peer, so binding a non-loopback local tuple does not become an
+  /// unsolicited listen grant. Once connected the association admits the
+  /// peer's replies even before the first payload emission, exactly as a
+  /// connected UDP endpoint's fixed peer does.
+  public func connectDatagram(app: String, on local: NetAddress? = nil, to peer: NetAddress) throws
+    -> HostedSocketEndpoint
+  {
+    let wirePeer = peer.unmapped
+    let wireLocal = (local ?? .any(wirePeer.family)).unmapped
+    try gate(NetFlow(app: app, proto: .udp, direction: .outbound, address: wirePeer))
+    guard wireLocal.family == wirePeer.family else {
+      release(app)
+      throw NetError.host(EAFNOSUPPORT)
+    }
+    let fd = try socket(wirePeer.family, datagramSocketType, app)
+    try bindDatagramSocket(fd, local: wireLocal, app: app)
+    let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
+    guard rc == 0 else {
+      let e = errno
+      _ = systemClose(fd)
+      release(app)
+      throw NetError.host(e)
+    }
+    remember(app, wirePeer)
+    return HostedSocketEndpoint(
+      kind: .datagram, app: app, fd: fd, family: wirePeer.family, remote: wirePeer, network: self)
   }
 }

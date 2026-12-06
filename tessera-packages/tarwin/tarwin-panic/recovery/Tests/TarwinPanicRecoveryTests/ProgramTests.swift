@@ -461,6 +461,29 @@ private func offset(_ answer: [UInt8]) -> UInt64 {
     #expect(device.host.answers.count == 1)
   }
 
+  @Test func aRejectedFrameLeavesTheLinkFramedForTheNextRequest() {
+    let device = LinkedDevice()
+    let most = device.request(.status).1.withUnsafeBytes { bytes in
+      Int(bytes[4]) | Int(bytes[5]) << 8 | Int(bytes[6]) << 16 | Int(bytes[7]) << 24
+    }
+
+    // Too long: its payload is noise the next serve passes over until the
+    // real frame, exactly as PN-053's resynchronization rule states.
+    device.host.toDevice += ModelHost.frame(.erase, [UInt8](repeating: 0xaa, count: most + 1))
+    device.host.ask(.status)
+    #expect(device.program.serve() == .rejected(.tooLong))
+    #expect(device.program.serve() == .answered(.status))
+
+    // A revision the device does not know is rejected the same way, and a
+    // following well-formed request is neither lost nor treated as payload.
+    var old = ModelHost.frame(.recover)
+    old[5] = 2
+    device.host.toDevice += old
+    device.host.ask(.status)
+    #expect(device.program.serve() == .rejected(.malformed))
+    #expect(device.program.serve() == .answered(.status))
+  }
+
   @Test func framesTheDeviceCannotActOnAreRejectedAndChangeNothing() {
     let device = LinkedDevice()
     let before = device.recovery.contents

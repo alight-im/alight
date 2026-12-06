@@ -19,6 +19,10 @@ public enum ProbeAttachOutcome: Equatable {
   case alreadyExists
   /// The kernel's signature workspace is in use by another attach.
   case busy
+  /// The kernel cannot enforce probe execution because a CPU's retired-
+  /// instruction meter is not armed. This is missing machine evidence, not
+  /// a malformed caller argument.
+  case unsupported
   /// No probe object or handle is free, or the image is larger than the
   /// kernel keeps.
   case limit
@@ -73,6 +77,7 @@ public struct ProbeAttachCalls<C: ProbeAttachContext>: CallProvider {
     case .accessDenied: return Self.error(4)
     case .alreadyExists: return Self.error(21)
     case .busy: return Self.error(22)
+    case .unsupported: return Self.error(10)
     case .limit: return Self.error(33)
     }
   }

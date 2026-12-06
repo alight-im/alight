@@ -52,6 +52,24 @@ enum TrfsServerVolumesGuide {
         Because the wire does not provide a parent chain for arbitrary outside events, recursive watches rescan unless the implementation can prove exact ancestry. Correctness prefers rescan over invented precision. A server with nothing outside kernel mediation to report answers unsupported once, as FAT and exFAT normally do when they own the medium exclusively.
         """#)
 
+        DocText("9P network volumes").docHeading(1).tocID("ninep-network-volumes")
+
+        DocText(#"""
+        Network filesystems are user-space filesystem servers too, not kernel exceptions. The 9P volume implementation in `TarwinNetFS` attaches one authenticated byte stream chosen by its host process, negotiates base 9P2000 and then exposes the remote tree as volume-local A.5 nodes. The kernel still performs one-component lookup and capability checks; the network peer never sees a Tarwin path, process capability or namespace authority.
+        """#)
+
+        DocText(#"""
+        9P fids are protocol capabilities with strict state rules. Attached and walked fids are kept unopened so they can be walked again; data operations clone one with a zero-component walk, open the clone and clunk it after the operation. Create consumes a cloned directory fid because base 9P creates in place, after which the volume reacquires the normal unopened representation. This prevents a local optimization from turning one A.5 node operation into corrupted state for another.
+        """#)
+
+        DocText(#"""
+        The implementation distinguishes what base 9P can express from what it cannot. Reads, positional writes, create, remove, directory enumeration and same-directory no-replace metadata rename are real protocol operations. Base 9P has no statfs, volume-wide fsync, atomic replace or exchange rename, cross-directory rename, hard-link creation, symlink creation or xattr transaction, so those facilities are unsupported rather than emulated with a copy/delete window, invented capacity or a false durability claim.
+        """#)
+
+        DocText(#"""
+        Transport security is composition policy. `NinePVolume` depends only on an ordered exact-byte transport interface, so a host may place it behind TCP, a mutually authenticated secure channel or a future Tarwin network service without changing filesystem semantics. Authentication identity, endpoint selection, reconnect policy and traffic confidentiality belong to that composition; putting them inside the volume would make an unauthenticated test transport look like a security boundary.
+        """#)
+
         DocText("Writable FAT").docHeading(1).tocID("writable-fat")
 
         DocText(#"""

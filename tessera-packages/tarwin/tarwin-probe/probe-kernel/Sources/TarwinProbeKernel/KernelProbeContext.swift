@@ -40,6 +40,14 @@ public struct KernelProbeContext<M: ProbeCallMachine> {
       unsafe point.pointee.hook == hook
     else { return .refused(.invalidArgument) }
     guard unsafe !point.pointee.owned else { return .refused(.alreadyExists) }
+    // A probe signed under the static worst-case bound is executable only
+    // when the machine can enforce that bound on every CPU a hook can run
+    // on. Check this composition evidence before copying or authenticating
+    // attacker-controlled bytes; an unarmed meter reads zero twice and would
+    // otherwise look like a zero-cost hit.
+    guard machine.probeInstructionMetersArmed(cpus: policy.cpus) else {
+      return .refused(.unsupported)
+    }
     guard imageBytes <= UInt64(unsafe space.pointee.imageSlotBytes) else {
       return .refused(.limit)
     }

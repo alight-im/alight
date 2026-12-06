@@ -51,3 +51,48 @@ private func now() -> UInt64 {
   let late = times[5...].sorted()[2]
   #expect(late <= max(early * 2, 2_000_000))
 }
+
+/// AVIC backing composition is on interrupt wakeups and unaccelerated APIC
+/// exits. Importing the architectural IRR bitmap always examines the same
+/// eight backing-page words and the same 256 vector positions, so repeated
+/// exits and a full bitmap cost no more than the first empty one.
+@Test func avicBackingImportCostDoesNotGrowWithExitsOrVectors() throws {
+  var memory = [UInt8](repeating: 0, count: 4096)
+  for vector in 16..<256 {
+    let word = vector / 32
+    let bit = vector % 32
+    let value = UInt32(1) << UInt32(bit)
+    let byte = 0x200 + word * 16
+    for lane in 0..<4 {
+      memory[byte + lane] |= UInt8(truncatingIfNeeded: value >> UInt32(8 * lane))
+    }
+  }
+  let read: (UInt64, Int) -> UInt64? = { physical, width in
+    guard physical >= 4096, physical - 4096 + UInt64(width) <= 4096 else { return nil }
+    var value: UInt64 = 0
+    for index in 0..<width {
+      value |= UInt64(memory[Int(physical - 4096) + index]) << UInt64(8 * index)
+    }
+    return value
+  }
+  var apic = try #require(X64LocalApicRegisters(identifier: 1, bootProcessor: true))
+  _ = apic.writePage(offset: 0xf0, value: 0x1ff)
+  let batch = 20_000
+  var times: [UInt64] = []
+  var imported: UInt64 = 0
+  for _ in 0..<10 {
+    let start = now()
+    for _ in 0..<batch {
+      let vectors = try #require(X64AvicBacking.interruptRequests(page: 4096, read))
+      if apic.acceptBackedEdgeInterrupts(vectors),
+        vectors.a | vectors.b | vectors.c | vectors.d != 0
+      { imported &+= 1 }
+    }
+    times.append(now() - start)
+  }
+  print("avic backing import batch times (ns per \(batch)): \(times)")
+  #expect(imported == 10 * UInt64(batch) && apic.pending.highest() == 255)
+  let early = times[..<5].sorted()[2]
+  let late = times[5...].sorted()[2]
+  #expect(late <= max(early * 2, 2_000_000))
+}

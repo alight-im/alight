@@ -98,6 +98,7 @@ final class SCMIAgent: Sendable {
           ", \($0.pinCount) pins in \($0.groupCount) groups"
         } ?? ", no pin control")
         + (platform.performance.map { ", \($0.count) performance domains" } ?? "")
+        + (platform.sensors.map { ", \($0.count) sensors" } ?? "")
         + (platform.unusable.isEmpty ? "" : ", unusable protocols \(platform.unusable)")
         + ", commands \(counters.commands), refusals \(counters.refusals)"
         + ", busy retries \(counters.busyRetries), timeouts \(counters.timeouts)"
@@ -216,6 +217,36 @@ public struct SCMIPerformance: PerformanceController {
   }
 }
 
+/// The `PlatformSensor` family's implementation.
+public struct SCMISensors: PlatformSensorController {
+  let agent: SCMIAgent
+  public let sensorCount: Int
+  public func describe(sensor: Int) -> Result<PlatformSensorDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describe(sensor: sensor) }
+  }
+  public func configuration(sensor: Int) -> Result<PlatformSensorConfiguration, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.sensorConfiguration(sensor: sensor) }
+  }
+  public func setConfiguration(
+    sensor: Int, _ configuration: PlatformSensorConfiguration
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setSensorConfiguration(sensor: sensor, configuration: configuration)
+    }
+  }
+  public func read(sensor: Int) -> Result<PlatformSensorReading, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.read(sensor: sensor) }
+  }
+  public func setTripPoint(
+    sensor: Int, point: UInt8, value: Int64, direction: PlatformSensorTripDirection
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setSensorTripPoint(
+        sensor: sensor, point: point, value: value, direction: direction)
+    }
+  }
+}
+
 /// The driver of the firmware interface's node. The process's port loop
 /// calls `interruptDelivered()` for a delivery no command was waiting for.
 public final class SCMIDriver: Driver {
@@ -250,6 +281,7 @@ public final class SCMIDriver: Driver {
     familiesOffered: [
       ClockFamily.familyName, RegulatorFamily.familyName, ResetFamily.familyName,
       PowerDomainFamily.familyName, PinControlFamily.familyName, PerformanceFamily.familyName,
+      PlatformSensorFamily.familyName,
     ], familiesUsed: [],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
 
@@ -398,6 +430,16 @@ public final class SCMIDriver: Driver {
         implementation: SCMIPerformance(
           agent: agent, domainCount: performance.count, powerScale: performance.powerScale),
         as: PerformanceFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    if let sensors = platform.sensors {
+      context.setProperty(key: "sensor.count", value: .u64(UInt64(sensors.count)))
+      if case .failure(let error) = context.register(
+        node: own,
+        implementation: SCMISensors(agent: agent, sensorCount: sensors.count),
+        as: PlatformSensorFamily.self)
       {
         return fail(error)
       }

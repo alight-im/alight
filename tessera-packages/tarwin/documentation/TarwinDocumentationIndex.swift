@@ -69,6 +69,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Tarwin coverage evidence classes (`tarwin/coverage/evidence-classes`) — `coverage/EvidenceClasses.swift`.
+        """#)
+
+        DocText(#"""
         Tarwin coverage sequences 17489–17542 (`tarwin/coverage/sequences-17489-17542`) — `coverage/Sequence17489To17542.swift`.
         """#)
 
@@ -427,6 +431,14 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Kernel boot handoff (`tarwin/boot/handoff`) — `tarwin-boot/BootHandoff.swift`.
+        """#)
+
+        DocText(#"""
+        Measured boot and firmware services (`tarwin/boot/measured-boot`) — `tarwin-boot/MeasuredBoot.swift`.
+        """#)
+
+        DocText(#"""
         End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.
         """#)
 
@@ -442,6 +454,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         LibTessera channel wire format (`tarwin/libtessera/wire-format`) — `libtessera/WireFormat.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera submission rings (`tarwin/libtessera/submission-rings`) — `libtessera/SubmissionRings.swift`.
         """#)
 
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
@@ -520,6 +536,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Hosted device-interrupt validation (`tarwin/arch-hosted/device-interrupts`) — `tarwin-arch-hosted/HostedDeviceInterruptValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted doorbell validation (`tarwin/arch-hosted/device-doorbells`) — `tarwin-arch-hosted/HostedDoorbellValidation.swift`.
         """#)
 
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
@@ -668,6 +688,10 @@ enum TarwinDocumentationIndex {
         kcore synchronization (`tarwin/kcore/synchronization`) — `kcore/KernelCoreSynchronization.swift`.
         """#)
 
+        DocText(#"""
+        Swift kernel profile (`tarwin/kcore/kernel-profile`) — `kcore/SwiftKernelProfile.swift`.
+        """#)
+
         DocText("Tarwin loader pages").docHeading(2).tocID("catalogue-tarwin-loader")
 
         DocText(#"""
@@ -676,6 +700,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin image integrity and paging proofs (`tarwin/loader/integrity`) — `tarwin-loader/ImageIntegrity.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin sealed-code integrity (`tarwin/loader/sealed-code-integrity`) — `tarwin-loader/SealedCodeIntegrity.swift`.
         """#)
 
         DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")
@@ -818,6 +846,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Thread execution registry (`tarwin/task/thread-execution-registry`) — `tarwin-task/ThreadExecutionRegistry.swift`.
+        """#)
+
+        DocText(#"""
+        Process execution lifecycle (`tarwin/task/process-execution-lifecycle`) — `tarwin-task/ProcessExecutionLifecycle.swift`.
         """#)
 
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")

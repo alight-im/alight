@@ -43,6 +43,10 @@ private final class BackingPort: ProbeVerifiedBackingPorts {
   func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64) {
     (guard: 0x1122_3344_5566_7700, failure: 0x9000)
   }
+  func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool {
+    events.append("meters:\(cpus)")
+    return cpus <= 2
+  }
 }
 
 private func withBacking<R>(_ body: (borrowing ProbeVerifiedBackingStore<BackingPort>, BackingPort) -> R) -> R {
@@ -150,5 +154,15 @@ private func withBacking<R>(_ body: (borrowing ProbeVerifiedBackingStore<Backing
     #expect(pinFailures == 1)
     #expect(ports.events == ["pin:128", "unpin:128:256"])
     #expect(key == (17, 23))
+  }
+}
+
+@Test func backingForwardsInstructionMeterEvidenceExactly() {
+  withBacking { backing, ports in
+    let two = backing.verifiedProbeInstructionMetersArmed(cpus: 2)
+    let three = backing.verifiedProbeInstructionMetersArmed(cpus: 3)
+    #expect(two)
+    #expect(!three)
+    #expect(ports.events == ["meters:2", "meters:3"])
   }
 }

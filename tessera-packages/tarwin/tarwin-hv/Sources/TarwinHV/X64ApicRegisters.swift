@@ -201,6 +201,28 @@ public struct X64LocalApicRegisters: Sendable {
     return true
   }
 
+  /// Import fixed edge-triggered interrupt-request bits hardware committed
+  /// to an APICv/AVIC backing page while this CPU was not running. Bits the
+  /// software model already has are idempotently unchanged; vectors below
+  /// the architectural external-interrupt floor are not interrupts and make
+  /// the backing evidence invalid rather than being silently discarded.
+  /// Returns false when the APIC cannot accept an interrupt hardware said it
+  /// committed, which is machine-state corruption and never a software retry.
+  public mutating func acceptBackedEdgeInterrupts(_ vectors: VectorSet) -> Bool {
+    guard vectors.a & 0xffff == 0 else { return false }
+    let external = vectors.a & ~0xffff | vectors.b | vectors.c | vectors.d
+    guard external == 0 || softwareEnabled else { return false }
+    var vector: UInt64 = 16
+    while vector < 256 {
+      if bit(vectors, vector) {
+        pending.change(vector, true)
+        triggerMode.change(vector, false)
+      }
+      vector += 1
+    }
+    return true
+  }
+
   public mutating func acceptNmi() { if mode != .disabled { nmiPending = true } }
 
   /// Take the pending non-maskable interrupt for injection.

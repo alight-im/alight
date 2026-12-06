@@ -9,6 +9,7 @@ let package = Package(
     .library(name: "TarwinExFAT", targets: ["TarwinExFAT"]),
     .library(name: "TarwinArchive", targets: ["TarwinArchive"]),
     .library(name: "TarwinReadOnlyFS", targets: ["TarwinReadOnlyFS"]),
+    .library(name: "TarwinNetFS", targets: ["TarwinNetFS"]),
     .library(name: "TRFS", targets: ["TRFS"]),
     .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
     .library(name: "TRFSCpuAes", targets: ["TRFSCpuAes"]),
@@ -28,6 +29,10 @@ let package = Package(
     .target(name: "TarwinFAT", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
     .target(name: "TarwinExFAT", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
     .target(name: "TarwinArchive", dependencies: ["TarwinReadOnlyFS"]),
+    .target(name: "TarwinNetFS", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
+    .testTarget(
+      name: "NetFSTests",
+      dependencies: ["TarwinNetFS", "TarwinReadOnlyFS", "TarwinFsWire"], path: "tests/NetFSTests"),
     .testTarget(
       name: "FATTests",
       dependencies: [

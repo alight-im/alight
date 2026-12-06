@@ -170,7 +170,7 @@ final class RecordingReplayTests: XCTestCase {
   /// noise outside the behavioral contract.
   func testReplayConsumptionBenchmarkAtRecordingScale() {
     let iterations = 4_096
-    let events = (0..<iterations).map { index in
+    let events: [DeviceRecordingEvent] = (0..<iterations).map { index in
       event(
         UInt64(index + 1), UInt64(100 + index),
         .mmioWrite(

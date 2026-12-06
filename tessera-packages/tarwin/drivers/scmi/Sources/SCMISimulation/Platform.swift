@@ -142,6 +142,67 @@ public struct SimulatedSCMIPerformanceDomain: Equatable, Sendable {
   }
 }
 
+/// One axis of a simulated platform sensor. The configuration uses the
+/// same public value types as the driver so tests compare semantic values
+/// rather than re-encoding expectations by hand.
+public struct SimulatedSCMISensorAxis: Equatable, Sendable {
+  public var identifier: UInt32
+  public var type: PlatformSensorMeasurementType
+  public var scale: Int
+  public var name: String
+  public var resolution: PlatformSensorResolution?
+  public var range: PlatformSensorValueRange?
+  public init(
+    identifier: UInt32, type: PlatformSensorMeasurementType, scale: Int, name: String,
+    resolution: PlatformSensorResolution? = nil, range: PlatformSensorValueRange? = nil
+  ) {
+    self.identifier = identifier
+    self.type = type
+    self.scale = scale
+    self.name = name
+    self.resolution = resolution
+    self.range = range
+  }
+}
+
+/// A hardware sensor behind the simulated platform. `identifier` is wire
+/// evidence and need not equal the resource position, letting tests pin the
+/// driver's sparse-identifier translation.
+public struct SimulatedSCMISensor: Equatable, Sendable {
+  public var identifier: UInt32
+  public var name: String
+  public var type: PlatformSensorMeasurementType
+  public var scale: Int
+  public var tripPointCount: Int = 0
+  public var supportsAsynchronousReads = false
+  public var supportsContinuousUpdateNotifications = false
+  public var timestampExponent: Int?
+  public var axes: [SimulatedSCMISensorAxis] = []
+  public var updateIntervals: PlatformSensorUpdateIntervals?
+  public var powerMicrowatts: UInt32?
+  public var resolution: PlatformSensorResolution?
+  public var range: PlatformSensorValueRange?
+  public var enabled = false
+  public var timestamped = false
+  public var configuredInterval: PlatformSensorUpdateInterval?
+  public var rounding: PlatformSensorRounding = .automatic
+  public var values: [Int64]
+  public var timestamps: [UInt64]
+  public var history: [String] = []
+
+  public init(
+    identifier: UInt32, name: String, type: PlatformSensorMeasurementType, scale: Int,
+    values: [Int64], timestamps: [UInt64] = []
+  ) {
+    self.identifier = identifier
+    self.name = name
+    self.type = type
+    self.scale = scale
+    self.values = values
+    self.timestamps = timestamps
+  }
+}
+
 public struct SimulatedSCMIConfiguration: Sendable {
   public var areaBytes: UInt64 = 128
   public var vendor = "Tessera"
@@ -154,11 +215,13 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var powerVersion: UInt32 = 0x3_0001
   public var pinControlVersion: UInt32 = 0x1_0000
   public var performanceVersion: UInt32 = 0x3_0000
+  public var sensorVersion: UInt32 = 0x3_0001
   /// The scale the protocol attributes report the domains' power costs
   /// in; both clear is the platform's own unitless scale.
   public var powerScaleMilliwatts = true
   public var powerScaleMicrowatts = false
   public var performanceDomains: [SimulatedSCMIPerformanceDomain] = []
+  public var sensors: [SimulatedSCMISensor] = []
   public var clocks: [SimulatedSCMIClock] = []
   public var regulators: [SimulatedSCMIRegulator] = []
   public var resets: [SimulatedSCMIReset] = []
@@ -266,6 +329,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var performanceDomains: [SimulatedSCMIPerformanceDomain] {
     state.withLock { $0.configuration.performanceDomains }
   }
+  public var sensors: [SimulatedSCMISensor] { state.withLock { $0.configuration.sensors } }
 
   /// The platform is gone: the area and the doorbell fail.
   public func remove() { state.withLock { $0.removed = true } }
@@ -349,6 +413,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
             && (id == SCMIProtocolID.clock || id == SCMIProtocolID.voltage
               || id == SCMIProtocolID.pinControl || id == SCMIProtocolID.performance))
           || (message == 0x5 && id == SCMIProtocolID.pinControl)
+          || ((message == 0x3 || message == 0x7 || message == 0x8) && id == SCMIProtocolID.sensor)
         if state.faults[0] != .endlessList || isList {
           fault = state.faults.removeFirst()
           if case .busy(let times) = fault, times > 1 {
@@ -433,6 +498,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if !configuration.regulators.isEmpty { protocols.append(SCMIProtocolID.voltage) }
     if !configuration.pins.isEmpty { protocols.append(SCMIProtocolID.pinControl) }
     if !configuration.performanceDomains.isEmpty { protocols.append(SCMIProtocolID.performance) }
+    if !configuration.sensors.isEmpty { protocols.append(SCMIProtocolID.sensor) }
     return protocols
   }
 
@@ -452,6 +518,104 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
     let flags = UInt32(count) | (isRange ? 1 << 12 : 0) | UInt32(remaining) << 16
     return [0, flags] + entries[skip..<(skip + count)].flatMap { $0 }
+  }
+
+  private static func sensorScale(_ exponent: Int) -> UInt32 {
+    UInt32(exponent < 0 ? exponent + 0x20 : exponent) & 0x1f
+  }
+
+  private static func sensorParts(_ value: Int64) -> [UInt32] {
+    let bits = UInt64(bitPattern: value)
+    return [UInt32(truncatingIfNeeded: bits), UInt32(bits >> 32)]
+  }
+
+  private static func sensorRangeWords(_ range: PlatformSensorValueRange) -> [UInt32] {
+    sensorParts(range.minimum) + sensorParts(range.maximum)
+  }
+
+  private static func sensorResolutionWord(_ resolution: PlatformSensorResolution) -> UInt32 {
+    (resolution.value & 0x07ff_ffff) | sensorScale(resolution.exponent) << 27
+  }
+
+  private static func sensorIntervalWord(_ interval: PlatformSensorUpdateInterval) -> UInt32 {
+    (interval.seconds & 0xffff) << 5 | sensorScale(interval.exponent)
+  }
+
+  /// One page of variable-width descriptor entries. `room` is the whole
+  /// payload area available to the answer including the status word.
+  private static func sensorPiece(
+    room: Int, perAnswer: Int?, entries: [[UInt32]], skip: Int, endless: Bool,
+    remainingShift: Int = 16, countMask: UInt32 = 0xffff
+  ) -> [UInt32] {
+    guard skip <= entries.count else { return [status(-2)] }
+    var count = 0
+    var words = 0
+    let wordRoom = room - 2
+    while skip + count < entries.count, count < (perAnswer ?? entries.count),
+      words + entries[skip + count].count <= wordRoom
+    {
+      words += entries[skip + count].count
+      count += 1
+    }
+    var remaining = entries.count - skip - count
+    if endless {
+      count = 0
+      remaining = 1
+      words = 0
+    }
+    let flags = UInt32(count) & countMask | UInt32(remaining) << remainingShift
+    return [0, flags] + entries[skip..<(skip + count)].flatMap { $0 }
+  }
+
+  private static func sensorDescriptor(
+    _ sensor: SimulatedSCMISensor, major: UInt32
+  ) -> [UInt32] {
+    var low = UInt32(sensor.tripPointCount & 0xff)
+    if sensor.supportsAsynchronousReads { low |= 1 << 31 }
+    if sensor.name.utf8.count > 15 { low |= 1 << 29 }
+    if major >= 3 {
+      if sensor.supportsContinuousUpdateNotifications { low |= 1 << 30 }
+      if let exponent = sensor.timestampExponent {
+        low |= 1 << 9 | sensorScale(exponent) << 10
+      }
+      if sensor.powerMicrowatts != nil || sensor.resolution != nil || sensor.range != nil {
+        low |= 1 << 8
+      }
+    }
+    var high = UInt32(sensor.type.rawValue) | sensorScale(sensor.scale) << 11
+    if major >= 3, !sensor.axes.isEmpty {
+      high |= 1 << 8 | UInt32(sensor.axes.count & 0x3f) << 16
+    } else if major == 2, let intervals = sensor.updateIntervals,
+      case .discrete(let values) = intervals, let first = values.first
+    {
+      high |= UInt32(first.seconds & 0x1f) << 27 | sensorScale(first.exponent) << 22
+    }
+    var entry = [sensor.identifier, low, high] + shortName(sensor.name)
+    if major >= 3, low & 1 << 8 != 0 {
+      entry.append(sensor.powerMicrowatts ?? 0)
+      if sensor.axes.isEmpty {
+        if let resolution = sensor.resolution {
+          entry.append(sensorResolutionWord(resolution))
+        } else {
+          entry.append(0)
+        }
+        entry += sensor.range.map(sensorRangeWords) ?? [0, 0, 0, 0]
+      }
+    }
+    return entry
+  }
+
+  private static func sensorAxisDescriptor(_ axis: SimulatedSCMISensorAxis) -> [UInt32] {
+    var low: UInt32 = 0
+    if axis.name.utf8.count > 15 { low |= 1 << 9 }
+    if axis.resolution != nil || axis.range != nil { low |= 1 << 8 }
+    let high = UInt32(axis.type.rawValue) | sensorScale(axis.scale) << 11
+    var entry = [axis.identifier, low, high] + shortName(axis.name)
+    if low & 1 << 8 != 0 {
+      entry.append(axis.resolution.map(sensorResolutionWord) ?? 0)
+      entry += axis.range.map(sensorRangeWords) ?? [0, 0, 0, 0]
+    }
+    return entry
   }
 
   /// Runs one command. Nothing here copies the lists of resources: a
@@ -557,6 +721,134 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       configuration.clocks[index].enabled = wanted == 1
       configuration.clocks[index].history.append(wanted == 1 ? "on" : "off")
       return [0]
+
+    case (SCMIProtocolID.sensor, 0x0):
+      return expects(0) ? [0, configuration.sensorVersion] : [status(-10)]
+    case (SCMIProtocolID.sensor, 0x1):
+      // Four words follow the status in the specification's attributes
+      // answer: resource count/maximum requests, then the unused fast
+      // reading area address and size.
+      return expects(0) ? [0, UInt32(configuration.sensors.count) | 1 << 16, 0, 0, 0] : [status(-10)]
+    case (SCMIProtocolID.sensor, 0x3):
+      guard expects(1) else { return [status(-10)] }
+      let entries = configuration.sensors.map {
+        sensorDescriptor($0, major: configuration.sensorVersion >> 16)
+      }
+      return sensorPiece(
+        room: room, perAnswer: perAnswer, entries: entries, skip: Int(parameters[0]),
+        endless: endless)
+    case (SCMIProtocolID.sensor, 0x7):
+      guard expects(2) else { return [status(-10)] }
+      guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      let entries = sensor.axes.map(sensorAxisDescriptor)
+      return sensorPiece(
+        room: room, perAnswer: perAnswer, entries: entries, skip: Int(parameters[1]),
+        endless: endless, remainingShift: 26, countMask: 0x3f)
+    case (SCMIProtocolID.sensor, 0xd):
+      guard expects(2) else { return [status(-10)] }
+      guard configuration.sensorVersion >> 16 >= 3 else { return [status(-1)] }
+      guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      let entries = sensor.axes.enumerated().compactMap { index, axis in
+        axis.name.utf8.count > 15 ? [UInt32(index)] + words(axis.name, count: 16) : nil
+      }
+      return sensorPiece(
+        room: room, perAnswer: perAnswer, entries: entries, skip: Int(parameters[1]),
+        endless: endless, remainingShift: 26, countMask: 0x3f)
+    case (SCMIProtocolID.sensor, 0xc):
+      guard expects(1) else { return [status(-10)] }
+      guard configuration.sensorVersion >> 16 >= 3 else { return [status(-1)] }
+      guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      return [0, 0] + words(sensor.name, count: 16)
+    case (SCMIProtocolID.sensor, 0x8):
+      guard expects(2) else { return [status(-10)] }
+      guard configuration.sensorVersion >> 16 >= 3 else { return [status(-1)] }
+      guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] }),
+        let intervals = sensor.updateIntervals
+      else { return [status(-1)] }
+      let values: [UInt32]
+      let segmented: Bool
+      switch intervals {
+      case .discrete(let list):
+        values = list.map(sensorIntervalWord)
+        segmented = false
+      case .segmented(let lowest, let highest, let step):
+        values = [lowest, highest, step].map(sensorIntervalWord)
+        segmented = true
+      }
+      let entries = values.map { [$0] }
+      var answer = sensorPiece(
+        room: room, perAnswer: perAnswer, entries: entries, skip: Int(parameters[1]),
+        endless: endless)
+      if segmented, answer.count > 1 { answer[1] |= 1 << 12 }
+      return answer
+    case (SCMIProtocolID.sensor, 0x9):
+      guard expects(1) else { return [status(-10)] }
+      guard configuration.sensorVersion >> 16 >= 3 else { return [status(-1)] }
+      guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      var wire: UInt32 = (sensor.enabled ? 1 : 0) | (sensor.timestamped ? 2 : 0)
+      wire |= sensor.rounding.rawValue << 9
+      if let interval = sensor.configuredInterval {
+        wire |= (interval.seconds & 0xffff) << 16 | sensorScale(interval.exponent) << 11
+      }
+      return [0, wire]
+    case (SCMIProtocolID.sensor, 0xa):
+      guard expects(2) else { return [status(-10)] }
+      guard configuration.sensorVersion >> 16 >= 3 else { return [status(-1)] }
+      guard let index = configuration.sensors.firstIndex(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      let wire = parameters[1]
+      guard wire & 0x1fc == 0, wire >> 9 & 3 != 3 else { return [status(-2)] }
+      let rounding = PlatformSensorRounding(rawValue: wire >> 9 & 3) ?? .automatic
+      let seconds = wire >> 16
+      let exponentBits = wire >> 11 & 0x1f
+      let exponent = Int(exponentBits) - (exponentBits & 0x10 != 0 ? 0x20 : 0)
+      let interval = seconds == 0 && exponentBits == 0
+        ? nil : PlatformSensorUpdateInterval(seconds: seconds, exponent: exponent)
+      configuration.sensors[index].enabled = wire & 1 != 0
+      configuration.sensors[index].timestamped = wire & 2 != 0
+      configuration.sensors[index].configuredInterval = interval
+      configuration.sensors[index].rounding = rounding
+      configuration.sensors[index].history.append("configuration \(wire)")
+      return [0]
+    case (SCMIProtocolID.sensor, 0x6):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[1] == 0 else { return [status(-1)] }  // No delayed answers.
+      guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      guard sensor.enabled else { return [status(-2)] }
+      if configuration.sensorVersion >> 16 < 3 {
+        guard sensor.axes.isEmpty, let value = sensor.values.first else { return [status(-10)] }
+        return [0] + sensorParts(value)
+      }
+      let count = max(1, sensor.axes.count)
+      guard sensor.values.count >= count else { return [status(-10)] }
+      var answer: [UInt32] = [0]
+      for index in 0..<count {
+        answer += sensorParts(sensor.values[index])
+        let timestamp = index < sensor.timestamps.count ? sensor.timestamps[index] : 0
+        answer += [
+          UInt32(truncatingIfNeeded: timestamp), UInt32(truncatingIfNeeded: timestamp >> 32),
+        ]
+      }
+      return answer
+    case (SCMIProtocolID.sensor, 0x5):
+      guard expects(4) else { return [status(-10)] }
+      guard let index = configuration.sensors.firstIndex(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      let control = parameters[1]
+      let point = Int(control >> 4 & 0xff)
+      guard control & 3 != 0, point < configuration.sensors[index].tripPointCount else {
+        return [status(-2)]
+      }
+      let value = Int64(bitPattern: UInt64(parameters[2]) | UInt64(parameters[3]) << 32)
+      configuration.sensors[index].history.append("trip \(point) \(value) direction \(control & 3)")
+      return [0]
+    case (SCMIProtocolID.sensor, 0x4), (SCMIProtocolID.sensor, 0xb):
+      return [status(-1)]  // The model has no agent-directed event lane.
 
     case (SCMIProtocolID.pinControl, 0x0):
       return expects(0) ? [0, configuration.pinControlVersion] : [status(-10)]

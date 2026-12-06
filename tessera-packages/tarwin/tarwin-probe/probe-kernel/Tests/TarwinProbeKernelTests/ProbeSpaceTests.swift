@@ -251,6 +251,33 @@ final class ProbeSpaceTests: XCTestCase {
     XCTAssertEqual(attach([resource, 1, point, at, count, 0, 0]), 0)
   }
 
+  func testAttachIsUnsupportedUntilEveryCPUHasAnInstructionMeter() {
+    let host = Host(cpuCount: 2)
+    host.armedInstructionMeters = 1
+    let point = host.hooks.pointee.register(.tracepoint)!
+    var client = Client(host)
+    let resource = client.probeResource()
+    let image = signedImage(host, hook: .tracepoint, point: point)
+
+    // Even a perfectly signed image is not executable evidence when one CPU
+    // cannot enforce the signed instruction bound. The refusal precedes the
+    // signature workspace, so a busy verifier does not confuse it.
+    host.standing = .busy
+    XCTAssertEqual(
+      client.attach(resource: resource, hook: .tracepoint, point: point, image: image).status,
+      status(10))
+    XCTAssertNil(hit(host, point))
+    XCTAssertEqual(host.probes.pointee.probeCount, 0)
+    XCTAssertTrue(host.sealed.isEmpty)
+    XCTAssertTrue(host.pinned.isEmpty)
+
+    host.standing = nil
+    host.armedInstructionMeters = 3
+    XCTAssertEqual(
+      client.attach(resource: resource, hook: .tracepoint, point: point, image: image).status, 0)
+    XCTAssertNotNil(hit(host, point))
+  }
+
   func testThePoolAndTheHandleTableBoundTheProbes() {
     let host = Host(probes: 2)
     var client = Client(host)

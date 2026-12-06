@@ -262,6 +262,11 @@ struct Bench {
       try XCTUnwrap(manager.registered[PerformanceFamily.familyName] as? any PerformanceController)
     }
   }
+  var sensors: any PlatformSensorController {
+    get throws {
+      try XCTUnwrap(manager.registered[PlatformSensorFamily.familyName] as? any PlatformSensorController)
+    }
+  }
   /// How many commands `body` costs the platform.
   func commands<Value>(_ body: () throws -> Value) rethrows -> (Value, Int) {
     let before = model.commandCount

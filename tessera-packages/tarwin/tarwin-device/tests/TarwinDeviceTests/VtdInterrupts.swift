@@ -229,11 +229,13 @@ final class VtdInterruptTests: XCTestCase {
   }
 
   func testStartNeverTakesOverAnEnabledTable() {
-    for (name, change): (String, (Machine) -> Void) in [
-      ("remapping already on", { $0.state |= 1 << 25 }),
-      ("compatibility format allowed", { $0.state |= 1 << 23 }),
-      ("no invalidation queue", { $0.state &= ~(1 << 26) }), ("absent unit", { $0.state = .max }),
-    ] {
+    let cases: [(String, (Machine) -> Void)] = [
+      ("remapping already on", { machine in machine.state |= 1 << 25 }),
+      ("compatibility format allowed", { machine in machine.state |= 1 << 23 }),
+      ("no invalidation queue", { machine in machine.state &= ~(1 << 26) }),
+      ("absent unit", { machine in machine.state = .max }),
+    ]
+    for (name, change) in cases {
       var (machine, unit, m, r) = unit()
       let table = m.run(pages: 1)
       let remapping = VtdInterruptRemapping(
