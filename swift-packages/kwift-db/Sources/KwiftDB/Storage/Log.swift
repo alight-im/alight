@@ -5,16 +5,29 @@ internal enum LogRecord {
   static let headerBytes = 8
 }
 
+/// Files an active WAL can append to and restore after a failed append.
+internal protocol LogWritableFile {
+  func append(_ data: Data) throws -> UInt64
+  func synchronize() throws
+  func truncate(to offset: UInt64) throws
+  func size() throws -> UInt64
+  func close() throws
+}
+
+extension StorageFile: LogWritableFile {}
+
 /// The append-only writer for the active write-ahead log.
 ///
 /// The batch's four-byte payload length and four-byte checksum precede the
 /// encoded payload. A write is considered acknowledged only after the complete
 /// record has been synchronized to storage.
 internal final class LogWriter {
-  private let file: StorageFile
+  private let file: any LogWritableFile
   private var end: UInt64
+  /// A failed write or sync can leave an unacknowledged suffix on disk.
+  private var requiresTailRepair = false
 
-  private init(file: StorageFile, end: UInt64) {
+  init(file: any LogWritableFile, end: UInt64) {
     self.file = file
     self.end = end
   }
@@ -41,10 +54,21 @@ internal final class LogWriter {
     BinaryWriter.appendBigEndian(UInt32(payload.count), to: &record)
     BinaryWriter.appendBigEndian(CRC32C.checksum(payload), to: &record)
     record.append(payload)
+    if requiresTailRepair {
+      guard try file.size() >= end else {
+        throw KwiftDBError.corruptStorage("write-ahead log is shorter than its acknowledged prefix")
+      }
+      try file.truncate(to: end)
+    }
+    // A write can be partial before it throws. A failed fsync can also
+    // leave the complete record in the file. In either case the next
+    // append must discard that unacknowledged suffix before it writes.
+    requiresTailRepair = true
     let offset = try file.append(record)
     guard offset == end else { throw KwiftDBError.io("write-ahead log end changed unexpectedly") }
     try file.synchronize()
     end += UInt64(record.count)
+    requiresTailRepair = false
   }
 
   /// Closes the active log file.

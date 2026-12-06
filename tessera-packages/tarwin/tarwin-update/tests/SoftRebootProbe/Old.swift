@@ -17,8 +17,15 @@ import TarwinUpdateAuthority
 @_extern(c, "probe_train") func probe_train() -> UInt64
 @_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ page: UInt64)
 #if arch(x86_64)
-  @_extern(c, "tarwin_soft_reboot_x64_enter") func tarwin_soft_reboot_x64_enter(
+  @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
     _ entry: UInt64, _ block: UInt64, _ root: UInt64, _ trampoline: UInt64)
+#elseif arch(arm64)
+  @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
+    _ entry: UInt64, _ block: UInt64, _ cleanStart: UInt64, _ cleanEnd: UInt64,
+    _ trampoline: UInt64)
+#else
+  @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
+    _ entry: UInt64, _ block: UInt64, _ hart: UInt64, _ trampoline: UInt64)
 #endif
 
 /// What the machine holds of the train to reboot into, as
@@ -231,13 +238,15 @@ struct OldKernel: SoftRebootPlatform {
     tarwin_soft_reboot_install(jump.trampoline)
     #if arch(x86_64)
       // LASS, where the machine has it, makes the first low-half fetch of the
-      // trampoline fault. The upper-half kernel helper clears that one control
+      // trampoline fault. The probe's entry wrapper poisons the integer
+      // registers, then the upper-half kernel helper clears that one control
       // immediately before branching; the copied trampoline clears the rest.
-      tarwin_soft_reboot_x64_enter(jump.entry, jump.blockAddress, jump.third, jump.trampoline)
+      probe_enter_trampoline(jump.entry, jump.blockAddress, jump.third, jump.trampoline)
+    #elseif arch(arm64)
+      probe_enter_trampoline(
+        jump.entry, jump.blockAddress, jump.third, jump.fourth, jump.trampoline)
     #else
-      typealias Trampoline = @convention(c) (UInt64, UInt64, UInt64, UInt64) -> Void
-      let enter = unsafeBitCast(UnsafeRawPointer(bitPattern: UInt(jump.trampoline)), to: Trampoline.self)
-      enter(jump.entry, jump.blockAddress, jump.third, jump.fourth)
+      probe_enter_trampoline(jump.entry, jump.blockAddress, jump.third, jump.trampoline)
     #endif
   }
 }

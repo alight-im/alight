@@ -93,6 +93,24 @@ for calls in [200, 20_000] {
   }
 }
 
+// Entered-side trampoline residue validation is fixed-width by construction:
+// each sample is exactly 32 integer words on every reference ISA. The two
+// batch sizes show that the per-word cost does not grow with how many entry
+// samples a kernel or probe validates.
+for samples in [1_024, 16_384] {
+  let words = InlineArray<32, UInt64>(repeating: 0)
+  measure(
+    "trampoline integer-register residue, \(samples) samples",
+    units: samples * 32, unit: "register word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(words) { total &+= 1 }
+    }
+    return total
+  }
+}
+
 // Delta validation and installation onto a slot volume: per-sector cost at
 // 256 and 16,384 sectors (1 MiB and 64 MiB of new system image), and the
 // cost of finding a volume's published snapshot, which must not depend on

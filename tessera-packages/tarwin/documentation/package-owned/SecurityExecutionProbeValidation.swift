@@ -23,7 +23,7 @@ enum SecurityExecutionProbeValidation {
         It needs `swiftc`, `clang`, `ld.lld` and `qemu-system-<isa>` on `PATH`.
         """#)
 
-        DocText("What runs").docHeading(2).tocID("what-runs")
+        DocText("What runs").docHeading(1).tocID("what-runs")
 
         DocMarkdown(#"""
         The guest links the real `TarwinSecurity`, `TarwinSecurityKernel` and
@@ -61,7 +61,7 @@ enum SecurityExecutionProbeValidation {
         | rv64 | `sstatus.SUM` clear, Sv48 permissions; with a QEMU that models them, Zicfiss shadow stack and Zicfilp landing pads | code-pointer substitution; forged return and mid-function branch when QEMU has no Zicfiss or Zicfilp |
         """#)
 
-        DocText("Limits").docHeading(2).tocID("limits")
+        DocText("Limits").docHeading(1).tocID("limits")
 
         DocMarkdown(#"""
         - The return and indirect-branch attacks are observed on aarch64, and on

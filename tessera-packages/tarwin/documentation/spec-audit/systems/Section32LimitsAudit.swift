@@ -29,6 +29,7 @@ enum Section32LimitsAudit {
           component evidence; composed-kernel behavior at those populations is
           still unproven. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15265, AC-048; read, not run). The new
@@ -43,6 +44,7 @@ enum Section32LimitsAudit {
           kernel sustaining those populations or the §32 interaction of limits
           with real object lifetime, memory and scheduling. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -54,6 +56,7 @@ enum Section32LimitsAudit {
           (`JobPolicyWire.limits`, EX-130), enforced at thread admission
           `tarwin-object/Sources/TarwinObject/ProcessExecution.swift` (`join`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Row by row at 2464. CPUs:
@@ -74,6 +77,7 @@ enum Section32LimitsAudit {
           `tarwin-hv/Sources/TarwinHV/Guest.swift:84`, `:246`. Probe budget and
           map capacity: `tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • "Mappings per process | 1,048,576": closed at 2635 (MM-195).
@@ -82,12 +86,14 @@ enum Section32LimitsAudit {
           mapping-record storage an address space is given; `UserAddressSpace.init`
           refuses more (`:177`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: "NUMA nodes | 64": no NUMA code in any kernel package (only the
           conformance catalogue key, the host-suite registry entry and the guest's
           limit table, `conformance/guest/Sources/GuestCases/Limits.swift`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4484 (AC-037, the change of 4482; read, not run):
@@ -101,6 +107,7 @@ enum Section32LimitsAudit {
           machine directly; no kernel image with a process is involved. NUMA
           nodes remain the one row without a case.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read row by row, caller by caller, at 8320 (read, nothing run).
@@ -111,6 +118,7 @@ enum Section32LimitsAudit {
           the hosted kernel (`tessera/build/tarwin-hosted`) is the one
           composition with processes.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ "CPUs | 4,096": present. `SchedulerSMPCoordinator.maximumCPUs`
@@ -122,6 +130,7 @@ enum Section32LimitsAudit {
             and the allocator (`tarwin-mm/Sources/TarwinMM/AllocatorStructure.swift:42`,
             `BuddySet.swift:58`, `KernelHeap.swift:37`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Physical memory | 2^52 bytes": present.
@@ -130,6 +139,7 @@ enum Section32LimitsAudit {
             for every entry of a map (`:66`, `validPhysicalMemoryMap` `:76`) and
             for the direct map's blocks (`KernelAddressSpace.swift:382`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Processes (system) | 1,048,576": present as the ceiling of a job
@@ -140,12 +150,14 @@ enum Section32LimitsAudit {
             (counted at `:391`, `addProcess` `:438`). The system's count is the
             root job's; no source keeps a count apart from the job tree.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Threads per process": present. `ThreadLayout`
             (`JobTree.swift:63`, `:64`; the default applied at `:75`), enforced
             at `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:548`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Handles per process": present. `HandleLayout`
@@ -153,6 +165,7 @@ enum Section32LimitsAudit {
             default applied at `JobTree.swift:80`), the table's storage bound
             at `HandleTable.swift:187`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Channel message | 65,536 bytes and 64 handles": present.
@@ -161,6 +174,7 @@ enum Section32LimitsAudit {
             the queue (`TarwinIPCChannels/ChannelQueue.swift:112`, `:148`,
             `:220`) and by ring submissions (`PortSubmissions.swift:243`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Channel queue | 1,024 messages by default, 65,536 by option":
@@ -175,24 +189,28 @@ enum Section32LimitsAudit {
             channel 1,024 messages because its creator stated nothing, and no
             create call carries the option that selects a deeper queue.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Port pending user packets | 65,536": present
             (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:161`,
             `PortCredits.swift:11`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Ring entries | 64 to 65,536, powers of two": present
             (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; the port call at
             `TarwinIPCObservers/PortCalls.swift:249`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Mappings per process" and "Memory object size | 2^46 bytes":
             present (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:157`,
             `:180`; `MemoryObject.swift:35`, `:405`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, new: "Timers per process | 65,536". No source counts the
@@ -224,6 +242,7 @@ enum Section32LimitsAudit {
             fails for a count `storageBytes` sized. What the row counts is
             open question 40.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, new: "Virtual machines per process | 64". No source
@@ -239,6 +258,7 @@ enum Section32LimitsAudit {
             (`tvmm/Sources/TVMMLinux/KvmGate.swift:252`), counts nothing and
             answers `limit` only when KVM itself refuses.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Virtual CPUs per machine | 512": the constant is present and
@@ -249,6 +269,7 @@ enum Section32LimitsAudit {
             refuses index 512 itself (`KvmGate.swift:429`). Mechanism without
             a kernel caller, as section 23 records.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "Probe worst-case instructions" and "Probe map capacity": present
@@ -257,6 +278,7 @@ enum Section32LimitsAudit {
             `Runtime.swift:62`, `Hash.swift:32`, `Profile.swift:66`, and by
             the probe compiler, `compiler/Sources/ProbeAnalysis/Analyze.swift:199`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "NUMA nodes | 64": Gap, narrowed at 8396 and standing in the
@@ -279,6 +301,7 @@ enum Section32LimitsAudit {
             sixty-fifth. The row still has no guest case
             (`Limits.swift:17`), and AC-028 stands for it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
     }
 }

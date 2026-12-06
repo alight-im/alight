@@ -249,11 +249,14 @@ public struct AmdViUnit {
   }
   static func page(_ p: UInt64) -> Bool { p != 0 && p & 4095 == 0 && p <= limit - 4095 }
   var entries: UInt32 { UInt32(1) << deviceBits }
-  /// Whether this unit both can log page requests and can translate the
-  /// nonzero PASIDs those requests name. Tarwin does not enable a page-request
-  /// log for PASID-zero traffic because PASID zero is never a shared-address
-  /// binding.
-  public var servicesPageRequests: Bool { pageRequests && pasidBits != 0 }
+  /// Whether this unit owns a usable enhanced page-request log and can
+  /// translate the nonzero PASIDs those requests name. `requests` is nonzero
+  /// exactly when initialization allocated that log: legacy-format hardware
+  /// can still report the PPR feature and PASID translation, but its records
+  /// cannot be trusted as shared-addressing evidence. Tarwin does not enable
+  /// a page-request log for PASID-zero traffic because PASID zero is never a
+  /// shared-address binding.
+  public var servicesPageRequests: Bool { requests != 0 }
   func valid(_ device: UInt16) -> Bool { UInt32(device) < entries }
   func entry(_ device: UInt16) -> UInt64? {
     valid(device) ? table + UInt64(device) * 32 : nil

@@ -70,18 +70,20 @@ enum FirmwareProbeValidation {
         existing empty directory. This exercises emulated scanout, not kernel entry
         or a hardware display driver.
 
-        `TARBOOT_TEST_RNG=1 bash run.sh` attaches a host-backed virtio entropy device
-        and requests a 64-byte seed with EFI RNG's RAW algorithm. Placement uses a
-        separate RAW sample conditioned by tarboot's domain-separated BLAKE3/ChaCha
-        stream; raw output is never a placement word. Provider discovery uses caller-owned
-        scratch and fails if it cannot hold the firmware's complete handle list.
+        `TARBOOT_TEST_RNG=1 bash run.sh` attaches both a host-backed virtio entropy
+        device and a disposable TPM emulator. The virtio device is deliberately not
+        authority: the probe proves boot seeds come instead from two independent
+        TPM2_GetRandom samples through EFI TCG2, even though firmware also exposes
+        UEFI RNG. Placement uses a separate TPM sample conditioned by tarboot's
+        domain-separated BLAKE3/ChaCha stream; raw output is never a placement word.
+        Failed or partial TPM entropy leaves no partial seed.
         The virtual window must fit all 2^18 aligned starts;
         the physical draw weights validated writable, write-back conventional descriptors
         by the number of fitting starts, rejecting modulo bias and unavailable candidates.
         Only successful EFI AllocateAddress acquires the exact physical extent. The
         probe rechecks it in the final map and exercises it after exit; no seed or
-        address is logged. This does not map a kernel at the chosen VA or establish the
-        entropy quality of any physical source.
+        address is logged. This does not map a kernel at the chosen VA; the TPM is the
+        physical entropy evidence while the virtio RNG remains unused firmware input.
 
         The probe snapshots ACPI 2.0 and FDT directory entries before exit. After exit
         it checks the RSDP and XSDT lengths and checksums, and walks the supplied FDT
@@ -161,7 +163,7 @@ enum FirmwareProbeValidation {
         set, or advance the counter after a confirmed install.
         """#)
 
-        DocText("QEMU-only signed W0 admission").docHeading(3).tocID("qemu-only-signed-w0-admission")
+        DocText("QEMU-only signed W0 admission").docHeading(2).tocID("qemu-only-signed-w0-admission")
 
         DocMarkdown(#"""
         Use a separately enrolled disposable signing identity (see the loader's
@@ -200,7 +202,7 @@ enum FirmwareProbeValidation {
         hardware support.
         """#)
 
-        DocText("Enter the separate AArch64 kernel").docHeading(3).tocID("enter-the-separate-aarch64-kernel")
+        DocText("Enter the separate AArch64 kernel").docHeading(2).tocID("enter-the-separate-aarch64-kernel")
 
         DocMarkdown(#"""
         Add `TARBOOT_ENTER_W0=1 TARBOOT_TEST_DISPLAY=1 TARBOOT_TEST_RNG=1` to
@@ -229,7 +231,7 @@ enum FirmwareProbeValidation {
         enrollment; do not override the firmware clock to keep a fixture valid.
         """#)
 
-        DocText("x64 W0 target refusal").docHeading(3).tocID("x64-w0-target-refusal")
+        DocText("x64 W0 target refusal").docHeading(2).tocID("x64-w0-target-refusal")
 
         DocMarkdown(#"""
         Use the x64 signed archive and detached signature in place of the AArch64
@@ -242,7 +244,7 @@ enum FirmwareProbeValidation {
         would not prove §5.1 supervisor setup, virtualization or working CET.
         """#)
 
-        DocText("AArch64 user and kernel translation probe").docHeading(3).tocID("aarch64-user-and-kernel-translation-probe")
+        DocText("AArch64 user and kernel translation probe").docHeading(2).tocID("aarch64-user-and-kernel-translation-probe")
 
         DocMarkdown(#"""
         `TARBOOT_TEST_TRANSLATION=1 TARBOOT_TEST_CPU=1 bash run.sh aarch64` builds
@@ -261,7 +263,7 @@ enum FirmwareProbeValidation {
         context switching. It does not consume a signed W0 archive.
         """#)
 
-        DocText("AArch64 secondary state before CPU bring-up").docHeading(3).tocID("aarch64-secondary-state-before-cpu-bring-up")
+        DocText("AArch64 secondary state before CPU bring-up").docHeading(2).tocID("aarch64-secondary-state-before-cpu-bring-up")
 
         DocMarkdown(#"""
         Add `TARBOOT_TEST_PSCI=1 TARBOOT_TEST_SMP_TABLES=1 TARBOOT_TEST_CPU=1`
@@ -272,7 +274,7 @@ enum FirmwareProbeValidation {
         start a secondary CPU or test IPI delivery or scheduling.
         """#)
 
-        DocText("AArch64 post-exit PCR transport").docHeading(3).tocID("aarch64-post-exit-pcr-transport")
+        DocText("AArch64 post-exit PCR transport").docHeading(2).tocID("aarch64-post-exit-pcr-transport")
 
         DocMarkdown(#"""
         Add `TARBOOT_TEST_GENERATION=1 TARBOOT_TEST_RNG=1` to the FIFO run below to
@@ -283,7 +285,7 @@ enum FirmwareProbeValidation {
         probe does not supply an epoch, an ASLR draw or permission to launch W1.
         """#)
 
-        DocText("Detached W1 evidence after EFI exit (debug QEMU only)").docHeading(3).tocID("detached-w1-evidence-after-efi-exit-debug-qemu-only")
+        DocText("Detached W1 evidence after EFI exit (debug QEMU only)").docHeading(2).tocID("detached-w1-evidence-after-efi-exit-debug-qemu-only")
 
         DocMarkdown(#"""
         Add `TARBOOT_TEST_W1_EVIDENCE=1` to the generation/FIFO test. Before EFI
@@ -308,7 +310,7 @@ enum FirmwareProbeValidation {
         self-test does not currently call this launcher.
         """#)
 
-        DocText("Debug VMGenID restore").docHeading(3).tocID("debug-vmgenid-restore")
+        DocText("Debug VMGenID restore").docHeading(2).tocID("debug-vmgenid-restore")
 
         DocMarkdown(#"""
         Stock QEMU 11.1.3 does not register VMGenID on ARM virt. The optional
@@ -320,7 +322,7 @@ enum FirmwareProbeValidation {
         The guest polls the page; it does not rely on a VMGenID IRQ.
         """#)
 
-        DocText("Reserved-copy W1 gate (AArch64 debug only)").docHeading(3).tocID("reserved-copy-w1-gate-aarch64-debug-only")
+        DocText("Reserved-copy W1 gate (AArch64 debug only)").docHeading(2).tocID("reserved-copy-w1-gate-aarch64-debug-only")
 
         DocMarkdown(#"""
         Use the fixed, single-CPU cold profile below with its checked emulator, EDK II

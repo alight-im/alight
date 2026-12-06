@@ -49,7 +49,7 @@ enum TarwinAarch64ArchitectureGuide {
         """#)
 
         DocText(#"""
-        Hypervisor support covers exact stage-two control/VMID publication, invalidation geometry and the guest-entry state contract. The guest run primitive exchanges one transparent qword block containing guest integer state, stack and exception-return state, HCR_EL2 and exact exit syndrome evidence. It enforces the VHE host regime and implemented AArch64 lower exception levels before entry, runs the branch-history overwrite selected for the CPU and returns with host control state restored.
+        Hypervisor support covers exact stage-two control/VMID publication, invalidation geometry, the guest-entry state contract and FEAT_NV2 primitives. The guest run primitive exchanges one transparent qword block containing guest integer state, stack and exception-return state, HCR_EL2 and exact exit syndrome evidence. It enforces the VHE host regime and implemented AArch64 lower exception levels before entry, runs the branch-history overwrite selected for the CPU and returns with host control state restored. Nested virtualization support decodes system-register and exception-return traps strictly, composes the memory-backed NV/NV1/NV2/AT/TTLB control forms without guest authority over host-only bits and publishes the complete architectural VNCR register-image encoding used by this package; translation, pinning, inner-entry and reflection remain hypervisor composition proofs.
         """#)
 
         DocText("Safety boundary").docHeading(1).tocID("safety-boundary")

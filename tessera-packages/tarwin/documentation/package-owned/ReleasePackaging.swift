@@ -31,12 +31,14 @@ enum ReleasePackaging {
           signature fits the update transport's capacity, and the manifest names the
           boot-set archive and detached signature beside it by size and SHA-256.
         - The manifests, authenticated boot-set claims, kernel digest, security
-          version and target system root agree across both slots and every edition.
+          version, target system root, signed kernel/firmware/tarboot change facts and
+          52-train window agree across both slots and every edition.
         - Each `IMAGE-A.TDL` and `IMAGE-B.TDL` pair is byte-identical, has exactly the
           size and SHA-256 its manifests name, is a well-formed system delta stream,
           and carries the target head record whose SHA-256 is the target root.
-        - Every `FROM-<base root>` edition directory names the base root of the
-          manifests it contains. Root editions are whole images from the empty volume.
+        - Every `FROM-<base root>` edition directory names the nonzero base root of
+          the manifests it contains. Root editions are whole images from the empty
+          volume.
         - Incomplete `*.partial` publication objects are rejected.
         - The publication namespace is exact: every entry is one of the train objects
           the layout names or a well-formed `FROM-<base root>` edition directory, every
@@ -69,8 +71,8 @@ enum ReleasePackaging {
         addition to Tessera release signers; `certified` admits only release signers.
 
         The command exits nonzero and names the first contract violation. On success it
-        prints the train, target system root, security version and validated edition
-        count.
+        prints the train, target system root, security version, signed update-path
+        facts, train-window count and validated edition count.
         """#)
 
         DocText("Train package archives").docHeading(1).tocID("train-package-archives")
@@ -587,18 +589,23 @@ enum ReleasePackaging {
 
         DocMarkdown(#"""
         `tarwin-package-pack metadata` produces the small canonical object release
-        automation publishes beside the archive (`TRM1` format version 2, documented
+        automation publishes beside the archive (`TRM1` format version 3, documented
         at the top of `TrainReleaseMetadata.swift`): the train, its security version,
         target system root, kernel architecture, kernel and system call table
-        digests, the package's own digest and size, and every image edition with its
-        base root, size and digest. A mirror or device learns what an update
-        decision needs without downloading the archive; in particular it never
-        offers an update artifact for the wrong kernel architecture. The first
-        edition record is always the whole-image edition, because section 29.1 makes
-        it the fallback when no delta from the inactive snapshot is published. At
-        most 52 nonzero delta editions follow, the UP-071 signed-train-window bound;
-        the same bound is a publication validation failure before edition objects are
-        read, not merely a publisher convention.
+        digests, the package's own digest and size, the signed kernel/firmware/tarboot
+        change facts and 52-train window that decide the section 29 update path, and
+        every image edition with its base root, size and digest. A mirror or device
+        learns what an update decision needs without downloading the archive; in
+        particular it never offers an update artifact for the wrong kernel
+        architecture and can tell live activation, soft reboot and firmware reboot
+        input apart before object transfer. The first edition record is always the
+        whole-image edition, because section 29.1 makes it the fallback when no delta
+        from the inactive snapshot is published. At most 52 nonzero delta editions
+        follow, the UP-071 signed-train-window bound; the same bound is a publication
+        validation failure before edition objects are read and a metadata-emission
+        refusal even for an archive packed without publication validation, not merely
+        a publisher convention. A `FROM-<zero root>` directory is never a delta
+        edition: the whole image already lives at the publication root.
 
         ```
         tarwin-package-pack metadata --package <archive> --output <metadata>
@@ -615,12 +622,31 @@ enum ReleasePackaging {
         digest; a missing or divergent slot-B object is not metadata emission can
         overlook. The kernel architecture and kernel digest are read from both
         boot-set kernel images and emission refuses the archive when they differ.
-        The record is reproducible - one archive, one byte sequence on every host -
+        Every edition's manifests must also carry the root train's window and
+        kernel/firmware/tarboot change facts: a delta whose signed update behavior
+        differs from the whole image's would otherwise make the activation path depend
+        on which edition a device happened to select. The record is reproducible -
+        one archive, one byte sequence on every host -
         so release automation checks reproduction with `metacheck`, which
         byte-compares a served pair. Emission never replaces an existing output and
         publishes the record by rename only after its complete bytes are synchronized.
-        Metadata binds digests and the architecture only; authenticating the
-        signatures against enrolled roots remains `tarwin-package-check`'s contract.
+        Metadata binds digests, update-path facts and the architecture only;
+        authenticating the signatures against enrolled roots remains
+        `tarwin-package-check`'s contract.
+
+        Three library operations consume the discovery evidence without making it
+        trust. `updatePath(release:running:)` is the metadata form of the signed
+        manifest's section 29 update-path rule and is parity-tested against it.
+        `planTrainReleaseDownload(release:holding:volumeReplaceable:)` applies the
+        section 29.1 edition rule before object transfer: use the delta whose base is
+        the inactive slot's published root when the release carries it, otherwise use
+        the whole-image fallback, refusing that fallback when formatting the volume
+        would destroy the running system image.
+        `planTrainReleaseUpdate(release:running:holding:)` composes those rules with
+        the update service's target-slot and train-not-newer boundaries, deriving
+        whole-volume replaceability from `RunningSystem.imageSlot` rather than
+        trusting a separate caller answer. The signed manifest remains the authority
+        when the object is downloaded and installed.
         """#)
 
         DocText("Train release catalogs").docHeading(1).tocID("train-release-catalogs")
@@ -1046,7 +1072,10 @@ enum ReleasePackaging {
         `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
         `checkTrainReleaseMetadata` and the
         `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec for the
-        release metadata record, and `makeTrainReleaseCatalog`,
+        release metadata record, `updatePath(release:running:)`,
+        `planTrainReleaseDownload(release:holding:volumeReplaceable:)` and
+        `planTrainReleaseUpdate(release:running:holding:)` for update discovery
+        planning, and `makeTrainReleaseCatalog`,
         `emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`,
         `checkTrainReleaseCatalog` and the
         `encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec for mirror

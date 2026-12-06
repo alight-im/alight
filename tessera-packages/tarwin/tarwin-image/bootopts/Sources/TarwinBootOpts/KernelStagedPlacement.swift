@@ -68,22 +68,6 @@ public enum KernelImagePlacementRejection: UInt8, Equatable, Sendable, Error {
   case malformedPhysicalMemoryInput = 2
 }
 
-private func normalizedPlacementSpans(
-  _ count: UInt64, _ spanAt: (UInt64) -> KernelPhysicalMemorySpan?
-) -> Bool {
-  var first = true
-  var end: UInt64 = 0
-  var index: UInt64 = 0
-  while index < count {
-    guard let span = spanAt(index), span.valid else { return false }
-    if !first && span.base < end { return false }
-    end = span.end
-    first = false
-    index += 1
-  }
-  return true
-}
-
 private func scanKernelPhysicalPlacements(
   geometry: KernelImagePlacementGeometry,
   bankCount: UInt64,
@@ -216,8 +200,8 @@ public func chooseKernelPhysicalPlacement(
   exclusionAt: (UInt64) -> KernelPhysicalMemorySpan?
 ) -> KernelPhysicalPlacementDraw {
   guard bankCount != 0,
-    normalizedPlacementSpans(bankCount, bankAt),
-    normalizedPlacementSpans(exclusionCount, exclusionAt)
+    kernelPhysicalSpansAreNormalized(count: bankCount, spanAt: bankAt),
+    kernelPhysicalSpansAreNormalized(count: exclusionCount, spanAt: exclusionAt)
   else { return .malformedInput }
 
   let counted = countKernelPhysicalPlacements(
@@ -249,8 +233,8 @@ public func stageKernelImagePlacement(
   nextWord: () -> UInt64?
 ) -> Result<KernelImagePlacement, KernelImagePlacementRejection> {
   guard bankCount != 0,
-    normalizedPlacementSpans(bankCount, bankAt),
-    normalizedPlacementSpans(exclusionCount, exclusionAt)
+    kernelPhysicalSpansAreNormalized(count: bankCount, spanAt: bankAt),
+    kernelPhysicalSpansAreNormalized(count: exclusionCount, spanAt: exclusionAt)
   else { return .failure(.malformedPhysicalMemoryInput) }
   let counted = countKernelPhysicalPlacements(
     geometry: geometry, bankCount: bankCount, bankAt: bankAt,

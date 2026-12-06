@@ -29,7 +29,7 @@ enum VirtioGuestControllerValidation {
         `GUEST_CONTROLLER_OUT` to keep the build, console, QMP and trace logs.
         """#)
 
-        DocText("What one run does").docHeading(2).tocID("what-one-run-does")
+        DocText("What one run does").docHeading(1).tocID("what-one-run-does")
 
         DocMarkdown(#"""
         1. Before exit: finds the single modern virtio-blk (`1af4:1042`) behind a PCIe
@@ -79,7 +79,7 @@ enum VirtioGuestControllerValidation {
         guest's request count must match QEMU's, and the image must be unchanged.
         """#)
 
-        DocText("Limits").docHeading(2).tocID("limits")
+        DocText("Limits").docHeading(1).tocID("limits")
 
         DocMarkdown(#"""
         - An EFI application, not a Tarwin kernel, DeviceKit service or signed

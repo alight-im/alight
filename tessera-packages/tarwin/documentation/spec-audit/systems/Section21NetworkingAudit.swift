@@ -31,6 +31,7 @@ enum Section21NetworkingAudit {
           compile evidence; production TCP/IP acceptance remains open. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the changes of 16163 and 16196; read, not run), §21.4 and
@@ -43,6 +44,7 @@ enum Section21NetworkingAudit {
           only when the owner stops draining. Host mechanism and scale tests only. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15930, 15931, 15944, 15949 and 15964; read,
@@ -55,6 +57,7 @@ enum Section21NetworkingAudit {
           external-network evidence required for the section's stronger rows. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15795; read, not run), §21 with
@@ -68,6 +71,7 @@ enum Section21NetworkingAudit {
           network device and it is not the Linux-comparator or reference-device
           performance evidence section 34 requires. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15762, NET-103; read, not run),
@@ -84,6 +88,7 @@ enum Section21NetworkingAudit {
           `Neighbors.swift`). Host tests only; no network compositor uses the
           cache in a kernel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15766, under the TCP-001 storage
@@ -100,6 +105,7 @@ enum Section21NetworkingAudit {
           `Connection.swift`). Host tests only; no socket
           task or kernel endpoint composition drives the core. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15626, 15650, 15658 and 15683; read,
@@ -117,6 +123,7 @@ enum Section21NetworkingAudit {
           a program document, not mechanism; the no-allocation conversion gap
           of the Overall section stands. Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the change of 15436; read, not run), §21. tarwin-net
@@ -127,6 +134,7 @@ enum Section21NetworkingAudit {
           composition. Host tests only; `TarwinNet` remains the module a full
           kernel-profile build fails on (the Overall entry). No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15398; read, not run), §21.1 and
@@ -138,6 +146,7 @@ enum Section21NetworkingAudit {
           second-source-of-truth duplication of the IPv6 package. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the changes of 15266 and 15267, NET-099; read, not
@@ -160,6 +169,7 @@ enum Section21NetworkingAudit {
           truth rather than moving the network composition onto one. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15158, DV-141; read, not run), §21.4.
@@ -175,6 +185,7 @@ enum Section21NetworkingAudit {
           evidence of multi-queue operation against QEMU or of integration into a
           network interface composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the change of 14921, NET-097; read, not run): a TCP
@@ -187,6 +198,7 @@ enum Section21NetworkingAudit {
           converted, so this is representation mechanism toward §21.1's kernel
           profile, not a new transport behavior. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the change of 14797, FZ-044; read, not run): the fuzz
@@ -203,6 +215,7 @@ enum Section21NetworkingAudit {
           surface; it exercises no connection, send or receive path. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the change of 14756, DV-139; read, not run): the
@@ -219,6 +232,7 @@ enum Section21NetworkingAudit {
           reference performance needs; no steerable or measurable multi-queue
           composition answers a connection's distribution yet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14737 (the changes of 14597 and 14702, NET-095 and NET-096;
@@ -248,6 +262,7 @@ enum Section21NetworkingAudit {
           the worker and interface remain outside the kernel profile, and §21.6's
           target measurements do not exist. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14096 (the change of 14059, DV-135; read, not run), §21.4's
@@ -264,6 +279,7 @@ enum Section21NetworkingAudit {
           `transmit-header-differs-from-layout` defect remains open. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the change of 13793, NET-090; read, not run), §21.1's
@@ -280,6 +296,7 @@ enum Section21NetworkingAudit {
           and still owns array-backed storage, so the production link and any
           composed kernel network interface remain unproven. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13693 (the change of 13668, DV-133; read, not run), §21.4's
@@ -298,6 +315,7 @@ enum Section21NetworkingAudit {
           the virtio header's checksum fields at wrong offsets. No composed Tarwin
           network interface uses either path. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13360, 13434, 13528 and 13531; read, not
@@ -312,24 +330,29 @@ enum Section21NetworkingAudit {
           a kernel, and the driver evidence is virtio mechanism rather than a Tarwin
           network interface in use. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.1: SACK, RACK, AccECN, congestion controls, neighbor discovery and
           SLAAC (`tarwin-net/Sources/TarwinNet/NdRuntime.swift:1`), offloads
           (`UdpOffload.swift:5`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.2: registered receive buffers `Receive.swift:36`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.3 rule 1: entitlement checks `NetWorker.swift:445`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.5: departure-time queueing `InterfaceTx.swift:112`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.3 rule 2: per-application interface policy
@@ -337,11 +360,13 @@ enum Section21NetworkingAudit {
           run on the packet-filter hook chain (NET-026); endpoint group membership
           drives IGMP/MLD reports through the worker (NET-028).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.2 zero-copy stream send: large stream spans transmit from pinned
           caller memory `tarwin-net/Sources/TarwinNet/StreamZeroCopy.swift` (NET-029).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: the hosted composition does not yet supply
@@ -362,6 +387,7 @@ enum Section21NetworkingAudit {
           `UdpOutput`, `RawOutput`, `Icmp`, `IcmpGeneration` and
           `TcpSegmentation`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
@@ -374,12 +400,14 @@ enum Section21NetworkingAudit {
           segment (`TcpReceiveCoalescing.swift`, NET-035, sequence 2438). §21.5:
           per-flow finish times and departure times `InterfaceTx.swift:48`, `:101`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • `NetInterface.swift:163` (`rssIndirection: [Int]?`) is one of the
           allocating containers that keep `TarwinNet` out of the kernel profile
           (§1.4 rule 1, Overall 1).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2645 (NET-042, landed at 2626), §21.4 ("one ring pair per hardware
@@ -394,6 +422,7 @@ enum Section21NetworkingAudit {
           `RssIngress` of `LegacyArrayForms.swift` is what the package's other
           sources still call.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2557 (NET-038, landed at 2553) the gate
@@ -401,6 +430,7 @@ enum Section21NetworkingAudit {
           files: `FlowTable` joins them (connection slots and the keyed tuple index
           in owner-supplied words, under `ConnectionTable.swift`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Closed at 2693 (NET-044, see the re-read at 2695 below). §21.5
@@ -416,6 +446,7 @@ enum Section21NetworkingAudit {
           and application and none for its thread's class, so the mark has no
           source: no endpoint's traffic is ever `Background`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2594 (NET-040, landed at 2578), §21.1 ("The kernel implements IPv6
@@ -429,6 +460,7 @@ enum Section21NetworkingAudit {
           `NetPump.swift:156`), so the receive path is among the 45 files not
           converted and `TarwinNet` stays out of the kernel image.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2620 (NET-041, landed at 2617), §21.1 ("neighbor discovery and
@@ -444,6 +476,7 @@ enum Section21NetworkingAudit {
           `LegacyArrayForms.swift:333` (Overall 1), so the linked kernel has no
           network stack.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2662 (NET-043), §21.3 rule 3 with §27.3 and §8.2: a packet-filter
@@ -456,10 +489,12 @@ enum Section21NetworkingAudit {
           and no attachment reaches the chain from a system call (§27.4 rule 2,
           see section 27).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2695, with the change of 2693 (NET-044).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §21.5 ("Endpoint traffic carries the QoS of the thread that created
@@ -481,6 +516,7 @@ enum Section21NetworkingAudit {
             composition reads a thread's QoS class (§12.1) for it, so outside the
             tests no endpoint is `Background`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.5 ("pacing from departure times set by congestion control,
@@ -502,6 +538,7 @@ enum Section21NetworkingAudit {
             flag (`libtessera/Tests/LibTesseraNativeTests/Support.swift`
             `SendGate`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.5 ("fair queuing per flow") against the workspace rule that no
@@ -518,6 +555,7 @@ enum Section21NetworkingAudit {
             `tests/TarwinNetTests/InterfaceTxScale.swift` checks the order against
             the plain scan and measures the cost at 100,000 waiting flows.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.1: TCP timestamps and window scaling are negotiated in
@@ -528,6 +566,7 @@ enum Section21NetworkingAudit {
             (IGMP and MLD, `GroupMembershipTable`, in the kernel-profile list). The option forms and the connection are in files
             outside the kernel-profile list.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.3 rule 1: the bits are `NetWorker.networkClient`, `networkServer`
@@ -536,6 +575,7 @@ enum Section21NetworkingAudit {
             `tessera.network.local` is the literal `1 << 3` at
             `EndpointCalls.swift:204`, not a named constant.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.3 rule 2 ("which interfaces an application may use"): a worker
@@ -545,6 +585,7 @@ enum Section21NetworkingAudit {
             (`:9`). The state is Swift sets and dictionaries, one of the three
             files that keep `TarwinNet` out of the kernel image (Overall 1).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.4: `InterfaceKind` has two cases, `hardware` and `loopback`
@@ -555,16 +596,19 @@ enum Section21NetworkingAudit {
             service knowing which worker serves a cellular interface; the kernel
             holds no such fact.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `check-kernel-profile.sh:13` names 33 of the module's 75 files at
             2695.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.6: still unmeasured; the three targets need a kernel that runs
             the stack on the reference devices.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 2721, §21.1 (the stack in the kernel) against §34.2: a segment for
@@ -577,6 +621,7 @@ enum Section21NetworkingAudit {
           nothing in what keeps `TarwinNet` out of the kernel image. Not run for
           this audit.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2839, the change of 2829 (NET-046), §21.1 (MPTCP) against §8.1
@@ -590,6 +635,7 @@ enum Section21NetworkingAudit {
           the MPTCP session, the connection, the pump and the worker are not
           converted (`tarwin-net/AUDIT.md`, "Kernel profile").
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 3028 (NET-048, the change of 2974; read, the script not
@@ -601,6 +647,7 @@ enum Section21NetworkingAudit {
           not compile with `-no-allocations`: the kernel build's README names
           `TarwinNet` as the one module that needs `TARWIN_KERNEL_PARTIAL=1`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 3525 (NET-049, the change of 3087; read, the script not
@@ -615,6 +662,7 @@ enum Section21NetworkingAudit {
           module as a whole still does not compile with `-no-allocations`
           (`tarwin-net/AUDIT.md`, "Kernel profile"), so the entry above stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4111 (NET-050 and NET-051, the change of 3950; read, tests
@@ -633,6 +681,7 @@ enum Section21NetworkingAudit {
           `tarwin-net/AUDIT.md`, with no row in `docs/decisions.md` (§1.4
           rule 1).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §21.4 at 4400, found by the fuzzer (FZ-021, the change of 4349; read
@@ -652,6 +701,7 @@ enum Section21NetworkingAudit {
           held as a known issue by
           `conformance/fuzz/tests/VirtioFuzzTests/VirtioFuzzTests.swift:40`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4705 (NET-053, the change of 4635; read, tests not run),
@@ -667,6 +717,7 @@ enum Section21NetworkingAudit {
           either, and the module as a whole is still outside the kernel profile
           (the entry at 4581 above).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4824 (NET-054, the change of 4770; read, tests not run),
@@ -681,6 +732,7 @@ enum Section21NetworkingAudit {
           are those two forms, and the module as a whole is still outside the
           kernel profile.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5046 (NET-055, the change of 4961; read, tests not run),
@@ -700,6 +752,7 @@ enum Section21NetworkingAudit {
           source outside `tarwin-net` names either, and the module as a whole
           is still outside the kernel profile.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5719 (NET-056, the change of 5700; read, tests not run),
@@ -723,6 +776,7 @@ enum Section21NetworkingAudit {
           by that form alone, no source outside `tarwin-net` names either, and
           the module as a whole is still outside the kernel profile.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 5751, clause by clause, caller by caller (last re-read at
@@ -739,6 +793,7 @@ enum Section21NetworkingAudit {
           and the `BlockQTest` tool, the module is imported by
           `tarwin-device/restart-paths` and `tarwin-trace/observe` only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §21.1 "TCP (RFC 9293 with SACK, timestamps, window scaling,
@@ -756,6 +811,7 @@ enum Section21NetworkingAudit {
             `TcpListener.swift:540`), so a kernel reached through the calls
             negotiates neither accurate ECN nor L4S. Open question 38.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.1 "UDP with segmentation and receive offload in both
@@ -780,6 +836,7 @@ enum Section21NetworkingAudit {
             IPv6 and IPv4" and UDP leave two answers, fragment (IPv4, and IPv6
             at the source) or refuse, and this is neither.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.1 last sentence, "DHCPv4 and DHCPv6 clients, DNS, TLS, QUIC and
@@ -789,6 +846,7 @@ enum Section21NetworkingAudit {
             That no such user-space program exists is a gap of Ember and
             LibTessera, not of this section.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.2 "`Endpoint` objects (LibTessera.md section 15) are the
@@ -802,6 +860,7 @@ enum Section21NetworkingAudit {
             so every endpoint belongs to application 0 and none is ever
             background (§21.3 rule 2 and §21.5 have nothing to act on).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.2 "Operations are submitted through port rings." Gap that
@@ -825,6 +884,7 @@ enum Section21NetworkingAudit {
             it the port's parked work of kind 7, and `TarwinNet` is not in the
             kernel profile.)
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.2 "Sends of large buffers pin pages and transmit without
@@ -835,6 +895,7 @@ enum Section21NetworkingAudit {
             (`EndpointZeroCopy.swift:70`, `:76`): every send of the hosted
             kernel copies.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.2 "receives may use buffers registered in advance, which the
@@ -845,6 +906,7 @@ enum Section21NetworkingAudit {
             buffers ahead of operations, and LibTessera section 15 defines
             none.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.3 rule 1. The four entitlement bits match
@@ -861,6 +923,7 @@ enum Section21NetworkingAudit {
             (`EndpointRegistration.swift:16`–`21`), so no process there holds
             raw or VPN.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.3 rule 2 "The network service, holding the `Network` resource,
@@ -875,6 +938,7 @@ enum Section21NetworkingAudit {
             names (`conformance/Sources/HostSuites/Registry.swift:608`). Open
             question 38.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.3 rule 3 "VPN applications with `tessera.network.vpn` receive
@@ -887,6 +951,7 @@ enum Section21NetworkingAudit {
             "tunnel ring": the two functions that move packets are calls on
             the worker. Open question 38.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.4. No program registers an interface from a driver: no source
@@ -898,6 +963,7 @@ enum Section21NetworkingAudit {
             (`conformance/fuzz/README.md:77`,
             `transmit-header-differs-from-layout`, still open).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.5. `EndpointIoCalls.swift:105` still refuses send flag bit 2
@@ -905,12 +971,14 @@ enum Section21NetworkingAudit {
             (`flags & ~7`), and `EndpointIoContext` has no conformer outside
             tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §21.6. No target of the table is measured on a reference machine
             (`tarwin-net/AUDIT.md`: "remains unmeasured on reference
             hardware").
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 6370 (NET-057, the change of 6213; read, `MessageRing`
@@ -930,6 +998,7 @@ enum Section21NetworkingAudit {
           `TarwinNet` as the one module excluded from the linked kernel for
           failing that compile; nothing of this section runs in a kernel.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6511 (NET-058, the change of 6400; read, tests not run),
@@ -949,6 +1018,7 @@ enum Section21NetworkingAudit {
           `TarwinNet` as the one module excluded from the linked kernel;
           nothing of this section runs in a kernel.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 7266 (NET-061 and NET-062, the changes of 7073 and 7146;
@@ -957,6 +1027,7 @@ enum Section21NetworkingAudit {
           the VPN configuration selects into the application's tunnel ring
           and accepts its decapsulated packets") and §21.1 with §8.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The VPN mechanism has fixed forms in `Tunnel.swift`.
@@ -973,6 +1044,7 @@ enum Section21NetworkingAudit {
             above, "There is no 'tunnel ring'": the ring's storage form now
             exists.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ A stream's untransmitted payload is `TcpOutputRing`
@@ -982,6 +1054,7 @@ enum Section21NetworkingAudit {
             `adopt` (`:296`), which replaces one source's ranges with owned
             copies in place or leaves the queue as it was.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `tarwin-net/check-kernel-profile.sh:14` now names 50 of the
@@ -991,6 +1064,7 @@ enum Section21NetworkingAudit {
             `TunnelRing.swift` (7) and `TcpOutputRing.swift` (5), each
             with a model comparison and a cost test at growing sizes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. The users of the three forms are unconverted
@@ -1011,6 +1085,7 @@ enum Section21NetworkingAudit {
             into no process: an application has no ring to read (open
             question 38). Nothing of this section runs in a kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7724 (NET-063, the change of 7561;
@@ -1024,6 +1099,7 @@ enum Section21NetworkingAudit {
           test `testAcknowledgmentCostDoesNotGrowWithFlights` compares 64
           with 32,768 flights.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `tarwin-net/check-kernel-profile.sh:14` now names 51 of the
@@ -1031,6 +1107,7 @@ enum Section21NetworkingAudit {
             of the module's 79 files" above; 29 files are still outside the
             check.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Standing: the connection does not use the ring.
@@ -1040,6 +1117,7 @@ enum Section21NetworkingAudit {
             running stream is unchanged, and `TarwinNet` is still not in the
             linked kernel. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7912 (NET-064, the change of 7890; read, tests run), §21.1
@@ -1055,10 +1133,12 @@ enum Section21NetworkingAudit {
           also folds the pseudo-header seed fully, where one fold lost a carry
           (NET-064's own finding).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Run here: `TcpPathTests` (12 passed).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Standing: the array-returning `encode`, `tcpTimestamp` and
@@ -1067,6 +1147,7 @@ enum Section21NetworkingAudit {
             connection still allocates for every segment, and `TarwinNet` is
             still not in the linked kernel. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 8240 (NET-065, the change of 8156; read, tests run), §21.1
@@ -1084,6 +1165,7 @@ enum Section21NetworkingAudit {
           drops from the head. The file is in the list
           `check-kernel-profile.sh` compiles (`:14`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Run here: `MpMappingRingTests` (11 passed, among them agreement
@@ -1091,6 +1173,7 @@ enum Section21NetworkingAudit {
             lookup, and binding with acknowledging, do not grow with the
             number of mappings). `check-kernel-profile.sh` was not run.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Standing: the connection holds the ring through
@@ -1102,6 +1185,7 @@ enum Section21NetworkingAudit {
             when its mappings outgrow the ring. `TarwinNet` is still not in
             the linked kernel. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9032 (NET-066 and NET-067, the change of 8701; read),
@@ -1116,6 +1200,7 @@ enum Section21NetworkingAudit {
           sources a stream still holds, constant to give, acknowledge and
           withdraw.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap that stands. `TcpConnection` still uses the growing forms
@@ -1125,6 +1210,7 @@ enum Section21NetworkingAudit {
             the module the linked kernel's build excludes
             (`tessera/build/tarwin-kernel/README.md`). It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (NET-068, the change of 9118; read), §21 with §8.1
@@ -1142,6 +1228,7 @@ enum Section21NetworkingAudit {
           an array per option and a copy per partial retransmission from the
           path.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap that stands. `TcpOptionSpace` is compiled by
@@ -1152,6 +1239,7 @@ enum Section21NetworkingAudit {
             the kernel profile, as the entries above record. The status stays
             Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9418 (NET-069, the change of 9396; read, not run), §21
@@ -1165,6 +1253,7 @@ enum Section21NetworkingAudit {
           view forms that share a name are `@_disfavoredOverload`, so every
           existing caller still binds to the array form.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What stands, by the row's own words: `TcpSegmentScratch` is
@@ -1174,6 +1263,7 @@ enum Section21NetworkingAudit {
             not yet free of arrays. No protocol behavior of §21 changes;
             `TcpSendViews` (5 tests) holds the two forms to the same bytes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9598 (NET-070, the change of 9583; read,
@@ -1186,6 +1276,7 @@ enum Section21NetworkingAudit {
           stay, marked `@_disfavoredOverload` (17 uses in the module's
           sources). `TcpArrival` is named only inside `tarwin-net`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What stands, read here and in the row's words:
@@ -1197,6 +1288,7 @@ enum Section21NetworkingAudit {
             copied to arrays". So the receive path is not yet free of arrays.
             No protocol behavior of §21 changes and no status changes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 10423 (NET-071 and NET-072, the change of 10408; read, not
@@ -1217,6 +1309,7 @@ enum Section21NetworkingAudit {
           until an owner supplies storage and the key, and no source outside
           `tarwin-net` names either type. No finding; the status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10557 (NET-073 and NET-074, which landed with the change
@@ -1237,6 +1330,7 @@ enum Section21NetworkingAudit {
           supplies storage, and no source outside `tarwin-net` names either
           type. No finding; the status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10557 (NET-075, the change of 10516; read,
@@ -1250,6 +1344,7 @@ enum Section21NetworkingAudit {
           changes nothing a peer or a caller sees. No finding; the status
           stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11219 (NET-076, the change of 11176; read, not run),
@@ -1270,6 +1365,7 @@ enum Section21NetworkingAudit {
           growing wrappers and is not yet compiled without allocation. No
           protocol behavior or status changes.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11264 (NET-077, the change of 11254; read, not run), the
@@ -1281,6 +1377,7 @@ enum Section21NetworkingAudit {
           §21 changes; the connection's remaining growing storage is as
           NET-076 records. The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11387 (NET-078, the change of 11345, and the `tcp-stream`
@@ -1302,6 +1399,7 @@ enum Section21NetworkingAudit {
           evidence rather than a recorded result. §21's composition and device
           gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (NET-080, the change of 12070; `TcpReferenceReleaseTableTests`
@@ -1319,6 +1417,7 @@ enum Section21NetworkingAudit {
           network stack composes the table. §21's endpoint, interface and
           policy composition gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12609 (the change of 12592; read, the networking tests not
@@ -1336,6 +1435,7 @@ enum Section21NetworkingAudit {
           networking implementation; endpoint-grant composition, restart
           authority, device evidence and the section's target gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12654 (the change of 12638; read, tests not run), §21's
@@ -1348,6 +1448,7 @@ enum Section21NetworkingAudit {
           semantic rule. Gaps: no benchmark or network test was run here;
           endpoint composition and target networking evidence stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13079 (NET-084 and DV-130, the changes of 13076 and 13077;
@@ -1373,6 +1474,7 @@ enum Section21NetworkingAudit {
           hardware evidence and end-to-end network conformance remain absent; the
           checksum parser is host/package evidence only. §21 stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13253 (the change of 13253; read, tests not run), the kernel
@@ -1391,6 +1493,7 @@ enum Section21NetworkingAudit {
           the implementation and audit, has no central or package decision row at
           13327 (section 38). Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13262 (DV-131, the change of 13262; read, tests not run),
@@ -1408,6 +1511,7 @@ enum Section21NetworkingAudit {
           transmit path, and the §21.6 performance targets remain unmeasured.
           Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (FZ-042 and FZ-043, the changes of 14611 and 14672;
@@ -1424,6 +1528,7 @@ enum Section21NetworkingAudit {
           (`NetFilterChainFuzz.swift:1` to `:200`). Both are registered in the
           fuzz catalogue (`conformance/fuzz/README.md:15` to `:16`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (the packetdrill Fast Open change of 14754; read, not
@@ -1440,6 +1545,7 @@ enum Section21NetworkingAudit {
           still absent from the linked kernel, no live packet filter or TCP Fast
           Open exchange ran on a target, and §21 remains Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

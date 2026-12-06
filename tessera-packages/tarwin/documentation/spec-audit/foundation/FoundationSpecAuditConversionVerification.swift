@@ -53,7 +53,7 @@ enum FoundationSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        The structural check runs a strict documentation build over this directory. That exercises page metadata, raw-string extraction, flat result-builder recognition, heading modifiers, section derivation, search indexing and renderer-catalog construction. It must produce every shard page at its declared canonical path with zero warnings or other diagnostics.
+        The structural check runs a strict documentation build over this directory. That exercises page metadata, raw-string extraction, flat result-builder recognition, heading modifiers, explicit DocKit link construction and resolution, section derivation, search indexing and renderer-catalog construction. It must produce every shard page at its declared canonical path with zero warnings or other diagnostics.
         """#)
 
         DocText("Checkpoint census").docHeading(1).tocID("checkpoint-census")
@@ -92,7 +92,7 @@ enum FoundationSpecAuditConversionVerification {
         DocText("Checkpoint result").docHeading(1).tocID("checkpoint-result")
 
         DocText(#"""
-        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, shard-index and list-level metadata scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 981 flat nodes with zero warnings or other diagnostics.
+        At this conversion checkpoint all eighteen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, shard-index and list-level metadata scans are clean, every Swift file in the foundation shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 20 pages and 981 flat nodes with zero warnings or other diagnostics. All eighteen section catalogue links on the shard index resolve to their section pages.
         """#)
 
         DocText(#"""

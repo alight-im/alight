@@ -33,6 +33,7 @@ enum Section34ConformanceAndPerformanceAudit {
           probe contract change. No accepted §34 suite, physical-machine row or
           performance gate is claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the changes of 16162, 16168, 16169, 16173, 16187, 16189,
@@ -47,6 +48,7 @@ enum Section34ConformanceAndPerformanceAudit {
           No new accepted §34 suite, physical-machine row or performance gate is
           claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the conformance changes of the interval; read, not run),
@@ -62,6 +64,7 @@ enum Section34ConformanceAndPerformanceAudit {
           result or performance gate has been accepted on a reference ISA and the
           release-blocking conformance rows still stand. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15879, FZ-046 and FZ-047; read, not
@@ -76,6 +79,7 @@ enum Section34ConformanceAndPerformanceAudit {
           nor supplies the missing three-architecture passing suites. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the changes of 15727, 15744, 15747, 15750, 15756,
@@ -96,6 +100,7 @@ enum Section34ConformanceAndPerformanceAudit {
           evidence: no section-34 suite passes on aarch64, x64 and rv64 targets,
           so the section's Gap status is unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15639, 15673, 15677, 15692, 15695
@@ -109,6 +114,7 @@ enum Section34ConformanceAndPerformanceAudit {
           host-side evidence: the §34 gate's reference-device suites and
           Linux-comparison measurements stand unmet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the changes of 15582, 15587 and 15594; read, not
@@ -125,6 +131,7 @@ enum Section34ConformanceAndPerformanceAudit {
           guest-harness evidence: the §34 gate's reference-device suites and
           Linux-comparison measurements stand unmet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15580 (the change of 15561; read, not run). Every subsystem
@@ -134,6 +141,7 @@ enum Section34ConformanceAndPerformanceAudit {
           Host-side evidence only; the reference-device gate stands unmet. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15461, 15462, 15463, 15481, 15501,
@@ -153,6 +161,7 @@ enum Section34ConformanceAndPerformanceAudit {
           §34 gate's reference-device suites and Linux-comparison measurements
           stand unmet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the changes of 15332, 15333, 15345 and 15402; read,
@@ -167,6 +176,7 @@ enum Section34ConformanceAndPerformanceAudit {
           on-target acceptance keys, physical-fleet evidence or Linux performance
           gate landed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15302; read, not run). Hosted
@@ -179,6 +189,7 @@ enum Section34ConformanceAndPerformanceAudit {
           acceptance gap and missing Linux performance gate are unchanged. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15265; read, not run). Massive-scale
@@ -190,6 +201,7 @@ enum Section34ConformanceAndPerformanceAudit {
           conformance suites on aarch64, x64 and rv64, and no Linux performance
           comparison changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the changes of 15130, 15180, 15183 and 15199; read,
@@ -216,6 +228,7 @@ enum Section34ConformanceAndPerformanceAudit {
           because no complete suite passes on the three target architectures and
           no performance gate is measured against Linux.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14964 (the change of 14949; read, not run): the acceptance
@@ -227,6 +240,7 @@ enum Section34ConformanceAndPerformanceAudit {
           join between the case catalog and the AC-047/AC-048 health shape; the
           standing suite gaps are unchanged. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the changes of 14797, 14801, 14804 and 14822; read,
@@ -249,6 +263,7 @@ enum Section34ConformanceAndPerformanceAudit {
           comparison gate or composed-kernel user-space boot exists. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14593 (the changes of 14571 and 14572, SE-067 and AR-072;
@@ -263,6 +278,7 @@ enum Section34ConformanceAndPerformanceAudit {
           no reference-device suite, Linux comparison gate or composed-kernel
           user-space boot exists. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14570 (the change of 14526, LD-154; read, not run): the
@@ -280,6 +296,7 @@ enum Section34ConformanceAndPerformanceAudit {
           pager for page-in, and does not make the QEMU guest the reference-device
           or composed-kernel suite §34 requires. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14096 (the changes of 13995 and 14096; `ChannelWireFuzzTests`
@@ -295,6 +312,7 @@ enum Section34ConformanceAndPerformanceAudit {
           suite, Linux comparison gate or composed-kernel user-space boot exists.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the changes of 13737, 13796 and 13808; read, not run):
@@ -308,6 +326,7 @@ enum Section34ConformanceAndPerformanceAudit {
           None was run here, and none is the missing reference-device conformance
           suite or a composed-kernel boot to user space. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the changes of 13699, 13706, 13709, 13716, 13717 and
@@ -322,6 +341,7 @@ enum Section34ConformanceAndPerformanceAudit {
           advances; the system-exit and virtio transmit-header defects remain open
           and no e2e matrix or composed kernel ran. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13693 (the changes of 13665, 13668, 13672, 13682 and 13686;
@@ -335,6 +355,7 @@ enum Section34ConformanceAndPerformanceAudit {
           open. The hosted event-queue change is test-harness performance hygiene,
           not kernel evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the changes of 13586, 13610, 13618 and 13624; read, not
@@ -348,6 +369,7 @@ enum Section34ConformanceAndPerformanceAudit {
           cases are QEMU guest evidence rather than proof of a production timer
           composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13401, 13450, 13467, 13503, 13507,
@@ -363,6 +385,7 @@ enum Section34ConformanceAndPerformanceAudit {
           matrix still has no freestanding kernel image or device workloads for most
           sections. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (the changes of 12998, 13006, 13023 and 13072; read,
@@ -379,11 +402,13 @@ enum Section34ConformanceAndPerformanceAudit {
           soft-reboot probe is not the production chain, and hot-plug evidence is
           still hosted or emulated rather than a device suite on target.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The collection and checking harness exists (`conformance/`, see its
           README). It states that host and QEMU results "are not … §34 suite passes".
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
@@ -469,6 +494,7 @@ enum Section34ConformanceAndPerformanceAudit {
           here shows it running continuously or on the three kernel targets.
           §34.2: no gate has been measured against Linux.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2651, the end-to-end boot record: `conformance/e2e/run.sh --record`
@@ -485,6 +511,7 @@ enum Section34ConformanceAndPerformanceAudit {
           boot passes from Tarboot into a kernel that runs a process, which is
           what every suite of §34.2 needs. Not rerun here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2750 (the change of 2737, authored on 2630). The ring fuzzer holds
@@ -503,6 +530,7 @@ enum Section34ConformanceAndPerformanceAudit {
           audit adds to Appendix B needs its case in the same change by the
           catalogue's owner; the audit does not edit `conformance/`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34 fuzzing at 2892 (FZ-016, FZ-017, folded at 2904): the fuzzer has a
@@ -515,6 +543,7 @@ enum Section34ConformanceAndPerformanceAudit {
           defects found by the harness and not yet fixed at 2904; this audit
           did not replay the seeds.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 3525, the end-to-end boot record after the change of 3100 (read,
@@ -529,6 +558,7 @@ enum Section34ConformanceAndPerformanceAudit {
           describe the tree (`x64 tarboot-uefi`, `x64 secure-uefi` and
           `rv64 soc-chain`, each `no-kernel-entry-path`): section 6 above.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34 fuzzing at 3633 (FZ-018, FZ-019, the change of 3610; tests
@@ -548,6 +578,7 @@ enum Section34ConformanceAndPerformanceAudit {
           "of the system-call interface and of rings", the fuzzing §34.1 names;
           they are evidence for §19.1 on a host.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34 fuzzing at 4111 (FZ-020, the change of 3859; read, not run): the
@@ -558,6 +589,7 @@ enum Section34ConformanceAndPerformanceAudit {
           ring's records. No campaign length or finding is recorded for them
           here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34 fuzzing at 4400 (FZ-021, the change of 4349; read, not run): the
@@ -575,6 +607,7 @@ enum Section34ConformanceAndPerformanceAudit {
           targets of 3633 it is not "of the system-call interface and of
           rings"; it is evidence for §25.2's untrusted device on a host.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4484 (AC-038 and AC-039, the change of 4482; read, not
@@ -592,6 +625,7 @@ enum Section34ConformanceAndPerformanceAudit {
           keeping with §1.4 rule 3 ("No placeholder, stub or hardcoded success
           counts as an implementation").
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 4943, the end-to-end boot record after the change of 4862 (read,
@@ -631,6 +665,7 @@ enum Section34ConformanceAndPerformanceAudit {
           stands: no recorded boot passes from tarboot into a kernel that runs
           a process.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 4943: section 38 of the specification has 44 rows after TW-044
@@ -641,6 +676,7 @@ enum Section34ConformanceAndPerformanceAudit {
           files, not by running the test; the catalogue is its owner's to
           extend.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5259 (AC-040, the change of 5216; read, not run: the check
@@ -715,6 +751,7 @@ enum Section34ConformanceAndPerformanceAudit {
           model. The counts are the record's, compared here with the file at
           7514 by script: nine symbols added, none removed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
@@ -732,6 +769,7 @@ enum Section34ConformanceAndPerformanceAudit {
           §19.5's block records on a host; it is not fuzzing "of the
           system-call interface".
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34.1 at 5719 (the changes of 5684 and 5664; read, not run). The
@@ -747,6 +785,7 @@ enum Section34ConformanceAndPerformanceAudit {
           kernel, and the suite of section 19 still has no run on a booted
           kernel.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6370 (the change of 6210; read, not run), §34.1. The
@@ -763,11 +802,13 @@ enum Section34ConformanceAndPerformanceAudit {
           and probes of package code; the status of the section, no suite run
           on a booted kernel, does not change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6700 (the changes of 6529 and 6642; 6529 read, not run),
           §34.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `conformance/e2e/run.sh` now works from its own directory
@@ -783,6 +824,7 @@ enum Section34ConformanceAndPerformanceAudit {
             than of the boot. No row changed with 6529, and none was rerun
             here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The host-suite registry has the same 261 entries; the entry of
@@ -793,11 +835,13 @@ enum Section34ConformanceAndPerformanceAudit {
             `probes.signed-native` and `probes.resource`; "overhead" still has
             no on-target case.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7069 (the changes of 6763, 7025 and 7059; read, the e2e
           run not made here), §34.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The host-suite registry
@@ -811,6 +855,7 @@ enum Section34ConformanceAndPerformanceAudit {
             `tarwin-mm/ports/tests/UserTranslationsProbe/run.sh` are still not
             registered.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `conformance/e2e` (7025): the harness now reads a fifth stage word
@@ -828,6 +873,7 @@ enum Section34ConformanceAndPerformanceAudit {
             `soc-chain` keep their rows, and the stage they reach is now
             `scheduled` (`README.md:183`, `:196`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, made visible by the record (§6.1, §19.1): the linked
@@ -836,6 +882,7 @@ enum Section34ConformanceAndPerformanceAudit {
             tree. The repair is the composition owner's (the interrupt
             controller from the ACPI MADT).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The record still says x64 and rv64 do not compose (the stack-depth
@@ -845,10 +892,12 @@ enum Section34ConformanceAndPerformanceAudit {
             suite runs on a booted kernel: the status of the section does not
             change.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7266 (the changes of 7133 and 7244; read, not run), §34.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The fuzzer gained the harness `tvmm-migration` (FZ-026;
@@ -860,6 +909,7 @@ enum Section34ConformanceAndPerformanceAudit {
             monitor targets it is not fuzzing "of the system-call interface
             and of rings".
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The `pci-config` finding (`access-outside-configuration-space`) is
@@ -871,6 +921,7 @@ enum Section34ConformanceAndPerformanceAudit {
             are listed (`conformance/fuzz/README.md:73` to `:80`): four of
             `vmx-guest`, `hid`, `virtio-guest` and two of `tvmm-nat`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The host-suite registry still has 262 entries, 96 of them
@@ -878,11 +929,13 @@ enum Section34ConformanceAndPerformanceAudit {
             under entries that name their packages' test targets, and
             nothing was added for them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Update at 7724 (the changes of 7582 and 7714; read, not
             run):
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ The fuzz harness gains the target `tvmm-fs` (FZ-027), under
@@ -891,6 +944,7 @@ enum Section34ConformanceAndPerformanceAudit {
               two of `tvmm-fs`, recorded in section 24. Like `tvmm-block` it
               is not fuzzing "of the system-call interface".
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ The host-suite registry has 269 entries, 98 of them scripts
@@ -905,6 +959,7 @@ enum Section34ConformanceAndPerformanceAudit {
               7551, 7561, 7622 and 7691 run under entries that name their
               packages' test targets.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ At 7798 the registry still has 269 entries (no change of 7725
@@ -914,6 +969,7 @@ enum Section34ConformanceAndPerformanceAudit {
               7753, 7770 and 7774 run under `loader.core`, the entry with the
               filter `TarwinUpdateTests`, and `device.core`.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ At 7912 the registry still has 269 entries. The conformance
@@ -924,6 +980,7 @@ enum Section34ConformanceAndPerformanceAudit {
               that name it as a related case (`Registry.swift:471`, `:572`,
               `:1127`). `trace.release-no-debugger` has no guest case.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ At 8116 the registry still has 269 entries (no change of 7913
@@ -943,10 +1000,12 @@ enum Section34ConformanceAndPerformanceAudit {
               (the x64 and rv64 rows of the file are still
               `kernel-composition-unbuildable`), and it was read, not run here.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
         • Folded at 9032 (the changes of 8808 and 8848; read, not run).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ 8808: `conformance/e2e/boundaries.tsv` has 25 rows. The row
@@ -960,6 +1019,7 @@ enum Section34ConformanceAndPerformanceAudit {
             not evidence that the x64 image runs further on a processor the
             admission accepts, which no row has.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ 8848 (IP-081), §34.2 "IPC round trip (against futex, pipe and
@@ -976,6 +1036,7 @@ enum Section34ConformanceAndPerformanceAudit {
             cheapest Linux workload, as the row states. The status of the
             section does not change.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The entries the changes of 8597 (GP-058, the doorbell case on
@@ -992,6 +1053,7 @@ enum Section34ConformanceAndPerformanceAudit {
             and tests (searched every package and `tessera/build`), which
             those entries' own gap sentences say.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9418 (AC-044, the change of 9295; IP-083, 9414; the
@@ -1003,6 +1065,7 @@ enum Section34ConformanceAndPerformanceAudit {
           only. No row of §34.1 or §34.2 changes status: the guest image and
           the end-to-end boots were not built or run here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9598 (FZ-030, the change of 9525; HV-031 and VM-059,
@@ -1011,6 +1074,7 @@ enum Section34ConformanceAndPerformanceAudit {
           §34.1's System calls row ("continuous coverage-guided fuzzing"). The harness gained the `gpu-memory` target
           (the section 22 entry of the same date).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Finding, the fuzz harness's owner's to fix: the harness fails
@@ -1033,6 +1097,7 @@ enum Section34ConformanceAndPerformanceAudit {
             (`tvmm/Sources/TVMM/VsockSwitch.swift:401`), and `:53` reports
             the known `unnegotiated-kind-sent` as not recorded.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not established here, `tvmm`'s owner's or the harness's: the
@@ -1055,6 +1120,7 @@ enum Section34ConformanceAndPerformanceAudit {
             the model or the device is right in these two was not decided by
             this audit; §24.3 with Virtio 1.3 is what decides it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Stale text: the "Open findings" table of
@@ -1062,15 +1128,18 @@ enum Section34ConformanceAndPerformanceAudit {
             `vmx-guest` (`:77` on), `unnegotiated-kind-sent` (`:87`) and
             `dma-before-driver-ok` (`:88`) as open.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ No row of §34.1 or §34.2 changes status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9959 (DV-116 and GP-062; read, none of the guest runs
           made here), §34.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Devices row ("driver restart under load with fault injection"):
@@ -1084,6 +1153,7 @@ enum Section34ConformanceAndPerformanceAudit {
             the domain, reported by the SMMUv3) as new evidence beside
             `device.dma-isolation`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ GPU row: the case and script names are unchanged
@@ -1091,6 +1161,7 @@ enum Section34ConformanceAndPerformanceAudit {
             build is now `tarwin-gpu/kmetal-driver`
             (`conformance/guest/build.sh:102`, `:103`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The host-suite registry has 275 entries, 101 of them scripts
@@ -1114,10 +1185,12 @@ enum Section34ConformanceAndPerformanceAudit {
             there. The x64 suites of AX-060 and AX-061 are covered by the
             package's entry (`platform.x64`, `:250`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ No row of §34.1 or §34.2 changes status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ At 10241 (the changes of 10211 and 10233):
@@ -1132,6 +1205,7 @@ enum Section34ConformanceAndPerformanceAudit {
             are in `tarwin-device`'s own test target. No row of §34.1 or
             §34.2 changes status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ At 10557 (the changes of 10444 and 10471): the x64 and rv64
@@ -1145,6 +1219,7 @@ enum Section34ConformanceAndPerformanceAudit {
             `platform.rv64` and `platform.arch-hosted-machine` entries run. No row of §34.1 or §34.2 changes
             status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ At 11219 (the changes of 11157, 11187, 11189 and 11199; read;
@@ -1167,6 +1242,7 @@ enum Section34ConformanceAndPerformanceAudit {
             but not as to a suite pass, real media or the reference-format
             case. No row of §34.1 or §34.2 changes status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ At 11264 (DV-119, the change of 11232; read, not run): the
@@ -1184,6 +1260,7 @@ enum Section34ConformanceAndPerformanceAudit {
             objects) were read against their sources in this round and stand.
             No row of §34.1 or §34.2 changes status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 11387 (QE-014 and the e2e change of 11354; read, the suite
@@ -1203,6 +1280,7 @@ enum Section34ConformanceAndPerformanceAudit {
           never been observed. These are recorded boundaries, not passing
           conformance.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (the changes of 12020, 12043, 12071 and 12088; read,
@@ -1220,6 +1298,7 @@ enum Section34ConformanceAndPerformanceAudit {
           this round; QEMU here is 6.2 where several probes require newer CPU
           features or machine support.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12537 (the changes of 12460, 12483, 12512 and 12530; registry
@@ -1246,6 +1325,7 @@ enum Section34ConformanceAndPerformanceAudit {
           drop every such probe. No count check or ordering validator exists.
           None of the added suites was run here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12584 (the changes of 12541, 12564, 12576 and 12581; registry
@@ -1267,6 +1347,7 @@ enum Section34ConformanceAndPerformanceAudit {
           system-call-fixture script suites continue to share one native image
           with `probe.x64.guarded-control-flow`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12750 (the changes of 12660, 12663, 12702, 12731, 12747
@@ -1285,6 +1366,7 @@ enum Section34ConformanceAndPerformanceAudit {
           a passing section suite. The generated-script-count regression and
           missing target composition evidence above stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13079 (the changes of 13078 and 13079; files read, neither
@@ -1302,6 +1384,7 @@ enum Section34ConformanceAndPerformanceAudit {
           composition evidence remain absent, and nothing in this round changes
           the section's Gap status.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13119 (the changes of 13114, 13117, 13118 and 13119; files
@@ -1316,6 +1399,7 @@ enum Section34ConformanceAndPerformanceAudit {
           was run in this audit, no reference-hardware result exists, and the
           generated-suite and composition gaps already recorded stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13138, 13139, 13162 and 13173 (harness and test evidence;
@@ -1334,6 +1418,7 @@ enum Section34ConformanceAndPerformanceAudit {
           Section 34 remains Gap: no section's conformance suite passes on
           aarch64, x64 and rv64.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13206, 13284 and 13306 (all read, none run), end-to-end
@@ -1347,6 +1432,7 @@ enum Section34ConformanceAndPerformanceAudit {
           the documented processor features. These are harness correctness changes
           only; no end-to-end scenario was run here and no conformance row changes.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Run here for the change of 13267: `nice -n 10 sh
@@ -1363,6 +1449,7 @@ enum Section34ConformanceAndPerformanceAudit {
           these are diagnostic signals rather than proof or refutation of §12.9.
           Section 34 remains Gap: no section suite passes on aarch64, x64 and rv64.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (the conformance changes of 14611, 14672, 14745,
@@ -1390,6 +1477,7 @@ enum Section34ConformanceAndPerformanceAudit {
           and no section suite passes on aarch64, x64 and rv64. Section 34
           remains Gap.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

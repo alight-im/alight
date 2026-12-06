@@ -33,6 +33,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           temperature shifting. These remain simulated or host-tested driver
           mechanisms without physical-device acceptance. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15912, 15992, 15999, 16073, 16144, 16153 and
@@ -47,6 +48,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           binding, Adreno device facts and the xHCI mass-storage boot transport add
           mechanism coverage. None is physical-device evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15836, PD-134; read, not run), USB
@@ -60,6 +62,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           enumeration evidence only; no physical controller or device-tree
           composition exercised it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15782, DV-147; read, not run),
@@ -75,6 +78,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           Host tests and a scale benchmark only; no DeviceKit manager process or
           kernel composition runs the queue. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the change of 15602, the PCI DV-143; read, not
@@ -94,6 +98,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           containment decision — the duplication is recorded in this round's
           header. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15580 (the change of 15575; read, not run), §19.2. The
@@ -103,6 +108,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           (`tarwin-device/restart/Sources/TarwinDeviceRestart/Orchestrator.swift`).
           Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15457, 15506 and 15515; read, not
@@ -120,6 +126,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           of the linked kernel is power-managed or restarted through either.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15309; read, not run), §19.1. Platform
@@ -132,6 +139,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           This is enumeration data only; no SPI/UART driver or DeviceKit service
           composition consumes it yet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the change of 14863, PD-133; read, not run): a native
@@ -151,6 +159,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           kernel yet, and the peer transport is a boundary, not a service. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14096 (the change of 14040, PD-129 and PD-130;
@@ -164,6 +173,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           invented evidence. No composed kernel or device manager consumes the
           interpreter's namespace. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the change of 13776, PD-125/PD-126; read, not run):
@@ -182,6 +192,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           here; this is simulation-tested user-space driver machinery, not a
           composed Tarwin device driver. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13706; read, not run): the virtio hostile
@@ -191,6 +202,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           around device transport probing and queue installation; it adds no driver
           mechanism and no new open defect. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the change of 13573; read, not run): the AML
@@ -202,6 +214,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           is small firmware-interface correctness evidence for platform device
           enumeration; no composed kernel consumes the result. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13358 and 13528; read, not run): USB HID
@@ -216,6 +229,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           input timestamps; the second implements part of §21.4 in a device driver.
           Neither reaches a composed Tarwin device stack. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (AH-080, the change of 13023; read, not run), §19.1's
@@ -232,6 +246,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           registry or DeviceKit manager, and the booted kernel still does not run
           the enumeration path.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.1: hardware registry and unplug
@@ -254,6 +269,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           against fixture firmware only; `TarwinFirmware` uses allocating containers and is not held to
           the allocation-disabled compile (DV-092).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.1 registry record, read at 2449: `HardwareDevice`
@@ -262,6 +278,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           capability; `RegistryEvent` distinguishes orderly from surprise removal
           and `change(deviceRoot:after:)` refuses a reader without `DeviceRoot`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11892 (DV-122, the change of 11852; read; the three focused
@@ -304,6 +321,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           ordinary channel mechanism, so no complete manager-to-driver grant is
           yet exercised in a kernel.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
@@ -418,10 +436,12 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           constructs the space; and no system call creates a slot (open
           question 14).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.4: random IOVA and invalidation before reuse
@@ -433,6 +453,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           must be pinned; AMD-Vi interrupt remapping is not implemented; the
           AMD-Vi bit layouts are unverified against hardware.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.3: `mapSlotRegisters` (`Slot.swift:89`) refuses a range outside the
@@ -440,6 +461,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           a frame buffer, and hands the mapping to a closure that must map it
           non-executable.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §19.5: see §37 A.4; the idle declaration that gates notifications is
@@ -463,6 +485,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           `InterfaceRxQueue`. Still open: no linked kernel composes them, and the
           restart times are unmeasured on hardware.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2467: `drivers/ps2` drives the 8042 controller and translates PS/2
@@ -480,6 +503,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           (`tarwin-arch-x64/Sources/TarwinArchX64/Segmentation.swift:62`), so
           user mode can reach no port. See open question 8.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • User-space USB (DeviceKit.md section 10.2), at 2443: `drivers/usb`
@@ -500,6 +524,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           driver's `suspend` and `resume` (next entry). Gap: no system sleep
           sequence calls the driver's `suspend` yet (see §26.3).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • DeviceKit `Driver` conformers (DeviceKit.md section 8.2), at 2467: no
@@ -598,6 +623,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           but the manager would never offer them (`tarwin-device`'s
           `MatchForm.matches`, not this area's).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2594, §19.4 rules 1 to 3 on a target. The statement above, read at
@@ -628,6 +654,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           `MsiXTablePlatform` still have no conformer outside tests (rechecked by
           search at 2594).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2594 (AH-029, landed at 2580), §5.2 and §19.4 on the hosted machine:
@@ -647,18 +674,21 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           yet a backend of `tarwin-device`'s `Dma.swift`, and the hosted kernel
           has no device that does DMA through it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2645, the hosted machine's hardware models landed since 2594, read
           together because the finding is the same for each. All are in
           `tarwin-arch-hosted/Sources/TarwinArchHostedMachine`:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §19.4 rule 5 with §13.12: PASIDs and page requests on the hosted
             IOMMU, `SharedAddressing.swift` (`enableSharedAddressing`, `bind`;
             AH-034, landed at 2620). This replaces "It has no PASIDs" above.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §19.4 rule 4 ("only when both slots' drivers agree through DeviceKit and
@@ -670,6 +700,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             platform fact a kernel reads, `mapAperture` `:283`; AH-035, landed at
             2628).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §13.2: large pages in the kernel-maintained translation unit,
@@ -678,12 +709,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             two sizes for one address refuses the access,
             `translationConflictCount` `:659`; AH-036, landed at 2634).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23: stage two, guest entry and exits and list registers,
             `Virtualization.swift` (`HostedGuestSpace` `:31`, `HostedGuestCPU`
             `:353`, `HostedVirtualizationUnit` `:485`; AH-033, landed at 2613).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.8 (the guest and same-core rows): buffer clearing at the guest
@@ -692,6 +725,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `hostedCoreSharingAllowed` `:37`, `installCores` `:173`,
             `setCoreOccupant` `:252`; AH-037, landed at 2642).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           Each has host tests in `Tests/TarwinArchHostedMachineTests`. Gap,
@@ -723,6 +757,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           path against; neither closes a gap of sections 6.7, 25.2 or 28.3, which
           are about the three instruction sets.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2839, the change of 2806 (decisions PD-045 to PD-047), §19 with
@@ -746,6 +781,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           served (its README). The family is not one DeviceKit.md names: open
           question 21.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 3028 (PD-049, PD-050 and PD-051, the changes of 3009 and
@@ -770,6 +806,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           (`drivers/platform/Sources/PlatformDevices/ACPIChanges.swift:155`,
           `:161`), so a driver sees the notification its device was sent.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 3525 (PD-052 to PD-054, the change of 3106; read, not
@@ -789,6 +826,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           (`Sources/ACPIThermalFirmware/Platform.swift:14`). Gaps that
           stand:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `ACPIThermalEnvironment` (`Sources/ACPIThermalDevices/Environment.swift:10`)
@@ -797,6 +835,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             platform process is built that publishes the zone nodes. Its README
             has "Nothing here has run against hardware."
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ 14.2 has the family carry "zone temperatures, trip points from
@@ -812,6 +851,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             zone would be evaluated by two readers, the kernel's and the
             driver's, each through its own path to the interpreter.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not implemented, as its README states: passive cooling (`_PSL`,
@@ -819,6 +859,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             not act on `_HOT` or `_CRT` (left to the kernel's forced shutdown,
             §26.4).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 3633 (PD-055 and PD-056, the change of 3621; tests
@@ -837,6 +878,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           `DeviceSlot.firmwareCall` (DV-016). Gaps that stand, as its README
           states under "Not here":
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `SCMIEnvironment` has no conformer and no source outside
@@ -845,6 +887,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             driver runs against `SCMISimulation`, a model written from Arm DEN
             0056, and against no emulator or hardware.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ 14.3 has "Consumers reach them through `PowerControl` (section 9.2),
@@ -852,6 +895,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `clocks`, `resets`, `power-domains` or supplies onto the families,
             so no `PowerControl` reaches them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Of 14.3's families, `PinControl` and `Interconnect` still have no
@@ -861,6 +905,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             own doorbell. Delayed responses, notifications, the other SCMI
             protocols and transports are not implemented.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §19.1 at 3633, found by the fuzzer (FZ-019, the change of 3610).
@@ -881,6 +926,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           held as a known issue by
           `conformance/fuzz/tests/FirmwareFuzzTests/FirmwareFuzzTests.swift:8`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4111 (PD-057 to PD-061, the changes of 4021 and 4087; read,
@@ -898,6 +944,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           DeviceKit launch; the scope of PD-061 is a choice where DeviceKit.md
           is silent, recorded as a decision and not in the specification.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4400 (PD-062, PD-063, the change of 4286; read, tests not
@@ -920,6 +967,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           method surface; the surface is PD-062's choice, held "until a shared
           package holds it".
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 4484 (PD-064 and PD-065, the change of 4477; read, tests
@@ -941,6 +989,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           binding's GPIO ranges and interrupt-controller part are not
           implemented.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 4705, clause by clause, caller by caller. What the entries
@@ -958,6 +1007,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           `MmioRangeTests`, `DmaTests`, `InterruptTests`) run here, 37 passed.
           What is new in this reading:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, §19.2 ("PCIe configuration access, filtered: writes that move
@@ -982,6 +1032,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             register's among them; DV-037 calls it the "trusted-enumeration
             write filter" and no decision records who classifies registers.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §19.3 ("Device-nGnRE on aarch64"), corrected at 14781 by AA-083
@@ -1010,6 +1061,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             policies. The x64 (UC) and rv64 (PBMT IO) encodings already agreed
             with the clause.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §19.3 ("never executable and never shared with another process"):
@@ -1021,6 +1073,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             and no firmware device. That the mapping is not executable is left
             to the `mapRegisters` of a composition (first sub-item above).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §19.4 rule 4 ("only when both slots' drivers agree through
@@ -1038,6 +1091,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             call for a peer mapping or a PASID. The specification names none
             either: open question 29.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §19.5 ("fixed-size descriptor rings in shared Memory"): the
@@ -1052,6 +1106,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `NetRxDriver.swift:60`) take a `RingEndpoint` their caller made.
             How a driver registers a queue is the gap of section 20.1.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §19.1 ("its changes (hot-plug, removal, surprise
@@ -1067,12 +1122,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             user space by `drivers/platform` and applied to no registry (the
             entry above). So nothing decides that a removal was a surprise.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §19.1, the defect of FZ-019: read again, still present
             (`Sources/TarwinFirmware/PciEvidence.swift:236` to `:243`: the walk
             admits an offset of `0xffc` and reads and writes `offset + 4`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §19.6 rules 2 to 4: two mechanisms exist and are not
@@ -1091,6 +1148,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             called by the `BlockQTest` harness only. "DeviceKit's watchdog
             declares it hung" has no source: no DeviceKit manager exists.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 5156 (PD-066 to PD-070, the change of 5115; read, tests not
@@ -1120,6 +1178,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           registry, so §26.4 rule 1's "and from sensor drivers" is where the
           acpi-thermal entry above left it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5363 (DV-102 and DV-103, the change of 5294;
@@ -1130,6 +1189,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           keeps one `DeviceRestartCoordinator` per leased group, found by
           group or by node, and joins it to the device space's revocation:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Rule 1 and rule 2: the composition's group teardown is wrapped in
@@ -1138,6 +1198,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             paths keep their requests (`DeviceRestartHardware.preserve`,
             `:21`) inside the first step, before interrupts are masked.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 3: a lease is admitted from the new
@@ -1148,10 +1209,12 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             signals the stream gap; a step that cannot finish is retried by
             `poll` (`:477`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 4: `signalStreamGap` (`:28`) is the hook for `OVERRUN`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 5: `KernelDeviceSpace.commit(restarts:teardown:hardware:)`
@@ -1159,6 +1222,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             the registry reports removed with `DeviceRemoved`
             (`completeRemoved`, `:31`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 6: the downtime is measured from the first failure and
@@ -1166,6 +1230,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             (`testARestartLongerThanItsBudgetIsReportedAsMissed`); a late
             restart still resumes (DV-103, point 5).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "DeviceKit's watchdog declares it hung": `fail(group:failure:)`
@@ -1173,12 +1238,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             lease through `KernelDeviceSpace.withdraw(koid:)`
             (`KernelDeviceSpace.swift:1457`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ A benchmark holds one whole restart and one declaration flat
             beside 4,000 tracked groups
             (`kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceBenchmarkTests.swift:83`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand: `DeviceRestartHardware` has no conformer
@@ -1192,6 +1259,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             not in the linked kernel's module list. Rule 6's budgets are
             therefore measured against a test clock only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The decisions are not on main. The rows DV-102 and DV-103 were
@@ -1208,6 +1276,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             budgets are measured, not enforced. Their owner has to put the
             rows back.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ A question §19.6 leaves open, answered by DV-103 and recorded
@@ -1216,12 +1285,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             requests when DeviceKit gives the node up (DeviceKit.md 8.5
             rule 4, the node `Failed`). See open question 32.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 6174, the change of 6075 (AH-054) was folded in: the hosted
           machine models a PCI Express hierarchy. Read; `PCIExpressTests` run,
           13 passed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What it is:
@@ -1237,6 +1308,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             slot power) and the D0 and D3hot power states with their recovery
             times.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ What the decision bounds (AH-054, `docs/decisions.md`): only the
@@ -1246,6 +1318,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             capability (AER, SR-IOV, ACS, the extended part of §19's PCI
             evidence) finds none on this machine.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ What has not happened: no source outside `tarwin-arch-hosted`
@@ -1263,12 +1336,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             (`tessera/build/tarwin-hosted`) does not construct a bridge. The
             model is the hardware half; the status of §19 does not change.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 6370 (DV-106 and the closing of FZ-019, the change of 6268;
           read, `PciConfigClassification` tests run: 10 passed), §19.2 ("the
           kernel exposes it filtered") and §19.1.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The defect of FZ-019 is closed. The entries above ("§19.1 at
@@ -1288,6 +1363,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `security = nil`, no ACS evidence, and so no filter for the
             function.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The function's ACS, ATS, PRI and PASID capabilities are now in its
@@ -1296,6 +1372,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             entry above that the evidence "carries the place of no ATS, PRI or
             PASID capability", and `scanSecurityCapabilities` has this caller.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `PciConfigClassifier`
@@ -1307,6 +1384,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `FilteredSlotConfigSpace.init?(classifying:extendedSpace:storage:)`
             (`:236`) builds the filtered view from it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands, §19.2. The only callers of the `classifying:`
@@ -1318,6 +1396,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             part of the §19.2 entry above that says so ("No source outside the
             tests constructs one") stands with the constructor now present.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • The rows DV-102 and DV-103 are back (the change of 6268;
@@ -1325,6 +1404,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           "The decisions are not on main" is superseded, and what it copied
           from the file at 5319 is now what the rows say.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6511 (PD-073 to PD-077, the change of 6421; read, tests
@@ -1333,6 +1413,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           `tessera/roadmap/DeviceKit.md:576`) and defines no interface for it;
           `drivers/usb-serial` now gives it one and its first driver.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The family is the target `SerialPort`
@@ -1343,6 +1424,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             (PD-073), a non-data request as a barrier in the byte stream
             (PD-074).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The class driver is `UsbSerialDriver`
@@ -1353,6 +1435,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             the DeviceKit driver of the node. Bytes are held back, never
             dropped (PD-075).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps. `UsbSerialEnvironment` (`NodeDriver.swift:35`) has one
@@ -1368,12 +1451,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             requests), no remote wake, no vendor bridges. The package's tests
             are not in the host-suite registry (section 34).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not a gap of §19: the kernel side of DeviceKit names no family.
             The family's interface is fixed here by PD-073 and not by
             DeviceKit.md; DeviceKit.md 11.2 is unchanged.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7069 (PD-078, the change of 6809; read, tests not run),
@@ -1391,6 +1476,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           the 6511 entry (one conformer of `UsbSerialEnvironment`, in the
           tests; no driver host loads the driver) stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 7069 (PD-079 to PD-083, the change of 7059; read, tests
@@ -1401,6 +1487,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           the hardware") and not its shape; `drivers/usb-audio` gives it one
           and its first driver, as `usb-serial` did for `Serial`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The family is the target `AudioDevice`
@@ -1416,6 +1503,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             hardware position with timestamps on the monotonic clock at least
             once per period").
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The class driver is `UsbAudioDriver`
@@ -1427,6 +1515,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             playback packets follow the rate or the device's feedback
             endpoint (PD-082). `ScaleTests` is its benchmark.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps. There is no DeviceKit node driver around
@@ -1445,12 +1534,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             optional). The package's tests are not in the host-suite registry
             (section 34).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not a gap of §19: the kernel side of DeviceKit names no family.
             The family's interface is fixed by PD-079 and PD-080 and not by
             DeviceKit.md; 13.1 is unchanged.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7069 (AH-058, the change of 6879; read, tests not run),
@@ -1473,11 +1564,13 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           it wrote. It changes no status: the hosted machine is a model a host
           test runs, not a target of §5.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 7240 (DV-108, DV-109; tests run), §19.1 and DeviceKit.md 10.3 and
           A.2. Two statements above are out of date.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ "`TarwinFirmware`'s device-tree inventory refuses the trees QEMU
@@ -1498,6 +1591,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `testTheRiscVBoardsTreeBindsToTheKernelsInventory`) now run and
             pass.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ "DeviceKit's match forms compare a whole property": a comparing
@@ -1511,6 +1605,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             match views (PD-012) are no longer needed for that and still
             work.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ It changes no status. Still open in §19: no system call creates a
@@ -1519,6 +1614,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             adapter, page requests are not serviced, AMD-Vi interrupt
             remapping, x64 I/O ports, peer DMA and PASID calls.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Read against its sources at 7358; it stands. `memoryMapped`
@@ -1537,6 +1633,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             itself (DK-D14, see Corrections), so DV-109 records an
             implementation of the text, no longer a choice where it is silent.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7266 (PD-084, the change of 7118; read, tests not run),
@@ -1545,6 +1642,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           and §26.2 (wake sources). `drivers/rtc` gains a fourth clock,
           firmware's own: the ACPI Time and Alarm device (`ACPI000E`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `ACPITimeAlarmClock`
@@ -1558,6 +1656,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `acpi.cid` (`Driver.swift:219`, `:221`), builds it at `:272`, and
             takes the wake notification through `firmwareNotified` (`:340`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The control methods come from the platform's AML namespace:
@@ -1567,12 +1666,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             target `PlatformClocks` of `drivers/platform`
             (`Package.swift:18`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Tests: 17 in `drivers/rtc/tests/RealTimeClockDriverTests/TimeAlarmTests.swift`
             and 2 in `drivers/platform/tests/PlatformDevicesTests/ClockFirmwareTests.swift`,
             under the registry's `drivers.rtc` and `drivers.platform`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside the driver, `PlatformClocks`
@@ -1586,12 +1687,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             clock's `setAlarm` (section 26, §26.2 entries). The status of the
             section does not change.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7347 (the change of 7292; read, tests not run),
           DeviceKit.md 13.1 rule 1 ("Audio drivers (integrated codecs and
           DSPs, USB audio class, …) implement the `Audio` family") with 6.4.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `UsbAudioNodeDriver`
@@ -1603,6 +1706,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `Audio` on it (`:414`); the endpoint is `UsbAudioStreamEndpoint`
             (`:223`). `NodeDriverTests.swift` has 10 tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside `drivers/usb-audio` names
@@ -1610,6 +1714,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             there is no audio service to open the `Audio` family (DeviceKit.md
             13.1 rule 2: "DMA ring buffers mapped into the audio service").
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7724 (DV-110, DV-111, the change of 7672; read, tests
@@ -1617,6 +1722,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           direction)` pins a Memory object range and maps it at an I/O
           virtual address the kernel chooses at random within the domain"):
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `DeviceDmaHardware` gains `prepare(_:span:)`
@@ -1626,6 +1732,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             that must bring a page back from the compressed pool, swap or a
             file waits under no device lock (DV-110).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The new package `tarwin-device/device-memory` (`TarwinDeviceMemory`)
@@ -1638,6 +1745,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             13 in `DmaPagePinTests`, 2 in `DmaPagePinBenchmarkTests`, 4 in
             `kernel/Tests/TarwinDeviceKernelTests/DmaPrepareTests.swift`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ This supersedes "`DmaMemoryPins` ... has no conformer outside
@@ -1647,6 +1755,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             package's tests are in no entry of the host-suite registry
             (section 34). It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7798 (PD-085 to PD-088, the change of 7775; read, tests
@@ -1657,6 +1766,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           interface; `drivers/usb-bluetooth` gives it one and its first
           driver.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The family is `BluetoothFamily`
@@ -1666,6 +1776,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             carries HCI packets whole (PD-085). The driver is a transport and
             sends no HCI command of its own.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `UsbBluetoothDriver` (`Sources/UsbBluetooth/Driver.swift`) holds
@@ -1681,6 +1792,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             against `UsbBluetoothSimulation` on the simulated xHCI
             controller.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not in the specification, chosen by PD-085 to PD-088 and recorded
@@ -1690,6 +1802,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             the device and one for each interface and leaves it open). No
             contradiction with Tarwin.md or DeviceKit.md was found.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside the package names
@@ -1705,6 +1818,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             tests are in no entry of the host-suite registry (section 34).
             It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 8572 (PD-089 to PD-091, the change of 8513; read,
@@ -1714,6 +1828,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           families, whose client is "The one system service the family
           names").
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ DeviceKit.md 12.5 names two families for a camera, `CameraSensor`
@@ -1729,6 +1844,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             the monotonic time of the completion that carried its first
             payload (PD-090). Its benchmark is `ScaleTests` (2 tests).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not in the specification, chosen by PD-089 to PD-091 and recorded
@@ -1739,6 +1855,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             deliver frames to any other client") is the family policy of
             section 18.4, not something this package decides.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `UsbVideoEnvironment` has no conformer
@@ -1754,11 +1871,13 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `docs/decisions.md` have two cells and no reason (section 38). It
             changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9032 (AH-064, the change of 8620; DV-115, the change of
           8642; PD-092 and PD-093, the changes of 8752 and 8935; read).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ AH-064, §19.3 ("`MmioRange.map` maps registers into the driver
@@ -1777,6 +1896,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             (searched every package), so no hosted `MmioRange.map` or doorbell
             grant ends in it yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ DV-115, §19.2 ("`DeviceSlot.reset(kind)`") and §19.6 step 1
@@ -1794,6 +1914,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             Its benchmark is
             `PciResetTests.testBenchmarkAResetCostsTheSameHoweverLongItWaits`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ Not in the specification, chosen by DV-115: a function request
@@ -1804,6 +1925,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
               step 1 as a rule for the caller of `reset`, which the sentence
               allows; no text was changed.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ Gap that stands. `PciFunctionReset`, `PciResetRoutes` and
@@ -1812,6 +1934,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
               composition gives a slot this hardware, so §19.6 step 1 still
               resets no PCI function on any machine.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ PD-092 and PD-093, §19.2 (the platform driver) with §5.2 (ACPI tables).
@@ -1829,6 +1952,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             composition attaches a controller to it. Both rows have two cells
             of content and a reason; the form is Appendix B's.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           It changes no status.
@@ -1848,6 +1972,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           (`Sources/UsbTypeCFirmware/Platform.swift`). The driver never waits:
           it advances on firmware's notification and on a deadline.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What the package says of its own evidence (`README.md`,
@@ -1856,6 +1981,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             package's own simulated policy manager, "so an error shared by both
             would not show".
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside `drivers/usb-typec` imports
@@ -1865,6 +1991,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             process delivers `notified` or `deadlinePassed`. Host evidence
             only (run here, see the header).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9959 (DV-116; read, not run: QEMU here is 6.2 and the
@@ -1901,6 +2028,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           image's: `TarwinDeviceKernel` is still not in the linked kernel's
           module list. The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10008 (AH-071; read; `PCIExpressIsolationTests` run
@@ -1930,6 +2058,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           control and direct translated peer-to-peer are not offered. It
           changes no status.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10047 (AH-072; read; `PlatformPowerTests` run here, 12
@@ -1963,6 +2092,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           ACPI tables are refused for a board where two devices share a
           domain; the device tree has no such limit. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10241 (DV-117 and DV-118, the change of 10211; read;
@@ -1985,6 +2115,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           programmed into the port, in whole granules, and reports what it
           could not place. Gaps that remain, the first two by search here:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ no source outside the two files and their tests names
@@ -1994,12 +2125,14 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             `KernelDeviceSpace.reconcile`) from an event; no registry change
             is yet caused by a card;
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `removed` with the surprise reason reaches no driver's pending
             operations, so §19.6 rule 5 is still decided by nothing outside
             the tests;
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ by DV-117 and DV-118 themselves: latch sensors and interlocks,
@@ -2008,6 +2141,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             BARs get nothing; only device 0 below the port is looked at and
             ARI function numbers are not used.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           Both run against a model of a port in the tests; neither was run
@@ -2031,6 +2165,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           family interfaces are decisions where DeviceKit.md is silent, so
           nothing in the specification was changed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11326 (PD-118, the change of 11271; read, tests not run),
@@ -2056,6 +2191,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           passes one to a driver. This is enumeration evidence only; the slot
           and platform-service gaps of §19 stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11387 (DV-120, the change of 11336; read, tests not run),
@@ -2075,6 +2211,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           but does not use these types), and the kernel-side slot creation,
           platform-service and driver-host gaps of §19 stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (DV-123, the change of 12049; read, tests not run),
@@ -2095,6 +2232,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           kernel package, and open question 14 remains only about whether the
           private wire should become normative text.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12584 (AH-077 and the change of 12544; read, the filtered
@@ -2117,6 +2255,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           although `PeerDmaReservations.swift` remains; this is a decision-record
           defect, not evidence that the implementation disappeared.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12609 (AH-078, the change of 12607; read, the tests not
@@ -2134,6 +2273,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           driver, and no target power/reset transition was observed here. The
           device-power composition and driver-lifecycle gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12750 (DV-127 of 12655, AH-079 of 12679 and the LibTessera
@@ -2154,6 +2294,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           central rows DV-127 and AH-079 were dropped again by the later change
           of 12716 (section 38). The composition and driver-lifecycle gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13079 (AH-080's test completion of 13079; read, not run), the
@@ -2170,6 +2311,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           linked kernel, or any real PCI Express hot-plug hardware. §19's hardware
           and composition gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13119 (PD-124, the change of 13106; read, tests not run),
@@ -2193,6 +2335,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           the missing x64 port-resource contract; the ACPI method encoding is a
           further specification/implementation gap, not corrected here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13139 and 13162 (both read, neither run), host-machine and
@@ -2212,6 +2355,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           driver-restart client exercised the path, and §19.6's transparent replay
           remains uncomposed. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (DV-138, the change of 14638; read, tests not run),
@@ -2232,6 +2376,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
           not yet consume these properties in a running driver match, and the
           section's enumeration/composition gaps stand. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

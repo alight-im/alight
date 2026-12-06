@@ -177,4 +177,25 @@ private func packageFolder(filePath: String = #filePath) -> URL {
   }
   #expect(classicalValid)
   #expect(postQuantumValid)
+
+  let selfCheck = edPublic.withUnsafeBytes { edKey in
+    mlPublic.withUnsafeBytes { mlKey in
+      signWork.withUnsafeMutableBufferPointer { work in
+        verifyProbeSignedBuild(
+          signed, ed25519PublicKey: edKey, mldsa65PublicKey: mlKey, work: work)
+      }
+    }
+  }
+  #expect(selfCheck)
+  var wrongEdPublic = edPublic
+  wrongEdPublic[0] ^= 1
+  let wrongKeyAccepted = wrongEdPublic.withUnsafeBytes { edKey in
+    mlPublic.withUnsafeBytes { mlKey in
+      signWork.withUnsafeMutableBufferPointer { work in
+        verifyProbeSignedBuild(
+          signed, ed25519PublicKey: edKey, mldsa65PublicKey: mlKey, work: work)
+      }
+    }
+  }
+  #expect(!wrongKeyAccepted)
 }

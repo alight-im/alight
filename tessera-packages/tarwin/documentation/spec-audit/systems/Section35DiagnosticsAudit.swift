@@ -31,17 +31,20 @@ enum Section35DiagnosticsAudit {
           but no boot path or logger composition yet emits the reports on a target.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Every code is catalogued with its response
           (`conformance/Sources/Acceptance/DiagnosticDefinitions.swift`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Run-time reporting of a code with its subject and detail through the
           kernel log ring, including `TARWIN-D0002`'s cause:
           `tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • `TARWIN-K0001` and `TARWIN-K0003` are produced by `tarwin-kernel-check`
@@ -49,6 +52,7 @@ enum Section35DiagnosticsAudit {
           packages §8 lists and not on the linked kernel image. `TARWIN-K0002`: the
           per-architecture stack-depth tools, likewise not run on the linked image.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • `TARWIN-B0001` to `-B0004` are raised and printed by `tarboot` (see §6).
@@ -56,11 +60,13 @@ enum Section35DiagnosticsAudit {
           `tarwin-panic/Sources/TarwinPanic/PanicCause.swift`, but the linked
           kernel raises none (it halts; see §30).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
           paths do not yet call the report.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Reports from the detecting packages' own values, logged through
@@ -76,6 +82,7 @@ enum Section35DiagnosticsAudit {
           (OB-049), with the same gap: the page-in, mapping, entitlement, jetsam
           and hypervisor paths of a booted image do not call them.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 2464, Gap: this holds for every run-time code, not only the
@@ -88,6 +95,7 @@ enum Section35DiagnosticsAudit {
           `tarwin-device/Sources/TarwinDevice/DriverRestart.swift:35`), but no
           `TARWIN-S`, `-D` or `-H` code reaches the kernel log from them.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

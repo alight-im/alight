@@ -84,6 +84,7 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     let clockLane = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
       cpu: 0, cpuCount: 1, address: 0x9000, physicalBits: 48, record: record,
       hypervisor: hypervisor,
+      translate: { _ in 0x9000 },
       writeMSR: { _, value in
         clockReadback = value
         return true

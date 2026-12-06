@@ -251,8 +251,13 @@ extension AmdViUnit {
     device: UInt16, pasid: UInt32, tag: UInt16, status: AmdViPageResponseStatus,
     registers r: inout R, memory: inout M
   ) -> Bool {
-    guard servicesPageRequests, valid(device), pasid >> min(pasidBits, 20) == 0,
-      tag <= 0x1ff, pasid != 0 || status == .failure
+    // The response command carries PCIe/AMD's architected twenty PASID bits
+    // regardless of how many of them this unit trusts for translation. A
+    // malformed request just beyond the trusted width still needs its exact
+    // failure answer; success remains confined to the translation width.
+    guard servicesPageRequests, valid(device), pasid < 1 << 20,
+      tag <= 0x1ff, pasid != 0 || status == .failure,
+      status != .success || pasid >> min(pasidBits, 20) == 0
     else { return false }
     return execute(
       .completePageRequest(device: device, pasid: pasid, tag: tag, status: status), nil,

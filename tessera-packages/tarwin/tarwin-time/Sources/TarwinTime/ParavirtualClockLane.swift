@@ -10,8 +10,9 @@
 //   system time   one 32-byte scaling record per virtual CPU
 //
 // Setup validates scheduler CPU evidence, feature evidence, physical
-// placement and virtual memory shape before either architectural write. A
-// lane is returned only after exact enabled readback. Teardown of a system
+// placement, virtual memory shape and exact virtual-to-physical translation
+// evidence before either architectural write. A lane is returned only after
+// exact enabled readback. Teardown of a system
 // time registration likewise requires exact disabled readback before the
 // caller may unpin memory; the wall-clock MSR is a one-shot publication
 // trigger and has no architectural disable operation to imitate.
@@ -133,9 +134,11 @@ public struct X64ParavirtualClockBinding: Equatable, @unchecked Sendable {
 }
 
 /// Why boot-CPU clock registration did not bind both records. Validation
-/// cases occur before any MSR write. Write-staging cases preserve that the
-/// wall publication and system-time registration are separate operations;
-/// readback uncertainty is explicit even after both writes completed.
+/// cases occur before any MSR write, including translation proof that the
+/// virtual memory the guest will read is exactly the physical record being
+/// registered. Write-staging cases preserve that the wall publication and
+/// system-time registration are separate operations; readback uncertainty is
+/// explicit even after both writes completed.
 public enum X64ParavirtualBootClockOutcome: Equatable, Sendable {
   case bound(X64ParavirtualClockBinding)
   case invalidCPU
@@ -143,6 +146,10 @@ public enum X64ParavirtualBootClockOutcome: Equatable, Sendable {
   case invalidPlacement
   case invalidWallClockRecord
   case invalidSystemTimeRecord
+  case untranslatedWallClockRecord
+  case wallClockTranslationMismatch(UInt64)
+  case untranslatedSystemTimeRecord
+  case systemTimeTranslationMismatch(UInt64)
   case wallClockWriteRefused
   case systemTimeWriteRefused
   case systemTimeReadbackUnavailable
@@ -158,6 +165,8 @@ public enum X64ParavirtualClockLaneOutcome: Equatable, Sendable {
   case unavailable
   case invalidPlacement
   case invalidRecord
+  case untranslatedRecord
+  case translationMismatch(UInt64)
   case writeRefused
   case readbackUnavailable
   case readbackMismatch(UInt64)
@@ -192,15 +201,19 @@ public enum ParavirtualClockLanes {
   ///
   /// `wallClockAddress`/`systemTimeAddress` are the guest-physical addresses
   /// of the same memory pointed to by `wallClockRecord`/`systemTimeRecord`.
-  /// The correspondence and pin lifetime are the composition's unsafe memory
-  /// invariant; this function proves registration completion but cannot
-  /// prove a virtual translation.
+  /// `translate` is the architecture memory-management proof of that
+  /// correspondence. Each record is translated at most once after shape
+  /// validation and before either MSR write; a fully validated boot plan
+  /// translates both exactly once. Continuing translation and pin
+  /// lifetime remain the composition's unsafe memory invariant: registration
+  /// cannot prove that a caller will not later remap or reuse the page.
   @_semantics("tarwin.context.any")
   @unsafe public static func bootX64ForCurrentCPU(
     cpu: UInt64, cpuCount: UInt64,
     wallClockAddress: UInt64, systemTimeAddress: UInt64, physicalBits: UInt8,
     wallClockRecord: UnsafeRawPointer, systemTimeRecord: UnsafeRawPointer,
     hypervisor: ParavirtualHypervisor?,
+    translate: (UnsafeRawPointer) -> UInt64?,
     writeMSR: (UInt32, UInt64) -> Bool, readMSR: (UInt32) -> UInt64?
   ) -> X64ParavirtualBootClockOutcome {
     guard validCPU(cpu, cpuCount: cpuCount) else { return .invalidCPU }
@@ -214,6 +227,14 @@ public enum ParavirtualClockLanes {
     guard let lane = unsafe X64ParavirtualClockLane(
       cpu: cpu, cpuCount: cpuCount, record: systemTimeRecord)
     else { return .invalidSystemTimeRecord }
+    guard let translatedWallClock = unsafe translate(wallClockRecord)
+    else { return .untranslatedWallClockRecord }
+    guard translatedWallClock == wallClockAddress
+    else { return .wallClockTranslationMismatch(translatedWallClock) }
+    guard let translatedSystemTime = unsafe translate(systemTimeRecord)
+    else { return .untranslatedSystemTimeRecord }
+    guard translatedSystemTime == systemTimeAddress
+    else { return .systemTimeTranslationMismatch(translatedSystemTime) }
 
     switch X64ParavirtualRegistrationExecution.invokeClock(
       plan, writeMSR: writeMSR, readMSR: readMSR)
@@ -228,13 +249,18 @@ public enum ParavirtualClockLanes {
   }
 
   /// Register and bind the scaling record of one additional virtual CPU on
-  /// the CPU executing this call. Exactly one enabled system-time MSR write
+  /// the CPU executing this call. `translate` must return the exact
+  /// guest-physical address being registered for `record`; when machine and
+  /// memory shape validation succeeds it is invoked once before mutation so a
+  /// pointer/address mismatch can never become a hidden
+  /// host registration. Exactly one enabled system-time MSR write
   /// and, after it succeeds, exactly one readback are made. The global wall
   /// clock is not rewritten: it belongs only to the complete boot-CPU plan.
   @_semantics("tarwin.context.any")
   @unsafe public static func systemTimeX64ForCurrentCPU(
     cpu: UInt64, cpuCount: UInt64, address: UInt64, physicalBits: UInt8,
     record: UnsafeRawPointer, hypervisor: ParavirtualHypervisor?,
+    translate: (UnsafeRawPointer) -> UInt64?,
     writeMSR: (UInt32, UInt64) -> Bool, readMSR: (UInt32) -> UInt64?
   ) -> X64ParavirtualClockLaneOutcome {
     guard validCPU(cpu, cpuCount: cpuCount) else { return .invalidCPU }
@@ -245,6 +271,8 @@ public enum ParavirtualClockLanes {
     guard let lane = unsafe X64ParavirtualClockLane(
       cpu: cpu, cpuCount: cpuCount, record: record)
     else { return .invalidRecord }
+    guard let translated = unsafe translate(record) else { return .untranslatedRecord }
+    guard translated == address else { return .translationMismatch(translated) }
 
     switch X64ParavirtualRegistrationExecution.invokeSystemTime(
       plan, writeMSR: writeMSR, readMSR: readMSR)

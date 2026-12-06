@@ -28,6 +28,7 @@ enum Section26PowerAndThermalManagementAudit {
           normalisation at 16193 changed no rule. No native power-state or endurance
           acceptance is claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15897, 15981, 15993 and 16127; read, not
@@ -40,6 +41,7 @@ enum Section26PowerAndThermalManagementAudit {
           and 16136 are mechanical and add no behavior. No board power plane or
           physical thermal actuator evidence changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15792, TH-004 and TH-005; read, not
@@ -57,6 +59,7 @@ enum Section26PowerAndThermalManagementAudit {
           tests only; no actuator hardware or kernel power composition ran it.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15738, PW-128; read, not run),
@@ -69,6 +72,7 @@ enum Section26PowerAndThermalManagementAudit {
           The hosted benchmark holds interrupt cost level from 8 to 512 wake
           lines. Host evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15709; read, not run), §26.4.
@@ -78,6 +82,7 @@ enum Section26PowerAndThermalManagementAudit {
           (`tarwin-sched/energy/Sources/TarwinSchedEnergy/EnergyCoordinator.swift`).
           Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the change of 15594; read, not run), §26.1. The
@@ -94,6 +99,7 @@ enum Section26PowerAndThermalManagementAudit {
           lands it. Guest-harness evidence; no platform power driver stands
           behind it in a kernel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15514, 15413, 15461 and 15462; read,
@@ -107,6 +113,7 @@ enum Section26PowerAndThermalManagementAudit {
           no platform power or thermal driver stands behind it in a kernel. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14096 (the change of 14010, PW-122; read, not run), §26.4
@@ -123,6 +130,7 @@ enum Section26PowerAndThermalManagementAudit {
           kernel composition or production machine implements it. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13699; read, not run): the acceptance
@@ -130,6 +138,7 @@ enum Section26PowerAndThermalManagementAudit {
           bookkeeping only; it neither implements sleep entry nor composes power
           policy, clocks, wake sources and device recovery. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13693 (the change of 13680; read, not run): the thermal
@@ -139,6 +148,7 @@ enum Section26PowerAndThermalManagementAudit {
           test evidence, not a new production mechanism or composition. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the changes of 13570 and 13650; read, not run): the power
@@ -153,6 +163,7 @@ enum Section26PowerAndThermalManagementAudit {
           composition exposes the calls. The strict-memory-safety annotations of
           13650 are hygiene evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13429, 13452 and 13492; read, not run):
@@ -166,6 +177,7 @@ enum Section26PowerAndThermalManagementAudit {
           composition calls the recovery entries after a degraded answer, and no
           target platform uses the hosted frequency port. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
@@ -213,6 +225,7 @@ enum Section26PowerAndThermalManagementAudit {
           `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
           (AH-028, `IdleStateTests`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: no kernel composition links `TarwinPowerKernel` yet, so the power
@@ -253,6 +266,7 @@ enum Section26PowerAndThermalManagementAudit {
           policy from zone samples to the programmed frequency ceiling and the
           service a `SchedulerHeart` gives each class.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
@@ -276,6 +290,7 @@ enum Section26PowerAndThermalManagementAudit {
           DeviceKit.md section 16.3's 300 ms bound is measured by
           `DeviceSleepDriver.times` and has not run on a reference device.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2516 the hosted machine suspends
@@ -293,6 +308,7 @@ enum Section26PowerAndThermalManagementAudit {
           other conformers remain the conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
           `PowerWake.swift:20`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 5173 (PW-086 to PW-088; `ClockedSuspendTests` run here, 10 tests
@@ -315,6 +331,7 @@ enum Section26PowerAndThermalManagementAudit {
           (`tessera/build/tarwin-hosted`) still constructs neither the
           timekeeper nor this platform, and the native kernel has no sleep path.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 5245 (PW-089, PW-090; `MachineFormTests` run here, 8 tests passed)
@@ -332,6 +349,7 @@ enum Section26PowerAndThermalManagementAudit {
           device trees carry no `chassis-type`, and no reference device's
           description has been read.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: no suspend or wake on a reference device. No board implements
@@ -340,6 +358,7 @@ enum Section26PowerAndThermalManagementAudit {
           have a wake timer and one alarm device and no network device, so a pattern
           is matched and its arming refused there, never used to wake.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: no thermal policy on a reference device. The emulated machines have
@@ -347,6 +366,7 @@ enum Section26PowerAndThermalManagementAudit {
           the temperatures and records the frequency it was told, so firmware zones,
           sensors, actuators and skin temperature have not run on hardware.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2620 (landed at 2606), §26.1 (suspend-to-idle: "CPUs in their
@@ -362,12 +382,14 @@ enum Section26PowerAndThermalManagementAudit {
           device is involved, so the §34.1 suite is not met by it. Not run for
           this audit.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2719, each operation searched for its
           callers outside `tarwin-power` and outside tests. What follows adds to
           the entries above; nothing above was found wrong.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §26.1, "Tarwin does not hibernate": present by absence.
@@ -387,6 +409,7 @@ enum Section26PowerAndThermalManagementAudit {
             suspend-to-idle with low drain" is a requirement on hardware with no
             figure; no drain has been measured (the package's README says so).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.2, "network packets matching registered wake patterns": the
@@ -404,6 +427,7 @@ enum Section26PowerAndThermalManagementAudit {
             is the conformance guest (`PowerWake.swift:485`); no call gives the
             list to the power service (open question 9).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.4 rule 1, "Thermal zones come from firmware tables and from
@@ -428,6 +452,7 @@ enum Section26PowerAndThermalManagementAudit {
             hosted machine the zones reach the frequency pass since 2719
             (TS-123, section 12 above).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.4 rule 2, "Processes see the thermal state ... through
@@ -443,6 +468,7 @@ enum Section26PowerAndThermalManagementAudit {
             `:2403`), so the service needs the band from the kernel, and no call
             gives it (open question 9).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.4 rule 3, "Skin-temperature targets apply to handheld devices,
@@ -454,6 +480,7 @@ enum Section26PowerAndThermalManagementAudit {
             guest, which passes both values; nothing takes it from the machine's
             description.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.5: "CPU energy from the energy model and its run time per
@@ -479,6 +506,7 @@ enum Section26PowerAndThermalManagementAudit {
             into a kernel or opens accounts for real processes. The conformance guest has no
             energy case, and §34.1's Power row does not ask for one.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ DeviceKit.md section 23's milestone D5 has "1,000 suspend–resume
@@ -487,6 +515,7 @@ enum Section26PowerAndThermalManagementAudit {
             suite, not the same measurement, so neither was changed; the
             runner's count is the lab's (`SuspendCyclePlan`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 2732 (PW-064 to PW-068), §26.1 and §26.4 rule 1 ("Thermal zones
@@ -514,6 +543,7 @@ enum Section26PowerAndThermalManagementAudit {
           are written in the ports since 3012 and this request (AR-061, AX-053;
           first entry of this section); nothing passes a decoded state to them.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §26.5 at 3717 (PW-072 to PW-079): the energy model is read from
@@ -536,6 +566,7 @@ enum Section26PowerAndThermalManagementAudit {
           CPPC states no power. The `_PSS` fixtures are written for the tests,
           not taken from a machine.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §26.4, §26.5 at 2901 (AH-031, AH-043, folded at 2904, not read
@@ -548,6 +579,7 @@ enum Section26PowerAndThermalManagementAudit {
           no finding about a target, where no sensor or meter driver is
           composed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §26.5, §12.7 folded at 3028 (PW-072 to PW-075, the change of 2966;
@@ -562,6 +594,7 @@ enum Section26PowerAndThermalManagementAudit {
           `:55`); no composition fills a `CPUEnergyModelSet` from firmware, and
           on ACPI (`_CPC`, `_PSD`) nothing decodes the same data.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5609 (PW-091 to PW-094, the change of 5602; read, tests not
@@ -578,6 +611,7 @@ enum Section26PowerAndThermalManagementAudit {
           `RvIdlePort` (WFI and SBI `hart_suspend`) and `X64IdlePort`
           (MONITOR and MWAIT). Gaps:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ No source outside `tarwin-power` names `enterIdle`,
@@ -586,6 +620,7 @@ enum Section26PowerAndThermalManagementAudit {
             module, so no processor of a linked kernel enters a state deeper
             than its architectural wait.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ x64 (PW-094): a `_CST` state entered by reading a
@@ -596,11 +631,13 @@ enum Section26PowerAndThermalManagementAudit {
             (Closed in the package at 6440, PW-095 and PW-096; last entry of
             this section.)
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The four decisions are in `tarwin-power/decisions.md` and not in
             `docs/decisions.md` (§1.4 rule 1; section 38).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Section re-read at 6370 (last at 2719), clause by clause, caller
@@ -608,6 +645,7 @@ enum Section26PowerAndThermalManagementAudit {
           searched for outside `tarwin-power` and outside tests and benchmarks.
           No gap of the entries above is closed; the status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What changed since 2719. `tarwin-power/Sources/TarwinPower` is
@@ -620,6 +658,7 @@ enum Section26PowerAndThermalManagementAudit {
             are named outside the package only by the host-suite registry
             (`conformance/Sources/HostSuites/Registry.swift`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.1 ("Suspend-to-idle … CPUs in their deepest idle state,
@@ -641,6 +680,7 @@ enum Section26PowerAndThermalManagementAudit {
             reader outside the package. "Tarwin does not hibernate": no source
             writes memory to storage for a power state; conformant by absence.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.2 ("interrupts from devices DeviceKit marks wake-capable,
@@ -666,6 +706,7 @@ enum Section26PowerAndThermalManagementAudit {
             (`grantRingPolling` is still only defined, in
             `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.3 ("the kernel asks DeviceKit to suspend devices in dependency
@@ -677,6 +718,7 @@ enum Section26PowerAndThermalManagementAudit {
             is still driven only by the conformance guest and the hosted
             machine.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.4 rule 1 ("Thermal zones come from firmware tables and from
@@ -707,6 +749,7 @@ enum Section26PowerAndThermalManagementAudit {
             by the conformance guest and by
             `tarwin-sched/hosted/Sources/TarwinSchedHosted/ThermalFrequency.swift`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.4 rule 2 ("Processes see the thermal state (`Nominal`, `Fair`,
@@ -718,6 +761,7 @@ enum Section26PowerAndThermalManagementAudit {
             conformance guest and by `drivers/mac-power`; no kernel
             composition maps it into a process.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.4 rule 3 ("Skin-temperature targets apply to handheld
@@ -726,6 +770,7 @@ enum Section26PowerAndThermalManagementAudit {
             by the conformance guest (`GuestCases/PowerThermal.swift`); no
             firmware decoder or DeviceKit source sets a machine's chassis.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §26.5 ("CPU energy from the energy model and its run time per
@@ -736,12 +781,14 @@ enum Section26PowerAndThermalManagementAudit {
             context switch does not account run time per frequency, no driver
             reports a component's energy, and there is no power service.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Decisions. `tarwin-power/decisions.md` has 100 rows (PW-001 to
             PW-100) and `docs/decisions.md` has all of them (§1.4 rule 1;
             section 38).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 6511 (PW-095 and PW-096, the change of 6440; read,
@@ -750,6 +797,7 @@ enum Section26PowerAndThermalManagementAudit {
           run), §26.1. The x64 gap of the entry folded at 5609 is closed in
           the package:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ A CPU without usable MONITOR and MWAIT has `X64HaltIdlePort`
@@ -760,6 +808,7 @@ enum Section26PowerAndThermalManagementAudit {
             `:164`), two atomic words with which a waker sends an interrupt
             only to a CPU that marked itself waiting (PW-095).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Both x64 ports admit a `_CST` state entered by a processor-control
@@ -769,6 +818,7 @@ enum Section26PowerAndThermalManagementAudit {
             a processor that needs neither bus-master arbitration turned off
             nor a cache flush in those states (PW-096).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-power` constructs
@@ -783,11 +833,13 @@ enum Section26PowerAndThermalManagementAudit {
             says why: an `IdleEntry` carries a port and no C type). The probe
             is not in the host-suite registry (section 34).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Decisions. `tarwin-power/decisions.md` now has 96 rows (PW-001 to
             PW-096); PW-049 to PW-096 are only in the package file.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7069 (AX-056, the change of 6763; read, the probe not run
@@ -796,6 +848,7 @@ enum Section26PowerAndThermalManagementAudit {
           x64 idle entries that need no wake word, beside the MONITOR and
           MWAIT of AX-053:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `x64HaltWait(clearBuffers:)`
@@ -809,6 +862,7 @@ enum Section26PowerAndThermalManagementAudit {
             `x64PortWrite8/16/32` (`PortIO.swift:27` to `:62`;
             `x64PortAccessValid`, `:73`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Two changes to the exception path, which bear on §18.4
@@ -821,11 +875,13 @@ enum Section26PowerAndThermalManagementAudit {
             has CET shadow stacks); `tests/check-entry-assembly.sh` checks
             only that the instructions are in the exit.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The probe is registered: `probe.x64.idle-wait`, suite `power`
             (`conformance/Sources/HostSuites/Registry.swift:1081`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-arch-x64` names
@@ -842,6 +898,7 @@ enum Section26PowerAndThermalManagementAudit {
             decide before one is linked; §12.7 and §26.1 name no entry
             mechanism, so the specification is not what decides it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7266 (PW-101 to PW-104, the change of 7088; read,
@@ -850,6 +907,7 @@ enum Section26PowerAndThermalManagementAudit {
           time per frequency") with §12.5. The package now has the form the
           dispatch path of a kernel with more than one CPU can use:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `EnergyRunBook`
@@ -863,6 +921,7 @@ enum Section26PowerAndThermalManagementAudit {
             up to its last boundary (PW-102), and a close while a CPU runs
             for the account is refused (PW-103).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `EnergyAccountingMachine`
@@ -874,11 +933,13 @@ enum Section26PowerAndThermalManagementAudit {
             `EnergyDispatchBinding` (`:4`: the clock, a thread's account, the
             CPU's frequency).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `check-energy-profile.sh:23` compiles `EnergyRunBook.swift` in
             the kernel profile for the three targets (not run here).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. No source outside `tarwin-power` and its
@@ -893,11 +954,13 @@ enum Section26PowerAndThermalManagementAudit {
             `EnergyLedger.switchCPU` is called outside the package only by
             `conformance/tests/PowerConformanceTests/Power.swift`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Decisions. `tarwin-power/decisions.md` has 104 rows (PW-001 to
             PW-104) and `docs/decisions.md` has all of them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 8116 (AH-062, the change of 8109; read, tests run). §12.7
@@ -919,6 +982,7 @@ enum Section26PowerAndThermalManagementAudit {
           no bare-metal architecture package writes a real performance register
           from the scheduler's choice.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9032 (PW-105 to PW-107, the change of 8887; read), §26.2
@@ -936,6 +1000,7 @@ enum Section26PowerAndThermalManagementAudit {
           the packet. `WakePattern.matches(count:byteAt:)` (`:81`) matches a
           packet in place in a ring or a buffer chain.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ PW-107 changes the Power suite's cycle runner: a cycle whose own
@@ -945,6 +1010,7 @@ enum Section26PowerAndThermalManagementAudit {
             still 10,000 suspensions; a replanned one is neither counted nor
             failed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not in the specification, chosen by PW-105: who matches. A device
@@ -952,6 +1018,7 @@ enum Section26PowerAndThermalManagementAudit {
             cannot, the kernel matches on its receive path. §26.2 names the
             source and not the matcher; no text was changed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands. No source outside `tarwin-power` and the
@@ -962,6 +1029,7 @@ enum Section26PowerAndThermalManagementAudit {
             received packet" still holds with the new entry points in place
             of `activate(id:rawPacket:)`. It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9598 (AH-070, the change of 9531; read,
@@ -976,6 +1044,7 @@ enum Section26PowerAndThermalManagementAudit {
           composition and no power suite enters idle through it. Host
           evidence of the hosted HAL only; the status stays Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 9598 (the change of 9491; not run): the Power suite's
@@ -984,6 +1053,7 @@ enum Section26PowerAndThermalManagementAudit {
           `conformance/guest/Sources/GuestCases/Power.swift:225` hold; the
           change adds no decision row and no finding.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10423 (PW-108, the change of 10412; read and run). §26.2:
@@ -1003,6 +1073,7 @@ enum Section26PowerAndThermalManagementAudit {
           reaches the network worker, not yet a sleep. The status stays
           Mechanism.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11326 (PW-109 to PW-111, the change of 11297; read; test
@@ -1035,6 +1106,7 @@ enum Section26PowerAndThermalManagementAudit {
           `0x10900` and `0x10910` (`0x10600` is the Launch bank). The rows are
           their writer's to correct; the implemented numbers are the latter.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11326 (AH-076, the change of 11275; read, tests not run),
@@ -1056,6 +1128,7 @@ enum Section26PowerAndThermalManagementAudit {
           CPUs; and this remains the hosted model, not a target suspend or soft
           reboot. No status changes.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11421 (TS-148, the change of 11404; read, tests not run),
@@ -1067,6 +1140,7 @@ enum Section26PowerAndThermalManagementAudit {
           open question 18 records the choice. The wake-lock, thermal-call and
           composition gaps of this section stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12609 (PD-122, the change of 12591; read, `TimeAlarmTests`
@@ -1082,6 +1156,7 @@ enum Section26PowerAndThermalManagementAudit {
           in a booted composition, no sleep is armed or observed on target, and
           the power/thermal composition gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12654 (the change of 12654; read, tests not run), §26 wake
@@ -1093,6 +1168,7 @@ enum Section26PowerAndThermalManagementAudit {
           consumer, armed sleep or target wake evidence; driver tests were not
           run here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13136 (PW-117, the change of 13136; read, tests not run),
@@ -1115,6 +1191,7 @@ enum Section26PowerAndThermalManagementAudit {
           exists. PW-117 is a package-only decision row at 13194 and its row has
           four cells rather than Appendix B's three (section 38). Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13285 (LT-057, the change of 13285; read, tests not run) and
@@ -1137,6 +1214,7 @@ enum Section26PowerAndThermalManagementAudit {
           `powerSleep`, and no linked kernel or target enters either state. PW-118
           is a package-only decision row (section 38). Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (PW-125, the change of 14616; read, tests not run),
@@ -1155,6 +1233,7 @@ enum Section26PowerAndThermalManagementAudit {
           the package test host; no production power service, board power plane
           or linked kernel performs the transition. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

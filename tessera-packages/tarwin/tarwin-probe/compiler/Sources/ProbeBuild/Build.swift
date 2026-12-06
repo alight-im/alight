@@ -56,6 +56,11 @@ public enum ProbeBuildFailure: Error {
   /// The canonical evidence pipeline refused to sign or emit the pair. The
   /// precise result is kept for diagnostics; it is never a signed success.
   case signing(ProbeCompileSignResult)
+  /// The private-key operations returned bytes but the complete detached
+  /// signature did not verify against the device key's public halves. No such
+  /// artifact is a signed success, even when both signing calls appeared to
+  /// complete.
+  case signatureInvalid
 }
 
 private struct VerifiedNativeProbe {

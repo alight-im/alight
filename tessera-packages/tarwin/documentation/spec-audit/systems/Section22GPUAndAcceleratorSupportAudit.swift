@@ -33,6 +33,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           mode. This is hosted user-mode wire mechanism, not native display service,
           physical scanout or guest graphics acceptance. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the change of 16170; read, not run), §22.1. Device-local
@@ -43,6 +44,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           window in GPU memory publication, but hardware, native-provider and target
           execution composition remain untested here. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 16153 and 16161; read, not run), §22 with
@@ -54,6 +56,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           Adreno/KMetal composition or guest graphics conformance ran. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15791, GP-085; read, not run), §22.1
@@ -71,6 +74,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           no real GPU driver or device composition exercised the proof. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15757; read, not run), §22.9 and
@@ -86,6 +90,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           This is end-to-end host wire evidence, not execution on a GPU or a
           linked kernel. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15376; read, not run), §22.4 and
@@ -97,6 +102,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           `:200` to `:259`). No production GPU driver composition was found
           publishing such a queue. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15271, GP-082; read, not run), §22.8
@@ -113,6 +119,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           semantics but remains device-model mechanism with host evidence, not a
           KMetal conformance composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15134; read, not run), §22.8 to
@@ -128,6 +135,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           scale benchmark, not a completed KMetal presentation conformance run.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the change of 14927, GP-080; read, not run): the host
@@ -143,6 +151,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           standing gap that neither kernel names a type of the section is
           unchanged. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14593 (the change of 14588, GP-079; the focused device-interface
@@ -162,6 +171,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           exposes the register file, lane interrupts or DTSpec inventory, and this
           is not a booted-guest W4 result. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the changes of 13753 and 13803, GP-076; tests run here),
@@ -182,6 +192,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           not yet bound to `TvGpuDeviceServiceLane` instances with interrupts, and
           the evidence is host tests plus a scale benchmark. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the change of 13607, GP-074/GP-075; read, not run),
@@ -198,6 +209,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           shared-memory ring and KMetal paravirtual evidence still has no discovered
           machine device beneath it. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (the changes of 13004 and 13065, GP-071; read, not
@@ -216,12 +228,14 @@ enum Section22GPUAndAcceleratorSupportAudit {
           kernel driver is proven here, and the table is still package/host
           evidence rather than a device epoch running under Tarwin.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
           `FenceObject.swift:12`. §22.3: `Doorbell.swift:2`,
           `tarwin-device/Sources/TarwinDevice/DoorbellCall.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.4: fence waits carry the waiter's priority into a per-timeline heap
@@ -234,6 +248,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           (`Observability.swift`, GP-042), shared virtual addressing admission
           and retirement order (`SharedVirtual.swift`, GP-043).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.1 with §13.9 and Appendix A.2: `AddressReservation.swift` (GP-048)
@@ -243,6 +258,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           beside 16,384 reservations. Host tests, and `gpu.address-spaces` on the
           three QEMU machines with fixed words in place of a generator.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
@@ -254,6 +270,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           and the real handle table; `FenceCallsScaleBenchmark.swift` holds the
           call, lifetime and revocation costs flat beside 4,096 fences.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Narrowed by GP-049: `tarwin-gpu/gpu-kernel` (`TarwinGPUKernel`) joins
@@ -272,6 +289,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           4,000 fences on 4,000 slots); `gpu-kernel/check-embedded.sh` compiles it
           without allocation for the three targets.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Narrowed by GP-053: `tarwin-gpu/gpu-donation` (`TarwinGPUDonation`,
@@ -289,6 +307,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           a donation names, registration and its refusals) and
           `gpu-donation/check-embedded.sh`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Narrowed by GP-055: `tarwin-gpu/gpu-memory` (`TarwinGPUMemory`,
@@ -306,6 +325,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           each drained once), `FenceWordPinBenchmarkTests.swift` (flat beside
           8,192 pins) and `gpu-memory/check-embedded.sh`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
@@ -317,6 +337,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
           tests.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Evidence on a target: `conformance/check-gpu-guest.sh` boots the
@@ -349,6 +370,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           after `DoorbellMappings.revoke`. Gap: the x64 evidence is QEMU's
           emulation of SVM; no Intel VMX machine and no hardware run.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.3 attributes: `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift`
@@ -361,6 +383,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           VM hook consults the decision yet, and tvmm does not yet expose the
           paravirtual doorbell page to a guest.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.3 over the native call context (GP-052):
@@ -384,6 +407,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           unmapping of the page and the designation exist only in the host tests'
           machine.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2707. Who calls what: outside its own
@@ -396,6 +420,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           `DeviceMemoryTable`, `GpuAddressReservations`, `PresentationQueue` and
           `KernelFences` run only in the guest cases and host tests.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.1 rule 1 ("which the driver maps into client processes (for
@@ -421,6 +446,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           §19.3 had forbidden the sharing that this rule requires; corrected
           (TW-036).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.1 rule 2 and §22.3 with TW-037 ("DeviceKit passes it without
@@ -437,6 +463,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           `DoorbellCall.swift`, with handles that carry no rights; the guest case
           `gpu.doorbell-revocation` grants with such a handle too.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.2 ("a 64-bit value in memory visible to CPUs and devices"):
@@ -460,6 +487,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           `FenceCallMachine`, so nothing yet passes the event to
           `KernelObserver.fenceSignal` (see §28).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §22.4 ("presentation deadlines ... are passed to the driver as
@@ -468,6 +496,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           it is built by the guest case `gpu.presentation-deadline` and the tests
           only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 6045 (read;
@@ -476,6 +505,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           were not rerun). Status stays Partial. No change to `tarwin-gpu` has
           landed since GP-054 (5740), so what follows is about who calls it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Who calls what now. `TarwinGPU` is imported, outside its own
@@ -496,6 +526,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             finding stands for both kernels: every rule of this section runs in
             the guest cases and host tests only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The three calls of this section (`Fence.signal` 65802, `Fence.wait`
@@ -512,6 +543,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             34's entry of AC-041), and `gpu.fences` enters `FenceCalls` from
             the guest image, not through a trap from user mode.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.1 rule 1 ("allocate system memory for GPUs as Memory objects
@@ -527,6 +559,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             tests, from values they choose, so nothing ties a GPU allocation to
             a `DmaBuffer` the kernel's `DmaBuffer.create` made.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.1 rule 2 ("charged to that process's footprint (section
@@ -559,6 +592,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             has no GPU term. So no reader of a footprint (`ProcessInfo`, the
             pressure policy of §13.10) sees GPU memory in any kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.1 rule 3 ("for shared virtual addressing they use the
@@ -581,6 +615,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             six retirement steps); no call binds a PASID (open question 29);
             there is no on-target case.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.2 ("Ember's shared events are fences"): Ember's client-side
@@ -605,6 +640,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             timeline is recorded); its callers are its tests, so the 2707 gap
             (nothing passes a signal to `KernelObserver.fenceSignal`) stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.3: `MmioRange.grantDoorbell` has two native contexts, as
@@ -630,12 +666,14 @@ enum Section22GPUAndAcceleratorSupportAudit {
             architectures; it now has the kernel refuse the grant there, as
             Ember.md §29.4 already did, and names never-executable.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.4: unchanged. `FenceDonation` (GP-053) and `PresentationQueue`
             are composed with a scheduler by tests and the guest cases only;
             the waiters of `gpu.fences` are processors parked in the call.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Corrected at 9368 (TW-050): the GPU driver contract is KMetal's,
@@ -652,12 +690,14 @@ enum Section22GPUAndAcceleratorSupportAudit {
           of the text as it then stood. What main implements against the
           corrected text:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The kernel side (`tarwin-gpu`, its `gpu-kernel` providers,
             `drivers/tvgpu`) names no API above it and is unaffected: every
             status of this section stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Above it, the only user of §22 on main is still Ember: the
@@ -665,6 +705,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             (GP-061, the change of 9333). That code is written against
             `Ember.md`, which is now superseded.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap. KMetal does not use §22. Its one hardware family has a
@@ -680,11 +721,13 @@ enum Section22GPUAndAcceleratorSupportAudit {
             nothing behind them, where the Ember rows had a test
             (`ember/Tests/EmberTests/ParavirtualPresentation.swift`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The entitlement names `tessera.ember.*` are unchanged in the text
             and in `tarwin-security` (open question 45).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           The status stays Partial.
@@ -700,6 +743,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           side, which that correction supersedes, and the kernel's fence it
           runs against is unaffected.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9598 (FZ-030, the change of 9525; read, not run), §22.1 with §13.9 and
@@ -713,6 +757,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           only; the target's README row lists no open finding for it
           (`conformance/fuzz/README.md:38`). It changes no status.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9959 (GP-062; read; `TarwinKMetalTests` run here, 20
@@ -740,6 +785,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           and `check-gpu-guest.sh`) changed in comments and prose only, as
           far as this read found.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What this does and does not change of the gap of 9368. The
@@ -757,6 +803,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             still has the adapter "unassigned until staffed". The gap of
             9368, KMetal does not use §22, stands as written.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Finding, the GPU package's owner's: the row misstates the
@@ -771,6 +818,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             2026-12-04" where the specification's own decision is the thing
             to cite.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Finding, the same owner's: the rules are cited from a document
@@ -791,6 +839,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             answers for the code (the Tarwin side lives in
             `tarwin-gpu/kmetal-driver`) and not for the text.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The names GP-062 leaves alone are as it says: the entitlement
@@ -801,6 +850,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             (`conformance/Sources/HostSuites/Registry.swift:124`, `:159`,
             `:164`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 11219 (GP-063 to GP-065, the change of 11197; read,
@@ -829,6 +879,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           `KMetalTarwinAddressSpace` (GP-065's own gap), and the larger KMetal
           gap of 9368 is unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11264 (GP-066, the change of 11234; read, not run),
@@ -844,6 +895,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           command encoder or family backend names buffers yet, so `beginUse`
           has no caller outside tests; no hardware driver uses the table.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12061 (the specification's own change of 11887 with the
@@ -852,6 +904,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           packages' suites, not rerun here beyond `DeviceSpaceTests`), §22.5
           to §22.12, which this landing added to the specification.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §22.5 rule 4 and §22.11 rule 2 (no compiler in a driver; no
@@ -862,6 +915,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             family code identify the compiler backend whose binaries the
             device executes.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.8 rules 3 to 5 (the ring geometry, the position discipline,
@@ -884,6 +938,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             corruption rather than consuming it. No hardware driver endpoint
             exists.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.9 rules 4 and 5 (the deadline is one value; a compositor
@@ -893,12 +948,14 @@ enum Section22GPUAndAcceleratorSupportAudit {
             drawable reusable only then, which the MosaicDisplay profile
             entries above already record on the kernel side.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.11 rule 1 (explicit video sessions): `VideoSession.swift:18`-`:36`
             binds codec, profile, level, resolution range, reference-frame
             capacity, output format and protectedness as exact session facts.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §22.10: recovery scope, quarantine and fresh epochs are
@@ -908,6 +965,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             ordering `CompletionOrder.swift`, whose lane faults noncanonical
             evidence (`:46`, `:81`, `:203`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand: §22.5 rules 1 to 3 are duties of a hardware
@@ -921,6 +979,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
             W4 exit runs end to end, and no kernel image registers the queue,
             doorbell or fence providers. The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 12129 (the change of 12051; read, tests not run), §22.12
@@ -940,6 +999,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           composition gap only inside the paravirtual guest package. No host
           compositor, kernel image or W4 end-to-end run uses it yet.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12750 (GP-070, the change of 12722; read, tests not run),
@@ -955,6 +1015,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           rule, no host compositor or kernel image composes the lane, and the
           W4 end-to-end exit remains unrun. The status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13131 (GP-072, the change of 13131; read, tests not run),
@@ -980,6 +1041,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           presentation path, and pixels/exact compositor output on a guest remain
           unconformed. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13481 (GP-073 and the changes of 13330, 13355, 13394, 13455
@@ -1008,6 +1070,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
           doorbell, fence or address-reservation providers, and the W4 exit therefore
           remains unconformed end to end. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

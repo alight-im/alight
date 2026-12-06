@@ -27,6 +27,7 @@ enum Section33VersioningAudit {
           when it landed; this sequence repairs the central evidence record. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the change of 15415; read, not run), §33. The
@@ -36,6 +37,7 @@ enum Section33VersioningAudit {
           to `:429`), so a train's private hypervisor interfaces retire on the
           train rather than on ad-hoc flags. Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • `tarwin-update/Sources/TarwinUpdate/Versioning.swift` holds the rules as
@@ -46,6 +48,7 @@ enum Section33VersioningAudit {
           and block admission (`TrainWindow`, `admitBootBlock`); rule 5
           (`hypervisorDeclarationAvailable`, UP-016).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Rule 3 at driver launch:
@@ -56,6 +59,7 @@ enum Section33VersioningAudit {
           by `tarwin-update/Sources/TarwinUpdate/ChangeLog.swift` (`checkChangeLog`,
           UP-015).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: the 52-train window exists twice (`tarwin-boot` and
@@ -70,6 +74,7 @@ enum Section33VersioningAudit {
           by the package's benchmark
           (`tarwin-update/Sources/tarwin-update-bench/main.swift:192`, `:245`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 3564, caller by caller. The entries above
@@ -79,6 +84,7 @@ enum Section33VersioningAudit {
           `Versioning.swift` itself; `admitBootBlock` and `checkChangeLog` by
           the benchmark and, for the second, `tarwin-changes-check`). Added:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, rule 1 ("Tarwin carries the train's version"): the kernel's
@@ -96,6 +102,7 @@ enum Section33VersioningAudit {
             train in its header and judges boot blocks as another. Read, not
             built with a second train.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, rule 4 ("The kernel of train T accepts blocks from
@@ -115,11 +122,13 @@ enum Section33VersioningAudit {
             (`tarwin-update`, `TrainWindow`, `Versioning.swift:81`) is still
             reached only by the benchmark.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 2: as recorded. What a kernel does with a LibTessera of another
             train is not decided in any composition, because none loads one.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 3: the window is checked in the hosted DeviceKit model's
@@ -131,12 +140,14 @@ enum Section33VersioningAudit {
             `Versioning.swift:208`), so there is nothing yet for a kernel to
             bridge and the rule is untested beyond the admission arithmetic.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 5: as recorded; no hypervisor call provider is in a kernel that
             serves a process (section 23), so nothing consults
             `hypervisorDeclarationAvailable`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 6, defect in the record at 3564.
@@ -157,6 +168,7 @@ enum Section33VersioningAudit {
             writers to repair. The zero bytes make text tools treat the file
             as binary.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 6 at 3607: the zero bytes are gone. The file had them up to
@@ -164,6 +176,7 @@ enum Section33VersioningAudit {
             3607); the entry has 9 headings at the same lines and the file is
             text again. The joined paragraphs of line 51 are still there.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 6 at 3706 (UP-038, folded at 3717; read, tests not run): a
@@ -184,6 +197,7 @@ enum Section33VersioningAudit {
             97, 99 and 103, no zero byte, and the joined paragraphs of line 51
             still there.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 6 cites "the headings of TIR.md section 24.8". `TIR.md` is not
@@ -191,6 +205,7 @@ enum Section33VersioningAudit {
             checker takes from it (`ChangeLog.swift`, `ChangeLogHeading`)
             cannot be compared with their source here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 4111 (UP-039, the change of 3982; read, tests not run),
@@ -207,6 +222,7 @@ enum Section33VersioningAudit {
           (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:39`
           to `:41`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 10198, caller by caller, last re-read at
@@ -224,6 +240,7 @@ enum Section33VersioningAudit {
           `hypervisorDeclarationAvailable` `:339`; `checkChangeLog`
           `ChangeLog.swift:65`, `changeLogTrainWindow` `:175`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Rule 1, gap stands. `build-kernel.sh` still gives its train
@@ -236,6 +253,7 @@ enum Section33VersioningAudit {
             (`theBootPackageAndTheBuildAreTheSameTrain`) holds the constant to
             the newest train of `TARWIN-CHANGES.md`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 2, closed in part. The statement "`admitLibTessera` is
@@ -251,6 +269,7 @@ enum Section33VersioningAudit {
             LibTessera image's train or table with the kernel's, so a process
             linked with another train's LibTessera would be served.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 3, closed in part. `driverBlocking` is now called where a
@@ -270,6 +289,7 @@ enum Section33VersioningAudit {
             One Driver API version still exists (26.11), so "A kernel supports
             every Driver API version within" the window has nothing to bridge.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 4, gap stands for every kernel that is linked. The
@@ -292,12 +312,14 @@ enum Section33VersioningAudit {
             (`tarwin-panic/recovery/embedded-modules.sh:19`, `:61`). At the
             first train the one-train history and the window are equal.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 5: as recorded. `hypervisorDeclarationAvailable` and
             `hypervisorClientSupported` (`Versioning.swift:348`) are named by
             no source but their own file.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Rule 6: `TARWIN-CHANGES.md` has 465 lines at 10241 and one entry, 26.11.1,
@@ -310,6 +332,7 @@ enum Section33VersioningAudit {
             under `tessera-packages`: the package's own sources, README and
             decisions only).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 14533 (the change of 14506, UP-061; read, not run):
@@ -335,6 +358,7 @@ enum Section33VersioningAudit {
           conformance judgement is not run by the kernel or boot-set build. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

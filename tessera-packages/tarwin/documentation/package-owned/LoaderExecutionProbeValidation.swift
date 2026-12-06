@@ -24,7 +24,7 @@ enum LoaderExecutionProbeValidation {
         standard library for the bare-metal targets, which Xcode's `swiftc` does not.
         """#)
 
-        DocText("What runs").docHeading(2).tocID("what-runs")
+        DocText("What runs").docHeading(1).tocID("what-runs")
 
         DocMarkdown(#"""
         The guest links the real `TarwinSecurity` and `TarwinLoader` sources and the
@@ -74,7 +74,7 @@ enum LoaderExecutionProbeValidation {
         `conformance/README.md`, emitted only when both kinds were observed.
         """#)
 
-        DocText("Limits").docHeading(2).tocID("limits")
+        DocText("Limits").docHeading(1).tocID("limits")
 
         DocMarkdown(#"""
         - The repository-generated closure images are signed by this repository's own

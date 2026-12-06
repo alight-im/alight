@@ -67,7 +67,7 @@ enum VHEProbeValidation {
         while leaving the supervisor control stack attached to the outgoing thread.
         """#)
 
-        DocText("Observed EL0 interval (QEMU 11.1.3, single CPU)").docHeading(3).tocID("observed-el0-interval-qemu-11-1-3-single-cpu")
+        DocText("Observed EL0 interval (QEMU 11.1.3, single CPU)").docHeading(2).tocID("observed-el0-interval-qemu-11-1-3-single-cpu")
 
         DocMarkdown(#"""
         The additional guarded-interval guest enters a dedicated diagnostic RX

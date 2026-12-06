@@ -12,10 +12,24 @@ private let clockLaneHost = ParavirtualHypervisor(
 private final class ClockLaneMemory: @unchecked Sendable {
   let wall = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 4)
   let system = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 4)
+  let wallAddress: UInt64
+  let systemAddress: UInt64
+  private(set) var translations = 0
 
-  init() {
+  init(wallAddress: UInt64 = 0x7000, systemAddress: UInt64 = 0x7040) {
+    self.wallAddress = wallAddress
+    self.systemAddress = systemAddress
     wall.initializeMemory(as: UInt8.self, repeating: 0, count: 16)
     system.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
+  }
+
+  /// Test-memory translation oracle: exactly the two registered virtual
+  /// records map, everything else is unmapped evidence.
+  func translate(_ pointer: UnsafeRawPointer) -> UInt64? {
+    translations += 1
+    if pointer == UnsafeRawPointer(wall) { return wallAddress }
+    if pointer == UnsafeRawPointer(system) { return systemAddress }
+    return nil
   }
 
   deinit {
@@ -86,6 +100,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
 
     guard case .bound(let binding) = outcome else {
@@ -98,6 +113,7 @@ private final class ClockLaneMSRs {
     ])
     #expect(msrs.writes.map { $0.1 } == [wallAddress, systemAddress | 1])
     #expect(msrs.reads == [ParavirtualGuestABI.x64SystemTimeMSR])
+    #expect(memory.translations == 2)
     #expect(binding.lane.cpu == 0)
     #expect(binding.wallClock.read(barrier: {})?.nanosecondsSinceZero == 20_000_000_000)
     #expect(
@@ -138,6 +154,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(invalidCPU == .invalidCPU)
 
@@ -151,6 +168,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: noClock,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(unavailable == .unavailable)
 
@@ -163,6 +181,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(overlap == .invalidPlacement)
 
@@ -175,6 +194,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall.advanced(by: 1)),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(badWall == .invalidWallClockRecord)
     let badSystem = unsafe ParavirtualClockLanes.bootX64ForCurrentCPU(
@@ -184,8 +204,63 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system.advanced(by: 1)),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(badSystem == .invalidSystemTimeRecord)
+    #expect(memory.translations == 0)
+    #expect(msrs.writes.isEmpty)
+    #expect(msrs.reads.isEmpty)
+  }
+
+  @Test func translationEvidenceMustExactlyMatchBothRegisteredPhysicalRecords() {
+    let memory = ClockLaneMemory()
+    let msrs = ClockLaneMSRs()
+
+    let missingWall = unsafe ParavirtualClockLanes.bootX64ForCurrentCPU(
+      cpu: 0, cpuCount: 4,
+      wallClockAddress: wallAddress, systemTimeAddress: systemAddress,
+      physicalBits: 48,
+      wallClockRecord: UnsafeRawPointer(memory.wall),
+      systemTimeRecord: UnsafeRawPointer(memory.system),
+      hypervisor: clockLaneHost,
+      translate: { _ in nil },
+      writeMSR: msrs.write, readMSR: msrs.read)
+    #expect(missingWall == .untranslatedWallClockRecord)
+
+    let wrongWall = unsafe ParavirtualClockLanes.bootX64ForCurrentCPU(
+      cpu: 0, cpuCount: 4,
+      wallClockAddress: wallAddress, systemTimeAddress: systemAddress,
+      physicalBits: 48,
+      wallClockRecord: UnsafeRawPointer(memory.wall),
+      systemTimeRecord: UnsafeRawPointer(memory.system),
+      hypervisor: clockLaneHost,
+      translate: { _ in systemAddress },
+      writeMSR: msrs.write, readMSR: msrs.read)
+    #expect(wrongWall == .wallClockTranslationMismatch(systemAddress))
+
+    let missingSystem = unsafe ParavirtualClockLanes.bootX64ForCurrentCPU(
+      cpu: 0, cpuCount: 4,
+      wallClockAddress: wallAddress, systemTimeAddress: systemAddress,
+      physicalBits: 48,
+      wallClockRecord: UnsafeRawPointer(memory.wall),
+      systemTimeRecord: UnsafeRawPointer(memory.system),
+      hypervisor: clockLaneHost,
+      translate: { pointer in
+        pointer == UnsafeRawPointer(memory.wall) ? wallAddress : nil
+      },
+      writeMSR: msrs.write, readMSR: msrs.read)
+    #expect(missingSystem == .untranslatedSystemTimeRecord)
+
+    let wrongSystem = unsafe ParavirtualClockLanes.bootX64ForCurrentCPU(
+      cpu: 0, cpuCount: 4,
+      wallClockAddress: wallAddress, systemTimeAddress: systemAddress,
+      physicalBits: 48,
+      wallClockRecord: UnsafeRawPointer(memory.wall),
+      systemTimeRecord: UnsafeRawPointer(memory.system),
+      hypervisor: clockLaneHost,
+      translate: { _ in wallAddress },
+      writeMSR: msrs.write, readMSR: msrs.read)
+    #expect(wrongSystem == .systemTimeTranslationMismatch(wallAddress))
     #expect(msrs.writes.isEmpty)
     #expect(msrs.reads.isEmpty)
   }
@@ -202,6 +277,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: wallRefused.write, readMSR: wallRefused.read)
     #expect(first == .wallClockWriteRefused)
     #expect(wallRefused.writes.count == 1)
@@ -216,6 +292,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: systemRefused.write, readMSR: systemRefused.read)
     #expect(second == .systemTimeWriteRefused)
     #expect(systemRefused.writes.count == 2)
@@ -230,6 +307,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: unreadable.write, readMSR: unreadable.read)
     #expect(unknown == .systemTimeReadbackUnavailable)
 
@@ -242,6 +320,7 @@ private final class ClockLaneMSRs {
       wallClockRecord: UnsafeRawPointer(memory.wall),
       systemTimeRecord: UnsafeRawPointer(memory.system),
       hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: mismatch.write, readMSR: mismatch.read)
     #expect(wrong == .systemTimeReadbackMismatch(0))
   }
@@ -253,6 +332,7 @@ private final class ClockLaneMSRs {
     let outcome = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
       cpu: 3, cpuCount: 4, address: systemAddress, physicalBits: 48,
       record: UnsafeRawPointer(memory.system), hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
 
     guard case .bound(let lane) = outcome else {
@@ -260,6 +340,7 @@ private final class ClockLaneMSRs {
       return
     }
     #expect(lane.cpu == 3)
+    #expect(memory.translations == 1)
     #expect(msrs.writes.map { $0.0 } == [ParavirtualGuestABI.x64SystemTimeMSR])
     #expect(msrs.writes.map { $0.1 } == [systemAddress | 1])
     #expect(msrs.reads == [ParavirtualGuestABI.x64SystemTimeMSR])
@@ -278,18 +359,36 @@ private final class ClockLaneMSRs {
     let invalidCPU = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
       cpu: 4, cpuCount: 4, address: systemAddress, physicalBits: 48,
       record: UnsafeRawPointer(memory.system), hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(invalidCPU == .invalidCPU)
     let invalidPlacement = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
       cpu: 0, cpuCount: 4, address: systemAddress + 1, physicalBits: 48,
       record: UnsafeRawPointer(memory.system), hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(invalidPlacement == .invalidPlacement)
     let invalidRecord = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
       cpu: 0, cpuCount: 4, address: systemAddress, physicalBits: 48,
       record: UnsafeRawPointer(memory.system.advanced(by: 1)), hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: msrs.write, readMSR: msrs.read)
     #expect(invalidRecord == .invalidRecord)
+    #expect(memory.translations == 0)
+    #expect(msrs.writes.isEmpty)
+
+    let missing = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
+      cpu: 0, cpuCount: 4, address: systemAddress, physicalBits: 48,
+      record: UnsafeRawPointer(memory.system), hypervisor: clockLaneHost,
+      translate: { _ in nil },
+      writeMSR: msrs.write, readMSR: msrs.read)
+    #expect(missing == .untranslatedRecord)
+    let wrongTranslation = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
+      cpu: 0, cpuCount: 4, address: systemAddress, physicalBits: 48,
+      record: UnsafeRawPointer(memory.system), hypervisor: clockLaneHost,
+      translate: { _ in systemAddress + 0x40 },
+      writeMSR: msrs.write, readMSR: msrs.read)
+    #expect(wrongTranslation == .translationMismatch(systemAddress + 0x40))
     #expect(msrs.writes.isEmpty)
 
     let mismatch = ClockLaneMSRs()
@@ -297,6 +396,7 @@ private final class ClockLaneMSRs {
     let wrong = unsafe ParavirtualClockLanes.systemTimeX64ForCurrentCPU(
       cpu: 0, cpuCount: 4, address: systemAddress, physicalBits: 48,
       record: UnsafeRawPointer(memory.system), hypervisor: clockLaneHost,
+      translate: memory.translate,
       writeMSR: mismatch.write, readMSR: mismatch.read)
     #expect(wrong == .readbackMismatch(systemAddress))
   }

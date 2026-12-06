@@ -29,6 +29,7 @@ enum Section20StorageAudit {
           evidence for existing restart machinery, not a production zoned-block
           semantic change or physical-media evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16204 (the changes of 16163, 16176, 16190 and 16197; read, not
@@ -42,6 +43,7 @@ enum Section20StorageAudit {
           advertised only with provisioning evidence. None is physical-media or
           crash-recovery acceptance evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15936, 15991, 15995, 15999, 16000 and 16160;
@@ -56,6 +58,7 @@ enum Section20StorageAudit {
           mounted-volume crash or device performance gate is newly accepted.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the changes of 15788, ST-087, and 15799; read, not
@@ -74,6 +77,7 @@ enum Section20StorageAudit {
           (`trfs/journal/Tests/TRFSJournalTests/ForkAndFormatPowerCutTests.swift`).
           Host evidence only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the changes of 15630, 15655, 15690 and 15696; read,
@@ -90,6 +94,7 @@ enum Section20StorageAudit {
           model (`conformance/fuzz/Sources/JournalFuzz/`). Host tests and fuzz
           evidence. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15604 (the change of 15583; read, not run), §20. The whole
@@ -103,6 +108,7 @@ enum Section20StorageAudit {
           of 15534; host benchmark evidence only, not run here. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15557 (the change of 15534; read, not run), §20. Block QoS
@@ -112,6 +118,7 @@ enum Section20StorageAudit {
           `:31`), closing the gap between stamping a command and enqueuing
           another. Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15414, 15428 and 15511; read, not
@@ -127,6 +134,7 @@ enum Section20StorageAudit {
           nibble boundaries (`trfs/Sources/TarwinFAT/Volume.swift:115`). Host
           tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15363; read, not run), §20.2. The
@@ -138,6 +146,7 @@ enum Section20StorageAudit {
           outside the TRFS namespace, key and block-device composition. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15308; read, not run), §20.3. The TRFS
@@ -149,6 +158,7 @@ enum Section20StorageAudit {
           evidence of round 106 but does not change the missing namespace,
           encryption-key or block-device composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the changes of 15148, 15152 and 15218; read, not
@@ -172,6 +182,7 @@ enum Section20StorageAudit {
           but no production `BlockQosThreading` conformer or device-owner
           composition was found outside tests. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the change of 14767, ST-085; read, not run): the
@@ -185,6 +196,7 @@ enum Section20StorageAudit {
           ioctl. This is one more row of the file-system call table carried end to
           end; the §20 ring, cache and zoned-device gaps stand. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the change of 13808; read, not run), §20.3's CPU-AES
@@ -196,6 +208,7 @@ enum Section20StorageAudit {
           matrix but remains QEMU/storage-probe evidence, not a composed kernel
           block stack. Not run here. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13352, 13378 and 13537; read, not run),
@@ -210,6 +223,7 @@ enum Section20StorageAudit {
           guest-harness evidence; the linked kernel still imports neither `TarwinBlock`
           nor `TRFS`. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -217,6 +231,7 @@ enum Section20StorageAudit {
           `QueueIndex.swift`, checked against the rule in
           `tarwin-block/tests/TarwinBlockTests/SchedulerModel.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
@@ -231,17 +246,20 @@ enum Section20StorageAudit {
           `trfs/tests/TRFSBlockTests/BlockVolume.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
           `NodeCapabilities.swift:427`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • TRFS.md index: `trfs/Sources/TRFS/SnapshotIndex.swift`, held equal to the
           record chain in `trfs/tests/TRFSTests/SnapshotIndex.swift`; sector reads
           per operation in `trfs/tests/TRFSTests/IndexScaleBenchmarks.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §20.5: wire operations, including extended attributes,
           `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • TRFS write path: a file write is one transaction
@@ -250,6 +268,7 @@ enum Section20StorageAudit {
           without a heap on aarch64 and rv64 under QEMU, on a memory disk, in
           `trfs/tests/CpuAesGuest/Volume.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • A writable encrypted volume on a block device, in a guest (ST-056):
@@ -265,6 +284,7 @@ enum Section20StorageAudit {
           guest runs it as a separate user-space process behind an IOMMU domain, and
           x64 is compiled but not booted.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 2443. §20.1: the operation set is complete in
@@ -278,6 +298,7 @@ enum Section20StorageAudit {
           and read-only servers `trfs/Sources/{TarwinExFAT,TarwinFAT,TarwinArchive,TarwinReadOnlyFS}`.
           Gap, §20.5: no network file-system server.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2448 (ST-053): a positional or scatter/gather file write of any size
@@ -285,6 +306,7 @@ enum Section20StorageAudit {
           `trfs/Sources/TRFS/FileData.swift`, `trfs/tests/TRFSTests/RangeWrite.swift`),
           replacing the page-at-a-time commit of ST-001.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Swap file (ST-055, §13.7): reserved extents `TrfsVolume.reserveExtent`,
@@ -294,11 +316,13 @@ enum Section20StorageAudit {
           `trfs/Sources/TRFS/SwapFile.swift`, tests and transfer counts in
           `trfs/tests/TRFSTests/SwapFile.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read caller by caller at 2557. The rules are present in `tarwin-block`
           and `trfs`; what joins them to threads and to memory is not:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §20.2 ("queued by the issuing thread's QoS"), closed in the packages
@@ -315,6 +339,7 @@ enum Section20StorageAudit {
             job; the conformers are the test model, the guest check and the
             profile.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.3 ("Its pager supplies the pages of file memory objects"),
@@ -355,6 +380,7 @@ enum Section20StorageAudit {
             the pager is constructed by tests and a benchmark only, and
             `abandon(object:)` has no caller outside its test.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.3 ("kernel objects derived through the security service
@@ -370,11 +396,13 @@ enum Section20StorageAudit {
             targets `trfs/tests/KeysProfile/check.sh`. Gap: no image composes
             it; the callers are tests and the profile. See §25.7.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.4: the `Node` and `File` calls end at context protocols without a
             kernel conformer (§10, boundary protocols below).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • The entry the change of 3050 wrote above (§20.2, ST-058) was read
@@ -390,6 +418,7 @@ enum Section20StorageAudit {
           only in tests. `TRFSBlock` is not in the kernel's module list
           (Overall 4).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §20.4 at 3707 (ST-059, ST-060, package `trfs/kernel`, module
@@ -415,6 +444,7 @@ enum Section20StorageAudit {
           (`trfs/Sources/TRFS/SnapshotVolume.swift:534`) lists a directory from
           a cursor. Gaps:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The calls still end where they did. `NamespaceContext` and
@@ -429,12 +459,14 @@ enum Section20StorageAudit {
             it" is `TrfsNamespace`'s (`trfs/Sources/TRFS/ScopedLookup.swift`),
             reached through `KernelMount` by no source yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ No source outside the package's tests constructs a
             `KernelFileSpace` or a `KernelMount`, and `build-kernel.sh` does
             not list the module (it lists `TRFS` and `TarwinFsWire`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The cursor of a snapshot answered from the record chain counts
@@ -443,11 +475,13 @@ enum Section20StorageAudit {
             costs k walks; ST-060 states it, and an indexed snapshot resumes
             with one index descent.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.5: no object here stands for a node of a file-system server;
             the record's key is a TRFS volume and object ID.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The specification named no `Watch` in §20.4 or §20.5 until this
@@ -456,6 +490,7 @@ enum Section20StorageAudit {
             agrees with the added sentence: a watch is keyed to one node and
             only watches with the `Recursive` mask take a subtree event.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 4111 (the change of 3999; read, tests not run), §20.4: the
@@ -473,6 +508,7 @@ enum Section20StorageAudit {
           and the volumes of the tests are in memory, not behind a block
           device's rings.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 4484 (last at 2557).
@@ -484,6 +520,7 @@ enum Section20StorageAudit {
           imports any of them; `TRFSBlock`, `TRFSKeys`, `TRFSCpuAes` and
           `TRFSKernel` are not in the list. What is new in this reading:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §20.1 ("Storage drivers (NVMe, UFS, virtio-blk, USB mass storage)
@@ -501,6 +538,7 @@ enum Section20StorageAudit {
             (`PortBlockQueue.swift:65`), itself made only by the host harness
             `drivers/virtio/Tools/BlockQTest`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §20.1 ("one ring pair per hardware queue", as corrected by
@@ -514,6 +552,7 @@ enum Section20StorageAudit {
             per-queue state (`queueCount`, one ready tree per queue) is
             exercised with more than one queue only by its tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §20.1 ("zone operations on zoned devices, and atomic writes
@@ -534,6 +573,7 @@ enum Section20StorageAudit {
             virtio-blk read, write, flush, discard and write-zeroes, with
             forced-unit-access stated unsupported (`Service.swift:97`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.1 ("The block layer issues reads, writes, flushes,
@@ -552,6 +592,7 @@ enum Section20StorageAudit {
             `testPowerCutWithForcedUnitAccessAnchorsRemountsTheLastAcknowledgedState`
             (`trfs/tests/TRFSBlockTests/BlockVolume.swift`), run at 7683.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ Gap: no kernel package issues a write-zeroes; ST-068 (f)
@@ -559,6 +600,7 @@ enum Section20StorageAudit {
               outside tests, because no kernel image mounts a volume or opens
               its swap extent (the composition gap of this section).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ Read against its sources at 7724 (tests not run here); it
@@ -578,6 +620,7 @@ enum Section20StorageAudit {
               snapshot names is ever discarded, and that a writable mount may
               discard the swap extent; the code agrees with each.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ §20.2 ("`Background` I/O is throttled to a share of device
@@ -604,6 +647,7 @@ enum Section20StorageAudit {
             throttle Background, which the specification's sentence leaves
             open.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.2 target ("a `UserInteractive` 4 KiB read waits at most one
@@ -613,6 +657,7 @@ enum Section20StorageAudit {
             `SchedulerModel.swift`, on the scheduler alone; no device, so no
             measured wait.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.3 rules 1 to 3: unchanged. `programWrappedKey`
@@ -626,6 +671,7 @@ enum Section20StorageAudit {
             `TrfsVolumeKey`, `TrfsBlockChannel`, `KernelFileSpace`,
             `KernelFileContext` and `KernelMount` by nothing.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.4 ("A `Watch` is made from a `Node` handle under that handle's
@@ -640,6 +686,7 @@ enum Section20StorageAudit {
             walk as an escape (`trfs/Sources/TRFS/ScopedLookup.swift:109`,
             `:134`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §20.5, the kernel side, not described in this entry before:
@@ -650,6 +697,7 @@ enum Section20StorageAudit {
             open `File` to the server through a private staging share and
             complete it on the caller's port. Gaps:
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
             ▪ Folded here (ST-065, ST-066): the kernel presents a server's
@@ -696,6 +744,7 @@ enum Section20StorageAudit {
               composition does not yet supply `withServer` with a mounted
               server.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ Folded here (ST-067): "and caches their data in memory objects".
@@ -712,11 +761,13 @@ enum Section20StorageAudit {
               (`KernelFileMemoryCalls.swift:17`, `acquireFileMemory`; decision
               ST-067 (a) to (e)). Tests not run here.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ No source outside tests constructs an `FsRingSession`
               (`FsChannel` is made at `FsRingSession.swift:50` only).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer
@@ -728,6 +779,7 @@ enum Section20StorageAudit {
               The host-folder server of `trfs/hosted` was not read. There is
               still no network file-system server.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ FAT removable media can be written since ST-069:
@@ -744,6 +796,7 @@ enum Section20StorageAudit {
               inside a rename to a new name leaves both names (the format has
               no journal).
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
             ▪ exFAT removable media can be written since ST-070:
@@ -766,6 +819,7 @@ enum Section20StorageAudit {
               link longer than its length, or both names of a rename, which
               exfatprogs 1.1.3 reports and does not repair.
         """#)
+            .docAttribute("audit-list-level", "2")
 
         DocText(#"""
           ◦ Folded at 11219 (ST-071 and ST-072, the change of 11189; read,
@@ -794,12 +848,14 @@ enum Section20StorageAudit {
             implementation to compare against (ST-072). No row of §34.1 passes
             by this; it is target evidence for the storage mechanism.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The specification was corrected here: §20.1 said "block rings, one
             per hardware queue" where §19.5 and Appendix A.4 have a ring pair
             (TW-041, see Corrections).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 12129 (ST-076, the change of 12026; read, tests not run),
@@ -813,6 +869,7 @@ enum Section20StorageAudit {
           the writer's move-rule invariant, not a running kernel file service;
           the format-reference conformance row and linked-kernel TRFS gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13273 (ST-078, the change of 13273; read, tests not run),
@@ -836,6 +893,7 @@ enum Section20StorageAudit {
           server exercised the subscription. Recursive server-watch ancestry still
           rescans, as ST-078 records. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 
 /// The current consensus role of one replication member.
 public enum ReplicationRole: Sendable, Equatable {
@@ -75,6 +76,8 @@ public actor ReplicationNode {
   private let group: Group
   private let database: Database
   private let log: ReplicationLog
+  private let writeAppliedBatch: @Sendable (WriteBatch) async throws -> Void
+  private let logger = Logger(label: "kwiftdb.replication")
   private var started = false
   private var role: ReplicationRole = .follower
   private var term = Number.zero
@@ -86,6 +89,8 @@ public actor ReplicationNode {
   private var lastIndex = Number.zero
   private var commitIndex = Number.zero
   private var appliedIndex = Number.zero
+  private var applyingEntries = false
+  private var applyRetry: (after: Date, delay: TimeInterval)?
   private var electionDeadline = Date.distantFuture
   private var lastHeartbeat = Date.distantPast
   private var votes: Set<String> = []
@@ -101,8 +106,18 @@ public actor ReplicationNode {
 
   /// Opens the primary database and this member's dedicated replication directory.
   public init(group: Group, database: Database, replicationDirectory: URL) throws {
+    try self.init(group: group, database: database, replicationDirectory: replicationDirectory) { batch in
+      try await database.writeBatch(batch)
+    }
+  }
+
+  init(
+    group: Group, database: Database, replicationDirectory: URL,
+    writeAppliedBatch: @escaping @Sendable (WriteBatch) async throws -> Void
+  ) throws {
     self.group = group
     self.database = database
+    self.writeAppliedBatch = writeAppliedBatch
     log = try ReplicationLog(directory: replicationDirectory)
     members = group.members
   }
@@ -203,6 +218,7 @@ public actor ReplicationNode {
     } else if date >= electionDeadline && lastIndex > .zero && members.contains(where: { $0.id == group.me }) {
       try await beginElection(at: date)
     }
+    try await retryCommittedEntries(at: date)
     return takeMessages()
   }
 
@@ -665,18 +681,35 @@ public actor ReplicationNode {
     if candidate > commitIndex {
       commitIndex = candidate
       try await applyCommittedEntries()
-      let completedForwarding = pendingForwarders.keys.filter { $0 <= commitIndex }
-      for index in completedForwarding {
-        for member in pendingForwarders[index] ?? [] {
-          outgoing.append(PeerMessage(member: member, message: .forwarded(index: index, failure: nil)))
-        }
-        pendingForwarders.removeValue(forKey: index)
-      }
       for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
     }
   }
 
+  /// Applies a committed entry left pending by an earlier storage failure.
+  /// Adding or receiving a newer log entry is not required for recovery.
+  private func retryCommittedEntries(at date: Date) async throws {
+    guard appliedIndex < commitIndex, !applyingEntries else { return }
+    if let applyRetry, date < applyRetry.after { return }
+    do {
+      try await applyCommittedEntries()
+    } catch is CancellationError {
+      logger.debug("Retrying committed entries was cancelled")
+      throw CancellationError()
+    } catch {
+      let delay = applyRetry.map { min($0.delay * 2, 30) } ?? ReplicationTuning.heartbeatSeconds
+      applyRetry = (after: date.addingTimeInterval(delay), delay: delay)
+      logger.warning(
+        "Could not apply committed replication entries: \(error)",
+        metadata: [
+          "applied": "\(appliedIndex)", "commit": "\(commitIndex)", "retryAfterSeconds": "\(delay)",
+        ])
+    }
+  }
+
   private func applyCommittedEntries() async throws {
+    guard !applyingEntries else { return }
+    applyingEntries = true
+    defer { applyingEntries = false }
     while appliedIndex < commitIndex {
       let next = try Self.incremented(appliedIndex)
       guard let entry = try await log.entry(at: next) else {
@@ -685,11 +718,17 @@ public actor ReplicationNode {
       }
       var batch = try entry.writeBatch()
       batch.put(Array(try ValueCodec.encode(.number(next))), for: Self.appliedKey())
-      try await database.writeBatch(batch)
+      try await writeAppliedBatch(batch)
       appliedIndex = next
       events.append(.applied(entry))
       if let newMembers = entry.members { members = newMembers }
+      if let forwarded = pendingForwarders.removeValue(forKey: next) {
+        for member in forwarded {
+          outgoing.append(PeerMessage(member: member, message: .forwarded(index: next, failure: nil)))
+        }
+      }
     }
+    applyRetry = nil
     if !members.contains(where: { $0.id == group.me }) {
       role = .follower
       knownLeader = nil
