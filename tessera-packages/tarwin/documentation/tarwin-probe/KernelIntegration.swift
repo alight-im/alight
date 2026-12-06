@@ -39,7 +39,7 @@ enum ProbeKernelIntegrationGuide {
         """#)
 
         DocText(#"""
-        Probes must not be attached when the per-CPU retired-instruction meter is absent: the static bound would have no run-time enforcement. Network and trace services receive the Probe resource according to system policy and attach packet, endpoint and observer probes through the same signed path. Until those composition rows are present in a booted kernel image, package and hosted evidence remains partial rather than section 27 completion.
+        Probe attachment is fail-closed meter evidence: `ProbeCallMachine.probeInstructionMetersArmed(cpus:)` must prove that every CPU in the kernel policy has reserved its exact kernel-mode retired-instruction counter before any image byte is copied or authenticated. Otherwise `Probe.attach` answers unsupported, because a zero-reading meter would make the static bound vacuous. Network and trace services receive the Probe resource according to system policy and attach packet, endpoint and observer probes through the same signed path. Until the complete composition rows are present in a booted kernel image, package and hosted evidence remains partial rather than section 27 completion.
         """#)
     }
 }

@@ -41,7 +41,7 @@ enum ProbeVerificationAndTrust {
         DocText("Remaining integration evidence").docHeading(1).tocID("remaining-integration-evidence")
 
         DocText(#"""
-        These mechanisms are production-shaped kernel surfaces, but host tests alone do not prove end-to-end attach on a booted reference kernel. Complete evidence additionally requires the kernel composition to construct the probe space and verifier, use the lifecycle-integrated call machine and provider, arm the per-CPU instruction meter before attachment, register hook sites, forward architecture trap recovery, and attach armed filters through the trace and network services.
+        These mechanisms are production-shaped kernel surfaces, but host tests alone do not prove end-to-end attach on a booted reference kernel. Complete evidence additionally requires the kernel composition to construct the probe space and verifier, use the lifecycle-integrated call machine and provider, connect the architecture's per-CPU instruction-meter arming evidence to the attach gate, register hook sites, forward architecture trap recovery, and attach armed filters through the trace and network services.
         """#)
     }
 }

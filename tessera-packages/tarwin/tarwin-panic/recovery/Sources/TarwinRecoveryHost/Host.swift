@@ -111,8 +111,11 @@ public struct RecoveryHost<S: RecoveryHostStream> {
     guard count <= inbox.count else { return false }
     if head + count > inbox.count {
       inbox.withUnsafeMutableBytes { bytes in
-        let kept = UnsafeRawBufferPointer(rebasing: bytes[head..<tail])
-        bytes.copyMemory(from: kept)
+        // The kept bytes usually overlap the start of the inbox; copying
+        // forward inside one buffer is the move, never a copy of undefined
+        // overlapping storage.
+        let kept = tail - head
+        for index in 0..<kept { bytes[index] = bytes[head + index] }
       }
       tail -= head
       head = 0

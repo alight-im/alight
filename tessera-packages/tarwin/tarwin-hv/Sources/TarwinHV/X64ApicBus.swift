@@ -174,6 +174,68 @@ public struct X64ApicBus: @unchecked Sendable {
     return own & 0xf0 == wanted & 0xf0 && own & wanted & 0x0f != 0
   }
 
+  /// Visit exactly the CPUs `message` addresses, with the same arbitration
+  /// as delivery. The APIC is passed in place so hardware-composed paths can
+  /// synchronize state without routing the message a second time.
+  public mutating func forEachTarget(
+    of message: X64Ipi, from sender: Int,
+    _ body: (Int, inout X64LocalApicRegisters) -> Void
+  ) {
+    func addressed(_ cpu: Int) -> Bool {
+      switch message.shorthand {
+      case .current: return cpu == sender
+      case .allIncludingSelf: return apics[cpu].mode != .disabled
+      case .allExcludingSelf: return cpu != sender && apics[cpu].mode != .disabled
+      case .none: return matches(message, target: cpu)
+      }
+    }
+    if message.kind == .lowestPriority {
+      // One target: the addressed, enabled APIC with the lowest processor
+      // priority, the lowest index among equals.
+      var chosen: Int?
+      var cpu = 0
+      while cpu < count {
+        defer { cpu += 1 }
+        guard addressed(cpu), apics[cpu].softwareEnabled else { continue }
+        if let best = chosen, apics[best].processorPriority <= apics[cpu].processorPriority {
+          continue
+        }
+        chosen = cpu
+      }
+      if let chosen { body(chosen, &slots[chosen].apic) }
+      return
+    }
+    if message.shorthand == .none {
+      // One identifier names at most one CPU, and an x2APIC logical
+      // destination at most the sixteen of one cluster: neither visits
+      // the rest of the machine.
+      let broadcast: UInt32 = message.wide ? 0xffff_ffff : 0xff
+      if !message.logical && message.destination != broadcast {
+        if let cpu = cpu(identifier: message.destination), addressed(cpu) {
+          body(cpu, &slots[cpu].apic)
+        }
+        return
+      }
+      if message.logical && message.wide {
+        var member: UInt32 = 0
+        while member < 16 {
+          defer { member += 1 }
+          guard message.destination >> member & 1 != 0 else { continue }
+          let identifier = (message.destination >> 16) << 4 | member
+          if let cpu = cpu(identifier: identifier), addressed(cpu) {
+            body(cpu, &slots[cpu].apic)
+          }
+        }
+        return
+      }
+    }
+    var cpu = 0
+    while cpu < count {
+      if addressed(cpu) { body(cpu, &slots[cpu].apic) }
+      cpu += 1
+    }
+  }
+
   /// Route a message `sender` wrote to its command register (the `.send`
   /// result of a register write). Each effect is reported once per target.
   public mutating func send(_ message: X64Ipi, from sender: Int, effect: (X64IpiEffect) -> Void) {

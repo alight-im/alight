@@ -8,6 +8,60 @@ import XCTest
   import Darwin
 #endif
 
+private enum HotplugCapabilityRecord: Equatable {
+  case prepare(HardwareRemovalBatchCall)
+  case stopRemoved(HardwareRemovalBatchCall)
+  case probe(node: UInt64, package: String, driver: String)
+  case stopDriver(node: UInt64)
+  case restartScheduled(node: UInt64)
+  case ping(process: DriverProcessKey, generation: UInt64)
+  case arm(ManagerRestartTimer)
+}
+
+private final class HotplugCapabilityRecorder: DeviceKitHotplugShellCapabilities, @unchecked Sendable {
+  private(set) var records: [HotplugCapabilityRecord] = []
+
+  func invokePrepareForRemoval(_ call: HardwareRemovalBatchCall) {
+    records.append(.prepare(call))
+  }
+  func invokeStopRemoved(_ call: HardwareRemovalBatchCall) {
+    records.append(.stopRemoved(call))
+  }
+  func probe(node: UInt64, package: String, driver: String) {
+    records.append(.probe(node: node, package: package, driver: driver))
+  }
+  func start(node: UInt64, restartOrdinal: UInt32) {}
+  func suspendDriver(node: UInt64, target: NodePowerState) {}
+  func resumeDriver(node: UInt64) {}
+  func stopDriver(node: UInt64) { records.append(.stopDriver(node: node)) }
+  func killDriver(node: UInt64) {}
+  func restartScheduled(node: UInt64, afterMilliseconds: UInt64) {
+    records.append(.restartScheduled(node: node))
+  }
+  func markUnavailable(node: UInt64) {}
+  func reportUnmatched(node: UInt64) {}
+  func sendPing(process: DriverProcessKey, generation: UInt64) {
+    records.append(.ping(process: process, generation: generation))
+  }
+  func armRestartTimer(_ timer: ManagerRestartTimer) { records.append(.arm(timer)) }
+}
+
+private final class HotplugBenchmarkCapabilities: DeviceKitHotplugShellCapabilities, @unchecked Sendable {
+  func invokePrepareForRemoval(_ call: HardwareRemovalBatchCall) {}
+  func invokeStopRemoved(_ call: HardwareRemovalBatchCall) {}
+  func probe(node: UInt64, package: String, driver: String) {}
+  func start(node: UInt64, restartOrdinal: UInt32) {}
+  func suspendDriver(node: UInt64, target: NodePowerState) {}
+  func resumeDriver(node: UInt64) {}
+  func stopDriver(node: UInt64) {}
+  func killDriver(node: UInt64) {}
+  func restartScheduled(node: UInt64, afterMilliseconds: UInt64) {}
+  func markUnavailable(node: UInt64) {}
+  func reportUnmatched(node: UInt64) {}
+  func sendPing(process: DriverProcessKey, generation: UInt64) {}
+  func armRestartTimer(_ timer: ManagerRestartTimer) {}
+}
+
 /// Tests for whole-batch hot-plug reconciliation: removal driver calls are a
 /// barrier before registry mutation, stable-identity policy is present before
 /// matching, and replacement hardware is discovered in the same serialized
@@ -182,6 +236,174 @@ final class DeviceKitHotplugTests: XCTestCase {
       [DeviceKitHardwareAdditionRow(node: 3, disposition: .probeStarted(candidateCount: 1))])
   }
 
+  func testShellExecutorPublishesImmediateAdditionExactlyOnce() {
+    var registry = DeviceKitRegistry(nodeLimit: 16)!
+    var mirror = DeviceRootInventoryMirror()
+    var runtime = DeviceKitManagerRuntime()
+    let addition = registryNode(1)
+    let plan = mirror.planSnapshot([addition], registry: registry)!
+    let capabilities = HotplugCapabilityRecorder()
+    var executor = DeviceKitHotplugShellExecutor(plan: plan, capabilities: capabilities)!
+    let pin = MatchOverridePolicy(
+      origin: .certifiedDevicePolicy,
+      overrides: [.pin(package: "generic-package", driver: "GenericNvme")])
+
+    let start = executor.start(
+      runtime: &runtime, mirror: &mirror, registry: &registry,
+      discovery: input(policies: [stableID(of: addition): pin]), at: 100)
+
+    XCTAssertTrue(start.publication?.committed == true)
+    XCTAssertEqual(
+      capabilities.records,
+      [.probe(node: 1, package: "generic-package", driver: "GenericNvme")])
+    XCTAssertEqual(registry.matchOverrides(for: 1), pin.overrides)
+    XCTAssertTrue(executor.finished)
+  }
+
+  func testShellExecutorInvokesRemovalScriptBarrierAndLifecycleInOrder() {
+    var registry = DeviceKitRegistry(nodeLimit: 16)!
+    var mirror = DeviceRootInventoryMirror()
+    var runtime = DeviceKitManagerRuntime()
+    let root = registryNode(1)
+    let child = registryNode(2, parent: 1)
+    mirrorExisting([root, child], registry: &registry, mirror: &mirror)
+    _ = runtime.nodeDiscovered(
+      node: 1, stableID: stableID(of: root), candidates: [vendorCandidate()], overrides: [], at: 1)
+    _ = runtime.drainLogs()
+
+    let addition = registryNode(3)
+    let plan = mirror.planEvents(
+      [.removed(1, .orderly), .added(addition)], registry: registry)!
+    let capabilities = HotplugCapabilityRecorder()
+    var executor = DeviceKitHotplugShellExecutor(plan: plan, capabilities: capabilities)!
+    let pin = MatchOverridePolicy(
+      origin: .certifiedDevicePolicy,
+      overrides: [.pin(package: "generic-package", driver: "GenericNvme")])
+    let discovery = input(policies: [stableID(of: addition): pin])
+
+    let start = executor.start(
+      runtime: &runtime, mirror: &mirror, registry: &registry,
+      discovery: discovery, at: 10)
+    XCTAssertEqual(start.calls.count, 1)
+    XCTAssertEqual(capabilities.records.count, 1)
+    guard case .prepare(let first)? = capabilities.records.first else {
+      return XCTFail("expected first prepare invocation")
+    }
+    XCTAssertEqual(first.step, .prepareForRemoval(node: 2))
+
+    var outcome = executor.complete(
+      first, result: .success(()), runtime: &runtime, mirror: &mirror,
+      registry: &registry, discovery: discovery, at: 11)
+    guard case .issued(let second) = outcome.batch else {
+      return XCTFail("first prepare did not issue parent prepare")
+    }
+    outcome = executor.complete(
+      second, result: .success(()), runtime: &runtime, mirror: &mirror,
+      registry: &registry, discovery: discovery, at: 12)
+    guard case .issued(let third) = outcome.batch else {
+      return XCTFail("second prepare did not issue leaf stop")
+    }
+    outcome = executor.complete(
+      third, result: .success(()), runtime: &runtime, mirror: &mirror,
+      registry: &registry, discovery: discovery, at: 13)
+    guard case .issued(let fourth) = outcome.batch else {
+      return XCTFail("leaf stop did not issue root stop")
+    }
+    outcome = executor.complete(
+      fourth, result: .success(()), runtime: &runtime, mirror: &mirror,
+      registry: &registry, discovery: discovery, at: 14)
+
+    XCTAssertEqual(outcome.batch, .finished)
+    XCTAssertTrue(executor.finished)
+    XCTAssertEqual(capabilities.records.count, 6)
+    guard case .prepare = capabilities.records[0],
+      case .prepare = capabilities.records[1],
+      case .stopRemoved(let stopChild) = capabilities.records[2],
+      case .stopRemoved(let stopRoot) = capabilities.records[3]
+    else { return XCTFail("removal calls were not invoked in script order") }
+    XCTAssertEqual(stopChild.step, .stopRemoved(node: 2))
+    XCTAssertEqual(stopRoot.step, .stopRemoved(node: 1))
+    XCTAssertEqual(capabilities.records[4], .stopDriver(node: 1))
+    XCTAssertEqual(
+      capabilities.records[5],
+      .probe(node: 3, package: "generic-package", driver: "GenericNvme"))
+  }
+
+  func testShellExecutorRetryRetiresStaleAnswerAndFailureStillAdvancesRemoval() {
+    var registry = DeviceKitRegistry(nodeLimit: 16)!
+    var mirror = DeviceRootInventoryMirror()
+    var runtime = DeviceKitManagerRuntime()
+    let root = registryNode(1)
+    mirrorExisting([root], registry: &registry, mirror: &mirror)
+    let plan = mirror.planEvents([.removed(1, .surprise)], registry: registry)!
+    let capabilities = HotplugCapabilityRecorder()
+    var executor = DeviceKitHotplugShellExecutor(plan: plan, capabilities: capabilities)!
+    let discovery = input()
+
+    let start = executor.start(
+      runtime: &runtime, mirror: &mirror, registry: &registry,
+      discovery: discovery, at: 20)
+    guard let first = start.calls.first else { return XCTFail("expected stop call") }
+    guard let retry = executor.retry(first) else { return XCTFail("expected retokened retry") }
+    XCTAssertNotEqual(retry, first)
+    XCTAssertEqual(capabilities.records.count, 2)
+
+    let recordsBeforeStale = capabilities.records
+    let stale = executor.complete(
+      first, result: .success(()), runtime: &runtime, mirror: &mirror,
+      registry: &registry, discovery: discovery, at: 21)
+    XCTAssertEqual(stale.batch, .rejected(.staleCall))
+    XCTAssertEqual(capabilities.records, recordsBeforeStale)
+
+    let outcome = executor.complete(
+      retry, result: .failure(.deviceNotResponding), runtime: &runtime, mirror: &mirror,
+      registry: &registry, discovery: discovery, at: 22)
+    XCTAssertEqual(outcome.batch, .finished)
+    XCTAssertEqual(executor.failures.count, 1)
+    XCTAssertEqual(executor.failures.first?.step, .stopRemoved(node: 1))
+    XCTAssertNil(registry.node(1), "driver failure must never veto physical removal")
+    XCTAssertTrue(executor.finished)
+  }
+
+  func testShellExecutorPublicationRetryDoesNotRepeatLifecycleEffects() {
+    var registry = DeviceKitRegistry(nodeLimit: 16)!
+    var mirror = DeviceRootInventoryMirror()
+    var runtime = DeviceKitManagerRuntime()
+    let addition = registryNode(1)
+    let plan = mirror.planSnapshot([addition], registry: registry)!
+    let capabilities = HotplugCapabilityRecorder()
+    var executor = DeviceKitHotplugShellExecutor(plan: plan, capabilities: capabilities)!
+    let malformed = MatchOverridePolicy(
+      origin: .certifiedDevicePolicy,
+      overrides: [
+        .pin(package: "vendor-package", driver: "VendorNvme"),
+        .pin(package: "vendor-package", driver: "VendorNvme"),
+      ])
+    let stable = stableID(of: addition)
+
+    let rejected = executor.start(
+      runtime: &runtime, mirror: &mirror, registry: &registry,
+      discovery: input(policies: [stable: malformed]), at: 30)
+    XCTAssertEqual(rejected.publication?.policyFailure?.phase, .validation)
+    XCTAssertTrue(capabilities.records.isEmpty)
+    XCTAssertFalse(executor.finished)
+
+    let corrected = executor.publish(
+      mirror: &mirror, registry: &registry, runtime: &runtime,
+      discovery: input(), at: 31)
+    XCTAssertTrue(corrected.committed)
+    XCTAssertEqual(
+      capabilities.records,
+      [.probe(node: 1, package: "vendor-package", driver: "VendorNvme")])
+    XCTAssertTrue(executor.finished)
+
+    let repeated = executor.publish(
+      mirror: &mirror, registry: &registry, runtime: &runtime,
+      discovery: input(), at: 32)
+    XCTAssertTrue(repeated.lifecycle.isEmpty)
+    XCTAssertEqual(capabilities.records.count, 1)
+  }
+
   func testPublishBeforeTheRemovalBarrierIsInert() {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
@@ -354,6 +576,48 @@ final class DeviceKitHotplugTests: XCTestCase {
     }
     _ = runtime.drainLogs()
     return (registry, mirror, runtime)
+  }
+
+  private func measureShellExecutorFanout(_ count: Int) -> Double {
+    let removals = (UInt64(1)...UInt64(count)).map {
+      HardwareRemovalPlan(
+        root: $0, ordering: .surprise, script: [.stopRemoved(node: $0)])
+    }
+    let plan = HardwareReconciliationPlan(removals: removals)
+    let discovery = DeviceKitHotplugDiscoveryInput(
+      driverAPIWindowEnd: DriverAPICatalog.firstVersion)
+    var registry = DeviceKitRegistry(nodeLimit: 16)!
+    var mirror = DeviceRootInventoryMirror()
+    var runtime = DeviceKitManagerRuntime()
+    let capabilities = HotplugBenchmarkCapabilities()
+    let rounds = max(1, 8_192 / count)
+    var best = UInt64.max
+    for _ in 0..<10 {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        var executor = DeviceKitHotplugShellExecutor(
+          plan: plan, capabilities: capabilities)!
+        let outcome = executor.start(
+          runtime: &runtime, mirror: &mirror, registry: &registry,
+          discovery: discovery, at: 1)
+        if outcome.calls.count != count { XCTFail("missing fan-out invocation") }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    return Double(best) / Double(rounds) / Double(count)
+  }
+
+  /// The shell adapter's fan-out over independent hot-unplug subtrees is
+  /// indexed work proportional to the batch, not a scan or quadratic pairing
+  /// of calls. Compare cost per invoked removal call at small and large
+  /// batch widths.
+  func testHotplugShellExecutorFanoutIsLinear() {
+    _ = measureShellExecutorFanout(64)
+    let small = measureShellExecutorFanout(64)
+    let large = measureShellExecutorFanout(4_096)
+    print(
+      "DeviceKit hotplug shell fanout: \(small) ns/call at 64, \(large) ns/call at 4096")
+    XCTAssertLessThan(large, small * 4)
   }
 
   /// Whole-hotplug publication scale shape: publishing one addition after an

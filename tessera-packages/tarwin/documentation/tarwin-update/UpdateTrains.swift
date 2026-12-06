@@ -43,6 +43,16 @@ enum UpdateTrainsGuide {
         Only after the system volume publishes the signed target root does installation write the slot's two ESP objects and read them back. The slot is armed last through the protected slot store. Driver admission is checked on the authenticated manifest before the boot set and image payload are fetched, not as a surprise after a multi-gigabyte download.
         """#)
 
+        DocText("Round and switch").docHeading(1).tocID("round-and-switch")
+
+        DocText(#"""
+        A round and the lifecycle switch are one ordering boundary, but they are not the same operation. `continueTrainUpdate` may finish by activating a userspace-only train in place; it may also end by waiting, refusing a train or reporting a device failure. None of those outcomes may terminate applications. Only a train left installed for entry or reboot proceeds, and `continueTrainUpdateAndSwitch` makes that composition explicit.
+        """#)
+
+        DocText(#"""
+        The evidence passed across the boundary is the manifest the download authenticated, preserved as `completedManifest` even after installation erases the completed transfer. The switch therefore consumes signed train facts rather than a second unsigned copy supplied by the service around it. A device that powers down between installation and the switch does not depend on that memory: `tarboot` authenticates the armed slot at the next boot.
+        """#)
+
         DocText("Recovery").docHeading(1).tocID("recovery")
 
         DocText(#"""

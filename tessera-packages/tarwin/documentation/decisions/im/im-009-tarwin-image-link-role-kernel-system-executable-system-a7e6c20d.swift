@@ -3,13 +3,13 @@ import DocKit
 /// DocKit conversion of `IM-009` from the Tarwin implementation decision ledger.
 ///
 /// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
-@DocPage(title: "IM-009 — tarwin-image-link --role <kernel\|system-executable\|system-framework\|driver>…", path: "tarwin/decisions/im/im-009-tarwin-image-link-role-kernel-system-executable-system-a7e6c20d")
+@DocPage(title: "IM-009 — tarwin-image-link --role <kernel|system-executable|system-framework|driver>…", path: "tarwin/decisions/im/im-009-tarwin-image-link-role-kernel-system-executable-system-a7e6c20d")
 enum DecisionIM009TarwinImageLinkRoleKernelSystemA7E6C20D {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Decision").docHeading(1).tocID("decision")
 
         DocText(#"""
-        `tarwin-image-link --role <kernel\|system-executable\|system-framework\|driver>` (`ImageRole`) links the other images a boot set carries through the same converter: note 7 becomes (system, executable), (system, framework) or (driver, driver), and a framework's entry point is zero whatever the static link named. Everything else (accepted sections, relative-only relocations, notes 1, 3, 4, 5) is unchanged, and the default role stays the kernel.
+        `tarwin-image-link --role <kernel|system-executable|system-framework|driver>` (`ImageRole`) links the other images a boot set carries through the same converter: note 7 becomes (system, executable), (system, framework) or (driver, driver), and a framework's entry point is zero whatever the static link named. Everything else (accepted sections, relative-only relocations, notes 1, 3, 4, 5) is unchanged, and the default role stays the kernel.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")

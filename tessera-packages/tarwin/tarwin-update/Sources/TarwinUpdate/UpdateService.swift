@@ -149,6 +149,15 @@ public struct TrainDownload {
   /// manifest is the one already held, the transfer continues at it with
   /// every artifact before it kept.
   var resumeArtifact: TrainArtifact = .bootSet
+  /// The authenticated manifest of the last train this download completed.
+  ///
+  /// Completion evidence survives `restart`: `abandonTrainDownload` erases
+  /// the transfer after installation, while the lifecycle service still
+  /// needs the signed train facts to perform the switch the installation
+  /// chose. The value is replaced only when another download completes, so
+  /// it is meaningful with an install outcome of the round that completed
+  /// it, never as evidence that a download under way is complete.
+  public private(set) var completedManifest: TrainManifest? = nil
 
   /// Nil when `staging` cannot hold even a manifest and its signature.
   public init?(staging: UnsafeMutableRawBufferPointer) {
@@ -343,6 +352,7 @@ public struct TrainDownload {
     else { return }
     signatureSize = Int(size)
     manifest = decoded
+    completedManifest = finished ? decoded : nil
     held = root
     edition = delta ? .delta(from: root) : .wholeImage
     // A revalidating record was written before the staged manifest was
@@ -642,6 +652,7 @@ public struct TrainDownload {
       revalidateAfter(.delta)
       return .refused(.corrupt(.delta))
     }
+    completedManifest = manifest
     done = true
     return .complete
   }

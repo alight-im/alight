@@ -13,10 +13,26 @@ public enum ObjectCoveragePopulation {
 private func makeHeader(
   _ source: borrowing KoidSource, kind: UInt32, rights: UInt64
 ) -> UnsafeMutablePointer<ObjectHeader>? {
+  let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+  if kind == TarwinKind.ring {
+    // Type 29 must come from its object maker, not from the generic header
+    // constructor: the probe proves the Ring implementation itself can mint
+    // the kind a handle may name.
+    guard let value = KernelRingObject.createHeader(
+      source: source, ownerJob: 1, maximumRights: rights)
+    else {
+      pointer.deallocate()
+      return nil
+    }
+    pointer.initialize(to: value)
+    return pointer
+  }
   guard let value = ObjectHeader(
     source: source, ownerJob: 1, kind: kind, maximumRights: rights)
-  else { return nil }
-  let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+  else {
+    pointer.deallocate()
+    return nil
+  }
   pointer.initialize(to: value)
   return pointer
 }

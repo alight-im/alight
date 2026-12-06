@@ -173,6 +173,20 @@ struct FaultyCable: RecoveryHostStream {
   mutating func write(_ bytes: UnsafeRawBufferPointer) -> Bool { cable.write(bytes) }
 }
 
+/// A cable that deliberately returns only a few bytes to each read, forcing
+/// the host to compact and refill its receive window while frames span it.
+struct DribblingCable: RecoveryHostStream {
+  var cable: FileDescriptorStream
+  var most: Int
+
+  mutating func read(into buffer: UnsafeMutableRawBufferPointer) -> Int? {
+    let count = min(most, buffer.count)
+    return cable.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[0..<count]))
+  }
+
+  mutating func write(_ bytes: UnsafeRawBufferPointer) -> Bool { cable.write(bytes) }
+}
+
 /// A train source that stops serving after some reads, and says what it
 /// was asked.
 struct StoppingTrains: HostTrainSource {
@@ -432,6 +446,40 @@ private func bit(_ artifact: DiagnosticArtifact) -> UInt8 { 1 << artifact.rawVal
     device.stop()
     var slots = device.program.machine.slots
     #expect(status.slotState.slots == slots.read())
+  }
+
+  @Test func fragmentedFramesAreReassembledExactlyAcrossInboxCompaction() throws {
+    let device = WiredDevice(image: .debug, frameBytes: 400)
+    let held = diagnostics()
+    device.program.machine.diagnostics.held = held
+    var store = PickyStore()
+    var host = RecoveryHost(
+      stream: DribblingCable(cable: device.start(), most: 17))
+    let report = try host.export(into: &store)
+    device.stop()
+    #expect(report.failed == 0 && report.kept == report.exported)
+    for (raw, content) in held {
+      #expect(store.kept[raw] == content)
+    }
+  }
+
+  @Test func aFullCableWriteWaitsOnlyTheStreamsDeadline() throws {
+    var ends: [Int32] = [0, 0]
+    #expect(socketpair(AF_UNIX, streamSocket, 0, &ends) == 0)
+    defer {
+      close(ends[0])
+      close(ends[1])
+    }
+    var sendBytes: Int32 = 4_096
+    #expect(
+      setsockopt(
+        ends[0], SOL_SOCKET, SO_SNDBUF, &sendBytes, socklen_t(MemoryLayout<Int32>.size)) == 0)
+    var stream = FileDescriptorStream(descriptor: ends[0], waitMilliseconds: 50)
+    let payload = [UInt8](repeating: 0x5a, count: 1 << 20)
+    let started = Date()
+    let written = payload.withUnsafeBytes { stream.write($0) }
+    #expect(!written)
+    #expect(Date().timeIntervalSince(started) < 2)
   }
 
   @Test func eraseNeedsTheCredentialAndTheHostKeepsNoneOfIt() throws {

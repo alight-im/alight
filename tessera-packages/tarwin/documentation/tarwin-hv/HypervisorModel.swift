@@ -47,6 +47,20 @@ enum TarwinHypervisorModel {
         TOPEI is not a selectable indirect register. Its payload repeats the selected identity in the identity and priority fields because IMSIC priority is the identity itself. A read has no side effect; a write with any nonzero write mask claims the currently selected identity even if the data being written is zero. Reset clears delivery control, threshold and enable bits while retaining pending edges already accepted from message-signalling writes. This is the observable behavior a guest depends on when it reprograms the file after a device reset.
         """#)
 
+        DocText("x64 APIC backing pages").docHeading(1).tocID("apic-backing")
+
+        DocText(#"""
+        APICv/AVIC backing pages are hardware-owned architectural state, not a second software interrupt controller. On AMD AVIC the backing page can receive IRR bits while a target is entered and can hold the completed value of an unaccelerated APIC write. Tarwin keeps routing, arbitration, startup-IPI state and timer behavior in the in-kernel local-APIC model, then imports only the facts hardware has committed at the exit boundary. This prevents the most important posted-interrupt race: once hardware has written an IRR bit for a target that is not running, software must wake that target but must never execute the same IPI command again.
+        """#)
+
+        DocText(#"""
+        The backing-page map is machine-owned pinned storage indexed by vCPU. Pages must be nonzero, naturally aligned and distinct; malformed backing evidence fails the affected vCPU rather than silently dropping an interrupt. AVIC incomplete-IPI failures remain split by cause. Invalid type and invalid target mean hardware consumed nothing, so software may route the complete command once. Target-not-running means hardware already committed valid fixed edge-triggered IRR bits, so Tarwin imports exactly those bits and reports the wake. An invalid backing page is machine-state corruption and terminates the vCPU.
+        """#)
+
+        DocText(#"""
+        Unaccelerated backing-page accesses preserve AMD's trap/fault distinction. Trap writes are instruction-complete when the exit occurs; the kernel reads the completed architectural value and applies its side effects exactly once. Fault accesses are decoded as scalar MOV-family instructions and completed as reads or writes against the same software APIC register model. Vector moves and multi-effect instructions remain outside the accelerated path's scalar authority and fail closed rather than inventing a memory effect.
+        """#)
+
         DocText("Dirty memory and run exits").docHeading(1).tocID("dirty-memory")
 
         DocText(#"""

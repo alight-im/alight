@@ -9,7 +9,7 @@ enum DecisionBO010EncodeReleaseBootJsonAsThe07ADB0E1 {
         DocText("Decision").docHeading(1).tocID("decision")
 
         DocText(#"""
-        Encode release `boot.json` as the closed canonical object `{"flags":[...],"kernelOptions":[...],"securityVersion":N,"slot":"A\|B\|recovery"}` in exactly that lexicographic key order, with no whitespace. Flags are lowercase letters, digits and hyphens, at most 32 bytes, sorted bytewise without duplicates; kernel options are strictly increasing decimal bit numbers 0–63; the security version is a canonical JSON integer no larger than 2^53−1. The member is at most 4,096 bytes.
+        Encode release `boot.json` as the closed canonical object `{"flags":[...],"kernelOptions":[...],"securityVersion":N,"slot":"A|B|recovery"}` in exactly that lexicographic key order, with no whitespace. Flags are lowercase letters, digits and hyphens, at most 32 bytes, sorted bytewise without duplicates; kernel options are strictly increasing decimal bit numbers 0–63; the security version is a canonical JSON integer no larger than 2^53−1. The member is at most 4,096 bytes.
         """#)
 
         DocText("Reason").docHeading(1).tocID("reason")

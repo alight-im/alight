@@ -290,7 +290,12 @@ device out of whatever request it was still inside, so a second run of the
 same command continues. The credential is zeroed in the host's buffers when
 the request returns. `FileDescriptorStream` carries the frames over a file
 descriptor and is also a `RecoveryLink`, so the same type is either end of
-a serial line or a socket.
+a serial line or a socket. It puts the descriptor in non-blocking mode:
+a full cable write waits only the stream's configured deadline, as a silent
+read does. When a serial terminal is opened with a rate, the rate is first
+translated into the host platform's termios representation — numeric on
+Darwin, encoded `B…` constants on Linux and musl — and an unrepresentable
+rate is refused before terminal settings are changed.
 
 `tarwin-recover <device> <command>` takes a serial device path or
 `unix:<socket>`: `status`, `recover [--train-a <dir>] [--train-b <dir>]`,

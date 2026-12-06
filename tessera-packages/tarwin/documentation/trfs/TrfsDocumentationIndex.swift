@@ -38,7 +38,7 @@ enum TrfsDocumentationIndex {
         """#)
 
         DocText(#"""
-        Server volumes and removable media (`tarwin/trfs/server-volumes`): the Appendix A.5 ring protocol, confined one-name lookup, atomic append, watches, writable FAT and exFAT behaviour, host-folder volumes and archive views.
+        Server volumes and removable media (`tarwin/trfs/server-volumes`): the Appendix A.5 ring protocol, confined one-name lookup, atomic append, watches, 9P network volumes, writable FAT and exFAT behaviour, host-folder volumes and archive views.
         """#)
 
         DocText(#"""

@@ -24,6 +24,16 @@ enum FoundationSpecAuditIndex {
         A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all eighteen pages, and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
 
+        DocText("Refresh verification").docHeading(1).tocID("refresh-verification")
+
+        DocText(#"""
+        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; markdown link, emphasis and list-marker transformations are the only textual rewrites; and the Swift parser accepts every page. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
+        """#)
+
+        DocText(#"""
+        The source span is visible on every audit page rather than only in a Swift comment, so the rendered page keeps its provenance after comments are stripped by documentation extraction. The markdown ledger remains canonical until the DocKit pipeline renders this tree end-to-end; conversion never deletes or rewrites it.
+        """#)
+
         DocText("Audit pages").docHeading(1).tocID("audit-pages")
 
         DocText(#"""

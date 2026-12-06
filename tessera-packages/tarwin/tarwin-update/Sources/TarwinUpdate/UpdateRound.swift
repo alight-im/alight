@@ -192,3 +192,70 @@ public func continueTrainUpdate<
     }
   }
 }
+
+/// The result of a round composed with the lifecycle switch. `transition`
+/// is nil when the round did not install a train that must be entered or
+/// rebooted into: the transfer is still waiting, no train was taken, the
+/// store failed, the train was refused, or §29.2 activated it in place.
+public struct TrainUpdateRoundResult: Equatable {
+  public var end: UpdateRoundEnd
+  public var transition: TrainSwitch?
+
+  public init(end: UpdateRoundEnd, transition: TrainSwitch?) {
+    self.end = end
+    self.transition = transition
+  }
+}
+
+/// Carry one update round through the whole device-visible transition:
+/// download, verify, install, live-activate when the train allows it, and
+/// otherwise perform the soft reboot or firmware restart the installation
+/// chose. This is the composition the update service and lifecycle service
+/// share; policy about when an update may interrupt applications remains
+/// with the caller that invokes it.
+///
+/// `carried` and `terminationBudget` are the running kernel's boot block
+/// and the time applications receive to save state. `switchPlatform` is the
+/// machine half of `switchToInstalledTrain`; it is not touched while bytes
+/// are still being downloaded, nor after an activation without reboot.
+/// When a soft reboot or restart is entered on hardware this function does
+/// not return. On a model or hosted machine its result is the round and
+/// exactly what the switch did.
+public func continueTrainUpdateAndSwitch<
+  T: TrainTransport, K: TrainDownloadStore & ~Copyable, A: SoftRebootAuthority,
+  D: RequiredDriverInventory, S: SystemVolumeFormatter, B: BootSetStore, P: ProtectedSlotStore,
+  L: LiveActivationPlatform & ~Copyable, X: TrainSwitchPlatform & ~Copyable
+>(
+  _ download: inout TrainDownload, transport: inout T, store: inout K,
+  record: UnsafeMutableRawBufferPointer, running: inout RunningSystem, authority: borrowing A,
+  drivers: borrowing D, snapshots: inout S, bootSets: inout B, slots: inout P,
+  live: inout LiveSnapshots, platform: inout L, carried: BootInfo,
+  terminationBudget: UInt64, switchPlatform: inout X, chunk: Int, interval: UInt64,
+  refetches: Int
+) -> TrainUpdateRoundResult {
+  let end = continueTrainUpdate(
+    &download, transport: &transport, store: &store, record: record, running: &running,
+    authority: authority, drivers: drivers, snapshots: &snapshots, bootSets: &bootSets,
+    slots: &slots, live: &live, platform: &platform, chunk: chunk, interval: interval,
+    refetches: refetches)
+  guard case .finished(let outcome) = end else {
+    return TrainUpdateRoundResult(end: end, transition: nil)
+  }
+  switch outcome {
+  case .installed, .rebootRequired:
+    break
+  case .activated, .downloadIncomplete, .refused:
+    return TrainUpdateRoundResult(end: end, transition: nil)
+  }
+  // A completed download keeps the authenticated manifest through the
+  // abandonment that follows installation exactly so this transition uses
+  // signed train facts rather than a second, untrusted copy.
+  guard let manifest = download.completedManifest else {
+    return TrainUpdateRoundResult(end: end, transition: .stayed(.nothingToSwitch))
+  }
+  let transition = switchToInstalledTrain(
+    outcome, manifest: manifest, running: running, carried: carried,
+    terminationBudget: terminationBudget, authority: authority, slots: &slots,
+    platform: &switchPlatform)
+  return TrainUpdateRoundResult(end: end, transition: transition)
+}

@@ -138,6 +138,9 @@ public struct ProbeKernelMachine<Base: ProbeCallMachine> {
     base.unpinProbeMap(token)
   }
   public func probeMapKey() -> (UInt64, UInt64) { base.probeMapKey() }
+  public func probeInstructionMetersArmed(cpus: UInt64) -> Bool {
+    base.probeInstructionMetersArmed(cpus: cpus)
+  }
 }
 
 extension ProbeKernelMachine: ProbeCallMachine {}

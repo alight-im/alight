@@ -50,6 +50,10 @@ public protocol SVMProcessor {
   /// A little-endian load of 1, 2, 4 or 8 bytes of guest memory that does
   /// not cross a page; nil where the guest has no memory.
   func readGuest(physical: UInt64, width: Int) -> UInt64?
+  /// A little-endian load of machine memory pinned for the hypervisor, such
+  /// as an AVIC backing page. Nil where the address is not a pinned machine
+  /// record the processor owner can read exactly.
+  func readMachine(physical: UInt64, width: Int) -> UInt64?
   /// The kernel's pinned mapping of a guest record that does not cross a
   /// page, for the paravirtual records the kernel writes.
   func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer?
@@ -841,6 +845,99 @@ public struct SVMGuestCpu {
     return .resume
   }
 
+  /// Compose one AVIC backing-page access with the software APIC. Trap exits
+  /// name a write hardware already committed to the backing page; fault exits
+  /// name a scalar MOV-family access that has not completed. Hardware owns
+  /// the backing bytes, but never routing side effects: accepting, EOI,
+  /// timer arming and IPI delivery happen exactly once here.
+  private mutating func avicUnaccelerated<P: SVMProcessor>(
+    offset: UInt32, write: Bool, _ p: inout P, _ bus: inout X64ApicBus,
+    backing: X64AvicBackingMap?, effect: (SVMGuestEffect) -> Void
+  ) -> Step {
+    let cpu = configuration.index
+    guard configuration.avicBacking != 0,
+      let backing, let page = backing.page(cpu), page == configuration.avicBacking
+    else { return .failed }
+    let readMachine = { physical, width in p.readMachine(physical: physical, width: width) }
+
+    if X64AvicBacking.trapsCompletedWrite(offset: offset) {
+      // A trap is already past the instruction. A read marked as one of the
+      // trapped writes is contradictory evidence, and writing the backing
+      // value again through software would be a duplicate rather than an
+      // emulation of a pending access.
+      guard write else { return .failed }
+      var result: X64ApicWrite?
+      if offset == X64AvicBacking.interruptCommandLowOffset {
+        guard let command = X64AvicBacking.interruptCommand(
+          page: page, wide: bus.apics[cpu].mode == .x2apic, readMachine)
+        else { return .failed }
+        result = bus.access(cpu: cpu) { $0.writeInterruptCommand(command) }
+      } else {
+        guard let value = X64AvicBacking.read32(page: page, offset: offset, readMachine)
+        else { return .failed }
+        result = bus.access(cpu: cpu) { $0.writePage(offset: UInt64(offset), value: value) }
+      }
+      if let result, !apply(result, &bus, effect) { return .failed }
+      return .resume
+    }
+
+    let registers = self.registers
+    let vmcbPointer = UnsafeRawPointer(vmcb)
+    let decoded = X64MMIOAccess(
+      qualification: write ? 1 << 1 | 1 << 6 : 1 | 1 << 6,
+      guestPhysicalAddress: page + UInt64(offset), instructionLength: nil,
+      longMode: long64,
+      defaultOperand16: !long64 && word(VMCB.cs + 2, as: UInt16.self) >> 10 & 1 == 0,
+      readGPR: { registers[Self.slot($0)] },
+      fetch: { svmFetchedByte(vmcbPointer, $0) },
+      registered: { _, _ in true })
+    guard let decoded, !decoded.vector,
+      decoded.address >= page, decoded.address + decoded.width <= page + X64AvicBacking.pageBytes
+    else { return .failed }
+    let record = decoded.exit(readGPR: { registers[Self.slot($0)] })
+    if record.write {
+      let result = bus.access(cpu: cpu) {
+        $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: record.data))
+      }
+      if let result, !apply(result, &bus, effect) { return .failed }
+    } else {
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: UInt64(offset)) } ?? 0
+      decoded.completeLoad(UInt64(value)) { index, word in
+        registers[Self.slot(index)] = word
+      }
+    }
+    advance()
+    return .resume
+  }
+
+  /// Import IRR bits hardware already committed for targets of an incomplete
+  /// IPI whose only missing work is the wake. The command itself is never
+  /// routed again: hardware has consumed exactly the fixed edge-triggered
+  /// messages this branch accepts, and re-execution would double them.
+  private mutating func avicWakeTargets<P: SVMProcessor>(
+    command icr: UInt64, _ p: inout P, _ bus: inout X64ApicBus,
+    backing: X64AvicBackingMap?, effect: (SVMGuestEffect) -> Void
+  ) -> Bool {
+    let cpu = configuration.index
+    guard let backing,
+      let message = X64Ipi(command: icr, wide: bus.apics[cpu].mode == .x2apic)
+    else { return false }
+    var valid = true
+    bus.forEachTarget(of: message, from: cpu) { target, apic in
+      guard valid, let page = backing.page(target),
+        let vectors = X64AvicBacking.interruptRequests(
+          page: page,
+          { physical, width in p.readMachine(physical: physical, width: width) }),
+        apic.acceptBackedEdgeInterrupts(vectors)
+      else {
+        valid = false
+        return
+      }
+      effect(.ipi(.interrupt(cpu: target)))
+    }
+    return valid
+  }
+
   /// The linear address of a string port operand: the flat ES or DS base
   /// with the index register, truncated by the instruction's address size.
   private func stringAddress(input: Bool) -> UInt64 {
@@ -852,7 +949,8 @@ public struct SVMGuestCpu {
   }
 
   private mutating func handle<P: SVMProcessor>(
-    _ p: inout P, _ bus: inout X64ApicBus, _ effect: (SVMGuestEffect) -> Void
+    _ p: inout P, _ bus: inout X64ApicBus, backing: X64AvicBackingMap?,
+    _ effect: (SVMGuestEffect) -> Void
   ) -> Step {
     let cpu = configuration.index
     func plain(_ kind: GuestExit, _ address: UInt64 = 0) -> ExitRecord {
@@ -929,25 +1027,24 @@ public struct SVMGuestCpu {
       // instruction containing it are already complete, so there is no
       // next-RIP step here. Hardware accelerates only fixed edge-triggered
       // interrupts. For invalid targets or types it leaves the whole IPI
-      // to software, so the in-kernel APIC can store and route the complete
-      // command exactly once. A target-not-running exit is different:
-      // hardware has already marked valid targets' backing pages and only
-      // a wake is missing. Until that backing-page state is composed with
-      // this model, sending the command again could duplicate an interrupt;
-      // the same fail-close rule applies to a backing page the machine
-      // itself made invalid.
+      // to software, so the in-kernel APIC stores and routes the complete
+      // command exactly once. For a target-not-running exit hardware has
+      // already marked valid targets' backing pages: import those IRR bits,
+      // never route the command again, and wake exactly the same target set.
       switch failure {
       case .invalidType, .invalidTarget:
         let result = bus.access(cpu: cpu) { $0.writeInterruptCommand(icr) }
         guard apply(result, &bus, effect) else { return .failed }
         return .resume
-      case .targetNotRunning, .invalidBackingPage:
+      case .targetNotRunning:
+        return avicWakeTargets(command: icr, &p, &bus, backing: backing, effect: effect)
+          ? .resume : .failed
+      case .invalidBackingPage:
         return .failed
       }
-    case .avicUnaccelerated(_, _, _):
-      // Register accesses whose value has to be recovered from the AVIC
-      // backing page are not yet composed behind this run path.
-      return .failed
+    case .avicUnaccelerated(let offset, let write, _):
+      return avicUnaccelerated(
+        offset: offset, write: write, &p, &bus, backing: backing, effect: effect)
     case .exit(let record):
       switch record.reason {
       case .wait:
@@ -996,7 +1093,8 @@ public struct SVMGuestCpu {
   /// CPU, or `slice` TSC ticks have passed. The caller armed the run
   /// (`VirtualCpuState.begin`) and `bus` is the machine's.
   public mutating func run<P: SVMProcessor>(
-    _ p: inout P, bus: inout X64ApicBus, slice: UInt64, effect: (SVMGuestEffect) -> Void
+    _ p: inout P, bus: inout X64ApicBus, slice: UInt64,
+    avicBacking: X64AvicBackingMap? = nil, effect: (SVMGuestEffect) -> Void
   ) -> SVMRunOutcome {
     guard !failed else { return .failed }
     if systemDirty {
@@ -1079,7 +1177,7 @@ public struct SVMGuestCpu {
           eventError = UInt32(truncatingIfNeeded: interrupted >> 32)
         }
       }
-      let step = handle(&p, &bus, effect)
+      let step = handle(&p, &bus, backing: avicBacking, effect)
       if case .resume = step { continue }
       switch step {
       case .exit(let record, let length):
