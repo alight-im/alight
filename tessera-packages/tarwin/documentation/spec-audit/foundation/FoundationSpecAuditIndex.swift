@@ -13,7 +13,7 @@ enum FoundationSpecAuditIndex {
         DocText("Conversion contract").docHeading(1).tocID("conversion-contract")
 
         DocText(#"""
-        Each of §1–§18 is one page. The page title carries the source section title and status; a separate leading status node keeps that state visible before the fidelity note. The ledger body then follows in source order. No requirement audit, mechanism assessment, partial-mechanism assessment, evidence citation or unresolved gap is summarised, reordered or omitted.
+        Each of §1–§18 is one page. The page title carries the source section title and status; a separate leading status node keeps that state visible before the fidelity note. The ledger body then follows in source order. Every payload node carries its one-based ordinal and exact markdown source-line span as metadata, so a rendered requirement, mechanism, partial mechanism, evidence citation or unresolved gap can be traced directly to the rolling ledger. No requirement audit, mechanism assessment, partial-mechanism assessment, evidence citation or unresolved gap is summarised, reordered or omitted.
         """#)
 
         DocText(#"""
@@ -21,13 +21,13 @@ enum FoundationSpecAuditIndex {
         """#)
 
         DocText(#"""
-        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all eighteen pages, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all eighteen pages, every payload node carries the correct ordinal and markdown line-span metadata, every ledger bullet carries the correct typed DocKit list level and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
 
         DocText("Refresh verification").docHeading(1).tocID("refresh-verification")
 
         DocText(#"""
-        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; structural list-marker encoding is the only textual rewrite; inline markdown remains exact; every typed DocKit list level agrees with its zero-based audit metadata; the Swift parser accepts every page; the page bodies typecheck against the DocKit core once the source-only `@DocPage` extraction attribute is removed; and the dockit compiler ingests the shard in strict mode without warnings. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
+        A foundation refresh is accepted only when all of these checks pass together: the eighteen source headings map one-to-one to the eighteen page titles and statuses; each visible source span matches the heading boundaries in the markdown; every nonblank transformed ledger line equals the payload lines exactly and in order; no payload block is empty; structural list-marker encoding is the only textual rewrite; inline markdown remains exact; every typed DocKit list level agrees with its zero-based audit metadata; every payload node ordinal and source-line bounding span agrees with the markdown scan; the Swift parser accepts every page; the page bodies typecheck against the DocKit core once the source-only `@DocPage` extraction attribute is removed; and the dockit compiler ingests the shard in strict mode without warnings. A count match alone is insufficient because it cannot detect reordered evidence or a gap moved into the wrong section.
         """#)
 
         DocText(#"""
@@ -35,7 +35,7 @@ enum FoundationSpecAuditIndex {
         """#)
 
         DocText(#"""
-        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Every ledger bullet node is a `DocMarkdown` node with a typed one-based DocKit list level and also carries `audit-list-level` metadata recording its zero-based markdown nesting depth: `0` for a top-level audit entry, `1` for a first-level nested row and `2` for a second-level nested row. Renderers may ignore the redundant attributes; auditors can use them to detect drift without reparsing prose, and the pair of structural encodings keeps nesting recoverable even when a downstream extraction pipeline normalises either typed nodes or indentation.
+        The leading status node of every audit page carries machine-readable `audit-status` metadata (`informative`, `mechanism` or `partial`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Every payload node carries one-based `audit-node-index` metadata in page source scan order and `audit-node-source-lines` metadata naming its one-based inclusive markdown bounding span. Every ledger bullet node is a `DocMarkdown` node with a typed one-based DocKit list level and also carries `audit-list-level` metadata recording its zero-based markdown nesting depth: `0` for a top-level audit entry, `1` for a first-level nested row and `2` for a second-level nested row. Renderers may ignore the redundant attributes; auditors can use them to detect drift without reparsing prose, and the structural encodings keep ordering, provenance and nesting recoverable even when a downstream extraction pipeline normalises either typed nodes or indentation.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")
@@ -132,9 +132,10 @@ enum FoundationSpecAuditIndex {
 
         DocText("Conversion verification").docHeading(1).tocID("conversion-verification")
 
-        DocText(#"""
-        Tarwin foundation specification audit verification. DocKit path `tarwin/spec-audit/foundation/conversion-verification`. This shard-local page records the mechanical fidelity invariant, residue and provenance scans, parse and strict-extraction gates, checkpoint census and checkpoint result for §1–§18.
-        """#)
+        DocLink(
+            title: "Tarwin foundation specification audit verification. DocKit path `tarwin/spec-audit/foundation/conversion-verification`. This shard-local page records the mechanical fidelity invariant, residue and provenance scans, parse and strict-extraction gates, checkpoint census and checkpoint result for §1–§18.",
+            destination: "doc:tarwin/spec-audit/foundation/conversion-verification"
+        )
 
     }
 }

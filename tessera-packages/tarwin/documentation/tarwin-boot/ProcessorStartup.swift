@@ -39,10 +39,28 @@ enum ProcessorStartupDocumentation {
     transition only after all composition evidence agrees.
     """#)
 
+    DocText("Handoff processor hold").docHeading(1).tocID("entry-hold")
+    DocText(#"""
+    The firmware inventory answers which processors exist; it does not answer
+    the kernel-entry half of the contract. Before composition may admit a
+    startup controller, architecture code must already have converted fresh
+    handoff-time evidence into the one secondary-processor hold artifact:
+    PSCI power states on aarch64, authoritative startup-control state on x64
+    or SBI HSM hart states on rv64. The artifact is architecture-tagged and
+    carries the boot processor plus an immutable fingerprint of the complete
+    inventory order it interrogated. Composition admission compares that tag,
+    population and identity fingerprint with the inventory selected from the
+    immutable handoff and records the artifact exactly once. Startup admission
+    then refuses a missing artifact or a different boot processor before it
+    writes even one mutable startup-state byte. A later drive can therefore
+    never silently turn a machine whose secondaries were already running at
+    handoff into apparently exact startup evidence.
+    """#)
+
     DocText("Architecture mechanisms").docHeading(1).tocID("mechanisms")
     DocText(#"""
     x64 startup uses either INIT-SIPI-SIPI or the ACPI wakeup mailbox after
-    trampoline admission. aarch64 uses PSCI CPU_ON through the discovered PSC
+    trampoline admission. aarch64 uses PSCI CPU_ON through the discovered PSCI
     implementation. rv64 uses SBI HSM hart_start only after the HSM probe is
     admitted. Transport substitution, missing mechanism artifacts and entries
     outside the measured kernel image are refused before any doorbell or

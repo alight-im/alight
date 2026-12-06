@@ -11,7 +11,7 @@ enum SpecAudit07ImagesAndTheLoader {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 13729–14382. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 13729–14382. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "13729-14382")
@@ -32,6 +32,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "13731-13740")
 
         DocMarkdown(#"""
         Folded at 16204 (the change of 16186; read, not run), §7.1 and §7.5.
@@ -45,6 +47,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "13742-13749")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15932, 15934, 16146, 16157 and 16158; read,
@@ -60,6 +64,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "13751-13760")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15801; read, not run), §7.2 step 3.
@@ -77,6 +83,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "13762-13773")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15718; read, not run), §7.2 step 3.
@@ -93,6 +101,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "13775-13785")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15699; read, not run), §7.2 step 3.
@@ -106,6 +116,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "13788-13795")
 
         DocMarkdown(#"""
         Folded at 15604 (the change of 15601; read, not run), §7.2 step 3.
@@ -124,6 +136,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "13797-13809")
 
         DocMarkdown(#"""
         Folded at 15365 (the changes of 15298 and 15300; read, not run),
@@ -141,6 +155,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "13811-13822")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15272; read, not run), §7.4 with
@@ -158,6 +174,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "13825-13836")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15198, LD-156; read, not run), §7.2
@@ -174,6 +192,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "13839-13849")
 
         DocMarkdown(#"""
         Folded at 14593 (the change of 14558, IM-053; the focused linker test
@@ -191,6 +211,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "13852-13863")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13709, LD-149; read, not run), §7.2 step
@@ -208,6 +230,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "13865-13876")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13351; read, not run):
@@ -222,6 +246,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "13878-13886")
 
         DocMarkdown(#"""
         Folded at 13072 (the change of 13072; read, not run), the evidence side
@@ -238,6 +264,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "13888-13898")
 
         DocMarkdown(#"""
         §7.1, read at 2456: the profile is checked when an image is inspected.
@@ -251,6 +279,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "13899-13906")
 
         DocMarkdown(#"""
         §7.2 step 2: CPU features `TargetSupport.swift:114` (`TVISA-RT-0004`);
@@ -260,6 +290,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "13907-13910")
 
         DocMarkdown(#"""
         §7.2 step 1: train, expiry and signature admission
@@ -268,6 +300,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "13911-13913")
 
         DocMarkdown(#"""
         §7.2, §34.1 "Loader and code signing" on target:
@@ -286,6 +320,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "13914-13926")
 
         DocMarkdown(#"""
         §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
@@ -293,6 +329,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "13927-13928")
 
         DocMarkdown(#"""
         §7.3: dispatch selection and GPU entries
@@ -301,6 +339,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "13929-13931")
 
         DocMarkdown(#"""
         §7.5, §7.6: placement in 2^18 slots `tarboot/Sources/Tarboot/Placement.swift`
@@ -312,6 +352,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "13932-13937")
 
         DocMarkdown(#"""
         §7.4: compile-service role and sealed Code objects
@@ -323,6 +365,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "13938-13943")
 
         DocMarkdown(#"""
         Re-read at 2765. §7.1 rule 1 ("Type `ET_DYN`, little-endian, machine
@@ -409,6 +453,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "13944-14024")
 
         DocMarkdown(#"""
         Gaps: §7.4: no kernel path creates a `SealedCodeObject` or assigns the
@@ -438,6 +484,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "14025-14048")
 
         DocMarkdown(#"""
         Re-read at 5653, clause by clause, caller by caller. A caller is a
@@ -446,6 +494,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "14049-14051")
 
         DocMarkdown(#"""
         §7.1 rules 1 to 3 stand as cited above. Rule 2 ("`PT_GNU_RELRO`
@@ -463,6 +513,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "14052-14063")
 
         DocMarkdown(#"""
         §7.1, the notes. Note 1 ("BLAKE3-256 of the image without its
@@ -478,6 +530,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "14064-14073")
 
         DocMarkdown(#"""
         §7.2 step 1. `nativeImageExecutionAdmission`
@@ -507,6 +561,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "14074-14097")
 
         DocMarkdown(#"""
         §7.2 step 2: mechanism as cited; callers are those of step 1. The
@@ -515,6 +571,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "14098-14100")
 
         DocMarkdown(#"""
         §7.2 step 3, clause by clause.
@@ -641,6 +699,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "14101-14221")
 
         DocMarkdown(#"""
         §7.2 step 4 ("Registers the image's trap-site table and unwind
@@ -675,6 +735,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "14222-14250")
 
         DocMarkdown(#"""
         §7.2 step 5 ("Runs initializers in priority order on the process's
@@ -689,6 +751,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "14251-14259")
 
         DocMarkdown(#"""
         §7.2, last paragraph ("the kernel caches verified,
@@ -714,6 +778,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "14260-14279")
 
         DocMarkdown(#"""
         §7.3: stands as cited. The system-call range cited there
@@ -723,6 +789,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "14280-14283")
 
         DocMarkdown(#"""
         §7.4 ("Only the loader, the hypervisor ... and memory objects
@@ -737,6 +805,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "14284-14292")
 
         DocMarkdown(#"""
         §7.5 ("with no relocations other than relative relocations applied
@@ -749,6 +819,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "14293-14299")
 
         DocMarkdown(#"""
         §7.5 and §7.6, `tarboot`'s own copy. `tarboot` does not link
@@ -783,6 +855,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "14300-14328")
 
         DocMarkdown(#"""
         §7.6: stands as cited (`KernelPositions`,
@@ -792,6 +866,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "14329-14332")
 
         DocMarkdown(#"""
         Status stays Mechanism: every rule has code and host tests, and the
@@ -801,6 +877,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "14333-14336")
 
         DocMarkdown(#"""
         Read at 9418: the entry above on `CatalogImageProvider` (LD-145;
@@ -812,6 +890,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "14337-14342")
 
         DocMarkdown(#"""
         Folded at 12129 (the change of 12041; read, tests not run), §7.6's
@@ -829,6 +909,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "14344-14355")
 
         DocMarkdown(#"""
         Folded at 13079 (FZ-038, the change of 13078; read, the target not run),
@@ -848,6 +930,8 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "14357-14370")
 
         DocMarkdown(#"""
         Folded at 13119 (the change of 13118; read, test not run), §7.2 steps 3
@@ -864,5 +948,7 @@ enum SpecAudit07ImagesAndTheLoader {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "14372-14382")
     }
 }

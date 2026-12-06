@@ -219,9 +219,9 @@ struct CodeImageFixture: @unchecked Sendable {
         put(size, at + 32, 8)
       }
       let address = UInt64(Self.readOnlyDataRVA + 0x100)
-      header(1, ".tirtrap", 1, 2, address, UInt64(tables), 4)
-      header(2, ".eh_frame_hdr", 1, 2, address + 8, UInt64(tables + 8), 7)
-      header(3, ".eh_frame", 1, 2, address + 16, UInt64(tables + 16), 4)
+      header(1, ".eh_frame_hdr", 1, 2, address + 8, UInt64(tables + 8), 7)
+      header(2, ".eh_frame", 1, 2, address + 16, UInt64(tables + 16), 4)
+      header(3, ".tirtrap", 1, 2, address, UInt64(tables), 4)
       header(4, ".tirload", 1, 0, 0, UInt64(sectionAt), UInt64(section.count))
       let stringsName = name(".shstrtab")
       let at = sectionTableAt + 5 * 64

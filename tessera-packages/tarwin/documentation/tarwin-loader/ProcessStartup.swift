@@ -6,7 +6,7 @@ import DocKit
 enum TarwinProcessStartupGuide {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        Process startup is not the same event as image loading. Loading proves and writes bytes; startup is the first edge at which user-controlled control flow may exist. Tarwin therefore separates three kinds of evidence that must all be exact before `_tarwin_process_start` is published: the main thread's thread-pointer area must already exist, every process-main-thread initializer must have run in loader order, and the executable entry must be the signed fixed-tag local landing pad named by the startup ABI.
+        Process startup is not the same event as image loading. Loading proves and writes bytes; startup is the first edge at which user-controlled control flow may exist. Tarwin therefore separates four kinds of evidence that must all be exact before `_tarwin_process_start` is published: the main thread's thread-pointer area and descending stack must already exist, every process-main-thread initializer must have run in loader order, and the executable entry must be the signed fixed-tag local landing pad named by the startup ABI.
         """#)
 
         DocText("The thread-pointer area precedes user code").docHeading(1).tocID("thread-pointer-area")
@@ -17,6 +17,16 @@ enum TarwinProcessStartupGuide {
 
         DocText(#"""
         This ordering is security-relevant rather than ceremonial. A thread-local template may contain relocated pointers, so copying from the signed file would copy pre-relocation values. Copying from the process's written image data preserves the exact values the binding installer produced, while the protection proof refuses to source a template from executable or unwritten data. Scratch is zeroed after use because relocated pointers are process-local address evidence.
+        """#)
+
+        DocText("The initial stack is memory evidence").docHeading(1).tocID("initial-stack")
+
+        DocText(#"""
+        Initializers run on the process main thread, so they cannot be invoked before that thread has a stack. `ProcessMainThreadStack` creates one anonymous zero-filled object for the exact requested size (or the system default when the request is zero), rounds the size to whole user pages, and maps it read-write and non-executable with Tarwin's minimum 64 KiB inaccessible guard immediately below it. There is no accessible guard page inside the stack interval: `[stack.lowerBound, stack.upperBound)` is exactly the committed descending stack, and the initial stack pointer is its upper bound.
+        """#)
+
+        DocText(#"""
+        The placement base remains caller evidence because random user-address placement belongs to the section 13.9 memory owner. The stack operation nevertheless owns exact object lifetime: a refused layout, collision or mapping failure leaves neither object nor mapping, repeated preparation recognizes the same record rather than making a second stack, and teardown unmaps, revokes translations and destroys the anonymous object before erasing the record.
         """#)
 
         DocText("Initializers are invoked, not merely enumerated").docHeading(1).tocID("initializers")
@@ -50,7 +60,7 @@ enum TarwinProcessStartupGuide {
         """#)
 
         DocText(#"""
-        `prepareInitialThread` is the loader-memory composition edge. It makes or recognizes the thread area, drives initializers, and only then reads the executable's own installer slot for the immutable file, inspected image, binder machine and final protection plan used by `admitInitialProcessEntry`. Caller-supplied parallel evidence cannot therefore describe a different file or a speculative protection plan. Retry is exact rather than repeated startup: `.alreadyMade` supplies the same thread pointer and the initializer cursor resumes at the first record not consumed.
+        `prepareInitialThread` is the loader-memory composition edge. It makes or recognizes the thread area, then makes or recognizes the descending initial stack, drives initializers on that established thread-memory evidence, and only then reads the executable's own installer slot for the immutable file, inspected image, binder machine and final protection plan used by `admitInitialProcessEntry`. Caller-supplied parallel evidence cannot therefore describe a different file, a speculative protection plan or an unmapped startup stack. Retry is exact rather than repeated startup: `.alreadyMade` supplies the same thread pointer and stack ranges and the initializer cursor resumes at the first record not consumed.
         """#)
 
         DocText(#"""
@@ -64,7 +74,7 @@ enum TarwinProcessStartupGuide {
         """#)
 
         DocText(#"""
-        Failures remain in their owning domain. A malformed signed entry is `.noEntry`; an unfinished initializer sequence keeps startup admission closed; a thread-machine refusal leaves the same initializer first; an area-layout or template failure leaves no thread area. No layer repairs attacker input by reordering it, and no successful partial startup is visible to user code.
+        Failures remain in their owning domain. A malformed signed entry is `.noEntry`; an unfinished initializer sequence keeps startup admission closed; a thread-machine refusal leaves the same initializer first; an area-layout, template or stack failure leaves no partially constructed object; completed memory already published to the process record remains exact retry evidence. No layer repairs attacker input by reordering it, and no successful partial startup is visible to user code.
         """#)
     }
 }

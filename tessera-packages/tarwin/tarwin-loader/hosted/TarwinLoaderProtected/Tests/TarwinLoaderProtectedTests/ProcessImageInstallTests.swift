@@ -703,17 +703,21 @@ final class ProcessImageInstallTests: XCTestCase {
       let pins = InstallPins()
       let evidence = pins.buffer(process.images.count, firstEvidence)
       let area = pins.pointer(ProcessThreadArea())
+      let stack = pins.pointer(ProcessThreadStack())
       let scratch = pins.bytes(32)
       let areaBase: UInt64 = 1 << 41
+      let stackBase: UInt64 = 1 << 42
       var invoked: [ProcessImageInitializer] = []
       let prepared = process.installer.prepareInitialThread(
         process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
-        area: area, scratch: scratch, bootstrapChannel: 0x51
+        area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
+        stack: stack, scratch: scratch, bootstrapChannel: 0x51
       ) { initializer in
         // If startup ordering regressed, user code could run before the
         // main-thread control block exists. The invoke edge observes the
         // already-made area for every initializer.
         XCTAssertTrue(area.pointee.isMade)
+        XCTAssertTrue(stack.pointee.isMade)
         invoked.append(initializer)
         return true
       }
@@ -729,6 +733,11 @@ final class ProcessImageInstallTests: XCTestCase {
       XCTAssertTrue(invoked.allSatisfy { $0.typeTag == 0xd441_5060 })
       XCTAssertEqual(initial.threadPointer, area.pointee.threadPointer)
       XCTAssertEqual(try process.word(initial.threadPointer), initial.threadPointer)
+      XCTAssertEqual(initial.stack, stack.pointee.range)
+      XCTAssertEqual(initial.guardRange, stack.pointee.guardRange)
+      XCTAssertNotNil(process.state.space.pointee.lookup(initial.stack.lowerBound, write: true, execute: false))
+      XCTAssertNil(process.state.space.pointee.lookup(initial.stack.lowerBound, write: false, execute: true))
+      XCTAssertNil(process.state.space.pointee.queryMapping(initial.guardRange.lowerBound))
 
       XCTAssertEqual(initial.entry.pc, executableBase + 0x4010)
       XCTAssertEqual(initial.entry.argument, 0x51)
@@ -744,7 +753,8 @@ final class ProcessImageInstallTests: XCTestCase {
       // cursor runs nothing again.
       let retried = process.installer.prepareInitialThread(
         process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
-        area: area, scratch: scratch, bootstrapChannel: 0x51
+        area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
+        stack: stack, scratch: scratch, bootstrapChannel: 0x51
       ) { initializer in
         invoked.append(initializer)
         return true
@@ -758,7 +768,8 @@ final class ProcessImageInstallTests: XCTestCase {
       XCTAssertEqual(
         process.installer.prepareInitialThread(
           process: &process.images, executable: 0, imageScratch: evidence, base: areaBase,
-          area: area, scratch: scratch, bootstrapChannel: 0x51
+          area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
+          stack: stack, scratch: scratch, bootstrapChannel: 0x51
         ) { _ in true },
         .executableNotLaunched)
 

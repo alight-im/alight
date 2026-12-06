@@ -11,7 +11,7 @@ enum SpecAudit05HardwareRequirements {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 12042–12689. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 12042–12689. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "12042-12689")
@@ -33,6 +33,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "12044-12054")
 
         DocMarkdown(#"""
         Folded at 16204 (the change of 16183; read, not run), §5.2's hosted
@@ -45,6 +47,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "12056-12062")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15922, 15932, 15934, 15993 and 16002; read,
@@ -63,6 +67,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "12064-12076")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15854, AA-085; read, not run), the
@@ -82,6 +88,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "12078-12091")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15760, AR-076; read, not run), §5.1
@@ -100,6 +108,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "12093-12105")
 
         DocMarkdown(#"""
         Folded at 15432 (the changes of 15329, 15341 and 15357; read, not
@@ -120,6 +130,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "12108-12122")
 
         DocMarkdown(#"""
         Folded at 15319 (the change of 15241; read, not run), §5.1 x64. The
@@ -141,6 +153,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "12124-12139")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15184, with the decision-number repair
@@ -158,6 +172,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "12142-12153")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13748, AA-077; read, not run): aarch64
@@ -173,6 +189,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "12155-12164")
 
         DocMarkdown(#"""
         Feature discovery exists per architecture (`tarwin-arch-aarch64`,
@@ -181,6 +199,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "12166-12168")
 
         DocMarkdown(#"""
         §5.1 ("A system whose CPUs do not all meet the mandatory column is not
@@ -207,6 +227,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "12169-12189")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2604. This entry said until then that
@@ -217,6 +239,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "12190-12194")
 
         DocMarkdown(#"""
         §5.1, every CPU from its own registers:
@@ -237,6 +261,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "12195-12209")
 
         DocMarkdown(#"""
         §5.2, every row: `admitsPlatform` (`Platform.swift:52`) refuses
@@ -255,6 +281,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "12210-12222")
 
         DocMarkdown(#"""
         §5.1 rv64: the raw payload admits every hart through
@@ -275,6 +303,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "12223-12237")
 
         DocMarkdown(#"""
         §5.1 x64: the x64 application (`tarboot/uefi/x64`, BO-069) admits
@@ -292,6 +322,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "12238-12249")
 
         DocMarkdown(#"""
         §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"), BO-072: tarboot's rv64
@@ -311,6 +343,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "12250-12263")
 
         DocMarkdown(#"""
         **Gap, §5.2 SoC path:** on the SoC payload the IOMMU, verified-boot
@@ -326,6 +360,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "12264-12273")
 
         DocMarkdown(#"""
         §5.2 ("A device not behind an IOMMU is never given to a driver"), read
@@ -339,6 +375,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "12274-12281")
 
         DocMarkdown(#"""
         **Gap, §5.3 ("Tarwin exposes the hardware facts that policy reads
@@ -350,12 +388,16 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "12282-12287")
 
         DocMarkdown(#"""
         Gap: no run on a reference device (§5.2, §5.3).
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "12288-12288")
 
         DocMarkdown(#"""
         Folded at 4111 (AH-045, the change of 3886; read, tests not run),
@@ -370,6 +412,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "12289-12297")
 
         DocMarkdown(#"""
         Folded at 4254 (AH-046, the change of 4236; read, tests not run),
@@ -384,6 +428,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "12298-12306")
 
         DocMarkdown(#"""
         Folded at 4581 (AH-048, the change of 4542; read, tests not run):
@@ -400,6 +446,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "12307-12317")
 
         DocMarkdown(#"""
         Re-read clause by clause at 5363 (last at 2604). What the entries
@@ -408,6 +456,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "12319-12321")
 
         DocMarkdown(#"""
         Moved, not changed: the SoC payloads' platform admission is now
@@ -418,6 +468,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "12322-12326")
 
         DocMarkdown(#"""
         Root of trust, closed in code by BO-080: the payload opens a TPM
@@ -434,6 +486,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "12327-12337")
 
         DocMarkdown(#"""
         §5.1, kernel side: unchanged. `supportsTarwin` of a processor set
@@ -443,6 +497,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "12338-12341")
 
         DocMarkdown(#"""
         **§5.1, the column "Used when present", read feature by feature
@@ -452,6 +508,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "12342-12345")
 
         DocMarkdown(#"""
         aarch64. Used by architecture code: MTE2 and MTE3
@@ -475,6 +533,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "12346-12363")
 
         DocMarkdown(#"""
         x64. Used: LA57 (`CPUStart.swift`, `InitialState.swift`), PKS
@@ -532,6 +592,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "12364-12415")
 
         DocMarkdown(#"""
         rv64. Used: Sv57 (`AddressSpaceID.swift`, `InitialState.swift`).
@@ -541,6 +603,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "12416-12419")
 
         DocMarkdown(#"""
         §5.1 ("except where section 12.8 allows otherwise"): section 12.8
@@ -556,6 +620,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "12420-12429")
 
         DocMarkdown(#"""
         §5.2 ("A device not behind an IOMMU is never given to a driver"):
@@ -569,6 +635,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "12430-12437")
 
         DocMarkdown(#"""
         §5.3 (`System.info`): the gap above is narrowed. The hosted kernel
@@ -583,12 +651,16 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "12438-12446")
 
         DocMarkdown(#"""
         Status stays Partial.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "12447-12447")
 
         DocMarkdown(#"""
         Folded at 5363 (AH-051, the change of 5338; read, tests not run),
@@ -608,6 +680,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "12448-12461")
 
         DocMarkdown(#"""
         Folded at 5495 (AH-052, the change of 5432; read, tests not run),
@@ -639,6 +713,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "12463-12488")
 
         DocMarkdown(#"""
         Worked on for aarch64 (AA-065; `HardwareEntropyTests` run here, 18
@@ -655,6 +731,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "12490-12500")
 
         DocMarkdown(#"""
         Folded at 7724 (AH-060, the change of 7551; `FirmwareACPITests`
@@ -669,6 +747,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "12502-12510")
 
         DocMarkdown(#"""
         The tests read the tables back with a reader of their own
@@ -679,6 +759,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "12511-12515")
 
         DocMarkdown(#"""
         **Standing:** `acpiTables` has no caller outside its tests. No
@@ -689,6 +771,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "12516-12520")
 
         DocMarkdown(#"""
         Folded at 7912 (AH-061, the change of 7856; read, tests run), §5.2
@@ -703,6 +787,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "12522-12530")
 
         DocMarkdown(#"""
         It keeps the compound device identifier inside the part and
@@ -717,6 +803,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "12531-12539")
 
         DocMarkdown(#"""
         Run here: `SecureElementTests` (15 passed). Its benchmark is
@@ -725,6 +813,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "12540-12542")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AH-061 and recorded here: the
@@ -738,6 +828,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "12543-12550")
 
         DocMarkdown(#"""
         **Standing:** the only code that speaks to the mailbox is the
@@ -752,6 +844,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "12551-12559")
 
         DocMarkdown(#"""
         Folded at 9959 (AX-061; read; `EagerAPXStateTests` run here, 5
@@ -786,6 +880,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "12561-12589")
 
         DocMarkdown(#"""
         Read at 9959 (AA-065; `HardwareEntropyTests` run here, 17
@@ -801,6 +897,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "12590-12599")
 
         DocMarkdown(#"""
         Folded at 11326 (AH-075, the change of 11275; read, tests not run),
@@ -817,6 +915,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "12601-12611")
 
         DocMarkdown(#"""
         Folded at 11387 (AH-077, the change of 11383; read, tests not run),
@@ -836,6 +936,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "12613-12626")
 
         DocMarkdown(#"""
         Folded at 12129 (BO-088, the change of 12077; read, tests not run),
@@ -855,6 +957,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "12628-12641")
 
         DocMarkdown(#"""
         Folded at 12537 (IM-044, the change of 12471; read, no image run),
@@ -877,6 +981,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "12643-12659")
 
         DocMarkdown(#"""
         Folded at 13157 (AX-068, the change of 13157; read, tests not run),
@@ -895,6 +1001,8 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "12661-12673")
 
         DocMarkdown(#"""
         Folded at 13247 (AR-068, the change of 13247; read, tests and probe not
@@ -915,5 +1023,7 @@ enum SpecAudit05HardwareRequirements {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "12675-12689")
     }
 }

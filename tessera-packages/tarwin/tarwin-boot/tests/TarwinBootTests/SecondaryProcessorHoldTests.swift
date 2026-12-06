@@ -30,6 +30,28 @@ private func withSingleProcessor<T>(_ body: (UnsafeBufferPointer<FirmwareProcess
   }
 }
 
+@Test func holdArtifactsDistinguishSameSizedInventorySubstitution() {
+  let first = [
+    FirmwareProcessor(hardwareID: 11, acpiUID: 11),
+    FirmwareProcessor(hardwareID: 22, acpiUID: 22),
+  ]
+  let substituted = [
+    FirmwareProcessor(hardwareID: 11, acpiUID: 11),
+    FirmwareProcessor(hardwareID: 33, acpiUID: 33),
+  ]
+  first.withUnsafeBufferPointer { firstInventory in
+    substituted.withUnsafeBufferPointer { substitutedInventory in
+      let firstHold = admitX64ApplicationProcessorHold(
+        inventory: firstInventory, bootHardwareID: 11,
+        startState: { $0 == 11 ? .running : .notStarted })
+      let substitutedHold = admitX64ApplicationProcessorHold(
+        inventory: substitutedInventory, bootHardwareID: 11,
+        startState: { $0 == 11 ? .running : .notStarted })
+      #expect(firstHold != nil && substitutedHold != nil && firstHold != substitutedHold)
+    }
+  }
+}
+
 @Test func x64AndRV64HoldProofsCarryOnlyAdmittedInventoryEvidence() {
   withSingleProcessor { inventory in
     let x64 = admitX64ApplicationProcessorHold(inventory: inventory, bootHardwareID: 0) { id in

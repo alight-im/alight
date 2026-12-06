@@ -11,7 +11,7 @@ enum SpecAudit17TimeAndTimers {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 20987–21643. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 20987–21643. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "20987-21643")
@@ -33,6 +33,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "20989-20999")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16175 and 16179; read, not run), §17.2.
@@ -44,6 +46,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "21001-21006")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15897, 16079 and 16147; read, not run),
@@ -59,6 +63,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "21008-21017")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15654, 15688 and 15693; read, not
@@ -78,6 +84,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "21019-21032")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15576; read, not run), §17.1. The
@@ -88,6 +96,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "21034-21038")
 
         DocMarkdown(#"""
         Folded at 15526 (the change of 15507; read, not run), §17.1. The
@@ -101,6 +111,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "21040-21047")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15347; read, not run), §17.2. The
@@ -117,6 +129,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "21049-21059")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15310, TS-160; read, not run), §17.1.
@@ -130,6 +144,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "21061-21068")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13714; read, not run): the timer table's
@@ -142,6 +158,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "21071-21077")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13618; read, not run): the native
@@ -159,6 +177,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "21079-21090")
 
         DocMarkdown(#"""
         §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -166,6 +186,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "21092-21093")
 
         DocMarkdown(#"""
         §17.2: slack and wake timers `OneShotTimers.swift:53`, `:235`.
@@ -179,6 +201,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "21094-21101")
 
         DocMarkdown(#"""
         Re-read at 2443, no new gap in the mechanism: the five clocks
@@ -191,6 +215,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "21102-21108")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 2839. The citations
@@ -203,6 +229,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "21109-21115")
 
         DocMarkdown(#"""
         **Gap, §17.2 rule 1 ("Timer objects fire at a deadline on a clock"):**
@@ -228,6 +256,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "21116-21135")
 
         DocMarkdown(#"""
         **Gap, §17.2 rule 1 ("a slack the caller states or the thread's QoS
@@ -243,6 +273,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "21136-21145")
 
         DocMarkdown(#"""
         §17.2 rule 1 ("coalesces timers within their slack"): `TimerTable`
@@ -254,6 +286,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "21146-21151")
 
         DocMarkdown(#"""
         **Gap, §17.2 rule 2 ("Timers marked as wake sources wake the system
@@ -267,6 +301,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "21152-21159")
 
         DocMarkdown(#"""
         §17.2 rule 2 ("others are deferred while the system sleeps"):
@@ -276,6 +312,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "21160-21163")
 
         DocMarkdown(#"""
         **Gap, §17.1 (`Monotonic` "not advancing during system sleep",
@@ -290,6 +328,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "21164-21172")
 
         DocMarkdown(#"""
         **Gap, §17.1 ("set only by the time service through the `Clock`
@@ -307,6 +347,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "21173-21184")
 
         DocMarkdown(#"""
         **Gap, §17.1 ("calibrated at boot against the firmware-reported
@@ -318,6 +360,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "21185-21190")
 
         DocMarkdown(#"""
         **Gap, §17.1 ("Every process maps the kernel time page"):** the
@@ -328,6 +372,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "21191-21195")
 
         DocMarkdown(#"""
         `ThreadCpu`, `ProcessCpu`: `Time.read` takes the five selectors
@@ -339,6 +385,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "21196-21201")
 
         DocMarkdown(#"""
         Status changed from Mechanism to Partial: rule 1's class slack and
@@ -346,6 +394,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "21202-21203")
 
         DocMarkdown(#"""
         §17.1 at 3575 (AH-044, folded at 3607; read, tests not run). The
@@ -364,6 +414,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "21204-21216")
 
         DocMarkdown(#"""
         §17.1, §17.2 at 3636 (IP-071, folded at 3717; `TimerClockTests` run
@@ -383,6 +435,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "21218-21231")
 
         DocMarkdown(#"""
         No source outside the tests calls `systemSlept`, reads
@@ -400,6 +454,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "21232-21243")
 
         DocMarkdown(#"""
         Two clocks only. A timer object is Monotonic or Boot, as
@@ -409,6 +465,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "21244-21247")
 
         DocMarkdown(#"""
         The class slack of rule 1 (open question 19) and the gaps of §17.1
@@ -418,6 +476,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "21248-21251")
 
         DocMarkdown(#"""
         §17.2 at 4299 (IP-073, folded at 4400; `TimerSpaceTests` run here,
@@ -448,6 +508,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "21253-21277")
 
         DocMarkdown(#"""
         No source outside the tests constructs a `KernelTimerSpace` or
@@ -460,6 +522,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "21278-21284")
 
         DocMarkdown(#"""
         IP-073 states one itself: timers armed through a port's submission
@@ -468,6 +532,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "21285-21287")
 
         DocMarkdown(#"""
         The class slack of rule 1 (open question 19) is unchanged: the
@@ -475,6 +541,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "21288-21289")
 
         DocMarkdown(#"""
         §17.1 at 4470 (TS-126 to TS-129; `TarwinTimeHostedTests` run here, 16
@@ -485,6 +553,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "21291-21295")
 
         DocMarkdown(#"""
         "calibrated at boot against the firmware-reported frequency and,
@@ -499,6 +569,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "21296-21304")
 
         DocMarkdown(#"""
         One `Monotonic` on every CPU: `CounterExchange`
@@ -509,6 +581,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "21305-21309")
 
         DocMarkdown(#"""
         `Monotonic` "not advancing during system sleep", `Boot` "including
@@ -517,6 +591,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "21310-21312")
 
         DocMarkdown(#"""
         UTC "set only by the time service through the `Clock` resource":
@@ -532,6 +608,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "21313-21322")
 
         DocMarkdown(#"""
         §17.2 rule 2 at 4518 (TS-130; `TimerObjectSleepTests` run here, 3
@@ -568,6 +646,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "21323-21353")
 
         DocMarkdown(#"""
         §17.1 at 5293 (TS-131; `BootCalibrationTests` run here, 12 tests and
@@ -588,6 +668,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "21354-21368")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 5284, last re-read at
@@ -598,6 +680,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "21369-21373")
 
         DocMarkdown(#"""
         **§17.1 ("Sources are the architectural counters ... calibrated at
@@ -615,6 +699,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "21374-21385")
 
         DocMarkdown(#"""
         No second reference. The calibration procedure of the kernel
@@ -629,6 +715,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "21386-21394")
 
         DocMarkdown(#"""
         On aarch64 the counter read is `CNTPCT_EL0`
@@ -645,6 +733,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "21395-21405")
 
         DocMarkdown(#"""
         The clock is the boot processor's alone: no `CounterExchange`
@@ -652,6 +742,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "21406-21407")
 
         DocMarkdown(#"""
         **§17.1 (`Monotonic`, `Boot`, `UTC`)**: the composition's clock is
@@ -670,6 +762,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "21408-21420")
 
         DocMarkdown(#"""
         **§17.1 ("Every process maps the kernel time page")**: unchanged.
@@ -682,6 +776,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "21421-21427")
 
         DocMarkdown(#"""
         `ThreadCpu`, `ProcessCpu`: unchanged. `TimeCallClock` has the hosted
@@ -691,6 +787,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "21428-21431")
 
         DocMarkdown(#"""
         **§17.2 rule 3 ("Deadline timers are programmed on the per-CPU
@@ -709,6 +807,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "21432-21444")
 
         DocMarkdown(#"""
         Only the slice end is ever programmed: `reschedule` passes
@@ -722,6 +822,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "21445-21452")
 
         DocMarkdown(#"""
         The rv64 composition enables the comparator with no check of its
@@ -735,6 +837,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "21453-21460")
 
         DocMarkdown(#"""
         §17.2 rule 1 (class slack): unchanged. `timerTolerance(forSchedulingClass:)`
@@ -743,6 +847,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "21461-21463")
 
         DocMarkdown(#"""
         §17.2 rule 2 (wake sources): the fold exists in three places
@@ -755,12 +861,16 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "21464-21470")
 
         DocMarkdown(#"""
         Status stays Partial.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "21471-21471")
 
         DocMarkdown(#"""
         §17.1 at 5319 (TS-132; `AcpiReferenceTimerLookupTests`,
@@ -791,6 +901,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "21472-21496")
 
         DocMarkdown(#"""
         Folded at 8572 (EX-164 to EX-166, the change of 8462; read,
@@ -804,6 +916,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "21498-21505")
 
         DocMarkdown(#"""
         `KernelClockSpace`
@@ -818,6 +932,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "21506-21514")
 
         DocMarkdown(#"""
         "set only by the time service through the `Clock` resource":
@@ -832,6 +948,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "21515-21523")
 
         DocMarkdown(#"""
         Read against the second sentence: the 500 ppm bound is the
@@ -843,6 +961,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "21524-21529")
 
         DocMarkdown(#"""
         **Gaps that stand.** `KernelClockSpace` and `KernelTimeContext`
@@ -858,6 +978,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "21530-21539")
 
         DocMarkdown(#"""
         Folded at 9247 (AH-068, the change of 9247; read), §17.1 ("calibrated
@@ -880,6 +1002,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "21540-21556")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AH-068: the comparators raise
@@ -891,6 +1015,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "21557-21562")
 
         DocMarkdown(#"""
         **Gap that stands.** `tarwin-arch-hosted` does not depend on
@@ -907,6 +1033,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "21563-21573")
 
         DocMarkdown(#"""
         Folded at 9418 (LT-041 and AC-044, the changes of 9268 and 9295;
@@ -918,6 +1046,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "21574-21579")
 
         DocMarkdown(#"""
         LibTessera has the three calls as typed methods (`clockStep`,
@@ -930,6 +1060,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "21580-21586")
 
         DocMarkdown(#"""
         The conformance guest's System calls suite composes `TimeCalls`,
@@ -943,6 +1075,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "21587-21594")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AC-044: a scenario's process
@@ -954,6 +1088,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "21595-21600")
 
         DocMarkdown(#"""
         **Gaps that stand.** No time service exists: no source outside
@@ -967,6 +1103,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "21601-21608")
 
         DocMarkdown(#"""
         Folded at 12129 (LT-049, the change of 12055; read and filtered test run here,
@@ -982,6 +1120,8 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "21610-21619")
 
         DocMarkdown(#"""
         Re-read at 12750, narrowly, §17.2 rule 1's slack path after 12279
@@ -1010,5 +1150,7 @@ enum SpecAudit17TimeAndTimers {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "21621-21643")
     }
 }

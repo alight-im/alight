@@ -450,18 +450,46 @@ private final class CompositionACPIInventoryScratch {
   }
 }
 
+/// Admit the x64 handoff hold artifact over an already-admitted processor
+/// inventory prefix. The closure models the live boot-time evidence required
+/// by §6.6: the boot processor is running and every application processor is
+/// still unstarted. Composition admission is checked separately so tests can
+/// distinguish artifact-construction failure from substitution evidence.
+private func admitCompositionX64SecondaryHold(
+  into composition: inout EarlyBootComposition,
+  processors: UnsafeBufferPointer<FirmwareProcessor>
+) -> Bool {
+  guard let hold = admitX64ApplicationProcessorHold(
+    inventory: processors, bootHardwareID: 11,
+    startState: { $0 == 11 ? .running : .notStarted })
+  else { return false }
+  if case .success = composition.admitSecondaryProcessorHold(.x64(hold)) { return true }
+  return false
+}
+
 private func admitCompositionACPIInventory(
   fixture: CompositionFixture,
   into composition: inout EarlyBootComposition,
   scratch: CompositionACPIInventoryScratch,
-  memory: HostBytes? = nil
+  memory: HostBytes? = nil,
+  admitHold: Bool = true
 ) -> EarlyBootCompositionFailure? {
   let memory = memory ?? compositionACPIMemory()
   var failure: EarlyBootCompositionFailure?
+  var count = 0
   fixture.map.withUnsafeBytes { map in
-    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+    switch composition.admitACPIProcessorInventory(
       memory, family: .x64, into: scratch.storage, map: map, at: fixture.mapAddress)
-    { failure = exact }
+    {
+    case .failure(let exact): failure = exact
+    case .success(let admitted): count = admitted
+    }
+  }
+  if failure == nil && admitHold && count > 0 {
+    let processors = UnsafeBufferPointer(rebasing: scratch.storage[..<count])
+    if !admitCompositionX64SecondaryHold(into: &composition, processors: processors) {
+      failure = .secondaryProcessorHoldInventoryMismatch
+    }
   }
   admitCompositionTrampoline(&composition)
   return failure
@@ -1856,6 +1884,18 @@ private final class CompositionDeviceTreeInventoryScratch {
   deinit { storage.deallocate() }
 }
 
+private func admitCompositionAArch64SecondaryHold(
+  into composition: inout EarlyBootComposition,
+  processors: UnsafeBufferPointer<FirmwareProcessor>
+) -> Bool {
+  guard let hold = admitAArch64SecondaryCPUHold(
+    inventory: processors, bootHardwareID: 0, packedPSCIVersion: 0x0001_0001,
+    powerState: { $0 == 0 ? .on : .off })
+  else { return false }
+  if case .success = composition.admitSecondaryProcessorHold(.aarch64(hold)) { return true }
+  return false
+}
+
 private func admitCompositionDeviceTreeInventory(
   fixture: CompositionFixture,
   into composition: inout EarlyBootComposition,
@@ -1863,11 +1903,21 @@ private func admitCompositionDeviceTreeInventory(
   memory: HostBytes? = nil
 ) -> EarlyBootCompositionFailure? {
   var failure: EarlyBootCompositionFailure?
+  var count = 0
   fixture.map.withUnsafeBytes { map in
-    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+    switch composition.admitDeviceTreeProcessorInventory(
       memory ?? compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
       map: map, at: fixture.mapAddress)
-    { failure = exact }
+    {
+    case .failure(let exact): failure = exact
+    case .success(let admitted): count = admitted
+    }
+  }
+  if failure == nil && count > 0 {
+    let processors = UnsafeBufferPointer(rebasing: scratch.storage[..<count])
+    if !admitCompositionAArch64SecondaryHold(into: &composition, processors: processors) {
+      failure = .secondaryProcessorHoldInventoryMismatch
+    }
   }
   if failure == nil {
     failure = admitCompositionKernelImage(fixture, into: &composition)
@@ -1985,6 +2035,9 @@ private func publishARMCompositionPopulation(
     FirmwareProcessor(hardwareID: 0, acpiUID: 0),
     FirmwareProcessor(hardwareID: 1, acpiUID: 1),
   ]
+  inventory.withUnsafeBufferPointer { processors in
+    #expect(admitCompositionAArch64SecondaryHold(into: &composition, processors: processors))
+  }
   #expect(publishARMCompositionPopulation(inventory: inventory, composition: &composition) == nil)
 }
 
@@ -2869,6 +2922,18 @@ private func admitCompositionHSM(
   return nil
 }
 
+private func admitCompositionRV64SecondaryHold(
+  into composition: inout EarlyBootComposition,
+  processors: UnsafeBufferPointer<FirmwareProcessor>
+) -> Bool {
+  guard let hold = admitRV64SecondaryHartHold(
+    inventory: processors, bootHardwareID: 0,
+    hartStatus: { $0 == 0 ? .started : .stopped })
+  else { return false }
+  if case .success = composition.admitSecondaryProcessorHold(.rv64(hold)) { return true }
+  return false
+}
+
 private func admitCompositionRV64TreeInventory(
   fixture: CompositionFixture,
   into composition: inout EarlyBootComposition,
@@ -2876,11 +2941,21 @@ private func admitCompositionRV64TreeInventory(
   memory: HostBytes? = nil
 ) -> EarlyBootCompositionFailure? {
   var failure: EarlyBootCompositionFailure?
+  var count = 0
   fixture.map.withUnsafeBytes { map in
-    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+    switch composition.admitDeviceTreeProcessorInventory(
       memory ?? compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage,
       map: map, at: fixture.mapAddress)
-    { failure = exact }
+    {
+    case .failure(let exact): failure = exact
+    case .success(let admitted): count = admitted
+    }
+  }
+  if failure == nil && count > 0 {
+    let processors = UnsafeBufferPointer(rebasing: scratch.storage[..<count])
+    if !admitCompositionRV64SecondaryHold(into: &composition, processors: processors) {
+      failure = .secondaryProcessorHoldInventoryMismatch
+    }
   }
   if failure == nil {
     failure = admitCompositionKernelImage(fixture, into: &composition)
@@ -4862,4 +4937,127 @@ private final class CompositionUARTMock: UART16550Registers {
     }
   }
   #expect(!composition.acpiSerialConsoleEvidenceAdmitted)
+}
+
+private func compositionX64Hold(
+  _ inventory: [FirmwareProcessor], bootHardwareID: UInt64 = 11
+) -> X64ApplicationProcessorHold? {
+  inventory.withUnsafeBufferPointer { processors in
+    admitX64ApplicationProcessorHold(
+      inventory: processors, bootHardwareID: bootHardwareID,
+      startState: { $0 == bootHardwareID ? .running : .notStarted })
+  }
+}
+
+@Test func secondaryProcessorHoldRequiresTheImmutableHandoffFirst() throws {
+  var composition = EarlyBootComposition()
+  let hold = try #require(compositionX64Hold(compositionInventory()))
+  if case .failure(let failure) = composition.admitSecondaryProcessorHold(.x64(hold)) {
+    #expect(failure == .ordering(.handoffNotAdmitted))
+  } else {
+    Issue.record("a hold artifact was admitted before the immutable handoff")
+  }
+  #expect(composition.secondaryProcessorHoldEvidence == nil)
+}
+
+@Test func startupControllerAdmissionRequiresSecondaryHoldBeforeAnyWrite() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(
+      fixture: fixture, into: &composition, scratch: scratch, admitHold: false) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  compositionInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      if case .failure(let failure) = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        bootHardwareID: 11)
+      {
+        #expect(failure == .secondaryProcessorHoldNotAdmitted)
+      } else {
+        Issue.record("startup control was admitted without entry hold evidence")
+      }
+    }
+  }
+  #expect(states.allSatisfy { $0 == 0 })
+}
+
+@Test func secondaryProcessorHoldBindsTheAdmittedInventoryExactlyOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(
+      fixture: fixture, into: &composition, scratch: scratch, admitHold: false) == nil)
+  let hold = try #require(compositionX64Hold(compositionInventory()))
+  if case .failure(let failure) = composition.admitSecondaryProcessorHold(.x64(hold)) {
+    Issue.record("the matching hold artifact was refused: \(failure)")
+  }
+  #expect(composition.secondaryProcessorHoldEvidence == .x64(hold))
+  if case .failure(let failure) = composition.admitSecondaryProcessorHold(.x64(hold)) {
+    #expect(failure == .secondaryProcessorHoldAlreadyAdmitted)
+  } else {
+    Issue.record("a second hold artifact replaced immutable entry evidence")
+  }
+}
+
+@Test func secondaryProcessorHoldRejectsPopulationAndIdentitySubstitution() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(
+      fixture: fixture, into: &composition, scratch: scratch, admitHold: false) == nil)
+
+  let oneProcessorHold = try #require(
+    compositionX64Hold([FirmwareProcessor(hardwareID: 11, acpiUID: 11)]))
+  if case .failure(let failure) = composition.admitSecondaryProcessorHold(.x64(oneProcessorHold)) {
+    #expect(
+      failure == .secondaryProcessorHoldPopulationMismatch(
+        holdProcessors: 1, admittedProcessors: compositionInventory().count))
+  } else {
+    Issue.record("a one-processor hold covered a two-processor machine")
+  }
+
+  let substituted = [
+    FirmwareProcessor(hardwareID: 11, acpiUID: 11),
+    FirmwareProcessor(hardwareID: 33, acpiUID: 33),
+  ]
+  let substitutedHold = try #require(compositionX64Hold(substituted))
+  if case .failure(let failure) = composition.admitSecondaryProcessorHold(.x64(substitutedHold)) {
+    #expect(failure == .secondaryProcessorHoldInventoryMismatch)
+  } else {
+    Issue.record("a substituted inventory became the machine's hold evidence")
+  }
+  #expect(composition.secondaryProcessorHoldEvidence == nil)
+}
+
+@Test func startupControllerRejectsADifferentBootProcessorWithoutWriting() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(
+      fixture: fixture, into: &composition, scratch: scratch) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  compositionInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      if case .failure(let failure) = composition.admitStartupController(
+        family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+        bootHardwareID: 22)
+      {
+        #expect(
+          failure == .secondaryProcessorHoldBootMismatch(
+            holdBootHardwareID: 11, startupBootHardwareID: 22))
+      } else {
+        Issue.record("startup control replaced the entry evidence's boot processor")
+      }
+    }
+  }
+  #expect(states.allSatisfy { $0 == 0 })
 }

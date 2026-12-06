@@ -11,7 +11,7 @@ enum SpecAudit14KernelMemoryAllocation {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 19131–19611. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 19131–19611. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "19131-19611")
@@ -28,6 +28,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "19133-19138")
 
         DocMarkdown(#"""
         Folded at 13072 (the change of 12998; read, not run), the evidence side
@@ -42,6 +44,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "19140-19148")
 
         DocMarkdown(#"""
         §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
@@ -49,6 +53,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "19149-19150")
 
         DocMarkdown(#"""
         §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
@@ -57,6 +63,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "19151-19153")
 
         DocMarkdown(#"""
         §14.4 ("the page allocator is a buddy allocator"): the memory-object
@@ -66,6 +74,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "19154-19157")
 
         DocMarkdown(#"""
         Since MM-236 the boot-reserve half of the page allocator is not limited
@@ -90,6 +100,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "19158-19176")
 
         DocMarkdown(#"""
         §14.2 ("Virtual address ranges given to a zone are never reused by another
@@ -102,6 +114,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "19177-19183")
 
         DocMarkdown(#"""
         §14.1, §14.5: the object table's pointer index and the job ledger cost
@@ -109,6 +123,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "19184-19185")
 
         DocMarkdown(#"""
         Re-read at 2443. §14.1: all ten entry points exist by name
@@ -120,6 +136,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "19186-19191")
 
         DocMarkdown(#"""
         §14.5 ("jetsam (section 13.10) runs in its own kernel thread"): the
@@ -141,6 +159,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "19192-19207")
 
         DocMarkdown(#"""
         **Gap, §14.1** ("The Swift kernel profile's allocation operations lower to
@@ -149,6 +169,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "19208-19210")
 
         DocMarkdown(#"""
         Re-read at 2501. §14.1 "`type` … never zero": a zero type identifier is
@@ -163,6 +185,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "19211-19219")
 
         DocMarkdown(#"""
         §14.5 ("`Sleepable` allocations wait for reclamation"): the wait is
@@ -182,6 +206,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "19220-19233")
 
         DocMarkdown(#"""
         §14 as a whole, the heap a kernel starts (MM-215, MM-216):
@@ -212,6 +238,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "19234-19258")
 
         DocMarkdown(#"""
         Read against its sources at 7724 (tests not run here); it
@@ -273,6 +301,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "19259-19314")
 
         DocMarkdown(#"""
         At 2604 (IM-017, landed at 2604), §14.4 ("the page allocator is a buddy
@@ -299,6 +329,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "19316-19336")
 
         DocMarkdown(#"""
         Re-read at 2904, caller by caller. The citations above were rechecked
@@ -307,6 +339,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "19338-19340")
 
         DocMarkdown(#"""
         **Gap, §14.1** ("The Swift kernel profile's allocation operations
@@ -337,6 +371,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "19341-19365")
 
         DocMarkdown(#"""
         **Gap, §14.1** ("`type` is the build's 64-bit type identifier of the
@@ -348,6 +384,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "19366-19371")
 
         DocMarkdown(#"""
         **Gap, §14.3** ("On CPUs with MTE, the kernel heap is tagged with
@@ -398,6 +436,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "19372-19416")
 
         DocMarkdown(#"""
         §14.2, §14.4, §14.5: no change. The page allocator is still the only
@@ -406,6 +446,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "19417-19419")
 
         DocMarkdown(#"""
         At 6174 the section was re-read clause by clause, caller by caller
@@ -415,6 +457,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "19421-19424")
 
         DocMarkdown(#"""
         Line numbers moved. The entries are `AllocatorEntries.swift:376`
@@ -429,6 +473,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "19425-19433")
 
         DocMarkdown(#"""
         §14.1 "`type` is the build's 64-bit type identifier of the
@@ -438,6 +484,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "19434-19437")
 
         DocMarkdown(#"""
         §14.1, callers: unchanged. `TarwinKernelAllocator(` is constructed
@@ -448,6 +496,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "19438-19442")
 
         DocMarkdown(#"""
         §14.2 "zones keyed by size class and type bucket": the complete
@@ -465,6 +515,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "19443-19454")
 
         DocMarkdown(#"""
         §14.3 "On CPUs with MTE ... checked synchronously": unchanged. The
@@ -478,6 +530,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "19455-19462")
 
         DocMarkdown(#"""
         §14.4 "per-CPU page lists; contiguous allocations come from
@@ -492,6 +546,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "19463-19471")
 
         DocMarkdown(#"""
         §14.5 "`Sleepable` allocations wait for reclamation":
@@ -508,6 +564,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "19472-19482")
 
         DocMarkdown(#"""
         §14.5 "Kernel memory is charged to the job on whose behalf it is
@@ -535,6 +593,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "19483-19504")
 
         DocMarkdown(#"""
         Folded at 9032 (IM-033 to IM-035, the change of 8870; read, the
@@ -546,6 +606,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "19506-19511")
 
         DocMarkdown(#"""
         `establishKernelHeap` (`tessera/build/tarwin-kernel/Sources/TarwinKernel/HeapStage.swift:117`), called by the
@@ -559,6 +621,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "19512-19519")
 
         DocMarkdown(#"""
         §14.3 ("freed memory is held in a quarantine before reuse"): one
@@ -571,6 +635,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "19520-19526")
 
         DocMarkdown(#"""
         §14.5 ("`Sleepable` allocations wait for reclamation"):
@@ -583,6 +649,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "19527-19533")
 
         DocMarkdown(#"""
         §14.1: the `descriptor` argument of `allocateCounted` and
@@ -595,6 +663,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "19534-19540")
 
         DocMarkdown(#"""
         `kernelHeapBehaves` (`:328`, called at `Scheduler.swift:386`; a
@@ -606,6 +676,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "19541-19546")
 
         DocMarkdown(#"""
         **Gaps that stand.** (1) §14.1 "The Swift kernel profile's
@@ -628,6 +700,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "19547-19563")
 
         DocMarkdown(#"""
         Read at 9418: the sentences above on MM-220 (written by the change
@@ -648,6 +722,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "19564-19578")
 
         DocMarkdown(#"""
         Folded at 12537 (IM-044, the change of 12471; read, no image run),
@@ -671,6 +747,8 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "19580-19597")
 
         DocMarkdown(#"""
         Folded at 12654 (the change of 12632; read, no image run), the IM-044
@@ -689,5 +767,7 @@ enum SpecAudit14KernelMemoryAllocation {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "19599-19611")
     }
 }

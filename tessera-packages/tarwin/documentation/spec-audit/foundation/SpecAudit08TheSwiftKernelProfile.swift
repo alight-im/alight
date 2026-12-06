@@ -11,7 +11,7 @@ enum SpecAudit08TheSwiftKernelProfile {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 14384–15421. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 14384–15421. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "14384-15421")
@@ -32,6 +32,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "14386-14395")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16162, 16169, 16179, 16187 and 16196; read,
@@ -47,6 +49,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "14397-14406")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 16156 and 16159; read, not run), §8.
@@ -61,6 +65,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "14408-14416")
 
         DocMarkdown(#"""
         Folded at 15225 (the changes of 15176 and 15214; read, not run).
@@ -83,6 +89,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "14418-14434")
 
         DocMarkdown(#"""
         Folded at 14096 (the change of 14006; read, not run):
@@ -97,6 +105,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "14437-14445")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13714; read, not run): `TimerTable` now
@@ -108,6 +118,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "14447-14452")
 
         DocMarkdown(#"""
         Folded at 13693 (the changes of 13671 and 13677; read, not run): queued
@@ -118,6 +130,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "14454-14458")
 
         DocMarkdown(#"""
         Folded at 13659 (the changes of 13625 and 13650; read, not run): the
@@ -130,6 +144,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "14460-14466")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13360, 13434, 13442, 13469, 13499,
@@ -149,6 +165,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "14468-14481")
 
         DocMarkdown(#"""
         Folded at 13072 (the changes of 12948 and 13035; read, the image not
@@ -169,6 +187,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "14483-14497")
 
         DocMarkdown(#"""
         §8.1 rule 1 (`TARWIN-K0003`): `kcore/Sources/KernelProfileCheck/UnsafeCheck.swift`
@@ -192,6 +212,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "14498-14515")
 
         DocMarkdown(#"""
         §8.1 rule 2: save and restore brackets exist per architecture
@@ -214,6 +236,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "14516-14532")
 
         DocMarkdown(#"""
         **Gap, §8.1 rule 2** ("Everything else is compiled for general-purpose
@@ -246,6 +270,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "14533-14559")
 
         DocMarkdown(#"""
         §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
@@ -296,6 +322,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "14560-14604")
 
         DocMarkdown(#"""
         §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
@@ -345,6 +373,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "14605-14648")
 
         DocMarkdown(#"""
         §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
@@ -374,6 +404,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "14649-14672")
 
         DocMarkdown(#"""
         §8.3 sizes, at 2532: thread stacks of 32 KiB on aarch64 and 24 KiB on
@@ -396,6 +428,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "14673-14689")
 
         DocMarkdown(#"""
         §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`
@@ -407,6 +441,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "14690-14695")
 
         DocMarkdown(#"""
         §8.1 recounted at 2532: the packages whose sources declare contexts are
@@ -423,6 +459,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "14696-14706")
 
         DocMarkdown(#"""
         §8.3 at 2902 (decision AX-052, not rebuilt here): the x64 and rv64
@@ -445,6 +483,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "14708-14724")
 
         DocMarkdown(#"""
         Re-read at 5156, clause by clause, caller by caller. The aarch64
@@ -457,6 +497,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "14726-14732")
 
         DocMarkdown(#"""
         §8.1 rule 2 ("Floating-point and vector types appear only in
@@ -487,6 +529,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "14733-14757")
 
         DocMarkdown(#"""
         §8.1 rule 2, second sentence: **the gap of 3778 stands, smaller.**
@@ -514,6 +558,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "14758-14779")
 
         DocMarkdown(#"""
         §8.1 rule 3. The modules that declare contexts were recounted.
@@ -554,6 +600,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "14780-14814")
 
         DocMarkdown(#"""
         §8.1 rule 1. The "To do" of the first item is narrower: strict
@@ -577,6 +625,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "14815-14832")
 
         DocMarkdown(#"""
         §8.1 rule 4 ("the kernel is built without unwind tables"): the
@@ -588,6 +638,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "14833-14838")
 
         DocMarkdown(#"""
         §8.1 rule 5 and §8.3, the check: run here on the aarch64 link, it
@@ -599,6 +651,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "14839-14844")
 
         DocMarkdown(#"""
         §8.3 ("a shadow stack ... beside it"), in the linked kernel. The
@@ -630,6 +684,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "14845-14870")
 
         DocMarkdown(#"""
         §8.4 ("Per-CPU variables are declared through `kcore`'s per-CPU
@@ -654,6 +710,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "14871-14889")
 
         DocMarkdown(#"""
         §8.2: unchanged. The link takes the composition's objects, the
@@ -664,6 +722,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "14890-14894")
 
         DocMarkdown(#"""
         §8.3 ("a shadow stack ... beside it"), changed at 5274 (read at 5284).
@@ -694,6 +754,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "14895-14919")
 
         DocMarkdown(#"""
         **Gap, new at 6700 (§8.1 rule 2; §1.4 rule 2):** `TarwinHV` no longer
@@ -722,6 +784,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "14921-14943")
 
         DocMarkdown(#"""
         Folded at 7069 (AA-061, the change of 6790; read, and the aarch64
@@ -732,6 +796,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "14945-14949")
 
         DocMarkdown(#"""
         `tessera/build/tarwin-kernel/build-kernel.sh` now forwards
@@ -742,6 +808,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "14950-14954")
 
         DocMarkdown(#"""
         On aarch64 the build then reads the link
@@ -754,6 +822,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "14955-14961")
 
         DocMarkdown(#"""
         Built here: the gate printed "general-purpose registers only
@@ -772,6 +842,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "14962-14974")
 
         DocMarkdown(#"""
         **Gaps that stand.** The x64 link has no such gate: AA-061 says so
@@ -784,6 +856,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "14975-14981")
 
         DocMarkdown(#"""
         The image is still partial. The build excluded `TarwinHV`,
@@ -795,6 +869,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "14982-14987")
 
         DocMarkdown(#"""
         Folded at 8396 (AX-058 and AR-066, the change of 8324; read, the
@@ -804,6 +880,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "14988-14991")
 
         DocMarkdown(#"""
         `tessera/build/tarwin-kernel/build-kernel.sh:294` now runs the
@@ -812,6 +890,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "14992-14994")
 
         DocMarkdown(#"""
         x64 (`tarwin-arch-x64/tests/check-image-general-registers.sh`):
@@ -827,6 +907,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "14995-15004")
 
         DocMarkdown(#"""
         rv64 (`tarwin-arch-rv64/tests/check-image-general-registers.sh`):
@@ -837,6 +919,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "15005-15009")
 
         DocMarkdown(#"""
         Each package's `tests/check-kernel-profile.sh` proves both
@@ -847,6 +931,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "15010-15014")
 
         DocMarkdown(#"""
         **Gap that stands:** no function of any composition is marked for
@@ -855,6 +941,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "15015-15017")
 
         DocMarkdown(#"""
         Folded at 7069 (AA-060 with KC-027, the change of 6720; read, tests
@@ -866,6 +954,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "15018-15023")
 
         DocMarkdown(#"""
         `ArmPerCPUControl`
@@ -884,6 +974,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "15024-15036")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `tarwin-arch-aarch64` and
@@ -901,6 +993,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "15037-15048")
 
         DocMarkdown(#"""
         Folded at 7266 (AX-057 and AR-065, the change of 7253; read, tests
@@ -912,6 +1006,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "15050-15055")
 
         DocMarkdown(#"""
         x64: `X64PerCPUControl`
@@ -924,6 +1020,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "15056-15062")
 
         DocMarkdown(#"""
         rv64: `RvPerCPUControl`
@@ -934,6 +1032,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "15063-15067")
 
         DocMarkdown(#"""
         Evidence in each package: four tests of `PerCPUBlockTests.swift`
@@ -945,6 +1045,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "15068-15073")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the two packages names
@@ -964,6 +1066,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "15074-15087")
 
         DocMarkdown(#"""
         §8.3 ("a shadow stack (... aarch64 GCS when present ...) beside it";
@@ -1006,6 +1110,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "15089-15125")
 
         DocMarkdown(#"""
         Folded at 8572 (AA-063, the change of 8430; read, the probe run
@@ -1017,6 +1123,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "15127-15132")
 
         DocMarkdown(#"""
         aarch64 now has the architecture half of the bracket:
@@ -1035,6 +1143,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "15133-15145")
 
         DocMarkdown(#"""
         Run here: `tests/KernelFloatingPointProbe/run.sh` (QEMU, EL1),
@@ -1045,6 +1155,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "15146-15150")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the package's tests and
@@ -1061,6 +1173,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "15151-15161")
 
         DocMarkdown(#"""
         Folded at 9032 (IM-036, the change of 8870, and the change of 8999;
@@ -1070,6 +1184,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "15163-15166")
 
         DocMarkdown(#"""
         IM-036: the stack-depth check reads a function whose last
@@ -1088,6 +1204,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "15167-15179")
 
         DocMarkdown(#"""
         8999: `X64GuestFeatures` no longer builds an option set from an
@@ -1103,6 +1221,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "15180-15189")
 
         DocMarkdown(#"""
         Folded at 9247 (KC-028, the change of 9200; read, the image not
@@ -1127,6 +1247,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "15190-15208")
 
         DocMarkdown(#"""
         **Gaps that stand.** (a) `kernel-profile.pending` lists 35 source
@@ -1150,6 +1272,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "15209-15226")
 
         DocMarkdown(#"""
         Folded at 10557 (AX-062 and AR-067, the change of 10444; read, the
@@ -1159,6 +1283,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "15228-15231")
 
         DocMarkdown(#"""
         x64: `X64KernelFloatingPointLane`
@@ -1179,6 +1305,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "15232-15246")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AX-062 and AR-067 (and by
@@ -1191,6 +1319,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "15247-15253")
 
         DocMarkdown(#"""
         By the rows' own account, not executed anywhere: the x64 frame
@@ -1201,6 +1331,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "15254-15258")
 
         DocMarkdown(#"""
         Run here at 10557: `KernelFloatingPoint` of `tarwin-arch-x64` (5
@@ -1208,6 +1340,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "15259-15260")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the three packages' tests
@@ -1224,6 +1358,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "15261-15271")
 
         DocMarkdown(#"""
         Folded at 10557 (AH-073, the change of 10471; read,
@@ -1245,6 +1381,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "15272-15287")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AH-073: what a machine whose
@@ -1254,6 +1392,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "15288-15291")
 
         DocMarkdown(#"""
         **What stands.** `installExceptionStacks`, `requestThreadWork`
@@ -1269,6 +1409,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "15292-15301")
 
         DocMarkdown(#"""
         Read at 10588 (round 66, with section 12.10), §8.1 rule 2
@@ -1296,6 +1438,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "15302-15323")
 
         DocMarkdown(#"""
         Folded at 12129 (the change of 12018; read, the checker not run),
@@ -1316,6 +1460,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "15325-15339")
 
         DocMarkdown(#"""
         Folded at 12537 (the changes of 12459, 12526 and 12537; read, the
@@ -1342,6 +1488,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "15341-15361")
 
         DocMarkdown(#"""
         Folded at 12584 (AX-065 and the changes of 12540 and 12582; read,
@@ -1364,6 +1512,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "15363-15379")
 
         DocMarkdown(#"""
         Folded at 12654 (the change of 12649; `ServiceContextTests` run here,
@@ -1379,6 +1529,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "15381-15390")
 
         DocMarkdown(#"""
         Folded at 13119 (IM-045 to IM-048, the change of 13099; read, no kernel
@@ -1404,6 +1556,8 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "15392-15411")
 
         DocMarkdown(#"""
         Folded at 13270 (the change of 13270; read), §8.1 rule 1 hygiene only.
@@ -1418,5 +1572,7 @@ enum SpecAudit08TheSwiftKernelProfile {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "15413-15421")
     }
 }

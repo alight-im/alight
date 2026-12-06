@@ -11,7 +11,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 21645–22336. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 21645–22336. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "21645-22336")
@@ -37,6 +37,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "21647-21661")
 
         DocMarkdown(#"""
         Folded at 16204 (the change of 16203; read, not run), §18.4. The x64 FRED
@@ -48,6 +50,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "21663-21668")
 
         DocMarkdown(#"""
         Folded at 16161 (the change of 16155; read, not run), §18. The hosted
@@ -60,6 +64,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "21670-21676")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15321, AA-085; read, not run), §18.3.
@@ -76,6 +82,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "21678-21688")
 
         DocMarkdown(#"""
         Folded at 15225 (the changes of 15178 and 15214; read, not run),
@@ -96,6 +104,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "21691-21705")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14913; read, not run): the kernel call
@@ -107,6 +117,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "21707-21712")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13382, AA-075; read, not run), §18.1's
@@ -121,6 +133,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "21715-21723")
 
         DocMarkdown(#"""
         Folded at 13072 (AX-067 and AA-073, the changes of 13009 and 13057;
@@ -143,6 +157,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "21725-21741")
 
         DocMarkdown(#"""
         §18.1: pseudo-NMI plan
@@ -161,6 +177,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "21742-21754")
 
         DocMarkdown(#"""
         §18.2 rule 1: the acknowledge-and-mask, post, complete-and-unmask state
@@ -189,6 +207,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "21755-21777")
 
         DocMarkdown(#"""
         §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
@@ -261,6 +281,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "21778-21844")
 
         DocMarkdown(#"""
         §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
@@ -280,6 +302,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "21845-21858")
 
         DocMarkdown(#"""
         At 2460: the hosted machine has §18.4 and §18.5 as a machine model:
@@ -298,6 +322,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "21859-21871")
 
         DocMarkdown(#"""
         §18.2 rule 1 has run against one emulated interrupt controller:
@@ -312,6 +338,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "21872-21880")
 
         DocMarkdown(#"""
         At 2594 (AH-030, landed at 2585), §18.3: the hosted port has translation
@@ -333,6 +361,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "21881-21896")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 2750 (every search below
@@ -341,6 +371,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "21898-21900")
 
         DocMarkdown(#"""
         §18.1, x64 row ("Interrupt remapping is mandatory: devices cannot
@@ -378,6 +410,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "21901-21932")
 
         DocMarkdown(#"""
         §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
@@ -391,6 +425,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "21933-21940")
 
         DocMarkdown(#"""
         §18.1, aarch64 row ("pseudo-NMI for the watchdog and profiling"):
@@ -406,6 +442,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "21941-21950")
 
         DocMarkdown(#"""
         §18.3 ("`invlpgb` and `tlbsync` on x64 CPUs that support them,
@@ -425,6 +463,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "21951-21964")
 
         DocMarkdown(#"""
         §18.4 had no entry for the three targets. "Exception entry saves the
@@ -462,6 +502,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "21965-21996")
 
         DocMarkdown(#"""
         §18.5 ("Correctable memory errors are counted per page; a page whose
@@ -478,6 +520,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "21997-22007")
 
         DocMarkdown(#"""
         §18.5 ("the crash handler records a crash report for it (section
@@ -497,6 +541,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "22008-22021")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 5046 (searches as at
@@ -507,6 +553,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "22023-22027")
 
         DocMarkdown(#"""
         §18.4 ("Kernel faults are either expected faults in copy routines
@@ -533,6 +581,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "22028-22048")
 
         DocMarkdown(#"""
         §18.2 rule 1, in the native device space (DV-099, the change
@@ -560,6 +610,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "22049-22070")
 
         DocMarkdown(#"""
         §18.2 rule 1, two mechanisms. The older one is still on main:
@@ -587,6 +639,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "22071-22092")
 
         DocMarkdown(#"""
         §18.2 rule 3 ("allocated per `DeviceSlot`, routed to the CPUs on
@@ -616,6 +670,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "22093-22116")
 
         DocMarkdown(#"""
         §18.1, x64 row, and rule 3's remapping: unchanged.
@@ -628,6 +684,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "22117-22123")
 
         DocMarkdown(#"""
         §18.1, rv64 and aarch64 rows: unchanged. `RvWiredMSI`
@@ -641,6 +699,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "22124-22131")
 
         DocMarkdown(#"""
         §18.3: unchanged. The live-edit sequences
@@ -663,6 +723,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "22132-22148")
 
         DocMarkdown(#"""
         §18.5: unchanged. `MonitoredPageArena`
@@ -688,6 +750,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "22149-22168")
 
         DocMarkdown(#"""
         Folded at 11796 (AA-068, the change of 11752; read,
@@ -713,6 +777,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "22169-22188")
 
         DocMarkdown(#"""
         §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
@@ -722,6 +788,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "22189-22192")
 
         DocMarkdown(#"""
         aarch64: the GICv3 distributor and redistributors are found in the
@@ -741,6 +809,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "22193-22206")
 
         DocMarkdown(#"""
         **Gaps (§18.1):** the timer is the one interrupt each composition
@@ -754,6 +824,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "22207-22214")
 
         DocMarkdown(#"""
         **Gap (§5.2, "ACPI 6.4 or later on UEFI systems; device tree ...
@@ -767,6 +839,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "22215-22222")
 
         DocMarkdown(#"""
         §18.2 to §18.5: unchanged. No `Interrupt` object exists in the
@@ -776,6 +850,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "22223-22226")
 
         DocMarkdown(#"""
         §18.4 ("Exception entry saves the interrupted context ... and
@@ -787,6 +863,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "22227-22232")
 
         DocMarkdown(#"""
         Folded at 8116 (DV-113 and DV-114, the changes of 7945 and 8057;
@@ -819,6 +897,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "22234-22260")
 
         DocMarkdown(#"""
         Folded at 9418 (AA-064, the change of 9294; read), §18.1 ("aarch64
@@ -835,6 +915,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "22261-22271")
 
         DocMarkdown(#"""
         Not in the specification: where the kernel learns the
@@ -845,6 +927,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "22272-22276")
 
         DocMarkdown(#"""
         **Gap that stands, stated by the row itself.** No source outside
@@ -857,6 +941,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "22277-22283")
 
         DocMarkdown(#"""
         Folded at 9418 (AX-059, the change of 9323; read, the probe not
@@ -883,6 +969,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "22284-22304")
 
         DocMarkdown(#"""
         Not in the specification, chosen by AX-059: the registers, the
@@ -896,6 +984,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "22305-22312")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the file, its tests and
@@ -911,6 +1001,8 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "22313-22322")
 
         DocMarkdown(#"""
         Folded at 13150 (AA-074, the change of 13150; read, tests not run),
@@ -929,5 +1021,7 @@ enum SpecAudit18InterruptsExceptionsAndTraps {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "22324-22336")
     }
 }
