@@ -10,6 +10,20 @@ enum SystemsSpecAuditIndex {
         This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, evidence citations, mechanism, partial or gap status and every unresolved gap.
         """#)
 
+        DocText("Conversion contract").docHeading(1).tocID("conversion-contract")
+
+        DocText(#"""
+        Each of §19–§35 is one page. The page title carries the source section title and status; a separate leading status node keeps that state visible before the fidelity note. The ledger body then follows in source order. No requirement audit, mechanism assessment, partial-mechanism assessment, gap assessment, evidence citation or unresolved gap is summarised, reordered or omitted.
+        """#)
+
+        DocText(#"""
+        The conversion invariant is line exact after the flat-DocKit transformations documented on every page: markdown emphasis delimiters are removed, markdown links are flattened to their visible label and target in prose, top-level dash list markers become `•`, first-level nested markers become `◦` and deeper nested markers become `▪`. Hard-wrapped evidence lines and indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
+        """#)
+
+        DocText(#"""
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        """#)
+
         DocText("Reading the ledger").docHeading(1).tocID("reading-the-ledger")
 
         DocText(#"""

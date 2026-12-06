@@ -140,6 +140,18 @@ private func attach(_ words: UnsafeBufferPointer<Atomic<UInt32>>) throws -> Subm
   return ring
 }
 
+private func byteArray<T>(_ value: T) -> [UInt8] {
+  var copy = value
+  return withUnsafeBytes(of: &copy) { Array($0) }
+}
+
+private func ownedBytes(_ string: String) -> UnsafeMutableRawBufferPointer {
+  let array = Array(string.utf8)
+  let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: array.count, alignment: 1)
+  array.withUnsafeBytes { bytes.copyMemory(from: $0) }
+  return bytes
+}
+
 @Test func aSignalWaitWrittenToTheRingIsArmedByTheKernel() throws {
   var port = RingPort()
   var ring = try attach(port.words)
@@ -311,55 +323,72 @@ private func attach(_ words: UnsafeBufferPointer<Atomic<UInt32>>) throws -> Subm
   buffers.initialize(repeating: Buffer(address: 0x1000, length: 512))
   let messages = UnsafeMutableBufferPointer<Datagram>.allocate(capacity: 4)
   let peer = UnsafeMutablePointer<NetAddress>.allocate(capacity: 1)
-  let tail = UnsafeMutablePointer<UInt64>.allocate(capacity: 2)
   defer {
     buffers.deallocate()
     messages.deallocate()
     peer.deallocate()
-    tail.deallocate()
   }
-  let list = UInt64(UInt(bitPattern: buffers.baseAddress))
-  let batch = UInt64(UInt(bitPattern: messages.baseAddress))
+  let list = UInt64(UInt(bitPattern: buffers.baseAddress!))
+  let batch = UInt64(UInt(bitPattern: messages.baseAddress!))
+  let file = Handle(raw: 30)
+  let memory = Handle(raw: 40)
+  let cloneSource = Handle(raw: 41)
 
-  try ring.fileReadAt(Handle(raw: 30), offset: 4096, buffers: UnsafeBufferPointer(buffers), key: 1)
-  try ring.fileWriteAt(Handle(raw: 30), offset: 8192, buffers: UnsafeBufferPointer(buffers), key: 2)
-  try ring.fileSync(Handle(raw: 30), options: .all, key: 3)
-  try ring.endpointSend(Handle(raw: 31), buffers: UnsafeBufferPointer(buffers), key: 4)
-  try ring.endpointReceive(Handle(raw: 31), buffers: UnsafeBufferPointer(buffers), key: 5)
-  try ring.endpointAccept(Handle(raw: 32), peer: peer, key: 6)
-  try ring.endpointSendMany(Handle(raw: 33), messages: messages, key: 7)
-  try ring.endpointReceiveMany(Handle(raw: 33), messages: messages, key: 8)
-  // Seven operands: four in the record, the rest in a block.
-  try ring.submit(
-    call: TarwinCall.fileReadMemory, key: 9, 30, 0, 40, 4096, tail: UnsafePointer(tail))
+  try ring.fileOpen(
+    Handle(raw: 29), mode: OpenMode.read.union(.write), key: 1)
+  try ring.fileReadAt(file, offset: 4096, buffers: UnsafeBufferPointer(buffers), key: 2)
+  try ring.fileWriteAt(file, offset: 8192, buffers: UnsafeBufferPointer(buffers), key: 3)
+  try ring.fileReadMemory(file, offset: 4096, memory: memory, memoryOffset: 128, length: 512, key: 4)
+  try ring.fileWriteMemory(file, offset: 8192, memory: memory, memoryOffset: 256, length: 768, key: 5)
+  try ring.fileSync(file, options: .all, key: 6)
+  try ring.fileResize(file, size: 16_384, key: 7)
+  try ring.fileAllocate(file, offset: 4096, length: 8192, options: .zeroRange, key: 8)
+  try ring.fileClone(file, source: cloneSource, key: 9)
+  try ring.fileLock(file, offset: 4096, length: 512, mode: .exclusive, key: 10)
+  try ring.endpointSend(Handle(raw: 31), buffers: UnsafeBufferPointer(buffers), key: 11)
+  try ring.endpointReceive(Handle(raw: 31), buffers: UnsafeBufferPointer(buffers), key: 12)
+  try ring.endpointAccept(Handle(raw: 32), peer: peer, key: 13)
+  try ring.endpointSendMany(Handle(raw: 33), messages: messages, key: 14)
+  try ring.endpointReceiveMany(Handle(raw: 33), messages: messages, key: 15)
   do {
     let batch = port.enter()
-    #expect(batch.count == 9)
+    #expect(batch.count == 15)
   }
 
   let calls = port.seen.calls
   #expect(
     calls.map(\.call) == [
-      TarwinCall.fileRead, TarwinCall.fileWrite, TarwinCall.fileSync, TarwinCall.endpointSend,
-      TarwinCall.endpointReceive, TarwinCall.endpointAccept, TarwinCall.endpointSendMany,
-      TarwinCall.endpointReceiveMany, TarwinCall.fileReadMemory,
+      TarwinCall.fileOpen, TarwinCall.fileRead, TarwinCall.fileWrite,
+      TarwinCall.fileReadMemory, TarwinCall.fileWriteMemory, TarwinCall.fileSync,
+      TarwinCall.fileResize, TarwinCall.fileAllocate, TarwinCall.fileClone,
+      TarwinCall.fileLock, TarwinCall.endpointSend, TarwinCall.endpointReceive,
+      TarwinCall.endpointAccept, TarwinCall.endpointSendMany,
+      TarwinCall.endpointReceiveMany,
     ])
-  #expect(calls.map(\.key) == Array(1...9))
+  #expect(calls.map(\.key) == Array(1...15))
   func operands(_ c: PortCallSubmission) -> [UInt64] {
     [c.operand0, c.operand1, c.operand2, c.operand3, c.operand4]
   }
-  #expect(operands(calls[0]) == [30, 4096, list, 3, 0])
-  #expect(operands(calls[1]) == [30, 8192, list, 3, 0])
-  #expect(operands(calls[2]) == [30, UInt64(SyncOptions.all.rawValue), 0, 0, 0])
-  #expect(operands(calls[3]) == [31, list, 3, 0, 0])
-  #expect(operands(calls[4]) == [31, list, 3, 0, 0])
-  #expect(operands(calls[5]) == [32, UInt64(UInt(bitPattern: peer)), 0, 0, 0])
-  #expect(operands(calls[6]) == [33, batch, 4, 0, 0])
-  #expect(operands(calls[7]) == [33, batch, 4, 0, 0])
-  #expect(operands(calls[8]) == [30, 0, 40, 4096, UInt64(UInt(bitPattern: tail))])
+  #expect(operands(calls[0]) == [29, UInt64(OpenMode.read.union(.write).rawValue), 0, 0, 0])
+  #expect(operands(calls[1]) == [30, 4096, list, 3, 0])
+  #expect(operands(calls[2]) == [30, 8192, list, 3, 0])
+  // The Memory forms fit their five operands in the record itself; no A.3
+  // tail is written and no operand is dropped.
+  #expect(operands(calls[3]) == [30, 4096, 40, 128, 512])
+  #expect(operands(calls[4]) == [30, 8192, 40, 256, 768])
+  #expect(operands(calls[5]) == [30, UInt64(SyncOptions.all.rawValue), 0, 0, 0])
+  #expect(operands(calls[6]) == [30, 16_384, 0, 0, 0])
+  #expect(operands(calls[7]) == [30, 4096, 8192, UInt64(AllocateOptions.zeroRange.rawValue), 0])
+  #expect(operands(calls[8]) == [30, 41, 0, 0, 0])
+  #expect(operands(calls[9]) == [30, 4096, 512, UInt64(LockMode.exclusive.rawValue), 0])
+  #expect(operands(calls[10]) == [31, list, 3, 0, 0])
+  #expect(operands(calls[11]) == [31, list, 3, 0, 0])
+  #expect(operands(calls[12]) == [32, UInt64(UInt(bitPattern: peer)), 0, 0, 0])
+  #expect(operands(calls[13]) == [33, batch, 4, 0, 0])
+  #expect(operands(calls[14]) == [33, batch, 4, 0, 0])
 
   // Every one completed in the ring's port under its own key.
-  for key in 1...9 {
+  for key in 1...15 {
     let packet = port.completion()
     #expect(packet?.key == UInt64(key))
   }
@@ -368,13 +397,234 @@ private func attach(_ words: UnsafeBufferPointer<Atomic<UInt32>>) throws -> Subm
     #expect(none == nil)
   }
 
-  // An empty buffer list, and a number that is no call, never reach the ring.
+  // An empty buffer list, a file cloned onto itself, an impossible allocate
+  // option and a number that is no call never reach the ring.
   let none = UnsafeBufferPointer<Buffer>(start: nil, count: 0)
   #expect(
-    refused { try ring.fileReadAt(Handle(raw: 30), offset: 0, buffers: none, key: 1) }
+    refused { try ring.fileReadAt(file, offset: 0, buffers: none, key: 1) }
       == .invalidArgument)
+  #expect(refused { try ring.fileClone(file, source: file, key: 1) } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.fileAllocate(file, offset: 0, length: 1, options: .punchHole.union(.zeroRange), key: 1)
+    } == .invalidArgument)
   #expect(refused { try ring.submit(call: 0, key: 1) } == .invalidArgument)
   #expect(refused { try ring.submit(call: 1 << 24, key: 1) } == .invalidArgument)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 0)
+  }
+}
+
+@Test func streamCallsReachTheirBackendWithCallerOwnedWireRecords() throws {
+  var port = RingPort()
+  var ring = try attach(port.words)
+  let descriptor = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: StreamDescriptor.byteCount, alignment: 8)
+  let packet = UnsafeMutableRawBufferPointer.allocate(byteCount: StreamPacket.byteCount, alignment: 8)
+  let replacement = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: StreamDescriptor.byteCount, alignment: 8)
+  let inputBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 12, alignment: 8)
+  let outputBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 8)
+  let tail = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+  defer {
+    descriptor.deallocate()
+    packet.deallocate()
+    replacement.deallocate()
+    inputBytes.deallocate()
+    outputBytes.deallocate()
+    tail.deallocate()
+  }
+  inputBytes.initializeMemory(as: UInt8.self, repeating: 0x5a)
+
+  try ring.deviceList(.audioInput, out: outputBytes, key: 1)
+  try ring.streamOpen(
+    StreamDescriptor(deviceClass: .audioInput, deviceId: 0x51, bufferCount: 8, bufferSize: 2048),
+    storage: descriptor, key: 2)
+  try ring.streamEnqueue(
+    Handle(raw: 50), index: 3, packet: StreamPacket(timestamp: 99, length: 128, flags: 3, sequence: 77),
+    storage: packet, key: 3)
+  try ring.streamStart(Handle(raw: 50), key: 4)
+  try ring.streamStop(Handle(raw: 50), key: 5)
+  try ring.streamFlush(Handle(raw: 50), key: 6)
+  try ring.streamReconfigure(
+    Handle(raw: 50),
+    descriptor: StreamDescriptor(deviceClass: .audioInput, deviceId: 0x51, bufferCount: 16, bufferSize: 1024),
+    storage: replacement, key: 7)
+  try ring.streamControl(
+    Handle(raw: 50), request: 9, in: UnsafeRawBufferPointer(inputBytes), out: outputBytes,
+    tail: tail, key: 8)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 8)
+  }
+
+  let calls = port.seen.calls
+  #expect(
+    calls.map(\.call) == [
+      TarwinCall.deviceList, TarwinCall.streamOpen, TarwinCall.streamEnqueue,
+      TarwinCall.streamStart, TarwinCall.streamStop, TarwinCall.streamFlush,
+      TarwinCall.streamReconfigure, TarwinCall.streamControl,
+    ])
+  #expect(calls.map(\.key) == Array(1...8))
+  func operands(_ c: PortCallSubmission) -> [UInt64] {
+    [c.operand0, c.operand1, c.operand2, c.operand3, c.operand4]
+  }
+  #expect(
+    operands(calls[0])
+      == [UInt64(DeviceClass.audioInput.rawValue), UInt64(UInt(bitPattern: outputBytes.baseAddress!)), 32, 0, 0])
+  #expect(operands(calls[1]) == [UInt64(UInt(bitPattern: descriptor.baseAddress!)), 0, 0, 0, 0])
+  #expect(operands(calls[2]) == [50, 3, UInt64(UInt(bitPattern: packet.baseAddress!)), 0, 0])
+  #expect(operands(calls[3]) == [50, 0, 0, 0, 0])
+  #expect(operands(calls[4]) == [50, 0, 0, 0, 0])
+  #expect(operands(calls[5]) == [50, 0, 0, 0, 0])
+  #expect(operands(calls[6]) == [50, UInt64(UInt(bitPattern: replacement.baseAddress!)), 0, 0, 0])
+  #expect(
+    operands(calls[7])
+      == [50, 9, UInt64(UInt(bitPattern: inputBytes.baseAddress!)), 12, UInt64(UInt(bitPattern: tail.baseAddress!))])
+  // The control tail carries only the operands that do not fit the record:
+  // output address and byte count. It is written before the ring record.
+  #expect(tail[0] == UInt64(UInt(bitPattern: outputBytes.baseAddress!)))
+  #expect(tail[1] == 32)
+
+  // The caller-owned records are canonical little-endian bytes rather than
+  // Swift layout accidents.
+  let descriptorBytes = Array(descriptor)
+  #expect(descriptorBytes.count == StreamDescriptor.byteCount)
+  #expect(Array(descriptorBytes[0..<4]) == byteArray(DeviceClass.audioInput.rawValue.littleEndian))
+  #expect(Array(descriptorBytes[8..<16]) == byteArray(UInt64(0x51).littleEndian))
+  #expect(Array(descriptorBytes[16..<20]) == byteArray(UInt32(8).littleEndian))
+  #expect(Array(descriptorBytes[20..<24]) == byteArray(UInt32(2048).littleEndian))
+  #expect(descriptorBytes[24...].allSatisfy { $0 == 0 })
+  let packetBytes = Array(packet)
+  #expect(Array(packetBytes[0..<8]) == byteArray(UInt64(99).littleEndian))
+  #expect(Array(packetBytes[8..<12]) == byteArray(UInt32(128).littleEndian))
+  #expect(Array(packetBytes[12..<16]) == byteArray(UInt32(3).littleEndian))
+  #expect(Array(packetBytes[16..<24]) == byteArray(UInt64(77).littleEndian))
+  #expect(packetBytes[24...].allSatisfy { $0 == 0 })
+
+  for key in 1...8 {
+    let completion = port.completion()
+    #expect(completion?.key == UInt64(key))
+  }
+}
+
+@Test func namespaceCallsReachTheirBackendWithExactWideOperandTails() throws {
+  var port = RingPort()
+  var ring = try attach(port.words)
+  let path = ownedBytes("photos/library")
+  let name = ownedBytes("library")
+  let renamed = ownedBytes("archive")
+  let id = ownedBytes("group.im.alight.test")
+  let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
+  let createTail = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+  let renameTail = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 3)
+  let attributes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: NodeAttributes.byteCount, alignment: 8)
+  defer {
+    path.deallocate()
+    name.deallocate()
+    renamed.deallocate()
+    id.deallocate()
+    output.deallocate()
+    createTail.deallocate()
+    renameTail.deallocate()
+    attributes.deallocate()
+  }
+  let outputAddress = UInt64(UInt(bitPattern: output.baseAddress!))
+  let rights = Rights.read.union(.write)
+
+  let listed = try ring.nodeLookup(
+    base: Handle(raw: 10), path: UnsafeRawBufferPointer(path), rights: rights, key: 1)
+  #expect(!listed)
+  try ring.nodeList(directory: Handle(raw: 11), cursor: 22, out: output, key: 2)
+  try ring.nodeCreate(
+    directory: Handle(raw: 11), name: UnsafeRawBufferPointer(name), kind: .directory,
+    options: .exclusive, rights: rights, tail: createTail, key: 3)
+  try ring.nodeDelete(
+    directory: Handle(raw: 11), name: UnsafeRawBufferPointer(name), options: .recursive, key: 4)
+  try ring.nodeRename(
+    fromDirectory: Handle(raw: 11), fromName: UnsafeRawBufferPointer(name),
+    toDirectory: Handle(raw: 12), toName: UnsafeRawBufferPointer(renamed), options: .replace,
+    tail: renameTail, key: 5)
+  try ring.nodeInfo(Handle(raw: 13), out: output, key: 6)
+  try ring.nodeSetAttributes(
+    Handle(raw: 13), attributes: NodeAttributes(mask: 7, attributes: 9, modified: 101, accessed: 203),
+    storage: attributes, key: 7)
+  try ring.nodeDisplayPath(Handle(raw: 13), out: output, key: 8)
+  try ring.sharedContainerOpen(id: UnsafeRawBufferPointer(id), rights: rights, key: 9)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 9)
+  }
+
+  let calls = port.seen.calls
+  #expect(
+    calls.map(\.call) == [
+      TarwinCall.nodeLookup, TarwinCall.nodeList, TarwinCall.nodeCreate,
+      TarwinCall.nodeDelete, TarwinCall.nodeRename, TarwinCall.nodeInfo,
+      TarwinCall.nodeSetAttributes, TarwinCall.nodeDisplayPath,
+      TarwinCall.sharedContainerOpen,
+    ])
+  #expect(calls.map(\.key) == Array(1...9))
+  func operands(_ c: PortCallSubmission) -> [UInt64] {
+    [c.operand0, c.operand1, c.operand2, c.operand3, c.operand4]
+  }
+  let pathAddress = UInt64(UInt(bitPattern: path.baseAddress!))
+  let nameAddress = UInt64(UInt(bitPattern: name.baseAddress!))
+  let renamedAddress = UInt64(UInt(bitPattern: renamed.baseAddress!))
+  let idAddress = UInt64(UInt(bitPattern: id.baseAddress!))
+  #expect(operands(calls[0]) == [10, pathAddress, UInt64(path.count), rights.rawValue, 0])
+  #expect(operands(calls[1]) == [11, 22, outputAddress, 256, 0])
+  #expect(
+    operands(calls[2])
+      == [11, nameAddress, UInt64(name.count), UInt64(CreateKind.directory.rawValue),
+        UInt64(UInt(bitPattern: createTail.baseAddress!))])
+  #expect(
+    operands(calls[3])
+      == [11, nameAddress, UInt64(name.count), UInt64(DeleteOptions.recursive.rawValue), 0])
+  #expect(
+    operands(calls[4])
+      == [11, nameAddress, UInt64(name.count), 12,
+        UInt64(UInt(bitPattern: renameTail.baseAddress!))])
+  #expect(operands(calls[5]) == [13, outputAddress, 256, 0, 0])
+  #expect(operands(calls[6]) == [13, UInt64(UInt(bitPattern: attributes.baseAddress!)), 0, 0, 0])
+  #expect(operands(calls[7]) == [13, outputAddress, 256, 0, 0])
+  #expect(operands(calls[8]) == [idAddress, UInt64(id.count), rights.rawValue, 0, 0])
+
+  // Wide calls leave exactly the operands that do not fit the record in
+  // their tails, in system-call order.
+  #expect(createTail[0] == UInt64(CreateOptions.exclusive.rawValue))
+  #expect(createTail[1] == rights.rawValue)
+  #expect(renameTail[0] == renamedAddress)
+  #expect(renameTail[1] == UInt64(renamed.count))
+  #expect(renameTail[2] == UInt64(RenameOptions.replace.rawValue))
+
+  // Attributes travel as canonical wire bytes in storage that survives the
+  // submission, not as an encoding copied into a dead stack frame.
+  let attributeBytes = Array(attributes)
+  #expect(attributeBytes.count == NodeAttributes.byteCount)
+  #expect(Array(attributeBytes[0..<4]) == byteArray(UInt32(7).littleEndian))
+  #expect(Array(attributeBytes[4..<8]) == byteArray(UInt32(9).littleEndian))
+  #expect(Array(attributeBytes[8..<16]) == byteArray(UInt64(101).littleEndian))
+  #expect(Array(attributeBytes[16..<24]) == byteArray(UInt64(203).littleEndian))
+  #expect(attributeBytes[24...].allSatisfy { $0 == 0 })
+
+  // Invalid paths and mutually exclusive rename flags write no ring record.
+  let bad = ownedBytes("../x")
+  defer { bad.deallocate() }
+  #expect(
+    refused {
+      try ring.nodeLookup(
+        base: Handle(raw: 10), path: UnsafeRawBufferPointer(bad), rights: rights, key: 10)
+    } == .invalidPath)
+  #expect(
+    refused {
+      try ring.nodeRename(
+        fromDirectory: Handle(raw: 11), fromName: UnsafeRawBufferPointer(name),
+        toDirectory: Handle(raw: 12), toName: UnsafeRawBufferPointer(renamed),
+        options: .replace.union(.exchange), tail: renameTail, key: 10)
+    } == .invalidArgument)
   do {
     let batch = port.enter()
     #expect(batch.count == 0)

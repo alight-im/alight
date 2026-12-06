@@ -106,6 +106,57 @@ private let allX64Features = ParavirtualHypervisor(
     #expect(after.monotonic - before.monotonic == 100)
   }
 
+  @Test func counterSnapshotPairsTheScaleAndProgramsDeadlinesInThatEpoch() throws {
+    let scaling = ScalingRecord()
+    scaling.publish(tscTimestamp: 1_000, systemTime: 5_000, multiplier: 1 << 31, shift: 1, flags: 1)
+    var counterReads = 0
+    let snapshot = try #require(
+      ParavirtualCounterSnapshot.read(
+        clockRecord: UnsafeRawPointer(scaling.memory), hypervisor: allX64Features,
+        counter: {
+          counterReads += 1
+          return counterReads == 1 ? 1_000 : 1_100
+        },
+        barrier: barrier))
+    #expect(snapshot.counter == 1_100)
+    #expect(snapshot.systemTime == 5_100)
+    #expect(snapshot.machineStable)
+    #expect(snapshot.scale.multiplier == 1 << 31)
+
+    let deadline = try #require(snapshot.counterDeadline(systemTime: 5_300))
+    #expect(deadline.counter == 1_300)
+    #expect(deadline.exact)
+    // A target before the scale epoch's anchor has already passed; answering
+    // with modular arithmetic would program meaningless evidence.
+    #expect(snapshot.counterDeadline(systemTime: 4_999) == nil)
+  }
+
+  @Test func counterSnapshotRefusesMissingEvidenceAndBackwardsCounters() {
+    let scaling = ScalingRecord()
+    scaling.publish(tscTimestamp: 1_000, systemTime: 5_000, multiplier: 1 << 31, shift: 1, flags: 1)
+    var counterReads = 0
+    #expect(
+      ParavirtualCounterSnapshot.read(
+        clockRecord: UnsafeRawPointer(scaling.memory), hypervisor: nil,
+        counter: {
+          counterReads += 1
+          return 1_000
+        },
+        barrier: barrier) == nil)
+    #expect(counterReads == 0)
+
+    var second = false
+    #expect(
+      ParavirtualCounterSnapshot.read(
+        clockRecord: UnsafeRawPointer(scaling.memory), hypervisor: allX64Features,
+        counter: {
+          if second { return 999 }
+          second = true
+          return 1_000
+        },
+        barrier: barrier) == nil)
+  }
+
   @Test func aScalingUpdateAcrossTheCounterSampleMakesTheSeedNoEvidence() {
     let wall = WallClockRecord()
     wall.publish(seconds: 100, nanoseconds: 0)
@@ -192,15 +243,23 @@ private let allX64Features = ParavirtualHypervisor(
   private func hostAcceptsClock(msr: UInt32, value: UInt64, physicalBits: UInt8) -> Bool {
     let enabled = value & 1 != 0
     let address = value & ~1
-    guard physicalBits < 64, address >> UInt64(physicalBits) == 0 else { return false }
+    func fitsRange(_ base: UInt64, bytes: UInt64) -> Bool {
+      guard physicalBits < 64, base >> UInt64(physicalBits) == 0,
+        base <= UInt64.max - (bytes - 1)
+      else { return false }
+      return (base + bytes - 1) >> UInt64(physicalBits) == 0
+    }
+    guard physicalBits < 64 else { return false }
     switch msr {
     case ParavirtualGuestABI.x64SystemTimeMSR:
-      return address & 3 == 0
+      return fitsRange(address, bytes: UInt64(ParavirtualClock.recordSize))
+        && address & 3 == 0
         && (!enabled || address & 0xfff <= 4096 - UInt64(ParavirtualClock.recordSize))
     case ParavirtualGuestABI.x64WallClockMSR:
-      return value & 3 == 0 && value & 0xfff <= 4096 - UInt64(ParavirtualWallClock.recordSize)
+      return fitsRange(value, bytes: UInt64(ParavirtualWallClock.recordSize))
+        && value & 3 == 0 && value & 0xfff <= 4096 - UInt64(ParavirtualWallClock.recordSize)
     case ParavirtualGuestABI.x64StealTimeMSR:
-      return address & 63 == 0
+      return fitsRange(address, bytes: UInt64(ParavirtualStealTime.recordSize)) && address & 63 == 0
     default:
       return false
     }
@@ -242,6 +301,15 @@ private let allX64Features = ParavirtualHypervisor(
       X64ParavirtualRegistration.clock(
         wallClockAddress: 1 << 40, systemTimeAddress: 0x3000, physicalBits: 40,
         hypervisor: allX64Features) == nil)
+    // The whole publication extent, not just its base, must fit the
+    // implemented width. Five bits exactly admit one 32-byte system record
+    // at zero, but a four-byte displacement leaves that width.
+    #expect(
+      X64ParavirtualRegistration.systemTime(
+        address: 4, physicalBits: 5, hypervisor: allX64Features) == nil)
+    #expect(
+      X64ParavirtualRegistration.systemTime(
+        address: 0, physicalBits: 5, hypervisor: allX64Features) != nil)
 
     let noClock = ParavirtualHypervisor(
       tarwin: true, clock: false, stealTime: true, kick: true, yield: true,
@@ -275,6 +343,14 @@ private let allX64Features = ParavirtualHypervisor(
     #expect(
       X64ParavirtualRegistration.stealTime(
         address: 0x2000, physicalBits: 48, hypervisor: noSteal) == nil)
+    // Natural alignment does not rescue a machine narrower than the record:
+    // no storage exists at five bits, while six bits exactly admit address zero.
+    #expect(
+      X64ParavirtualRegistration.stealTime(
+        address: 0, physicalBits: 5, hypervisor: allX64Features) == nil)
+    #expect(
+      X64ParavirtualRegistration.stealTime(
+        address: 0, physicalBits: 6, hypervisor: allX64Features) != nil)
 
     let disableClock = X64ParavirtualRegistration.disableSystemTime()
     let disableSteal = X64ParavirtualRegistration.disableStealTime()

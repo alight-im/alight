@@ -18,7 +18,10 @@ import TarwinUpdate
 // it under installation trust exactly as `tarwin-package-check` validates a
 // served directory, reproduces the canonical archive and requires it to be
 // the exact package the served metadata binds - size and digest - before the
-// output appears. Because installation trust comes from the signed manifests
+// output appears. Discovery starts at the canonical catalog as a device's
+// does: the catalog must publish the release prefix and bind the exact
+// metadata document before one image object is transferred. Because
+// installation trust comes from the signed manifests
 // inside the fetched objects, a mirror serving a valid train it does not
 // describe fails the metadata cross-check, while a mirror serving bytes that
 // are no authentic train fails authentication itself.
@@ -44,6 +47,9 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
   /// The fetched objects authenticate as a train, but not the train the
   /// served metadata describes.
   case metadataMismatch(String)
+  /// The mirror's canonical catalog does not publish this release prefix or
+  /// does not bind the exact served metadata document.
+  case catalogMismatch(String)
   /// The canonical archive reproduced from the authenticated objects is not
   /// the package the served metadata binds by size and SHA-256.
   case packageMismatch(String)
@@ -57,6 +63,8 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
     case .unwritable(let path): return "cannot write mirror fetch output: \(path)"
     case .metadataMismatch(let detail):
       return "fetched train disagrees with the served metadata: \(detail)"
+    case .catalogMismatch(let detail):
+      return "served catalog does not bind the fetched train metadata: \(detail)"
     case .packageMismatch(let detail):
       return "reproduced archive is not the metadata's package: \(detail)"
     case .transport(let object, let failure):
@@ -246,7 +254,8 @@ private func fetchedEditionInventory(
 /// authority form; production callers use the explicit-trust options form.
 func fetchTrainMirrorPackage(
   host: String, port: UInt16, root: String = "/", releasePrefix: String,
-  output: String, validate: (URL) throws -> TrainPublicationReport
+  output: String, validatedMetadata: TrainReleaseMetadata? = nil,
+  validate: (URL) throws -> TrainPublicationReport
 ) throws -> TrainMirrorFetchReport {
   guard validMirrorFetchPath(host), validCatalogPrefix(root),
     validCatalogPrefix(releasePrefix)
@@ -258,14 +267,68 @@ func fetchTrainMirrorPackage(
     throw TrainMirrorFetchError.outputConflict(output)
   }
 
-  // The metadata document is discovery evidence: it names the editions the
-  // object tree carries and binds the package the reconstruction must
-  // reproduce. Installation trust is established from the signed objects
-  // themselves after they are fetched, never from this record.
   let servedReleasePrefix = root + String(releasePrefix.dropFirst())
-  let metadataBytes = try mirrorDocumentFetch(
-    host: host, port: port, path: servedReleasePrefix + "train.trm")
-  let metadata = try decodeTrainReleaseMetadata(metadataBytes)
+  let metadata: TrainReleaseMetadata
+  if let validatedMetadata {
+    // Catalog-driven selection has already fetched the catalog and metadata
+    // and proved the byte binding between them. Reusing that small-document
+    // proof avoids a second discovery round trip; object authentication below
+    // still decides installation trust independently.
+    metadata = validatedMetadata
+  } else {
+    // The metadata document is discovery evidence: it names the editions the
+    // object tree carries and binds the package the reconstruction must
+    // reproduce. Installation trust is established from the signed objects
+    // themselves after they are fetched, never from this record.
+    let metadataBytes = try mirrorDocumentFetch(
+      host: host, port: port, path: servedReleasePrefix + "train.trm")
+    let fetchedMetadata = try decodeTrainReleaseMetadata(metadataBytes)
+
+    // A device starts discovery at the catalog, not at a metadata URL it was
+    // handed out of band. Before any image object is fetched, require the
+    // mirror's canonical catalog to publish this exact prefix and to bind the
+    // exact metadata document just fetched. This keeps a perfectly reconstructible
+    // but undiscoverable or misadvertised train from becoming release input and
+    // fails before the large object transfer when discovery is broken.
+    let catalogBytes = try mirrorDocumentFetch(
+      host: host, port: port, path: root + trainReleaseCatalogObjectName)
+    let catalog: TrainReleaseCatalog
+    do {
+      catalog = try decodeTrainReleaseCatalog(catalogBytes)
+    } catch let error as TrainReleaseCatalogError {
+      throw TrainMirrorFetchError.catalogMismatch(error.description)
+    }
+    guard let catalogEntry = catalog.entries.first(where: { $0.releasePrefix == releasePrefix })
+    else { throw TrainMirrorFetchError.catalogMismatch("release prefix missing") }
+    if catalogEntry.train != fetchedMetadata.train {
+      throw TrainMirrorFetchError.catalogMismatch("train")
+    }
+    if catalogEntry.securityVersion != fetchedMetadata.securityVersion {
+      throw TrainMirrorFetchError.catalogMismatch("security version")
+    }
+    if catalogEntry.kernelArchitecture != fetchedMetadata.kernelArchitecture {
+      throw TrainMirrorFetchError.catalogMismatch("kernel architecture")
+    }
+    if catalogEntry.systemRoot != fetchedMetadata.systemRoot {
+      throw TrainMirrorFetchError.catalogMismatch("system root")
+    }
+    if catalogEntry.packageDigest != fetchedMetadata.packageDigest {
+      throw TrainMirrorFetchError.catalogMismatch("package digest")
+    }
+    if catalogEntry.packageBytes != fetchedMetadata.packageBytes {
+      throw TrainMirrorFetchError.catalogMismatch("package bytes")
+    }
+    if catalogEntry.metadataBytes != UInt64(metadataBytes.count) {
+      throw TrainMirrorFetchError.catalogMismatch("metadata bytes")
+    }
+    var metadataHash = SHA256()
+    metadataBytes.withUnsafeBytes { metadataHash.update($0) }
+    if catalogEntry.metadataDigest != metadataHash.finish() {
+      throw TrainMirrorFetchError.catalogMismatch("metadata digest")
+    }
+    metadata = fetchedMetadata
+  }
+
   var deltaBases: [Digest256] = []
   var seenBases = Set<String>()
   for edition in metadata.editions where !edition.baseRoot.isZero {
@@ -435,8 +498,10 @@ func fetchTrainMirrorPackage(
 /// with `/`. The metadata document is fetched from `train.trm` below the
 /// release prefix below the document root, and every object is fetched
 /// through the device's own HTTP/1.1 range transport from that prefix's
-/// `objects/` tree, exactly as a device fetches them. The assembled
-/// publication authenticates exactly as
+/// `objects/` tree, exactly as a device fetches them. Before that object
+/// transfer, the canonical catalog at the document root must publish the
+/// exact release prefix and bind the served metadata document byte for byte.
+/// The assembled publication authenticates exactly as
 /// `validateTrainPublication` authenticates a served directory before one
 /// output byte is written, the canonical archive is reproduced from those
 /// authenticated bytes, and the reproduction must be exactly the package

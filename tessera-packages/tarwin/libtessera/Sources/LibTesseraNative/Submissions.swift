@@ -338,6 +338,325 @@ public struct SubmissionRing: ~Copyable {
       call: TarwinCall.endpointReceiveMany, key: key, endpoint.raw,
       address(messages.baseAddress), UInt64(messages.count), UInt64(flags.rawValue))
   }
+
+  // MARK: Namespace operations
+
+  /// `Node.lookup` through the ring; the completion's result0 is the Node
+  /// handle. `path` remains valid until that completion.
+  @discardableResult
+  public mutating func nodeLookup(
+    base: Handle, path: UnsafeRawBufferPointer, rights: Rights, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try Path.validate(path)
+    return try submit(
+      call: TarwinCall.nodeLookup, key: key, base.raw, address(path.baseAddress),
+      UInt64(path.count), rights.rawValue)
+  }
+
+  /// `Node.list` through the ring. `out` remains valid until the completion,
+  /// whose result0 is bytes written and result1 the next cursor.
+  @discardableResult
+  public mutating func nodeList(
+    directory: Handle, cursor: UInt64, out: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(
+      call: TarwinCall.nodeList, key: key, directory.raw, cursor, address(out.baseAddress),
+      UInt64(out.count))
+  }
+
+  /// `Node.create` through the ring. `name` and `tail` remain valid until
+  /// the completion; the first two tail words carry the create options and
+  /// requested rights, the operands that do not fit the record.
+  @discardableResult
+  public mutating func nodeCreate(
+    directory: Handle, name: UnsafeRawBufferPointer, kind: CreateKind,
+    options: CreateOptions = CreateOptions(rawValue: 0), rights: Rights,
+    tail: UnsafeMutableBufferPointer<UInt64>, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try Path.validate(name, singleComponent: true)
+    guard tail.count >= 2, let base = tail.baseAddress, UInt(bitPattern: base) & 7 == 0 else {
+      throw TesseraError(.invalidArgument)
+    }
+    base[0] = UInt64(options.rawValue).littleEndian
+    base[1] = rights.rawValue.littleEndian
+    return try submit(
+      call: TarwinCall.nodeCreate, key: key, directory.raw, address(name.baseAddress),
+      UInt64(name.count), UInt64(kind.rawValue), tail: UnsafePointer(base))
+  }
+
+  /// `Node.delete` through the ring. `name` remains valid until the
+  /// completion.
+  @discardableResult
+  public mutating func nodeDelete(
+    directory: Handle, name: UnsafeRawBufferPointer,
+    options: DeleteOptions = DeleteOptions(rawValue: 0), key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try Path.validate(name, singleComponent: true)
+    return try submit(
+      call: TarwinCall.nodeDelete, key: key, directory.raw, address(name.baseAddress),
+      UInt64(name.count), UInt64(options.rawValue))
+  }
+
+  /// `Node.rename` through the ring. Both names and `tail` remain valid
+  /// until the completion; the tail carries destination-name address,
+  /// destination-name length and options in that order.
+  @discardableResult
+  public mutating func nodeRename(
+    fromDirectory: Handle, fromName: UnsafeRawBufferPointer, toDirectory: Handle,
+    toName: UnsafeRawBufferPointer, options: RenameOptions = RenameOptions(rawValue: 0),
+    tail: UnsafeMutableBufferPointer<UInt64>, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try Path.validate(fromName, singleComponent: true)
+    try Path.validate(toName, singleComponent: true)
+    guard options != RenameOptions.replace.union(.exchange) else {
+      throw TesseraError(.invalidArgument)
+    }
+    guard tail.count >= 3, let base = tail.baseAddress, UInt(bitPattern: base) & 7 == 0 else {
+      throw TesseraError(.invalidArgument)
+    }
+    base[0] = address(toName.baseAddress).littleEndian
+    base[1] = UInt64(toName.count).littleEndian
+    base[2] = UInt64(options.rawValue).littleEndian
+    return try submit(
+      call: TarwinCall.nodeRename, key: key, fromDirectory.raw, address(fromName.baseAddress),
+      UInt64(fromName.count), toDirectory.raw, tail: UnsafePointer(base))
+  }
+
+  /// `Node.info` through the ring. `out` must be large enough before the
+  /// record is written and remains valid until the completion.
+  @discardableResult
+  public mutating func nodeInfo(
+    _ node: Handle, out: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard out.count >= NodeInfo.byteCount else {
+      throw TesseraError(.bufferTooSmall, detail: UInt64(NodeInfo.byteCount))
+    }
+    return try submit(
+      call: TarwinCall.nodeInfo, key: key, node.raw, address(out.baseAddress), UInt64(out.count))
+  }
+
+  /// `Node.setAttributes` through the ring. The canonical attribute record
+  /// is encoded into `storage` immediately before publication; that storage
+  /// remains valid and unchanged until the completion.
+  @discardableResult
+  public mutating func nodeSetAttributes(
+    _ node: Handle, attributes: NodeAttributes, storage: UnsafeMutableRawBufferPointer,
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard storage.count >= NodeAttributes.byteCount, let base = storage.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    Wire.put(attributes.mask, storage, 0)
+    Wire.put(attributes.attributes, storage, 4)
+    Wire.put(attributes.modified, storage, 8)
+    Wire.put(attributes.accessed, storage, 16)
+    return try submit(call: TarwinCall.nodeSetAttributes, key: key, node.raw, address(base))
+  }
+
+  /// `Node.displayPath` through the ring. `out` remains valid until the
+  /// completion; the answer is display text, never input to `nodeLookup`.
+  @discardableResult
+  public mutating func nodeDisplayPath(
+    _ node: Handle, out: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(
+      call: TarwinCall.nodeDisplayPath, key: key, node.raw, address(out.baseAddress),
+      UInt64(out.count))
+  }
+
+  /// `sharedContainerOpen` through the ring. `id` remains valid until the
+  /// completion, whose result0 is the container root Node.
+  @discardableResult
+  public mutating func sharedContainerOpen(
+    id: UnsafeRawBufferPointer, rights: Rights, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard !id.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard id.count <= Path.maximumBytes else { throw TesseraError(.nameTooLong) }
+    return try submit(
+      call: TarwinCall.sharedContainerOpen, key: key, address(id.baseAddress), UInt64(id.count),
+      rights.rawValue)
+  }
+
+  // MARK: File operations
+
+  /// `File.open` through the ring; the completion carries the new File
+  /// handle in result0. As with the system call, access is the namespace
+  /// server's and kernel's judgment rather than a local lookup.
+  @discardableResult
+  public mutating func fileOpen(_ node: Handle, mode: OpenMode, key: UInt64)
+    throws(TesseraError) -> Bool
+  {
+    guard !mode.intersection(OpenMode.read.union(.write).union(.append)).isEmpty else {
+      throw TesseraError(.invalidArgument)
+    }
+    return try submit(call: TarwinCall.fileOpen, key: key, node.raw, UInt64(mode.rawValue))
+  }
+
+  /// `fileReadMemory` through the ring; result0 = bytes read. The memory
+  /// object is the destination directly: no scatter list or caller-buffer
+  /// copy is involved.
+  @discardableResult
+  public mutating func fileReadMemory(
+    _ file: Handle, offset: UInt64, memory: Handle, memoryOffset: UInt64, length: UInt64,
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(call: TarwinCall.fileReadMemory, key: key, file.raw, offset, memory.raw, memoryOffset, length)
+  }
+
+  /// `fileWriteMemory` through the ring; result0 = bytes written.
+  @discardableResult
+  public mutating func fileWriteMemory(
+    _ file: Handle, offset: UInt64, memory: Handle, memoryOffset: UInt64, length: UInt64,
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(call: TarwinCall.fileWriteMemory, key: key, file.raw, offset, memory.raw, memoryOffset, length)
+  }
+
+  /// `File.resize` through the ring.
+  @discardableResult
+  public mutating func fileResize(_ file: Handle, size: UInt64, key: UInt64)
+    throws(TesseraError) -> Bool
+  {
+    try submit(call: TarwinCall.fileResize, key: key, file.raw, size)
+  }
+
+  /// `File.allocate` through the ring. Punching and zeroing one range are
+  /// mutually exclusive operations, so that spelling never reaches the ring.
+  @discardableResult
+  public mutating func fileAllocate(
+    _ file: Handle, offset: UInt64, length: UInt64,
+    options: AllocateOptions = AllocateOptions(rawValue: 0), key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard options != AllocateOptions.punchHole.union(.zeroRange), length != 0 else {
+      throw TesseraError(.invalidArgument)
+    }
+    return try submit(
+      call: TarwinCall.fileAllocate, key: key, file.raw, offset, length,
+      UInt64(options.rawValue))
+  }
+
+  /// `File.clone` through the ring. The destination and source handles are
+  /// distinct by the call's contract; equality is refused before a record is
+  /// written.
+  @discardableResult
+  public mutating func fileClone(_ file: Handle, source: Handle, key: UInt64)
+    throws(TesseraError) -> Bool
+  {
+    guard file != source else { throw TesseraError(.invalidArgument) }
+    return try submit(call: TarwinCall.fileClone, key: key, file.raw, source.raw)
+  }
+
+  /// `File.lock` through the ring. The operation completes when the lock is
+  /// granted, exactly as the system call's completion does.
+  @discardableResult
+  public mutating func fileLock(
+    _ file: Handle, offset: UInt64, length: UInt64, mode: LockMode, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(
+      call: TarwinCall.fileLock, key: key, file.raw, offset, length, UInt64(mode.rawValue))
+  }
+
+  // MARK: Device and stream operations
+
+  /// `Device.list` through the ring; result0 is the byte count written to
+  /// `out`. `out` stays valid until the completion and is decoded with
+  /// `DeviceInfoList` only after that completion.
+  @discardableResult
+  public mutating func deviceList(
+    _ deviceClass: DeviceClass, out: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    try submit(
+      call: TarwinCall.deviceList, key: key, UInt64(deviceClass.rawValue),
+      address(out.baseAddress), UInt64(out.count))
+  }
+
+  /// `Stream.open` through the ring; result0 is the stream handle. The
+  /// canonical descriptor is encoded into `storage` immediately before
+  /// publication; that storage remains valid and unchanged until completion.
+  @discardableResult
+  public mutating func streamOpen(
+    _ descriptor: StreamDescriptor, storage: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard storage.count >= StreamDescriptor.byteCount, let base = storage.baseAddress,
+      UInt(bitPattern: base) & 7 == 0, descriptor.bufferCount != 0, descriptor.bufferSize != 0
+    else { throw TesseraError(.invalidArgument) }
+    descriptor.encode(into: storage)
+    return try submit(call: TarwinCall.streamOpen, key: key, address(base))
+  }
+
+  /// `Stream.enqueue` through the ring. The canonical packet is encoded
+  /// into `storage` immediately before publication; that storage remains
+  /// valid and unchanged until the completion.
+  @discardableResult
+  public mutating func streamEnqueue(
+    _ stream: Handle, index: UInt32, packet: StreamPacket,
+    storage: UnsafeMutableRawBufferPointer, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard storage.count >= StreamPacket.byteCount, let base = storage.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    Wire.put(packet.timestamp, storage, 0)
+    Wire.put(packet.length, storage, 8)
+    Wire.put(packet.flags, storage, 12)
+    Wire.put(packet.sequence, storage, 16)
+    return try submit(
+      call: TarwinCall.streamEnqueue, key: key, stream.raw, UInt64(index), address(base))
+  }
+
+  /// `Stream.start` through the ring.
+  @discardableResult
+  public mutating func streamStart(_ stream: Handle, key: UInt64) throws(TesseraError) -> Bool {
+    try submit(call: TarwinCall.streamStart, key: key, stream.raw)
+  }
+
+  /// `Stream.stop` through the ring.
+  @discardableResult
+  public mutating func streamStop(_ stream: Handle, key: UInt64) throws(TesseraError) -> Bool {
+    try submit(call: TarwinCall.streamStop, key: key, stream.raw)
+  }
+
+  /// `Stream.flush` through the ring. Pending enqueues complete `Cancelled`
+  /// in their original submission order.
+  @discardableResult
+  public mutating func streamFlush(_ stream: Handle, key: UInt64) throws(TesseraError) -> Bool {
+    try submit(call: TarwinCall.streamFlush, key: key, stream.raw)
+  }
+
+  /// `Stream.reconfigure` through the ring. `storage` follows the same
+  /// caller-owned lifetime rule as in `streamOpen`; the kernel decides
+  /// whether the requested shape may replace the live one.
+  @discardableResult
+  public mutating func streamReconfigure(
+    _ stream: Handle, descriptor: StreamDescriptor, storage: UnsafeMutableRawBufferPointer,
+    key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard storage.count >= StreamDescriptor.byteCount, let base = storage.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { throw TesseraError(.invalidArgument) }
+    descriptor.encode(into: storage)
+    return try submit(
+      call: TarwinCall.streamReconfigure, key: key, stream.raw, address(base))
+  }
+
+  /// `Stream.control` through the ring. `input` and `out` stay valid until
+  /// the completion. Because the operation has six operands after the port
+  /// and key are removed, `tail` receives the output address and byte count
+  /// in its first two words; those words must remain valid and unchanged
+  /// until the completion, as Appendix A.3 requires of an argument tail.
+  @discardableResult
+  public mutating func streamControl(
+    _ stream: Handle, request: UInt32, in input: UnsafeRawBufferPointer,
+    out: UnsafeMutableRawBufferPointer, tail: UnsafeMutableBufferPointer<UInt64>, key: UInt64
+  ) throws(TesseraError) -> Bool {
+    guard tail.count >= 2, let base = tail.baseAddress, UInt(bitPattern: base) & 7 == 0 else {
+      throw TesseraError(.invalidArgument)
+    }
+    base[0] = address(out.baseAddress).littleEndian
+    base[1] = UInt64(out.count).littleEndian
+    return try submit(
+      call: TarwinCall.streamControl, key: key, stream.raw, UInt64(request),
+      address(input.baseAddress), UInt64(input.count), tail: UnsafePointer(base))
+  }
 }
 
 extension LibTessera {

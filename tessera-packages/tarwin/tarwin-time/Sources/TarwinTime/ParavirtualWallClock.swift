@@ -107,6 +107,24 @@ public struct X64ParavirtualClockRegistration: Equatable, Sendable {
   }
 }
 
+/// A system-time-only x64 clock registration for one additional virtual CPU.
+/// The wall-clock MSR's effect is global boot UTC evidence, so secondary CPUs
+/// must not rewrite it merely to register their own scaling records.
+public struct X64ParavirtualSystemTimeRegistration: Equatable, Sendable {
+  public let write: X64ParavirtualMSRWrite
+
+  @_semantics("tarwin.context.any")
+  public init(write: X64ParavirtualMSRWrite) {
+    self.write = write
+  }
+
+  /// The exact value a system-time MSR readback must carry after the write.
+  @_semantics("tarwin.context.any")
+  public func readbackMatches(_ readback: UInt64) -> Bool {
+    readback == write.value
+  }
+}
+
 /// The x64 steal-time registration write for one virtual CPU. Registration
 /// is per-vCPU state; compositions make one plan for each CPU rather than
 /// sharing a record whose stolen-time accounting would then be meaningless.
@@ -131,8 +149,14 @@ public struct X64ParavirtualStealTimeRegistration: Equatable, Sendable {
 /// rule requires.
 public enum X64ParavirtualRegistration {
   @_semantics("tarwin.context.any")
-  private static func fitsPhysical(_ address: UInt64, physicalBits: UInt8) -> Bool {
-    physicalBits < 64 && address >> UInt64(physicalBits) == 0
+  private static func fitsPhysicalRange(
+    _ address: UInt64, bytes: UInt64, physicalBits: UInt8
+  ) -> Bool {
+    guard physicalBits < 64, bytes != 0,
+      address >> UInt64(physicalBits) == 0,
+      address <= UInt64.max - (bytes - 1)
+    else { return false }
+    return (address + bytes - 1) >> UInt64(physicalBits) == 0
   }
 
   /// Validate and compose the wall-clock MSR write. The wall-clock MSR is a
@@ -143,7 +167,9 @@ public enum X64ParavirtualRegistration {
   private static func wallClockWrite(
     address: UInt64, physicalBits: UInt8
   ) -> X64ParavirtualMSRWrite? {
-    guard fitsPhysical(address, physicalBits: physicalBits), address & 3 == 0,
+    guard fitsPhysicalRange(
+      address, bytes: UInt64(ParavirtualWallClock.recordSize), physicalBits: physicalBits),
+      address & 3 == 0,
       address & 0xfff <= 4096 - UInt64(ParavirtualWallClock.recordSize)
     else { return nil }
     return X64ParavirtualMSRWrite(msr: ParavirtualGuestABI.x64WallClockMSR, value: address)
@@ -160,7 +186,9 @@ public enum X64ParavirtualRegistration {
     guard let address else {
       return X64ParavirtualMSRWrite(msr: ParavirtualGuestABI.x64SystemTimeMSR, value: 0)
     }
-    guard fitsPhysical(address, physicalBits: physicalBits), address & 3 == 0,
+    guard fitsPhysicalRange(
+      address, bytes: UInt64(ParavirtualClock.recordSize), physicalBits: physicalBits),
+      address & 3 == 0,
       address & 0xfff <= 4096 - UInt64(ParavirtualClock.recordSize)
     else { return nil }
     return X64ParavirtualMSRWrite(
@@ -177,7 +205,10 @@ public enum X64ParavirtualRegistration {
     guard let address else {
       return X64ParavirtualMSRWrite(msr: ParavirtualGuestABI.x64StealTimeMSR, value: 0)
     }
-    guard fitsPhysical(address, physicalBits: physicalBits), address & 63 == 0 else { return nil }
+    guard fitsPhysicalRange(
+      address, bytes: UInt64(ParavirtualStealTime.recordSize), physicalBits: physicalBits),
+      address & 63 == 0
+    else { return nil }
     return X64ParavirtualMSRWrite(
       msr: ParavirtualGuestABI.x64StealTimeMSR, value: address | 1)
   }
@@ -206,6 +237,20 @@ public enum X64ParavirtualRegistration {
     return X64ParavirtualClockRegistration(wallClock: wallClock, systemTime: systemTime)
   }
 
+  /// Validate a system-time-only registration for one additional virtual CPU.
+  /// Positive clock evidence is required exactly as for the boot CPU's
+  /// complete plan, but no wall-clock write exists: that publication is global
+  /// boot UTC evidence and belongs only to the complete initial registration.
+  @_semantics("tarwin.context.any")
+  public static func systemTime(
+    address: UInt64, physicalBits: UInt8, hypervisor: ParavirtualHypervisor?
+  ) -> X64ParavirtualSystemTimeRegistration? {
+    guard hypervisor?.clock == true,
+      let write = systemTimeWrite(address: address, physicalBits: physicalBits)
+    else { return nil }
+    return X64ParavirtualSystemTimeRegistration(write: write)
+  }
+
   /// Validate one virtual CPU's steal-time registration. Positive steal-time
   /// evidence is required; without it the composition uses ordinary scheduler
   /// accounting rather than probing the MSR.
@@ -231,6 +276,90 @@ public enum X64ParavirtualRegistration {
   @_semantics("tarwin.context.any")
   public static func disableStealTime() -> X64ParavirtualMSRWrite {
     X64ParavirtualMSRWrite(msr: ParavirtualGuestABI.x64StealTimeMSR, value: 0)
+  }
+}
+
+/// The result of executing the two writes of a complete boot-CPU clock
+/// registration. The wall-clock publication is deliberately written first:
+/// it is a one-shot global publication trigger rather than a continuing
+/// per-vCPU registration, so a later system-time failure cannot leave host
+/// clock updates running without the failure being explicit at that stage.
+/// `.systemTimeWriteRefused` therefore means the wall publication completed
+/// but no scaling record was registered; the readback failures mean both
+/// writes completed and the uncertainty is limited to whether the system-time
+/// registration took effect exactly.
+public enum X64ParavirtualClockRegistrationOutcome: Equatable, Sendable {
+  case completed
+  case wallClockWriteRefused
+  case systemTimeWriteRefused
+  case systemTimeReadbackUnavailable
+  case systemTimeReadbackMismatch(UInt64)
+}
+
+/// The result of executing one independently validated x64 MSR registration.
+/// `writeRefused` is the architecture wrapper's evidence that WRMSR did not
+/// complete; the readback cases preserve the difference between a missing
+/// RDMSR conduit and an exact wrong value.
+public enum X64ParavirtualMSRRegistrationOutcome: Equatable, Sendable {
+  case completed
+  case writeRefused
+  case readbackUnavailable
+  case readbackMismatch(UInt64)
+}
+
+/// Execution composition for validated x64 paravirtual registration plans.
+/// The caller supplies the privileged instruction wrappers; this layer owns
+/// ordering, exact operand reuse and readback validation. A write wrapper
+/// returns true only when WRMSR completed. A read wrapper returns nil when
+/// RDMSR has no completion evidence; it must not substitute zero or another
+/// manufactured value.
+public enum X64ParavirtualRegistrationExecution {
+  /// Execute the boot CPU's complete clock registration. Exactly the values
+  /// in the prevalidated plan are written: first the global wall-clock
+  /// publication trigger, then this CPU's enabled system-time record. The
+  /// system-time MSR is read back exactly once after both writes.
+  @_semantics("tarwin.context.any")
+  public static func invokeClock(
+    _ plan: X64ParavirtualClockRegistration,
+    writeMSR: (UInt32, UInt64) -> Bool, readMSR: (UInt32) -> UInt64?
+  ) -> X64ParavirtualClockRegistrationOutcome {
+    guard writeMSR(plan.wallClock.msr, plan.wallClock.value) else {
+      return .wallClockWriteRefused
+    }
+    guard writeMSR(plan.systemTime.msr, plan.systemTime.value) else {
+      return .systemTimeWriteRefused
+    }
+    guard let readback = readMSR(plan.systemTime.msr) else {
+      return .systemTimeReadbackUnavailable
+    }
+    return plan.systemTimeReadbackMatches(readback)
+      ? .completed : .systemTimeReadbackMismatch(readback)
+  }
+
+  /// Execute a system-time-only registration on the virtual CPU owning the
+  /// record. This is the secondary-CPU form; it never rewrites the global
+  /// wall-clock publication.
+  @_semantics("tarwin.context.any")
+  public static func invokeSystemTime(
+    _ plan: X64ParavirtualSystemTimeRegistration,
+    writeMSR: (UInt32, UInt64) -> Bool, readMSR: (UInt32) -> UInt64?
+  ) -> X64ParavirtualMSRRegistrationOutcome {
+    guard writeMSR(plan.write.msr, plan.write.value) else { return .writeRefused }
+    guard let readback = readMSR(plan.write.msr) else { return .readbackUnavailable }
+    return plan.readbackMatches(readback) ? .completed : .readbackMismatch(readback)
+  }
+
+  /// Execute one virtual CPU's steal-time registration and validate its
+  /// exact enabled readback. The caller must execute this on the CPU whose
+  /// record is being registered because the MSR is CPU-local.
+  @_semantics("tarwin.context.any")
+  public static func invokeStealTime(
+    _ plan: X64ParavirtualStealTimeRegistration,
+    writeMSR: (UInt32, UInt64) -> Bool, readMSR: (UInt32) -> UInt64?
+  ) -> X64ParavirtualMSRRegistrationOutcome {
+    guard writeMSR(plan.write.msr, plan.write.value) else { return .writeRefused }
+    guard let readback = readMSR(plan.write.msr) else { return .readbackUnavailable }
+    return plan.readbackMatches(readback) ? .completed : .readbackMismatch(readback)
   }
 }
 
@@ -278,17 +407,14 @@ public struct ParavirtualUTCSeed: Equatable, Sendable {
     guard let hypervisor, hypervisor.clock,
       let wallClock = unsafe ParavirtualWallClock.read(wallClockRecord, barrier: barrier)
     else { return nil }
-    let firstCounter = counter()
-    guard let first = unsafe ParavirtualClock.read(clockRecord, barrier: barrier) else { return nil }
-    let secondCounter = counter()
-    guard secondCounter >= firstCounter,
-      let second = unsafe ParavirtualClock.read(clockRecord, barrier: barrier), first == second
+    guard let snapshot = unsafe ParavirtualCounterSnapshot.read(
+      clockRecord: clockRecord, hypervisor: hypervisor, counter: counter, barrier: barrier)
     else { return nil }
-    let systemTime = paravirtualClockNanoseconds(second, counter: secondCounter)
-    let (utc, overflow) = wallClock.nanosecondsSinceZero.addingReportingOverflow(systemTime)
+    let (utc, overflow) = wallClock.nanosecondsSinceZero.addingReportingOverflow(
+      snapshot.systemTime)
     guard !overflow else { return nil }
     return ParavirtualUTCSeed(
-      counter: secondCounter, systemTime: systemTime, utc: utc,
-      machineStable: hypervisor.stableClock && second.stable)
+      counter: snapshot.counter, systemTime: snapshot.systemTime, utc: utc,
+      machineStable: snapshot.machineStable)
   }
 }

@@ -23,6 +23,8 @@ enum SecurityArchitecture {
 
         DocText(#"""
         Measured boot records canonical measurements in exact admission order, then closes admission. Attestation evidence is a canonical transcript containing the format identity, five measurements, installation kind, security-mode bits and length-bounded nonce and identity certificate. TPM, firmware, local-device and hybrid issuance share the same transcript so verifiers do not depend on which backend produced the quote. DICE evidence layers compose CDI derivation, hybrid signatures and certificate chains through the same fixed-shape, write-nothing discipline.
+
+        DICE signing keys follow the same kernel-key custody rule as every other key. A boot layer that legitimately holds a CDI moves only its derived Ed25519 seed into `KernelKeyring`; the caller's CDI copy is erased. On a SoC secure-element platform the compound identifier never leaves the element: interface version 1 derives the same canonical seed through the mailbox's empty-label `deriveKey` command, the seed is installed straight into the keyring, quote evidence is emitted through the canonical certificate-chain writer and the temporary leaf key is destroyed on every path. Evidence bytes are parity-identical to the CDI reference construction, so verification remains public-key verification of one canonical chain regardless of where the seed originated.
         """#)
 
         DocText("Protected security state").docHeading(1).tocID("protected-state")

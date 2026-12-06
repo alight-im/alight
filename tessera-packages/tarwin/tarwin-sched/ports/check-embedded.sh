@@ -4,7 +4,10 @@
 # Tarwin target, each over its own architecture package, and hold the
 # result to the kernel profile (TARWIN-K0001 contexts, TARWIN-K0003 unsafe
 # invariants). The processor conformers are kernel code only, so a hosted
-# build does not compile them; this does. It does not link or boot.
+# build does not compile them; this does. `check/Instance.swift` instantiates
+# the generic kernel floating-point machine over fixed check types and the
+# target's production lane, which is where forbidden allocation or a broken
+# architecture conformance would be found. It does not link or boot.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -52,14 +55,20 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
         x86_64-*)
             compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
+        riscv64-*)
+            compile_module TarwinArchRv64 tarwin-arch-rv64/Sources/TarwinArchRv64 ;;
     esac
     compile_module TarwinSchedPorts tarwin-sched/ports/Sources/TarwinSchedPorts \
         -strict-memory-safety
-    if grep -F 'StrictMemorySafety' "$dir/TarwinSchedPorts.log" >/dev/null; then
-        cat "$dir/TarwinSchedPorts.log" >&2
-        echo "TarwinSchedPorts ($target) has unsafe constructs not marked \`unsafe\`" >&2
-        exit 1
-    fi
+    compile_module TarwinSchedPortsCheck tarwin-sched/ports/check \
+        -strict-memory-safety
+    for module in TarwinSchedPorts TarwinSchedPortsCheck; do
+        if grep -F 'StrictMemorySafety' "$dir/$module.log" >/dev/null; then
+            cat "$dir/$module.log" >&2
+            echo "$module ($target) has unsafe constructs not marked \`unsafe\`" >&2
+            exit 1
+        fi
+    done
     nice -n 10 "$compiler" \
         -target "$target" -wmo -parse-as-library \
         -enable-experimental-feature Embedded \

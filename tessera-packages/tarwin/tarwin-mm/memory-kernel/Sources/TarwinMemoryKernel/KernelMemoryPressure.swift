@@ -89,6 +89,13 @@ public struct KernelMemoryPressureState: ~Copyable {
   var events: JetsamEventLedger
   var tickets = ReclamationTickets()
   var limitHead = -1
+  /// Pass-count compressed-memory aging clock (decision RC-026). Only the
+  /// pressure thread advances it, under its turn. Compositions that publish
+  /// `agingWatermarks` to `KernelMemoryPressure` therefore age by the measured
+  /// pressure cadence without needing a second timer domain; explicit
+  /// `kickAgingEpoch` notices remain distinct from one another while a notice
+  /// coincident with a clock epoch names that same physical epoch.
+  var agingClock = AgingClock()
   /// Whether the latest owner-aware recompression quantum spent its budget
   /// without exhausting cold LZ4 owners. Only the pressure thread, under its
   /// turn, consumes or publishes this continuation state.
@@ -145,8 +152,9 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// 13.10 rule 4).
   public let overLimit: Int
   public let pressure: MemoryPressureStepReport
-  /// Whether this step consumed one aging epoch notice and advanced the
-  /// compressed-memory coldness clock (section 13.6).
+  /// Whether this step opened one aging epoch — from the pass-count clock or
+  /// one explicit notice — and advanced compressed-memory coldness before the
+  /// reclaim rung (section 13.6 and decision RC-026).
   public let aged: Bool
   /// The bounded owner-aware recompression quantum taken in this step, if
   /// any. Aging starts that maintenance; a full prior quantum continues it
@@ -259,6 +267,12 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   let compressionColdThreshold: UInt8
   let recompressionColdThreshold: UInt8
   let swapColdThreshold: UInt8
+  /// Reclaim watermarks, in free pages, for the pressure-pass aging cadence.
+  /// nil is the compatibility manual-clock form: only `kickAgingEpoch` opens
+  /// an epoch. Production composition passes the same machine watermarks it
+  /// uses for reclaim planning so increasing pressure accelerates aging
+  /// exactly as RC-026 requires.
+  let agingWatermarks: ReclaimWatermarks?
 
   private let backend: Lock
   private let turn: KCore.KernelMutex<Lock>
@@ -292,7 +306,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     state: UnsafeMutablePointer<KernelMemoryPressureState>,
     records: UnsafeMutableBufferPointer<PressureProcessRecord>,
     device: SwapDeviceClass, compressionColdThreshold: UInt8,
-    recompressionColdThreshold: UInt8, swapColdThreshold: UInt8, backend: Lock
+    recompressionColdThreshold: UInt8, swapColdThreshold: UInt8, backend: Lock,
+    agingWatermarks: ReclaimWatermarks? = nil
   ) {
     guard let slab = unsafe MemorySlab(records) else { return nil }
     unsafe self.memory = memory
@@ -301,6 +316,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     self.compressionColdThreshold = compressionColdThreshold
     self.recompressionColdThreshold = recompressionColdThreshold
     self.swapColdThreshold = swapColdThreshold
+    self.agingWatermarks = agingWatermarks
     self.backend = backend
     turn = KCore.KernelMutex(backend: backend)
     self.records = slab
@@ -331,21 +347,25 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       swapColdThreshold: coldThreshold, backend: backend)
   }
 
-  /// The pressure thread's production coldness policy: `cold` gates resident
-  /// compression and `coldest` gates both zstd recompression and swap, as
-  /// section 13.6 and section 13.7 order those mechanisms.
+  /// The pressure thread's production coldness and aging policy: `cold`
+  /// gates resident compression, `coldest` gates both zstd recompression and
+  /// swap, and `agingWatermarks` is the free-page watermark triple of the
+  /// machine's reclaim ladder. Requiring the watermarks in this production
+  /// form makes the RC-026 pass-count clock part of composition rather than
+  /// an optional timer integration that can be forgotten.
   // Invariant: as for the exact-threshold initializer above.
   @_semantics("tarwin.context.any")
   public init?(
     memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
     state: UnsafeMutablePointer<KernelMemoryPressureState>,
     records: UnsafeMutableBufferPointer<PressureProcessRecord>,
-    device: SwapDeviceClass, coldness: ColdnessThresholds, backend: Lock
+    device: SwapDeviceClass, coldness: ColdnessThresholds, backend: Lock,
+    agingWatermarks: ReclaimWatermarks
   ) {
     unsafe self.init(
       memory: memory, state: state, records: records, device: device,
       compressionColdThreshold: coldness.cold, recompressionColdThreshold: coldness.coldest,
-      swapColdThreshold: coldness.coldest, backend: backend)
+      swapColdThreshold: coldness.coldest, backend: backend, agingWatermarks: agingWatermarks)
   }
 
   /// Processes admitted and not yet retired.
@@ -511,10 +531,14 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     _ = unsafe backend.wake(wordAddress: wakes.waitQueueAddress, count: UInt32.max)
   }
 
-  /// Wake the pressure thread for one compressed-memory aging epoch. The
-  /// composition's periodic timer uses this entry rather than `kick`; other
-  /// threshold, reclamation and process notices use `kick` and do not age
-  /// memory merely because they happened. Callable from any context.
+  /// Wake the pressure thread for one additional compressed-memory aging
+  /// epoch. Production compositions normally publish `agingWatermarks` and let
+  /// the pressure-pass clock open epochs; this entry remains the manual or
+  /// event-driven form. Notices are never coalesced with one another; when one
+  /// arrives in the same pass as a clock epoch it names that epoch rather than
+  /// queueing forever behind a critical clock. Other threshold, reclamation
+  /// and process notices use `kick` and do not age memory merely because they
+  /// happened. Callable from any context.
   // Invariant: The addresses are those of this value's own words; the value
   // is pinned (the type's contract), and the backend uses them as wait-queue
   // keys.
@@ -839,6 +863,47 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     let loweredLimit = enforceLoweredFootprintLimit(host: host)
     overLimit += loweredLimit.terminated
 
+    // RC-026's aging clock counts pressure-thread passes, not wall-clock
+    // timer events. Advance it before the availability snapshot and reclaim
+    // so the epoch's cooling is visible to compression candidacy in this very
+    // pass. The first pass opens an epoch; thereafter critical memory ages on
+    // every pass, warning memory every second pass and relaxed memory every
+    // fourth pass. A compatibility composition without watermarks keeps the
+    // purely manual `kickAgingEpoch` clock.
+    var automaticEpoch = false
+    if let agingWatermarks {
+      let pageSize = unsafe UInt64(memory.pointee.memory.objects.pageSize)
+      let freePages = pageSize == 0 ? 0 : freeMemory() / pageSize
+      automaticEpoch = unsafe state.pointee.agingClock.advance(
+        freePages: freePages, watermarks: agingWatermarks)
+    }
+
+    // Consume at most one explicit notice in a pass. If the clock already
+    // opened this pass's epoch the notice names that same epoch; otherwise it
+    // opens one itself. This cannot starve behind a permanent critical clock,
+    // while notices remain distinct from one another.
+    var consumedNotice = false
+    while !consumedNotice {
+      let pending = agingEpochs.loadSeqCst()
+      guard pending != 0 else { break }
+      consumedNotice = agingEpochs.compareExchangeSeqCst(expected: pending, desired: pending - 1).exchanged
+    }
+    let takeEpoch = automaticEpoch || consumedNotice
+
+    // Aging itself is also before reclaim. Cooling only in post-pass
+    // maintenance would make the compression rung read stale hot ages and
+    // could send a just-compressed block into background maintenance in the
+    // same pass. Access-evidence collection is deliberately inside the same
+    // memory-owner serialization as the halving: a failed collection skips
+    // the epoch rather than aging blind.
+    var aged = false
+    if takeEpoch {
+      aged = unsafe memory.pointee.serialized {
+        guard host.collectMemoryAccesses() else { return false }
+        return unsafe memory.pointee.memory.ageMemoryColdness()
+      } ?? false
+    }
+
     var machine = PressureStepMachine(pressure: self, host: host)
     let report = unsafe state.pointee.service.step(
       machine: &machine, victims: &state.pointee.victims, events: &state.pointee.events)
@@ -848,19 +913,12 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       answerReclamation(through: 0, freed: true)
     }
 
-    var aged = false
     var compaction: BackgroundCompactionOutcome? = nil
     var compactionReport: ObjectRecompressionBatchReport? = nil
     var compactionWorkRemains = false
     var evacuation: KernelMemoryEvacuationReport? = nil
     var evacuationVictim: Int? = nil
     var evacuationWorkRemains = false
-    var takeEpoch = false
-    while !takeEpoch {
-      let pending = agingEpochs.loadSeqCst()
-      guard pending != 0 else { break }
-      takeEpoch = agingEpochs.compareExchangeSeqCst(expected: pending, desired: pending - 1).exchanged
-    }
     let continueCompaction = unsafe state.pointee.compactionWorkPending
     let continueEvacuation = unsafe state.pointee.evacuationWorkPending
     let continuedEvacuationVictim = unsafe state.pointee.evacuationVictim
@@ -872,10 +930,11 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         report: ObjectRecompressionBatchReport?, workPending: Bool,
         evacuation: CompressedShardEvacuationReport?, evacuationVictim: Int, evacuationPending: Bool
       )? = unsafe memory.pointee.serialized {
-        var didAge = false
-        if takeEpoch, host.collectMemoryAccesses() {
-          didAge = unsafe memory.pointee.memory.ageMemoryColdness()
-        }
+        // The epoch's access collection and halving completed before the
+        // reclaim rung above. Maintenance in this second serialization only
+        // spends the epoch's bounded recompression/evacuation quantum; it
+        // must not halve the same memory twice.
+        let didAge = aged
         var outcome: BackgroundCompactionOutcome? = nil
         var batchReport: ObjectRecompressionBatchReport? = nil
         var workPending = false

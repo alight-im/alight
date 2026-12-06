@@ -18,7 +18,7 @@ enum TarwinSchedulerArchitecture {
         """#)
 
         DocText(#"""
-        `tarwin-sched/ports` joins the portable lazy-unit mask to the real architecture register rules. SVE and SME on aarch64 and AMX on x64 are saved, restored, enabled and released through pinned kernel storage. The scheduler owns only the truth that a thread has used a unit; the port owns access-control state, register-copy ordering and the machine-dependent size and alignment of every save area. `tarwin-sched/hosted` is the macOS user-mode machine composition used for development evidence; it is not a native target port and must never be read as hardware acceptance.
+        `tarwin-sched/ports` joins the portable register-state contracts to the real architecture rules. SVE and SME on aarch64 and AMX on x64 are saved, restored, enabled and released through pinned kernel storage. The kernel floating-point bracket is composed on every target through a machine adapter that validates the per-CPU lane depth and forwards the scheduler-selected nesting frame without disturbing the machine's thread frames, accounting, idle or tracing. The scheduler owns only state truth and ordering; the port owns access-control state, register-copy ordering and machine-dependent geometry. `tarwin-sched/hosted` is the macOS user-mode machine composition used for development evidence; it is not a native target port and must never be read as hardware acceptance.
         """#)
 
         DocText("Ownership boundaries").docHeading(1).tocID("ownership-boundaries")

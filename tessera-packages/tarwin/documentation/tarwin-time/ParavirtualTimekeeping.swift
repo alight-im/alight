@@ -22,7 +22,11 @@ enum TarwinParavirtualTimekeeping {
         DocText("Registration and UTC evidence").docHeading(1).tocID("registration")
 
         DocText(#"""
-        x64 clock registration is two different operations. The system-time MSR registers the per-vCPU scaling record; the wall-clock MSR asks the host to publish UTC at paravirtual system-time zero. Registration operands are validated as one complete plan before either MSR is written: placement outside the physical-address width, bad alignment or a record straddling a page produces no half-registered clock. Readback comparison for the enabled records is exact rather than a presence guess.
+        x64 clock registration is two different operations. The system-time MSR registers the per-vCPU scaling record; the wall-clock MSR asks the host to publish UTC at paravirtual system-time zero. Registration operands are validated as one complete plan before either MSR is written: a base or any part of the publication extent outside the physical-address width, bad alignment or a record straddling a page produces no half-registered clock. Readback comparison for the enabled records is exact rather than a presence guess.
+        """#)
+
+        DocText(#"""
+        Execution of a validated x64 plan keeps that ordering explicit. The boot CPU's complete registration publishes the global wall clock first and then registers its scaling record, so a refused scaling write does not leave a continuing host clock registration hidden behind a successful wall publication. Execution stops at the exact failed stage and reads the system-time MSR back once after both writes; unavailable or unequal readback is uncertainty, never success. The wall clock is global boot evidence rather than per-vCPU state, so secondary CPUs use a system-time-only plan and never rewrite it merely to register their own scaling records. Steal-time registration is likewise executed as one exact MSR write plus exact enabled readback on the CPU owning the record.
         """#)
 
         DocText(#"""
@@ -36,13 +40,21 @@ enum TarwinParavirtualTimekeeping {
         """#)
 
         DocText(#"""
+        Neither direction is valid when the scale and counter are paired casually. A counter snapshot samples the architectural counter around two independent consistent copies of the scaling record and requires both copies to be identical, proving that the host did not replace the conversion across the sample. The snapshot carries the exact counter instant, its converted system time and machine-stability evidence. Deadline programming uses the inverse in that proven scale epoch; a consumer that observes a new host publication takes a new snapshot rather than reusing stale conversion evidence.
+        """#)
+
+        DocText(#"""
         The rational tick rate published by the record is exact evidence. An integer frequency exists only when the rational is exactly integral; rounding it would manufacture drift the host never published. Consumers that cannot represent the rational must refuse or use the conversion/inverse pair, never silently substitute a nearby frequency.
         """#)
 
         DocText("Steal time and preemption").docHeading(1).tocID("steal-time")
 
         DocText(#"""
-        Steal-time records answer a scheduler question: how much time was this virtual CPU runnable while the host ran something else? The x64 and SBI records use versioned consistent copies; Arm PV_TIME uses its atomically stored count with revision and attribute validation. The preempted bit is evidence for contended-lock waiting, while the lifetime stolen total is accounting evidence. x64 registration is a validated per-vCPU MSR write; rv64 registration is a validated SBI STA shared-memory call whose wide address, alignment, flags and completion evidence are composed before the architecture executes one ECALL.
+        Steal-time records answer a scheduler question: how much time was this virtual CPU runnable while the host ran something else? The x64 and SBI records use versioned consistent copies; Arm PV_TIME uses its atomically stored count with revision and attribute validation. The preempted bit is evidence for contended-lock waiting, while the lifetime stolen total is accounting evidence. x64 registration is a validated per-vCPU MSR write; rv64 registration is a validated SBI STA shared-memory call whose wide address, full record extent, alignment, flags and completion evidence are composed before the architecture executes one ECALL.
+        """#)
+
+        DocText(#"""
+        Arm uses the opposite memory-ownership shape. PV_TIME_ST is executed on the virtual CPU whose record is being discovered and the hypervisor answers with that CPU's host-supplied intermediate-physical address. The time package validates the machine shape and positive feature evidence before making that one HVC, preserves negative SMCCC completions exactly, and accepts an answer only when the sixteen meaningful bytes are naturally aligned for the atomic stolen-time count and fit inside the implemented IPA width. The resulting binding carries the vCPU identity, because the same hypercall made on another CPU would describe a different record. Unlike the guest-registered x64 and SBI formats, the Arm contract guarantees sixteen meaningful bytes rather than a guest-supplied 64-byte record.
         """#)
 
         DocText(#"""

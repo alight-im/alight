@@ -56,6 +56,14 @@ private func decode(
   #expect(decode(.instructionPageFault, leaf: leaf(execute: true))?.cause == .translation)
   #expect(decode(.storePageFault, leaf: leaf(write: true))?.cause == .translation)
   #expect(decode(.storePageFault, leaf: leaf(write: true) | accessed)?.cause == .translation)
+  // Permission is architecturally ordered before accessed/dirty update.
+  // Independently forbidden accesses therefore remain permission faults even
+  // when A or D is clear; treating them as demand accounting would widen the
+  // rights the memory manager publishes.
+  #expect(decode(.storePageFault, leaf: leaf())?.cause == .permission)
+  #expect(decode(.storePageFault, leaf: leaf() | accessed)?.cause == .permission)
+  #expect(decode(.instructionPageFault, leaf: leaf(read: true) | accessed)?.cause == .permission)
+  #expect(decode(.loadPageFault, leaf: leaf(read: false, execute: true))?.cause == .permission)
   // Everything the hart needs is there, so the leaf forbids the access.
   #expect(decode(.storePageFault, leaf: leaf() | accessed | dirty)?.cause == .permission)
   #expect(decode(.instructionPageFault, leaf: leaf() | accessed)?.cause == .permission)

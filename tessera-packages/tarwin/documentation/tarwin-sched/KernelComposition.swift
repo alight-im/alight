@@ -36,7 +36,7 @@ enum TarwinSchedulerKernelComposition {
         DocText("WorkIntervals, donation and accounting").docHeading(1).tocID("workintervals-donation-accounting")
 
         DocText(#"""
-        WorkInterval object operations change scheduler state only through serialized hooks. Membership is validated before any boost is applied, so an unknown or non-resident member cannot leave a partial boost behind. Every processor holding a member is told to select again; a member leaving the interval has exactly its independent boost cleared. Frequency demand remains the maximum active demand in the cluster rather than a sum that would overprovision parallel presentation work.
+        WorkInterval object operations change scheduler state only through serialized hooks. Membership is validated before any boost is applied, so an unknown or non-resident member cannot leave a partial boost behind. The boost predicate follows section 12.4 exactly: estimated remaining work equal to the remaining window still fits, while one unit more no longer fits and raises the member toward interactive service; after the deadline the boost persists until completion rather than stranding already-late work. Every processor holding a member is told to select again; a member leaving the interval has exactly its independent boost cleared. Frequency demand remains the maximum active demand in the cluster rather than a sum that would overprovision parallel presentation work.
         """#)
 
         DocText(#"""

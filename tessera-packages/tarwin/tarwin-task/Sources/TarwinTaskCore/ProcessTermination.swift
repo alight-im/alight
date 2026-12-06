@@ -88,6 +88,17 @@ public struct ProcessTerminationContract: Equatable, Sendable {
   public var isTerminated: Bool { effects != nil }
   public var termination: ProcessTerminationEffects? { effects }
 
+  /// Number of thread execution slots still counted as live process
+  /// membership. A death claim withdraws all remaining membership atomically
+  /// even while condemned threads still owe execution safe points; before that
+  /// claim, each ended thread is removed here immediately even while its kernel
+  /// resources await bounded teardown.
+  public var liveThreadCount: UInt32 { liveThreads }
+
+  /// Whether another thread can join the process without overflowing the
+  /// fixed accounting width or creating membership after death.
+  public var canCreateThread: Bool { effects == nil && liveThreads != .max }
+
   private mutating func finish(
     _ reason: ProcessTerminationReason, resources: ProcessResourceSummary
   ) -> ProcessTerminationEffects? {
@@ -99,20 +110,42 @@ public struct ProcessTerminationContract: Equatable, Sendable {
   }
 
   public mutating func threadCreated() -> Bool {
-    guard effects == nil, liveThreads != .max else { return false }
+    guard canCreateThread else { return false }
     liveThreads += 1
     return true
   }
 
-  /// The last exiting thread terminates the process. An earlier exit is
-  /// successful but produces no termination effects.
+  /// Undo a still-unpublished creation increment after the execution-registry
+  /// half of thread creation refuses the thread. This is composition-internal
+  /// atomic rollback, not thread death: no termination cause is created and no
+  /// observer can have seen the unpublished thread.
   @discardableResult
-  public mutating func threadExited(resources: ProcessResourceSummary) -> ThreadExitResult {
+  mutating func threadCreationRolledBack() -> Bool {
+    guard effects == nil, liveThreads != 0 else { return false }
+    liveThreads -= 1
+    return true
+  }
+
+  /// One live thread execution slot has ended before any external process
+  /// death claim. When this was the process's last live thread the process
+  /// itself terminates; an earlier end is successful but produces no
+  /// termination effects.
+  @discardableResult
+  public mutating func threadEnded(resources: ProcessResourceSummary) -> ThreadExitResult {
     guard effects == nil, liveThreads != 0 else { return .invalid }
     liveThreads -= 1
     if liveThreads != 0 { return .stillLive }
     guard let value = finish(.lastThreadExited, resources: resources) else { return .invalid }
     return .terminated(value)
+  }
+
+  /// The last voluntarily exiting thread terminates the process. This is the
+  /// voluntary-exit spelling of the exact thread-end accounting edge; killed
+  /// and safe-point-ended threads use `threadEnded` through their owning
+  /// execution composition.
+  @discardableResult
+  public mutating func threadExited(resources: ProcessResourceSummary) -> ThreadExitResult {
+    threadEnded(resources: resources)
   }
 
   public mutating func exit(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {

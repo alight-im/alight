@@ -116,12 +116,30 @@ public struct ParavirtualStealSample: Equatable, Sendable {
 }
 
 public enum ParavirtualStealTime {
-  /// Every format's record occupies 64 bytes of guest memory.
+  /// The fixed storage stride of the guest-registered x64 and SBI records.
+  /// Arm's host-supplied DEN0057A record is different: the hypervisor
+  /// guarantees sixteen meaningful bytes rather than a guest-supplied
+  /// 64-byte registration record. Use `contractByteCount` when validating or
+  /// mapping format-specific memory instead of treating this stride as a
+  /// universal wire size.
   public static let recordSize = 64
 
-  // Invariant: `record` addresses the 64-byte guest-memory record for the
-  // lifetime of the call. Only the sequence, flag and payload fields of the
-  // indicated format's documented layout are read.
+  /// Bytes of `format`'s memory contract that the hypervisor is required to
+  /// maintain. x64 and SBI use the 64-byte registered record; Arm PV_TIME
+  /// guarantees revision, attributes and the stolen-time count in sixteen
+  /// bytes inside host-chosen memory.
+  @_semantics("tarwin.context.any")
+  public static func contractByteCount(for format: ParavirtualStealFormat) -> Int {
+    switch format {
+    case .arm: 16
+    case .x64, .sbi: recordSize
+    }
+  }
+
+  // Invariant: `record` addresses at least `contractByteCount(for: format)`
+  // bytes of the format's guest-memory record for the lifetime of the call.
+  // Only the sequence, flag and payload fields of the documented layout are
+  // read.
   @_semantics("tarwin.context.any")
   public static func read(
     _ record: UnsafeRawPointer, format: ParavirtualStealFormat, barrier: () -> Void

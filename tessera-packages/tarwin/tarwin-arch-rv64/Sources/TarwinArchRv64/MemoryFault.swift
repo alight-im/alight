@@ -133,18 +133,40 @@ public func rvMemoryFault(
 
   let access: RvMemoryFaultAccess
   let faultCause: RvMemoryFaultCause
+  // The walker checks permission before it considers an A/D update. A leaf
+  // with A or D clear therefore does not turn an independently forbidden
+  // access into demand accounting: that would let the memory manager publish
+  // write or execute authority the entry never had. When permission does
+  // pass, missing A (or missing D for a store) is the software-update fault
+  // Svade defines; otherwise the cause is permission evidence outside the
+  // R/W/X bits, such as user/supervisor or shadow-stack rules.
+  func accountingOrPermission(
+    _ permitted: Bool, accessNeededDirty: Bool = false
+  ) -> RvMemoryFaultCause {
+    guard valid else { return .translation }
+    guard permitted else { return .permission }
+    if entry & 0x40 == 0 || (accessNeededDirty && entry & 0x80 == 0) {
+      return .translation
+    }
+    return .permission
+  }
   switch cause.code {
   case RvTrapCause.instructionPageFault.code:
     guard !shadowStackInstruction else { return nil }
     access = .execute
-    faultCause = valid && entry & 0x40 != 0 ? .permission : .translation
+    faultCause = accountingOrPermission(valid && entry & 8 != 0)
   case RvTrapCause.loadPageFault.code:
     guard !shadowStackInstruction else { return nil }
     access = .read
-    faultCause = valid && entry & 0x40 != 0 ? .permission : .translation
+    // Zicfiss shadow-stack memory is readable even though its architectural
+    // permission encoding is write-without-read.
+    faultCause = accountingOrPermission(valid && (entry & 2 != 0 || shadowLeaf))
   case RvTrapCause.storePageFault.code:
     access = .write
-    faultCause = valid && entry & 0xc0 == 0xc0 ? .permission : .translation
+    // Ordinary writable memory is R=1/W=1. A shadow-stack instruction is
+    // the one store form permitted by the write-without-read shadow page.
+    let writable = valid && (entry & 6 == 6 || (shadowLeaf && shadowStackInstruction))
+    faultCause = accountingOrPermission(writable, accessNeededDirty: true)
   case RvTrapCause.storeAccessFault.code:
     guard valid, shadowLeaf != shadowStackInstruction else { return nil }
     access = .write

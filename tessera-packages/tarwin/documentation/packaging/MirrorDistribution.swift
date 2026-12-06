@@ -60,6 +60,32 @@ enum MirrorDistributionGuide {
         A catalog is discovery evidence, not installation trust. Its metadata digests bind TRM1 bytes and TRM1 binds package bytes; authenticating the train signer against enrolled roots remains the package validation gate.
         """#)
 
+        DocText("Catalog-driven release selection").docHeading(1).tocID("catalog-release-selection")
+
+        DocText(#"""
+        Production discovery also has a consuming half. `mirrorselect` reads only the two bounded discovery documents: the canonical `catalog.trc` at the document root, then the `<prefix>train.trm` of the newest entry for the requested kernel architecture that satisfies the security floor. The selected metadata is accepted only when its size and SHA-256 are the catalog entry's exact binding and its decoded train, security version, architecture, system root and package identity match that entry. A release for another architecture, a missing entry, a security floor no entry satisfies, malformed catalog bytes or metadata the entry does not bind all fail closed before one image byte is requested.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorselect \
+          --host <host> [--port <port>] [--root <path>] \
+          --architecture <aarch64|x64|rv64> [--security-floor <version>]
+        """#, language: "sh")
+
+        DocText(#"""
+        `mirrorfetchselected` composes that selection with package reconstruction. It performs the catalog and metadata round trips once, fetches the selected object tree through the device's range transport, authenticates the assembled publication under installation trust and publishes the reproduced archive only when it is exactly the package the selected metadata binds. The discovery proof and installation proof remain distinct: selection never trusts the catalog or metadata as signatures, and authentication never treats a signed train as proof that the mirror made it discoverable.
+        """#)
+
+        DocCode(#"""
+        tarwin-package-pack mirrorfetchselected \
+          --host <host> [--port <port>] [--root <path>] \
+          --architecture <aarch64|x64|rv64> --output <archive> \
+          (--release-root <root certificate DER> | --platform-root <der>)... \
+          --boot-driver <archive member path>... \
+          [--trust certified|standard] [--revocations <revocation member>] \
+          [--now <unix seconds>] [--security-floor <version>]
+        """#, language: "sh")
+
         DocText("Local mirror staging").docHeading(1).tocID("local-mirror-staging")
 
         DocText(#"""
@@ -205,7 +231,7 @@ enum MirrorDistributionGuide {
         """#, language: "sh")
 
         DocText(#"""
-        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, then every object of both slots and every edition the metadata names is fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it.
+        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, and the canonical catalog at the document root must carry an entry for that exact prefix whose train facts match the metadata and whose size and SHA-256 bind the metadata bytes. Discovery failure therefore costs no image transfer. Only then is every object of both slots and every edition the metadata names fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it.
         """#)
 
         DocText(#"""

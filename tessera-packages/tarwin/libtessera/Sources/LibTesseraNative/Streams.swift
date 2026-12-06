@@ -125,9 +125,14 @@ public struct StreamDescriptor: Sendable {
     Wire.put(bufferCount, b, 16)
     Wire.put(bufferSize, b, 20)
     Wire.put(flags, b, 24)
-    withUnsafeBytes(of: format) { raw in
-      UnsafeMutableRawBufferPointer(rebasing: b[32..<96]).copyMemory(from: raw)
-    }
+    Wire.put(format.0, b, 32)
+    Wire.put(format.1, b, 40)
+    Wire.put(format.2, b, 48)
+    Wire.put(format.3, b, 56)
+    Wire.put(format.4, b, 64)
+    Wire.put(format.5, b, 72)
+    Wire.put(format.6, b, 80)
+    Wire.put(format.7, b, 88)
   }
 }
 

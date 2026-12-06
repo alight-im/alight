@@ -16,6 +16,58 @@ struct DeepCheckHardware: DeepDeadlineTimerHardware {
   mutating func cancelDeadline() { deepCheckCancel() }
 }
 
+// Instantiate the guest-side paravirtual registration/discovery compositions
+// with heap allocation disabled. The architecture hypercall/MSR operations are
+// represented by pure closures here; the compile proves the package-boundary
+// validation, outcome matching and closure passes allocate nothing.
+public func checkParavirtualRegistrationInstance() -> UInt64 {
+  let hypervisor = ParavirtualHypervisor(
+    tarwin: true, clock: true, stealTime: true, kick: true, yield: true,
+    stableClock: true, featureBase: ParavirtualGuestABI.x64CompatibleBase)
+  var seen = UInt64(1)
+  let arm = ArmStealTimeDiscovery.invokeForCurrentCPU(
+    cpu: 0, cpuCount: 1, intermediatePhysicalBits: 41, hypervisor: hypervisor
+  ) { _, _ in [0x8000, 0, 0, 0] }
+  if case .bound = arm { seen += 2 }
+  let snapshot = ParavirtualCounterSnapshot(
+    scale: ParavirtualClockSample(
+      tscTimestamp: 1_000, systemTime: 5_000, multiplier: 1 << 31, shift: 1,
+      stable: true),
+    counter: 1_100, systemTime: 5_100, machineStable: true)
+  if snapshot.counterDeadline(systemTime: 5_300)?.counter == 1_300 { seen += 32 }
+  if let system = X64ParavirtualRegistration.systemTime(
+    address: 0x9000, physicalBits: 48, hypervisor: hypervisor)
+  {
+    var readback = UInt64(0)
+    let outcome = X64ParavirtualRegistrationExecution.invokeSystemTime(
+      system,
+      writeMSR: { _, value in
+        readback = value
+        return true
+      },
+      readMSR: { _ in readback })
+    if outcome == .completed { seen += 4 }
+  }
+  if let steal = X64ParavirtualRegistration.stealTime(
+    address: 0xa000, physicalBits: 48, hypervisor: hypervisor)
+  {
+    var readback = UInt64(0)
+    let outcome = X64ParavirtualRegistrationExecution.invokeStealTime(
+      steal,
+      writeMSR: { _, value in
+        readback = value
+        return true
+      },
+      readMSR: { _ in readback })
+    if outcome == .completed { seen += 8 }
+  }
+  let rv = Rv64StealTimeRegistration.invoke(
+    address: 0x8000, physicalBits: 41, hypervisor: hypervisor
+  ) { _, _, _, _, _ in (0, 0) }
+  if rv == .completed { seen += 16 }
+  return seen
+}
+
 // Invariant: `memory` is pinned backing for `slotCount` deadline slots,
 // exclusively held for the center this compile-time instance represents.
 public func checkDeepTimekeepingInstance(

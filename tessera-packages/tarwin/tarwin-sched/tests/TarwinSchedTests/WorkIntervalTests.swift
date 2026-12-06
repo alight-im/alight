@@ -138,9 +138,12 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertEqual(group.demand(4, now: 150), 80)
       XCTAssertEqual(group.frequencyDemandPpb(4, now: 150), 800_000_000)
       XCTAssertFalse(group.boostNeeded(4, now: 150))
+      // Forty reference-time units remain in a forty-unit window at 160:
+      // exact fit is not yet "no longer fits". One unit later it is.
+      XCTAssertFalse(group.boostNeeded(4, now: 160))
+      XCTAssertTrue(group.boostNeeded(4, now: 161))
       XCTAssertEqual(group.demand(4, now: 171), 100)
       XCTAssertEqual(group.frequencyDemandPpb(4, now: 171), 1_000_000_000)
-      XCTAssertTrue(group.boostNeeded(4, now: 171))
       var visited: [UInt64] = []
       group.forEachMember { visited.append($0) }
       XCTAssertEqual(visited, [3, 4])

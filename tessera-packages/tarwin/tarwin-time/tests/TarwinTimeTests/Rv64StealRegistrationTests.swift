@@ -19,7 +19,10 @@ import Testing
     guard a6 == 0 else { return (nil, notSupported) }
     guard a2 == 0 else { return (nil, invalidParameter) }
     if a0 == .max && a1 == .max { return (nil, 0) }
-    guard a1 == 0, a0 & 63 == 0, physicalBits < 64, a0 >> UInt64(physicalBits) == 0 else {
+    guard a1 == 0, a0 & 63 == 0, physicalBits < 64, a0 >> UInt64(physicalBits) == 0,
+      a0 <= UInt64.max - UInt64(ParavirtualStealTime.recordSize - 1),
+      (a0 + UInt64(ParavirtualStealTime.recordSize - 1)) >> UInt64(physicalBits) == 0
+    else {
       return (nil, invalidParameter)
     }
     return (a0, 0)
@@ -58,6 +61,20 @@ import Testing
     }
     #expect(unavailable == .unavailable)
     #expect(invocations == 0)
+
+    // A base address inside the implemented width is not enough when the
+    // record's storage extent leaves it. At five bits no 64-byte record can
+    // exist; at six bits address zero is exactly the whole valid extent.
+    let narrow = Rv64StealTimeRegistration.invoke(
+      address: 0, physicalBits: 5, hypervisor: stealHost
+    ) { _, _, _, _, _ in
+      invocations += 1
+      return (0, 0)
+    }
+    #expect(narrow == .invalidPlacement)
+    #expect(invocations == 0)
+    #expect(
+      Rv64StealTimeRegistration.encoding(address: 0, physicalBits: 6, hypervisor: stealHost) != nil)
   }
 
   @Test func invocationPreservesSBICompletionEvidence() {

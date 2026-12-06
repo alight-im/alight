@@ -219,16 +219,18 @@ public struct WorkInterval: ~Copyable {
   }
 
   /// Whether this active member cannot finish its estimated remaining work
-  /// in the remaining window at the reference capacity. The boost remains
-  /// active after the deadline until completion; stopping there would strand
-  /// a frame that has already missed in a low class.
+  /// in the remaining window at the reference capacity. Exact equality still
+  /// fits: the boost begins only when remaining work is strictly greater
+  /// than the window, and remains active after the deadline until completion;
+  /// stopping there would strand a frame that has already missed in a low
+  /// class.
   @_semantics("tarwin.context.any")
   public func boostNeeded(_ thread: UInt64, now: UInt64) -> Bool {
     guard active, thread != 0, slot(thread) != nil, now >= start,
       let estimate, estimate != 0, estimate > work
     else { return false }
     if now >= end { return true }
-    return estimate - work >= end - now
+    return estimate - work > end - now
   }
 
   /// Additional demand for this runnable member, not a deadline-class

@@ -6,8 +6,9 @@
 // the package's table writers and enters the kernel's tables. `probe_high`
 // then runs at the image's linked upper-half address and checks what the
 // walker makes of those tables: the direct map reaches the frames it names,
-// W^X holds, the identity map is gone once retired, and live edits of a
-// user root take effect exactly when their invalidation completes.
+// W^X holds, the identity map is gone once retired, hardware dirty update
+// observes a re-armed tracked leaf on exactly a later write, and live edits
+// of a user root take effect exactly when their invalidation completes.
 //
 // A nonzero return is a failure number, printed by Boot.S as two letters
 // ('a' is 0): the high and low four bits of the number.
@@ -195,7 +196,7 @@ public func probeBoot() -> UInt64 {
     var user = unsafe RvUserTranslation(
       backing: UnsafeMutableRawBufferPointer(start: userBase, count: userTablePages * 4096),
       physical: userTables, sv57: translationSv57),
-    user.insert(virtual: userVA, physical: frameA, write: true, execute: false),
+    user.insertDirtyTracked(virtual: userVA, physical: frameA),
     user.insertNapot64KiB(
       virtual: userNapotVA, physical: napotFrame, write: true, execute: false),
     user.usedPages == (translationSv57 ? 5 : 4), user.importKernelHalf(kernel),
@@ -374,8 +375,8 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   // The leaf is in the last table of the allocated walk chain, reached
   // through the direct map.
   let entry = userLeafEntry(userTables)
-  let writable = rvUserPage(frameA, write: true, execute: false)
-  guard read(entry) == writable else { return 29 }
+  let trackedWritable = rvUserDirtyTrackedPage(frameA, sv57: translationSv57)
+  guard read(entry) == trackedWritable else { return 29 }
 
   let markA: UInt64 = 0x4141_4141_4141_4141
   let markB: UInt64 = 0x4242_4242_4242_4242
@@ -383,14 +384,31 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
     tryWrite(directMapOffset + frameB, markB) == 1,
     read(userVA) == markA, tryWrite(userVA, markA) == 1
   else { return 30 }
-  // The walker set accessed and dirty in the live entry; an edit starts
-  // from what the entry holds now.
-  guard let touched = read(entry), touched & ~0xc0 == writable, touched & 0xc0 == 0xc0 else {
+  // The walker set dirty in the live entry (accessed was publication
+  // state); an edit starts from what the entry holds now.
+  guard let touched = read(entry), touched & ~0xc0 == trackedWritable, touched & 0xc0 == 0xc0 else {
     return 35
   }
 
+  // Dirty tracking is the same architectural transition whether Svadu's
+  // walker or Svade software performs it. Consume the evidence exactly as
+  // the architecture package models it, invalidate the live re-arm, and
+  // prove on this walker that a read leaves D clear while a later write
+  // dirties the leaf again without a permission fault. The original write
+  // above already completing through an A/D-clear leaf is what makes this
+  // QEMU image hardware-update evidence; the probe has no Svade fault
+  // handler that could have repaired it silently.
+  let rearmed = rvDirtyRearmedEntry(touched, level: 0, sv57: translationSv57)
+  guard rearmed != 0,
+    liveEdit(entry: entry, virtual: userVA, new: rearmed, expecting: .storeThenInvalidate) == 2,
+    read(entry) == rearmed, read(userVA) == markA, read(entry) == rearmed,
+    tryWrite(userVA, markA) == 1,
+    read(entry) == rearmed | 0x80
+  else { return 38 }
+
   // Permission downgrade: one store, then invalidate. The cached writable
   // translation is gone when the sequence ends.
+  let writable = rvUserPage(frameA, write: true, execute: false)
   let readOnly = rvUserPage(frameA, write: false, execute: false)
   guard
     liveEdit(entry: entry, virtual: userVA, new: readOnly, expecting: .storeThenInvalidate) == 2,

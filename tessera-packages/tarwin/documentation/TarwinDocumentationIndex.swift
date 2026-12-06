@@ -408,7 +408,23 @@ enum TarwinDocumentationIndex {
         Tarwin massive-scale conformance (`tarwin/validation/massive-scale-conformance`) — `validation/MassiveScaleConformance.swift`.
         """#)
 
+        DocText(#"""
+        Tarwin conformance harness (`tarwin/conformance/harness`) — `conformance/ConformanceHarness.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin limit conformance (`tarwin/conformance/limits`) — `conformance/LimitEvidence.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin performance evidence (`tarwin/conformance/performance`) — `conformance/PerformanceEvidence.swift`.
+        """#)
+
         DocText("Boot and release-packaging operator contracts").docHeading(2).tocID("catalogue-package-owned")
+
+        DocText(#"""
+        Processor startup and machine security (`tarwin/boot/processor-startup`) — `tarwin-boot/ProcessorStartup.swift`.
+        """#)
 
         DocText(#"""
         End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.
@@ -460,6 +476,10 @@ enum TarwinDocumentationIndex {
         tarboot platform admission (`tarwin/tarboot/platform-admission`) — `tarboot/PlatformAdmission.swift`.
         """#)
 
+        DocText(#"""
+        tarboot native-image admission evidence (`tarwin/tarboot/image-admission-evidence`) — `tarboot/BootImageAdmissionEvidence.swift`.
+        """#)
+
         DocText("Driver contracts").docHeading(2).tocID("catalogue-drivers")
 
         DocText(#"""
@@ -496,6 +516,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Hosted translation-cache validation (`tarwin/arch-hosted/memory-validation`) — `tarwin-arch-hosted/HostedMemoryValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted device-interrupt validation (`tarwin/arch-hosted/device-interrupts`) — `tarwin-arch-hosted/HostedDeviceInterruptValidation.swift`.
         """#)
 
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
@@ -560,6 +584,12 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Transparent driver restart (`tarwin/device/restart`) — `tarwin-device/Restart.swift`.
+        """#)
+
+        DocText("GPU and acceleration").docHeading(2).tocID("catalogue-tarwin-gpu")
+
+        DocText(#"""
+        Tarwin GPU and acceleration (`tarwin/gpu`) — `tarwin-gpu/GpuAndAcceleration.swift`.
         """#)
 
         DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
@@ -628,6 +658,16 @@ enum TarwinDocumentationIndex {
         Tarwin synchronous IPC (`tarwin/ipc/synchronous-calls`) — `tarwin-ipc/IPCSynchronousCalls.swift`.
         """#)
 
+        DocText("Kernel core").docHeading(2).tocID("catalogue-kcore")
+
+        DocText(#"""
+        kcore kernel primitives (`tarwin/kcore/primitives`) — `kcore/KernelCorePrimitives.swift`.
+        """#)
+
+        DocText(#"""
+        kcore synchronization (`tarwin/kcore/synchronization`) — `kcore/KernelCoreSynchronization.swift`.
+        """#)
+
         DocText("Tarwin loader pages").docHeading(2).tocID("catalogue-tarwin-loader")
 
         DocText(#"""
@@ -642,6 +682,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin memory management (`tarwin/memory`) — `tarwin-mm/MemoryManagement.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin reclaim pressure passes (`tarwin/memory/reclaim-pressure`) — `tarwin-mm/ReclaimPressure.swift`.
         """#)
 
         DocText("Networking").docHeading(2).tocID("catalogue-tarwin-net")
@@ -670,6 +714,20 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.
+        """#)
+
+        DocText("Panics, watchdogs and recovery").docHeading(2).tocID("catalogue-tarwin-panic")
+
+        DocText(#"""
+        Tarwin panic architecture (`tarwin/panic/architecture`) — `tarwin-panic/PanicArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin recovery operations (`tarwin/panic/recovery`) — `tarwin-panic/RecoveryOperations.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin panic and recovery validation (`tarwin/panic/validation`) — `tarwin-panic/RecoveryValidation.swift`.
         """#)
 
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
@@ -726,6 +784,16 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin security architecture (`tarwin/security`) — `tarwin-security/SecurityArchitecture.swift`.
+        """#)
+
+        DocText("Synchronization").docHeading(2).tocID("catalogue-tarwin-sync")
+
+        DocText(#"""
+        Tarwin synchronization architecture (`tarwin/sync/architecture`) — `tarwin-sync/SynchronizationArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Advanced Tarwin synchronization edges (`tarwin/sync/advanced`) — `tarwin-sync/AdvancedBlocking.swift`.
         """#)
 
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")

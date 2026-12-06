@@ -24,6 +24,19 @@ private func diceModelChainExtended(_ chain: [UInt8], by input: [UInt8]) -> [UIn
   diceSHA256(chain + diceSHA256(input))
 }
 
+/// Independent RFC 2104 HMAC-SHA-256 for the test secure element's key
+/// derivation, so the bridge is checked through the mailbox rather than by
+/// reusing the production keyring implementation.
+private func diceModelHMAC(key: [UInt8], message: [UInt8]) -> [UInt8] {
+  var innerPad = [UInt8](repeating: 0x36, count: 64)
+  var outerPad = [UInt8](repeating: 0x5c, count: 64)
+  for index in 0..<min(key.count, 64) {
+    innerPad[index] ^= key[index]
+    outerPad[index] ^= key[index]
+  }
+  return diceSHA256(outerPad + diceSHA256(innerPad + message))
+}
+
 private struct DiceHostBytes: ByteBuffer {
   var bytes: [UInt8]
 
@@ -46,15 +59,18 @@ private final class DiceModelRegisters: SecureElementRegisters {
   private var length: UInt32 = 0
   private var buffer = [UInt8](repeating: 0, count: 256)
   private(set) var chain: [UInt8]
+  private(set) var identifier: [UInt8]
   private(set) var derivations: UInt32 = 0
   var locked = false
   var refuseDerive = false
+  var refuseDeriveKey = false
   var corruptStateAnswer = false
   private(set) var derivationInputs: [[UInt8]] = []
   private(set) var commands: [UInt32] = []
 
-  init(chainByte: UInt8 = 0) {
+  init(chainByte: UInt8 = 0, identifierByte: UInt8 = 0x42) {
     chain = [UInt8](repeating: chainByte, count: 32)
+    identifier = [UInt8](repeating: identifierByte, count: 32)
   }
 
   private func word(in bytes: [UInt8], at index: Int) -> UInt32 {
@@ -100,6 +116,7 @@ private final class DiceModelRegisters: SecureElementRegisters {
         return
       }
       derivationInputs.append(operands)
+      identifier = diceModelHMAC(key: identifier, message: operands)
       chain = diceModelChainExtended(chain, by: operands)
       derivations += 1
       answer(0, body: [])
@@ -113,6 +130,19 @@ private final class DiceModelRegisters: SecureElementRegisters {
       writeWord(locked ? 1 : 0, into: &lockedBytes, at: 0)
       body += count + lockedBytes
       answer(0, body: body)
+    case 6:
+      guard !refuseDeriveKey else {
+        answer(4, body: [])
+        return
+      }
+      guard operands.count <= 64 else {
+        answer(2, body: [])
+        return
+      }
+      answer(
+        0,
+        body: diceModelHMAC(
+          key: identifier, message: Array("Tarwin DICE key 1".utf8) + operands))
     default:
       answer(1, body: [])
     }
@@ -148,6 +178,17 @@ private final class DiceModelRegisters: SecureElementRegisters {
   }
 
   func pause() {}
+}
+
+private func diceMeasurement256(_ seed: UInt64) -> Measurement256 {
+  Measurement256(w0: seed, w1: seed &+ 1, w2: seed &+ 2, w3: seed &+ 3)
+}
+
+private func diceBootMeasurements() -> BootMeasurements {
+  BootMeasurements(
+    bootSet: diceMeasurement256(10), bootConfiguration: diceMeasurement256(20),
+    earlyProcesses: diceMeasurement256(30), systemSnapshot: diceMeasurement256(40),
+    softRebootBootSet: diceMeasurement256(50))
 }
 
 private func diceSecurity() -> BootSecurityState {
@@ -386,6 +427,142 @@ final class DiceMeasurementBackendTests: XCTestCase {
       XCTAssertEqual(
         Array(eventLog.bytes[(firstEnd + 50)..<secondEnd]),
         Array("Tarwin soft reboot boot set".utf8))
+    }
+  }
+
+  func testSecureElementDiceKeyInstallsCanonicalLayerSeedThroughRealMailbox() throws {
+    try scratch { scratch in
+      let registers = DiceModelRegisters(identifierByte: 0x60)
+      var element = try XCTUnwrap(diceMailbox(registers, scratch: scratch))
+      let backing = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 3)
+      defer { backing.deallocate() }
+      var keyring = KernelKeyring(storage: backing)!
+
+      let key = try XCTUnwrap(
+        installSecureElementDiceLayerKey(secureElement: &element, keyring: &keyring))
+      XCTAssertEqual(registers.commands, [6])
+      XCTAssertEqual(keyring.keyClass(of: key), .signing)
+
+      var produced = [UInt8](repeating: 0, count: 32)
+      XCTAssertTrue(
+        produced.withUnsafeMutableBytes { keyring.copyPublicKey(of: key, into: $0) })
+      var expected = [UInt8](repeating: 0, count: 32)
+      XCTAssertTrue(
+        registers.identifier.withUnsafeBytes { cdi in
+          expected.withUnsafeMutableBytes { diceLayerPublicKey(cdi: cdi, into: $0) }
+        })
+      XCTAssertEqual(produced, expected)
+      XCTAssertTrue(keyring.destroy(key))
+    }
+  }
+
+  func testSecureElementQuoteCompositionProducesVerifiableEvidenceAndDestroysKey() throws {
+    try scratch { scratch in
+      let registers = DiceModelRegisters(identifierByte: 0x70)
+      var element = try XCTUnwrap(diceMailbox(registers, scratch: scratch))
+      let backing = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 4)
+      defer { backing.deallocate() }
+      var keyring = KernelKeyring(storage: backing)!
+      let measurements = diceBootMeasurements()
+
+      // A device identity layer certifies the secure element's leaf key for
+      // all five measurements. The leaf seed itself is obtained only through
+      // the mailbox bridge.
+      let leafKey = try XCTUnwrap(
+        installSecureElementDiceLayerKey(secureElement: &element, keyring: &keyring))
+      var leafPublic = [UInt8](repeating: 0, count: 32)
+      XCTAssertTrue(
+        leafPublic.withUnsafeMutableBytes { keyring.copyPublicKey(of: leafKey, into: $0) })
+      XCTAssertTrue(keyring.destroy(leafKey))
+
+      let rootCDI = [UInt8](repeating: 9, count: 32)
+      var rootPublic = [UInt8](repeating: 0, count: 32)
+      XCTAssertTrue(
+        rootCDI.withUnsafeBytes { cdi in
+          rootPublic.withUnsafeMutableBytes { diceLayerPublicKey(cdi: cdi, into: $0) }
+        })
+      var certificate = [UInt8](repeating: 0, count: diceLayerCertificateBytes)
+      XCTAssertTrue(
+        rootCDI.withUnsafeBytes { issuer in
+          leafPublic.withUnsafeBytes { subject in
+            certificate.withUnsafeMutableBytes {
+              issueDiceLayerCertificate(
+                issuerCDI: issuer, layer: 0, first: 0, count: 5,
+                measurements: measurements, subjectPublicKey: subject, into: $0)
+            }
+          }
+        })
+
+      let transcript = Array("canonical transcript bytes".utf8)
+      let evidenceBytes = try XCTUnwrap(diceEvidenceByteCount(layers: 1))
+      var evidence = [UInt8](repeating: 0, count: evidenceBytes)
+      let liveBefore = keyring.liveCount
+      let written = certificate.withUnsafeBytes { certificates in
+        transcript.withUnsafeBytes { transcript in
+          evidence.withUnsafeMutableBytes {
+            writeSecureElementDiceEvidence(
+              secureElement: &element, keyring: &keyring,
+              certificates: certificates, transcript: transcript, into: $0)
+          }
+        }
+      }
+      XCTAssertEqual(written, evidenceBytes)
+      XCTAssertEqual(keyring.liveCount, liveBefore)
+      XCTAssertEqual(registers.commands, [6, 6])
+      XCTAssertTrue(
+        evidence.withUnsafeBytes { evidenceBytes in
+          transcript.withUnsafeBytes { transcript in
+            rootPublic.withUnsafeBytes { root in
+              validDiceEvidence(
+                evidenceBytes, transcript: transcript, measurements: measurements,
+                rootPublicKey: root)
+            }
+          }
+        })
+    }
+  }
+
+  func testSecureElementBridgeFailuresInstallNoLastingKeyAndWriteNothing() throws {
+    try scratch { scratch in
+      let registers = DiceModelRegisters(identifierByte: 0x71)
+      var element = try XCTUnwrap(diceMailbox(registers, scratch: scratch))
+      let backing = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 3)
+      defer { backing.deallocate() }
+      var keyring = KernelKeyring(storage: backing)!
+      let transcript = Array("malformed evidence transcript".utf8)
+      var evidence = [UInt8](repeating: 0xA5, count: 128)
+      let before = evidence
+      let liveBefore = keyring.liveCount
+
+      let malformedWrite = [UInt8]().withUnsafeBytes { certificates in
+        transcript.withUnsafeBytes { transcript in
+          evidence.withUnsafeMutableBytes {
+            writeSecureElementDiceEvidence(
+              secureElement: &element, keyring: &keyring,
+              certificates: certificates, transcript: transcript, into: $0)
+          }
+        }
+      }
+      XCTAssertNil(malformedWrite)
+      XCTAssertEqual(evidence, before)
+      XCTAssertEqual(keyring.liveCount, liveBefore)
+      XCTAssertEqual(registers.commands, [6])
+
+      registers.refuseDeriveKey = true
+      let refusedWrite = [UInt8](repeating: 0, count: diceLayerCertificateBytes).withUnsafeBytes {
+        certificates in
+        transcript.withUnsafeBytes { transcript in
+          evidence.withUnsafeMutableBytes {
+            writeSecureElementDiceEvidence(
+              secureElement: &element, keyring: &keyring,
+              certificates: certificates, transcript: transcript, into: $0)
+          }
+        }
+      }
+      XCTAssertNil(refusedWrite)
+      XCTAssertEqual(evidence, before)
+      XCTAssertEqual(keyring.liveCount, liveBefore)
+      XCTAssertEqual(registers.commands, [6, 6])
     }
   }
 }

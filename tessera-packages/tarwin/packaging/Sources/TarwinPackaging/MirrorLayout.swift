@@ -152,8 +152,8 @@ private func compareLayoutObject(
     if expectedBytes != actualBytes {
       var at = 0
       let common = min(expectedBytes.count, actualBytes.count)
-      expectedBytes.withUnsafeBytes { expectedBuffer in
-        actualBytes.withUnsafeBytes { actualBuffer in
+      expectedBytes.withUnsafeBytes { (expectedBuffer: UnsafeRawBufferPointer) in
+        actualBytes.withUnsafeBytes { (actualBuffer: UnsafeRawBufferPointer) in
           while at < common, expectedBuffer[at] == actualBuffer[at] { at += 1 }
         }
       }

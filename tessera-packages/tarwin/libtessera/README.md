@@ -23,7 +23,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Kernel.swift` | `LibTessera<Gate>`, register and argument-block calls |
 | `Objects.swift` | Handles, `Object.*`, Event, EventPair |
 | `Ports.swift`, `PortRings.swift` | Ports and completions; waiting through the mapped rings |
-| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, file and endpoint operations (LT-036), and every other asynchronous call by its number |
+| `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, the complete namespace and file operation banks, endpoint operations (LT-036), device and stream operations with caller-pinned wire storage, and every other asynchronous call by its number |
 | `Memory.swift` | Memory objects and mappings |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance, exact 31-bit owner identities and wake chaining) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
@@ -34,10 +34,10 @@ the A.3 argument block), enters once, and decodes the result.
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, `processArguments` and entitlement-set readback through their startup Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
 | `SystemChannel.swift` | The `tessera.system` protocol: service discovery, event attachment, lifecycle acknowledgement and events, with strict UTF-8 String fields (LT-067); canonical producers for every defined event, including handle-carrying grant and entitlement events, fixed PowerInfo and RealtimeDetails records and raw network summaries |
-| `Namespace.swift`, `Files.swift` | Nodes, watches, files; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
+| `Namespace.swift`, `Files.swift` | Nodes, watches, files and caller-owned canonical wire storage for namespace ring records; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
 | `Grants.swift` | Grants, picker, authorization, settings; `GrantRecord` and its strict borrowing vector walk (LT-062) |
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
-| `Streams.swift` | Devices and streams; `SensorKind`, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061) |
+| `Streams.swift` | Devices and streams; `SensorKind`, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061), and caller-owned canonical wire storage for stream ring records |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
 | `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the train-private device calls for slots, register ranges, DMA buffers, interrupt completion, fences and the DeviceRoot registry; fixed DeviceRoot node and event records range-check every scalar before narrowing it while reserved filler remains ignored for version-1 compatibility |

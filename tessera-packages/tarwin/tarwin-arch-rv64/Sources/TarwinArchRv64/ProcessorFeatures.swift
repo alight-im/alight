@@ -104,6 +104,7 @@ public enum RvExtensionBit {
   public static let shvsatpa: UInt64 = 73
   public static let shgatpa: UInt64 = 74
   public static let svinval: UInt64 = 75
+  public static let svadu: UInt64 = 76
 }
 
 /// Optional rv64 CPU features exactly as Tarwin uses them. The raw bits are a
@@ -118,6 +119,9 @@ public struct RvOptionalProcessorFeatures: OptionSet, Sendable {
   public static let hardwareEntropy = Self(rawValue: 1 << 2)
   public static let vectorCrypto = Self(rawValue: 1 << 3)
   public static let svvptc = Self(rawValue: 1 << 4)
+  /// Svadu hardware accessed/dirty PTE updates. Use still requires the
+  /// firmware ADUE evidence decoded by `rvAccessDirtyUpdateMode`.
+  public static let hardwareAccessDirtyUpdate = Self(rawValue: 1 << 5)
 }
 
 /// What the platform description says about one hart's place in the
@@ -182,6 +186,9 @@ public struct RvProcessorFeatures {
   /// Every feature TVISA's rv64.zvk target adds to rv64.base.
   public let vectorCrypto: Bool
   public let svvptc: Bool
+  /// Svadu is implemented on this hart. The feature says the ADUE control
+  /// is writable; it does not itself say firmware enabled hardware updates.
+  public let svadu: Bool
 
   /// Architectural bytes in one vector register on this hart. It is discovery
   /// evidence, not an optional feature width: rv64.base contains RVV, so the
@@ -284,12 +291,14 @@ public struct RvProcessorFeatures {
       && has(RvExtensionBit.zvknhb) && has(RvExtensionBit.zacas)
       && has(RvExtensionBit.zfh) && has(RvExtensionBit.zvfh)
     svvptc = has(RvExtensionBit.svvptc)
+    svadu = has(RvExtensionBit.svadu)
     var optional = RvOptionalProcessorFeatures()
     if sv57 { optional.insert(.sv57) }
     if smmtt { optional.insert(.smmtt) }
     if hardwareEntropy { optional.insert(.hardwareEntropy) }
     if vectorCrypto { optional.insert(.vectorCrypto) }
     if svvptc { optional.insert(.svvptc) }
+    if svadu { optional.insert(.hardwareAccessDirtyUpdate) }
     optionalFeatures = optional
     vectorLengthBytes = unsafe v[6]
 

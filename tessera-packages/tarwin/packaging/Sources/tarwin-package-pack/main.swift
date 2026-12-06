@@ -162,6 +162,15 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrorselect
+           --host <host> [--port <port>] [--root <path>] --architecture <aarch64|x64|rv64>
+           [--security-floor <version>]
+         tarwin-package-pack mirrorfetchselected
+           --host <host> [--port <port>] [--root <path>] --architecture <aarch64|x64|rv64> --output <archive>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrordiscoverycheck --package <archive>
            --host <host> [--port <port>] [--root <path>] --release-prefix <path>
            (--release-root <der> | --platform-root <der>)...
@@ -237,7 +246,7 @@ guard let mode = arguments.first,
     "releasebundlecheck", "mirrorstage",
     "mirrorlayoutcheck", "mirrorrelease",
     "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
-    "mirrorfetch", "catalog", "catalogcheck",
+    "mirrorfetch", "mirrorselect", "mirrorfetchselected", "catalog", "catalogcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -264,6 +273,7 @@ var mirrorPort: UInt16 = 80
 var mirrorPrefix: String?
 var mirrorRoot = "/"
 var discoveryPrefix: String?
+var mirrorArchitecture: KernelImageArchitecture?
 var recoveryBootSetPath: String?
 var recoverySignaturePath: String?
 var drivers: [String] = []
@@ -332,6 +342,13 @@ while !arguments.isEmpty {
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
   case "--root": mirrorRoot = value
+  case "--architecture":
+    switch value {
+    case "aarch64": mirrorArchitecture = .aarch64
+    case "x64": mirrorArchitecture = .x64
+    case "rv64": mirrorArchitecture = .rv64
+    default: stop(2, "--architecture is aarch64, x64 or rv64")
+    }
   case "--port":
     guard let port = UInt16(value) else { stop(2, "--port is not a port number") }
     mirrorPort = port
@@ -433,6 +450,16 @@ func printMirrorFetchReport(_ report: TrainMirrorFetchReport) {
   print("package digest \(hex(report.packageDigest))")
   print("package bytes \(report.packageBytes)")
   print("package format version \(report.formatVersion)")
+}
+
+func printMirrorSelectionReport(_ report: TrainMirrorSelectionReport) {
+  print("catalog entries \(report.catalogEntries)")
+  print("discovery catalog bytes \(report.catalogBytes)")
+  print("discovery metadata bytes \(report.metadataBytes)")
+  print(
+    "\(report.entry.releasePrefix)\t\(architectureName(report.entry.kernelArchitecture))\t"
+      + "\(report.entry.train.year).\(report.entry.train.month).\(report.entry.train.week)\t"
+      + "security \(report.entry.securityVersion)\tpackage \(hex(report.entry.packageDigest))")
 }
 
 func printMirrorDiscoveryReport(_ report: TrainMirrorDiscoveryReport) {
@@ -699,6 +726,20 @@ do {
       try fetchTrainMirrorPackage(
         host: mirrorHost, port: mirrorPort, root: mirrorRoot,
         releasePrefix: discoveryPrefix, output: output, options: validationOptions()))
+  case "mirrorselect":
+    guard let mirrorHost, let mirrorArchitecture else { usage() }
+    printMirrorSelectionReport(
+      try resolveTrainMirrorRelease(
+        host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+        kernelArchitecture: mirrorArchitecture, securityFloor: securityFloor))
+  case "mirrorfetchselected":
+    guard let mirrorHost, let mirrorArchitecture, let output else { usage() }
+    let report = try fetchSelectedTrainMirrorPackage(
+      host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+      kernelArchitecture: mirrorArchitecture, securityFloor: securityFloor,
+      output: output, options: validationOptions())
+    printMirrorSelectionReport(report.selection)
+    printMirrorFetchReport(report.package)
   case "mirrordiscoverycheck":
     guard let package, let mirrorHost, let discoveryPrefix else { usage() }
     printMirrorDiscoveryReport(
@@ -737,6 +778,8 @@ do {
 } catch let error as TrainMirrorDiscoveryError {
   stop(1, error.description)
 } catch let error as TrainMirrorFetchError {
+  stop(1, error.description)
+} catch let error as TrainMirrorSelectionError {
   stop(1, error.description)
 } catch let error as TrainMirrorSiteError {
   stop(1, error.description)

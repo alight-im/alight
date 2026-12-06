@@ -118,6 +118,30 @@ private func removeMirrorFetchFixture(_ fixture: MirrorFetchFixture) {
   removeDiscoveryPackage(fixture.package)
 }
 
+private func mirrorFetchCatalogBytes(
+  releasePrefix: String, encodedMetadata: [UInt8]
+) throws -> [UInt8] {
+  let catalog = try makeTrainReleaseCatalog(inputs: [
+    TrainReleaseCatalogInput(
+      releasePrefix: releasePrefix, encodedMetadata: encodedMetadata),
+  ])
+  return encodeTrainReleaseCatalog(catalog)
+}
+
+private func publishMirrorFetchDiscovery(
+  _ server: MirrorServer, documentRoot: String, releasePrefix: String,
+  encodedMetadata: [UInt8]
+) throws {
+  let inside = String(releasePrefix.dropFirst())
+  let publishedPrefix = String((documentRoot + inside).dropFirst())
+  server.publish(publishedPrefix + "train.trm", bytes: encodedMetadata)
+  let catalog = try mirrorFetchCatalogBytes(
+    releasePrefix: releasePrefix, encodedMetadata: encodedMetadata)
+  server.publish(
+    String((documentRoot + trainReleaseCatalogObjectName).dropFirst()),
+    bytes: catalog)
+}
+
 private func serveMirrorFetch(
   _ fixture: MirrorFetchFixture, documentRoot: String = "/",
   mutate: (MirrorServer) -> Void = { _ in }
@@ -128,7 +152,9 @@ private func serveMirrorFetch(
   for (name, bytes) in fixture.objects {
     server.publish(publishedPrefix + name, bytes: bytes)
   }
-  server.publish(publishedPrefix + "train.trm", bytes: fixture.encodedMetadata)
+  try publishMirrorFetchDiscovery(
+    server, documentRoot: documentRoot, releasePrefix: fixture.releasePrefix,
+    encodedMetadata: fixture.encodedMetadata)
   mutate(server)
   try server.start()
   return server
@@ -273,10 +299,13 @@ final class MirrorFetchTests: XCTestCase {
     // package digest is not what the canonical reconstruction produces.
     var foreign = fixture.metadata
     foreign.packageBytes &+= 1
+    let foreignMetadata = encodeTrainReleaseMetadata(foreign)
+    let foreignCatalog = try mirrorFetchCatalogBytes(
+      releasePrefix: fixture.releasePrefix, encodedMetadata: foreignMetadata)
     let server = try serveMirrorFetch(fixture) { server in
       let inside = String(fixture.releasePrefix.dropFirst())
-      server.publish(
-        inside + "train.trm", bytes: encodeTrainReleaseMetadata(foreign))
+      server.publish(inside + "train.trm", bytes: foreignMetadata)
+      server.publish(trainReleaseCatalogObjectName, bytes: foreignCatalog)
     }
     defer { server.stop() }
     let output = fetchOutputPath()
@@ -295,10 +324,13 @@ final class MirrorFetchTests: XCTestCase {
     defer { removeMirrorFetchFixture(fixture) }
     var foreign = fixture.metadata
     foreign.securityVersion += 1
+    let foreignMetadata = encodeTrainReleaseMetadata(foreign)
+    let foreignCatalog = try mirrorFetchCatalogBytes(
+      releasePrefix: fixture.releasePrefix, encodedMetadata: foreignMetadata)
     let server = try serveMirrorFetch(fixture) { server in
       let inside = String(fixture.releasePrefix.dropFirst())
-      server.publish(
-        inside + "train.trm", bytes: encodeTrainReleaseMetadata(foreign))
+      server.publish(inside + "train.trm", bytes: foreignMetadata)
+      server.publish(trainReleaseCatalogObjectName, bytes: foreignCatalog)
     }
     defer { server.stop() }
     let output = fetchOutputPath()
@@ -320,10 +352,13 @@ final class MirrorFetchTests: XCTestCase {
     // than letting the archive digest excuse it.
     var foreign = fixture.metadata
     foreign.editions[0].imageSize += 1
+    let foreignMetadata = encodeTrainReleaseMetadata(foreign)
+    let foreignCatalog = try mirrorFetchCatalogBytes(
+      releasePrefix: fixture.releasePrefix, encodedMetadata: foreignMetadata)
     let server = try serveMirrorFetch(fixture) { server in
       let inside = String(fixture.releasePrefix.dropFirst())
-      server.publish(
-        inside + "train.trm", bytes: encodeTrainReleaseMetadata(foreign))
+      server.publish(inside + "train.trm", bytes: foreignMetadata)
+      server.publish(trainReleaseCatalogObjectName, bytes: foreignCatalog)
     }
     defer { server.stop() }
     let output = fetchOutputPath()
@@ -353,5 +388,74 @@ final class MirrorFetchTests: XCTestCase {
       }
     }
     XCTAssertEqual(FileManager.default.contents(atPath: output), Data([7, 7, 7]))
+  }
+
+  func testMissingCatalogFailsBeforeReconstruction() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture) { server in
+      let catalog = try? mirrorFetchCatalogBytes(
+        releasePrefix: fixture.releasePrefix, encodedMetadata: fixture.encodedMetadata)
+      server.publish(
+        trainReleaseCatalogObjectName, bytes: catalog ?? [], behavior: .missing)
+    }
+    defer { server.stop() }
+    let output = fetchOutputPath()
+
+    XCTAssertThrowsError(try fetch(fixture, server: server, output: output)) { error in
+      guard case TrainMirrorDiscoveryError.documentStatus(let document, let status) = error
+      else {
+        XCTFail("expected documentStatus, got \(error)")
+        return
+      }
+      XCTAssertEqual(document, "/" + trainReleaseCatalogObjectName)
+      XCTAssertEqual(status, 404)
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output))
+  }
+
+  func testCatalogThatDoesNotBindTheMetadataFailsBeforeReconstruction() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    var foreign = fixture.metadata
+    foreign.securityVersion += 1
+    let foreignMetadata = encodeTrainReleaseMetadata(foreign)
+    // Deliberately leave the original catalog in place: it no longer binds
+    // this metadata document, so object reconstruction must never start.
+    let server = try serveMirrorFetch(fixture) { server in
+      let inside = String(fixture.releasePrefix.dropFirst())
+      server.publish(inside + "train.trm", bytes: foreignMetadata)
+    }
+    defer { server.stop() }
+    let output = fetchOutputPath()
+
+    XCTAssertThrowsError(try fetch(fixture, server: server, output: output)) { error in
+      guard case TrainMirrorFetchError.catalogMismatch = error else {
+        XCTFail("expected catalogMismatch, got \(error)")
+        return
+      }
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output))
+  }
+
+  func testSelectedFetchResolvesAndReconstructsTheExactPackage() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    let server = try serveMirrorFetch(fixture)
+    defer { server.stop() }
+    let output = fetchOutputPath()
+    defer { try? FileManager.default.removeItem(atPath: output) }
+
+    let report = try fetchSelectedTrainMirrorPackage(
+      host: "127.0.0.1", port: server.port,
+      kernelArchitecture: fixture.metadata.kernelArchitecture,
+      output: output, authority: fixture.package.authority)
+
+    XCTAssertEqual(report.selection.entry.releasePrefix, fixture.releasePrefix)
+    XCTAssertEqual(report.selection.metadata, fixture.metadata)
+    XCTAssertEqual(report.package.packageDigest, fixture.metadata.packageDigest)
+    let original = try XCTUnwrap(FileManager.default.contents(atPath: fixture.package.archive))
+    let reproduced = try XCTUnwrap(FileManager.default.contents(atPath: output))
+    XCTAssertEqual(reproduced, original)
   }
 }
