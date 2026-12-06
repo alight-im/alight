@@ -31,6 +31,10 @@ enum GpuAndAccelerationGuide {
         Objects have explicit usage capabilities. Scanout, sharing, rendering, blit source, blit destination, video reference and protected usage are admitted separately. Export and import create aliases to one charged allocation only through explicit rights, exact shape and live epoch evidence. Protected memory never enters capture, ordinary readback or an unprotected copy destination.
         """#)
 
+        DocText(#"""
+        `TarwinKMetalSharing` is the bridge that makes those aliases driver-visible without turning a number into a capability. Export compares the open KMetal object, the kernel resource proof, allocation identity, process, context, adapter and epoch before the registry creates an export ticket. Import revalidates the exported shape and the recipient's current executable/job entitlement intersection, then uses the imported alias ticket as the recipient object's binding. A buffer import exists only after its exact driver-allocated GPU address, byte count and device access have been validated and installed atomically by the family; a texture import exists only after the family admits the copied dimensions, format, layout, compression, sample count, mip shape and usage. If translation or texture admission refuses, neither the object nor the never-visible import alias remains. Every later use resolves both the open table object and the sharing alias again, and retirement waits for object-table destruction plus positive drain evidence rather than confusing client close with memory retirement. The allocation itself keeps exactly one owner charge throughout.
+        """#)
+
         DocText("Programs, pipelines and accelerators").docHeading(1).tocID("programs-pipelines-accelerators")
 
         DocText(#"""

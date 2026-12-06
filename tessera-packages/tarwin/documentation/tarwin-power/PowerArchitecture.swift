@@ -16,7 +16,7 @@ enum PowerArchitectureGuide {
         """#)
 
         DocText(#"""
-        `TarwinPowerFirmware` and `TarwinPowerACPI` decode firmware evidence. Devicetree and ACPI supply machine form, idle states, operating points, frequency coordination, thermal zones and thermal polling periods; devicetree also supplies validated clock, power-domain and regulator-supply links whose unique consumer-provider facts feed device power ordering after composition maps firmware nodes to DeviceKit devices. These decoders validate whole tables before writing output. Missing optional control evidence leaves a CPU undriven; malformed evidence is refused rather than partially trusted.
+        `TarwinPowerFirmware` and `TarwinPowerACPI` decode firmware evidence. Devicetree and ACPI supply machine form, idle states, operating points, frequency coordination, thermal zones and thermal polling periods; devicetree also supplies validated clock, power-domain and regulator-supply links and regulator operating constraints whose unique consumer-provider facts and validated rail envelopes feed device power ordering and controller composition after firmware nodes are mapped to DeviceKit devices. These decoders validate whole tables before writing output. Missing optional control evidence leaves a CPU undriven; malformed evidence is refused rather than partially trusted.
         """#)
 
         DocText(#"""

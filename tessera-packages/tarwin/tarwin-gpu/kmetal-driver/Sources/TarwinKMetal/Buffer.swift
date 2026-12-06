@@ -53,6 +53,27 @@ public struct KMetalBufferDescription: Equatable {
   public let access: UInt64
 }
 
+/// The exact translation a buffer creation is about to publish. The family
+/// validates this whole composition and installs its device/IOMMU translation
+/// before the object can resolve in any command; a refusal publishes nothing.
+public struct KMetalBufferTranslation: Equatable {
+  /// The local object binding the translation serves.
+  public let binding: UInt64
+  /// First GPU address of the exact linear range.
+  public let address: UInt64
+  /// Exact byte count of the translation.
+  public let bytes: UInt64
+  /// Device access, with the device direction of Tarwin.md section 22.7 rule 3.
+  public let access: UInt64
+
+  public init(binding: UInt64, address: UInt64, bytes: UInt64, access: UInt64) {
+    self.binding = binding
+    self.address = address
+    self.bytes = bytes
+    self.access = access
+  }
+}
+
 /// A validated range of one buffer, as a command may name it.
 public struct KMetalBufferRange: Equatable {
   public let buffer: KMetalBuffer
@@ -132,8 +153,10 @@ public struct KMetalBufferTable: ~Copyable {
     return index
   }
 
-  /// Whether this table still holds the buffer's memory, closed or not.
-  internal func holds(_ buffer: KMetalBuffer) -> Bool { held(buffer.raw) != nil }
+  /// Whether this table still holds the buffer's memory, closed or not. A
+  /// true answer is lifetime evidence only inside the driver's serialization;
+  /// it is not resolution authority for new work.
+  public func holds(_ buffer: KMetalBuffer) -> Bool { held(buffer.raw) != nil }
 
   /// The slot of a buffer `context` may name in new work.
   private func open(_ raw: UInt64, context: borrowing KMetalContext) -> Int? {
@@ -151,6 +174,26 @@ public struct KMetalBufferTable: ~Copyable {
     context: borrowing KMetalContext, space: inout KMetalAddressAllocator, binding: UInt64,
     bytes: UInt64, access: UInt64
   ) -> KMetalBuffer? {
+    create(
+      context: context, space: &space, binding: binding, bytes: bytes, access: access,
+      installTranslation: { _ in true })
+  }
+
+  /// Create a buffer only after the family validates and installs its exact
+  /// device-visible translation. The table chooses the GPU address first so
+  /// `installTranslation` sees the whole binding/address/byte-count/access
+  /// composition of Tarwin.md section 22.7 rule 6. The closure runs before
+  /// publication and is serialized with the table and allocator: false means
+  /// it accepts no device reference and has already torn down any partial
+  /// family-private install attempt. In that case the address returns without
+  /// ever having been visible to a command. True must mean the translation is
+  /// installed atomically with respect to device execution; publication after
+  /// it cannot fail.
+  public mutating func create(
+    context: borrowing KMetalContext, space: inout KMetalAddressAllocator, binding: UInt64,
+    bytes: UInt64, access: UInt64,
+    installTranslation: (KMetalBufferTranslation) -> Bool
+  ) -> KMetalBuffer? {
     guard context.acceptsWork, binding != 0, bytes != 0, KMetalBufferAccess.permitted(access),
       freeHead >= 0
     else { return nil }
@@ -158,6 +201,12 @@ public struct KMetalBufferTable: ~Copyable {
     guard slots[index].generation < Self.maximumGeneration else { return nil }
     let raw = slots[index].generation << Self.indexBits | UInt64(index)
     guard let address = space.allocate(bytes: bytes, owner: raw) else { return nil }
+    let translation = KMetalBufferTranslation(
+      binding: binding, address: address, bytes: bytes, access: access)
+    guard installTranslation(translation) else {
+      _ = space.free(address, invalidated: { true })
+      return nil
+    }
     freeHead = slots[index].nextFree
     slots[index].live = true
     slots[index].closed = false

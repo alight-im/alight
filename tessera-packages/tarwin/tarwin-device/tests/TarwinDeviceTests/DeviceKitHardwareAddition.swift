@@ -63,6 +63,7 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     let child = registryNode(2, parent: 1)
     let plan = insertedPlan([root, child], registry: &registry, mirror: &mirror)
@@ -72,7 +73,7 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
         overrides: [.pin(package: "generic-package", driver: "GenericNvme")]))
 
     let batch = DeviceKitHardwareAdditionDiscovery.discover(
-      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
+      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime, updates: &updates,
       installedCandidates: [vendorCandidate(), genericCandidate()],
       driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 100)
 
@@ -93,16 +94,18 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     XCTAssertEqual(registry.node(2)?.state, .matching)
     XCTAssertEqual(runtime.state(of: 1), .matching)
     XCTAssertEqual(runtime.state(of: 2), .matching)
+    XCTAssertEqual(updates.supervisedNodeCount, 2)
   }
 
   func testUnmatchedAdditionStaysDiscoveredAndReportsOnce() {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let plan = insertedPlan([registryNode(1)], registry: &registry, mirror: &mirror)
 
     let batch = DeviceKitHardwareAdditionDiscovery.discover(
-      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
+      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime, updates: &updates,
       installedCandidates: [], driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 100)
 
     XCTAssertEqual(
@@ -110,6 +113,7 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     XCTAssertTrue(batch.lifecycle.isEmpty)
     XCTAssertEqual(registry.node(1)?.state, .discovered)
     XCTAssertEqual(runtime.state(of: 1), .discovered)
+    XCTAssertEqual(updates.supervisedNodeCount, 1)
     let logs = runtime.drainLogs()
     XCTAssertEqual(logs.count, 1)
     XCTAssertEqual(logs.first?.level, .notice)
@@ -120,6 +124,7 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 1)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     let child = registryNode(2, parent: 1)
     let plan = mirror.planSnapshot([root, child], registry: registry)!
@@ -127,7 +132,7 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     XCTAssertEqual(mirror.nodes, [1])
 
     let batch = DeviceKitHardwareAdditionDiscovery.discover(
-      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
+      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime, updates: &updates,
       installedCandidates: [vendorCandidate()],
       driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 100)
 
@@ -140,20 +145,22 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     XCTAssertEqual(batch.lifecycle.nodeActions.count, 1)
     XCTAssertEqual(runtime.state(of: 1), .matching)
     XCTAssertNil(runtime.state(of: 2))
+    XCTAssertEqual(updates.supervisedNodeCount, 1)
   }
 
   func testRepeatedPresentationIsInertAndDoesNotProbeAgain() {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let plan = insertedPlan([registryNode(1)], registry: &registry, mirror: &mirror)
     _ = DeviceKitHardwareAdditionDiscovery.discover(
-      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
+      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime, updates: &updates,
       installedCandidates: [vendorCandidate()],
       driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 100)
 
     let repeated = DeviceKitHardwareAdditionDiscovery.discover(
-      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
+      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime, updates: &updates,
       installedCandidates: [vendorCandidate()],
       driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 200)
 
@@ -168,11 +175,12 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let plan = insertedPlan([registryNode(1)], registry: &registry, mirror: &mirror)
     XCTAssertNil(registry.transition(1, to: .matching))
 
     let batch = DeviceKitHardwareAdditionDiscovery.discover(
-      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime,
+      plan: plan, mirror: mirror, registry: &registry, runtime: &runtime, updates: &updates,
       installedCandidates: [vendorCandidate()],
       driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 100)
 
@@ -184,17 +192,20 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
       ])
     XCTAssertTrue(batch.lifecycle.isEmpty)
     XCTAssertNil(runtime.state(of: 1))
+    XCTAssertEqual(updates.supervisedNodeCount, 0)
   }
 
   private func populated(
     unrelated: Int, additions: Int
   ) -> (
     registry: DeviceKitRegistry, mirror: DeviceRootInventoryMirror,
-    runtime: DeviceKitManagerRuntime, additions: [RegistryNode]
+    runtime: DeviceKitManagerRuntime, updates: DeviceKitDriverUpdateCenter,
+    additions: [RegistryNode]
   ) {
     var registry = DeviceKitRegistry(nodeLimit: 4096)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let total = unrelated + additions
     let nodes = (UInt64(1)...UInt64(total)).map { registryNode($0) }
     let plan = mirror.planSnapshot(nodes, registry: registry)!
@@ -203,9 +214,10 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
       _ = runtime.nodeDiscovered(
         node: node.id, stableID: StableNodeID(high: 7, low: node.id + 1_000),
         candidates: [], overrides: [], at: 1)
+      updates.nodeDiscovered(node.id)
     }
     _ = runtime.drainLogs()
-    return (registry, mirror, runtime, Array(nodes[unrelated...]))
+    return (registry, mirror, runtime, updates, Array(nodes[unrelated...]))
   }
 
   /// Hot-add discovery scale shape: one addition's trusted-property match and
@@ -226,7 +238,7 @@ final class DeviceKitHardwareAdditionTests: XCTestCase {
         for node in setup.additions {
           let batch = DeviceKitHardwareAdditionDiscovery.discover(
             plan: HardwareReconciliationPlan(additions: [node]), mirror: setup.mirror,
-            registry: &setup.registry, runtime: &setup.runtime,
+            registry: &setup.registry, runtime: &setup.runtime, updates: &setup.updates,
             installedCandidates: candidates,
             driverAPIWindowEnd: DriverAPICatalog.firstVersion, at: 1_000)
           if case .probeStarted = batch.rows.first?.disposition { started += 1 }

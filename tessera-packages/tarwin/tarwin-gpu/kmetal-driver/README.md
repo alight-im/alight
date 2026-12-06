@@ -35,6 +35,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   section 22.8 through the guest driver's transport in `tarwin/drivers/tvgpu`,
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
+- `tarwin-sharing/` (`TarwinKMetalSharing`): explicit-rights export/import
+  composition between Tarwin's GPU sharing registry and KMetal buffer and
+  texture tables, including atomic family translation/admission publication.
 
 No KMetal family in `kios/KMetal` uses these modules yet: KMetal has no
 `tessera.tvgpu` family, so nothing here has run beneath KMetal's
@@ -486,6 +489,10 @@ A queue's shared event can be exported as a Tarwin fence (Tarwin.md section 22.9
 `KMetalBufferTable` is the buffers of one such space (Tarwin.md sections 22.5, 22.6 and 22.7; decision GP-066). A buffer is a linear byte range with the device's access to it (read, write, execute; never write and execute together) and a GPU address from the allocator. A command's range is validated as buffer, offset and length (`range(of:…)`) or as GPU address and length (`range(at:…)`): only a nonempty range inside one open buffer of the asking context's epoch, with access the buffer has, resolves. `close` ends the reference at once and answers `draining` until submitted work that names the buffer completed (`beginUse`/`endUse`), its CPU and DMA mappings drained and its translation left the device and the IOMMU; then the addresses return to the space. On Tarwin, hand the table the allocator with `KMetalTarwinAddressSpace.withAllocator`.
 
 Run `nice -n 10 swift test -j 2 --filter "KMetalBuffer|KMetalAddressAllocator"` here and `--filter KMetalTarwinAddressSpaceTests` in `tarwin-address/`.
+
+## Explicit-rights sharing
+
+`tarwin-sharing/` is the `TarwinKMetalSharing` package. It composes `GpuShareRegistry` with `KMetalBufferTable` and `KMetalTextureTable` without making either core target depend on the other's layer. Export compares the open object, kernel resource proof, allocation, process, context, adapter and epoch before creating an export capability. Import uses the imported alias as the object binding and admits the object only after family installation: a buffer's exact GPU address, byte count and device access are installed atomically before publication, while a texture's copied dimensions, format, layout, compression, sample and mip shape are admitted before publication. Refusal rolls back the never-visible import alias and address/table state. Later command validation resolves the open table object and the sharing alias again under the recipient's live executable/job entitlement intersection. Retirement requires the object table to have released the memory plus positive drain evidence; closing a client reference is not memory retirement. Tests: `TarwinKMetalSharingTests`, including a flat-cost import/resolve/retire benchmark.
 
 ## Sparse resources
 

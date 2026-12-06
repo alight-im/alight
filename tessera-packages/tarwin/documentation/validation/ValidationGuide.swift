@@ -2,9 +2,9 @@ import DocKit
 
 /// Operator guide for repeating Tarwin boot, hosted user-mode, macOS integration, conformance and release-packaging validation without mistaking one evidence class for another.
 ///
-/// Converted from `tessera-packages/tarwin/docs/validation.md`. The markdown original remains
-/// canonical until the DocKit pipeline renders this tree end-to-end;
-/// do not delete it yet. The conversion preserves the source prose, tables, links and command
+/// Converted from `tessera-packages/tarwin/docs/validation.md`. The markdown original remains in the tree pending the
+/// coordinated markdown-retirement migration; do not delete it in a conversion request.
+/// The conversion preserves the source prose, tables, links and command
 /// blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and
 /// represents the first markdown heading by the page title. No source statement is intentionally
 /// summarised or dropped.

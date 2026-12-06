@@ -51,6 +51,10 @@ enum TarwinDeviceHotplugGuide {
         """#)
 
         DocText(#"""
+        Driver-update ownership is part of the same lifecycle closure rather than a shell side table. Removal commitment retires every scripted node's `DeviceKitDriverUpdateCenter` row before the first prepare or stop invocation, so a late idle timer or replacement answer cannot start update work for hardware that is leaving. When addition discovery later commits a node to matching or reports it unmatched, the same serialized publication admits exactly that node lifetime to the update center before any probe effect can run. Nodes never committed to the registry acquire no update state.
+        """#)
+
+        DocText(#"""
         The manager shell should not reimplement that ordering as switch statements over effect arrays. `DeviceKitHotplugShellExecutor` is the canonical adapter: exact tokened prepare and stop invocations reach driver transport, a transport retry is retokened before invocation, stale answers invoke nothing, and lifecycle retirement, probes, process actions, health pings and restart timers are dispatched only from the transaction's serialized outcomes. Capabilities remain the shell-owned process, channel, DeviceRoot and timer implementations; invocation never doubles as completion evidence.
         """#)
 

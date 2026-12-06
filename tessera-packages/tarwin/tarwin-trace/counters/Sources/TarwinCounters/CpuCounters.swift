@@ -266,12 +266,23 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
   }
 
   /// Start a session and, when its target is what this CPU runs, count for
-  /// it from now. Zero when the session cannot be started.
+  /// it from now. Zero when the session cannot be started. `publishing`
+  /// runs after the token exists but before its key becomes visible to any
+  /// CPU's adoption scan, so a counter-overflow consumer can publish its
+  /// reverse association before any CPU can deliver a sample for the token.
   public mutating func start(
-    _ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection
+    _ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection,
+    publishing: (UInt64) -> Bool = { _ in true }
   ) -> UInt64 {
-    let token = sessions.open(scope, target: target, selection)
+    let token = sessions.openUnpublished(scope, target: target, selection)
     if token == 0 { return 0 }
+    guard publishing(token), sessions.publish(token, scope: scope, target: target) else {
+      // No CPU's adoption scan can have seen the key yet: failed reverse
+      // association is rolled back as an ordinary start failure, never as
+      // an unsampleable live counter.
+      _ = sessions.discardUnpublished(token)
+      return 0
+    }
     reap()
     return token
   }

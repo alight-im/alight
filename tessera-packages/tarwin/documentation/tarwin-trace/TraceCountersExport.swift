@@ -44,6 +44,14 @@ enum TraceCountersExport {
     The producer copies a claimed record into still-unpublished ring bytes, validates those exact bytes as one complete canonical record, serializes authorized session-overflow samples through private scratch, and publishes head only after every valid byte exists. Process and system sessions can overflow on several CPUs, so admission is one bounded atomic writer word: a colliding or full sample is counted as loss rather than making counter interrupt handling wait or overwriting unconsumed evidence. The consumer copies the next record into stable private memory after acquiring head, validates it again, and moves tail only after delivery. Backpressure therefore retries identical bytes.
     """#)
 
+    DocText(#"""
+    A session asks for this transport by setting the sampling bit in the `PerformanceSession.create` scope word. A successful creation returns two handles: the session in the first result word and the `TPSR` Memory object in the second. The Memory handle carries duplicate, transfer, read, map and inspect rights, never write or manage rights, so the owner and trace service can map and forward consumable evidence without gaining control of the kernel producer's transport. A creation that cannot install both handles publishes neither, and a kernel without a memory-composition sampling endpoint fails the creation bounded as resource exhaustion rather than making an unexportable session.
+    """#)
+
+    DocText(#"""
+    The object record owns the persistent producer and a kernel reference to that Memory object. Starting the session publishes its hardware token into a direct-mapped token-to-session index before any CPU can adopt the counter; stopping or destroying the session withdraws exactly that token generation. The counter interrupt therefore resolves a token in bounded arithmetic, takes the same nonwaiting object exclusion a system call uses, selects the statistical-extension or interrupted-PC backend, validates target scope and writes through the persistent producer. Destruction drops that producer before releasing the kernel Memory reference. A user handle can keep already-published bytes alive afterward, but no new kernel write can appear in a destroyed session's ring.
+    """#)
+
     DocText("Sample export").docHeading(1).tocID("sample-export")
 
     DocText(#"""

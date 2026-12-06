@@ -59,6 +59,18 @@ private func regulatorEvidenceProperty<Tree: ByteSource>(
   return treeBytesEqual(tree, at: item.nameAt, length: 10, "regulator-")
 }
 
+/// Whether a node is one of the binding's suspend-state child nodes rather
+/// than a regulator. Properties inside those nodes share the `regulator-`
+/// prefix but configure one power state of their parent; they are not evidence
+/// that the child itself is a rail.
+func treeIsRegulatorStateNode<Tree: ByteSource>(
+  _ tree: Tree, nameOffset: UInt64, nameLength: UInt64
+) -> Bool {
+  treeBytesEqual(tree, at: nameOffset, length: nameLength, "regulator-state-standby")
+    || treeBytesEqual(tree, at: nameOffset, length: nameLength, "regulator-state-mem")
+    || treeBytesEqual(tree, at: nameOffset, length: nameLength, "regulator-state-disk")
+}
+
 /// Finish the property section of a node whose supplies were provisionally
 /// written. A disabled node rolls its provisional writes back before a child
 /// can occupy that output storage; an enabled node commits them, unless its
@@ -334,7 +346,12 @@ private func scanRegulatorProviders<Tree: ByteSource>(
         }
         scratch[depth - 1].handle = handle
       }
-      if regulatorEvidenceProperty(tree, item) {
+      if regulatorEvidenceProperty(tree, item),
+        !treeIsRegulatorStateNode(
+          tree,
+          nameOffset: scratch[depth - 1].nameOffset,
+          nameLength: scratch[depth - 1].nameLength)
+      {
         scratch[depth - 1].regulatorEvidence = true
       }
 
@@ -369,10 +386,12 @@ private func scanRegulatorProviders<Tree: ByteSource>(
 /// fixed single-phandle reference. The part before the suffix is preserved as
 /// the reference's name position; there is no separate names list and no
 /// specifier cells. A node carrying standard regulator properties, and every
-/// node satisfying such a reference, is reported as a provider. Provider
-/// records therefore include chained regulators (whose own `vin-supply` is
-/// also a consumer reference) while unrelated clock or power-domain nodes do
-/// not become regulator providers merely because they have phandles.
+/// node satisfying such a reference, is reported as a provider. Properties in
+/// a reserved `regulator-state-*` child configure the parent rail's state and
+/// are not evidence that the child is itself a rail. Provider records
+/// therefore include chained regulators (whose own `vin-supply` is also a
+/// consumer reference) while unrelated clock or power-domain nodes do not
+/// become regulator providers merely because they have phandles.
 ///
 /// The provider prefix is sorted by phandle for binary lookup. References are
 /// in tree order. `scratchReferences` must have room for every enabled

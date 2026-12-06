@@ -100,6 +100,42 @@ public struct KMetalTextureDescription: Equatable {
   }
 }
 
+/// The exact object a texture creation is about to publish. The family uses
+/// this complete admission to validate support and install any device-private
+/// texture state before the object can resolve in a command. A refusal leaves
+/// the table unchanged and publishes no partial family state.
+public struct KMetalTextureAdmission: Equatable {
+  public let binding: UInt64
+  public let width: UInt32
+  public let height: UInt32
+  public let depth: UInt32
+  public let layers: UInt32
+  public let mipLevels: UInt32
+  public let sampleCount: UInt32
+  public let format: UInt32
+  public let layout: UInt32
+  public let compression: UInt32
+  public let usage: UInt64
+
+  public init(
+    binding: UInt64, width: UInt32, height: UInt32, depth: UInt32, layers: UInt32,
+    mipLevels: UInt32, sampleCount: UInt32, format: UInt32, layout: UInt32,
+    compression: UInt32, usage: UInt64
+  ) {
+    self.binding = binding
+    self.width = width
+    self.height = height
+    self.depth = depth
+    self.layers = layers
+    self.mipLevels = mipLevels
+    self.sampleCount = sampleCount
+    self.format = format
+    self.layout = layout
+    self.compression = compression
+    self.usage = usage
+  }
+}
+
 /// The textures of one process's contexts (Tarwin.md section 22).
 /// Create, resolve and destroy are a direct index plus a generation, so their
 /// cost does not depend on how many textures exist or existed.
@@ -142,6 +178,25 @@ public struct KMetalTextureTable: ~Copyable {
     depth: UInt32, layers: UInt32, mipLevels: UInt32, sampleCount: UInt32,
     format: UInt32, layout: UInt32, compression: UInt32, usage: UInt64
   ) -> KMetalTexture? {
+    create(
+      context: context, binding: binding, width: width, height: height, depth: depth,
+      layers: layers, mipLevels: mipLevels, sampleCount: sampleCount, format: format,
+      layout: layout, compression: compression, usage: usage, admit: { _ in true })
+  }
+
+  /// Create a texture only after the family validates and installs the exact
+  /// admission. `admit` runs after context, metadata, entitlement-class and
+  /// table-capacity validation but before publication. False means the family
+  /// accepts no device reference and has already dismantled any partial
+  /// device-private install attempt; the table remains unchanged. True must
+  /// mean the texture state is atomically visible to device execution with
+  /// exactly these facts, after which publication cannot fail.
+  public mutating func create(
+    context: borrowing KMetalContext, binding: UInt64, width: UInt32, height: UInt32,
+    depth: UInt32, layers: UInt32, mipLevels: UInt32, sampleCount: UInt32,
+    format: UInt32, layout: UInt32, compression: UInt32, usage: UInt64,
+    admit: (KMetalTextureAdmission) -> Bool
+  ) -> KMetalTexture? {
     guard context.acceptsWork, binding != 0,
       width != 0, height != 0, depth != 0, layers != 0,
       mipLevels != 0, sampleCount != 0, format != 0, layout != 0,
@@ -150,6 +205,11 @@ public struct KMetalTextureTable: ~Copyable {
     else { return nil }
     let index = Int(freeHead)
     guard slots[index].generation < Self.maximumGeneration else { return nil }
+    let admission = KMetalTextureAdmission(
+      binding: binding, width: width, height: height, depth: depth, layers: layers,
+      mipLevels: mipLevels, sampleCount: sampleCount, format: format, layout: layout,
+      compression: compression, usage: usage)
+    guard admit(admission) else { return nil }
     freeHead = slots[index].nextFree
     slots[index].live = true
     slots[index].closed = false
@@ -199,6 +259,11 @@ public struct KMetalTextureTable: ~Copyable {
     guard let index = unpack(texture), slots[index].uses != 0 else { return }
     slots[index].uses -= 1
   }
+
+  /// Whether this table still holds the texture's object memory, closed or
+  /// not. This is drain evidence inside the driver's serialization, never
+  /// authority to use the object in new work.
+  public func holds(_ texture: KMetalTexture) -> Bool { unpack(texture) != nil }
 
   /// Whether GPU work still references the texture.
   public func inUse(_ texture: KMetalTexture) -> Bool {

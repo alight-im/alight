@@ -9,7 +9,9 @@
 /// bit's meaning is independent or the surrounding protocol supplies the rest
 /// of the state machine. It does not make multiword masks atomic as one unit;
 /// use a sequence lock, lock or bespoke atomic protocol when a multiword
-/// transition must be observed atomically.
+/// transition must be observed atomically. Its first-set and first-clear
+/// scans are linear in the pinned word count; `KernelAtomicSummaryBitset` is
+/// the scalable shared-selection form when that width is significant.
 @safe
 public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
   private let words: UnsafeMutableBufferPointer<KernelAtomicUInt64>
@@ -431,8 +433,10 @@ public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
   /// from clear to set wins the word's atomic race. Nil means every valid bit
   /// was already set at the scan that observed it.
   ///
-  /// The scan is linear in the fixed word count. Use a summary or partitioned
-  /// allocator where selection must be independent of bitmap width.
+  /// The scan is linear in the fixed word count. Use
+  /// `KernelAtomicSummaryBitset` where shared-processor selection must be
+  /// independent of bitmap width, or a partitioned allocator where ownership
+  /// can be split before allocation.
   // Invariant: Word indexes are formed below `wordCount`, which the backing
   // initializer proved is inside `words`; every word access is atomic, and a
   // claimed index is masked to the valid bits of its word.

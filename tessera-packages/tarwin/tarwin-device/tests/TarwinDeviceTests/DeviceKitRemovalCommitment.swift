@@ -139,6 +139,7 @@ final class DeviceKitRemovalCommitmentTests: XCTestCase {
 
   func testCoordinatorCommitsBeforeFirstCallAndFinalizesOnceInRemovalOrder() throws {
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     startNode(&runtime, 1, instance: 7)
     startNode(&runtime, 2, instance: 8)
     let removal = HardwareRemovalPlan(
@@ -150,12 +151,26 @@ final class DeviceKitRemovalCommitmentTests: XCTestCase {
     var coordinator = try XCTUnwrap(
       DeviceKitHardwareRemovalCoordinator(
         plan: HardwareReconciliationPlan(removals: [removal])))
+    let offer = DriverUpdateOffer(
+      package: "pkg", driver: "drv", version: "2", packageDigest: 99,
+      driverAPI: DriverAPICatalog.firstVersion)
+    updates.nodeDiscovered(1)
+    updates.nodeDiscovered(2)
+    let installed = updates.install(
+      node: 2, offer: offer, currentVersion: "1", outstandingRequests: 0, at: 2_900)
+    let updateTimer = try XCTUnwrap(installed.timers.first)
+    XCTAssertEqual(updateTimer.dueAt, 3_000)
 
-    let initial = coordinator.start(runtime: &runtime)
+    let initial = coordinator.start(runtime: &runtime, updates: &updates)
     XCTAssertEqual(initial.count, 1)
     XCTAssertEqual(initial.first?.step, .prepareForRemoval(node: 2))
     XCTAssertEqual(runtime.supervisors[1]?.removalCommitted, true)
     XCTAssertEqual(runtime.supervisors[2]?.removalCommitted, true)
+    XCTAssertEqual(updates.supervisedNodeCount, 0)
+    XCTAssertTrue(
+      updates.idleTimerFired(
+        node: 2, generation: updateTimer.generation, at: updateTimer.dueAt).isEmpty,
+      "an update timer already queued before removal must never start work for leaving hardware")
 
     // A crash while the orderly script is still preparing cannot restart
     // either leaving node.
@@ -168,7 +183,7 @@ final class DeviceKitRemovalCommitmentTests: XCTestCase {
     var sawFinished = false
     for index in 0..<4 {
       let completion = coordinator.complete(
-        call, result: .success(()), runtime: &runtime, at: 3_000 + UInt64(index))
+        call, result: .success(()), runtime: &runtime, updates: &updates, at: 3_000 + UInt64(index))
       if index < 3 {
         guard case .issued(let next) = completion.batch else {
           XCTFail("removal script stopped before its barrier")
@@ -189,6 +204,6 @@ final class DeviceKitRemovalCommitmentTests: XCTestCase {
       lifecycle.nodeActions.map(\.action), [.stopDriver, .stopDriver])
     XCTAssertNil(runtime.state(of: 1))
     XCTAssertNil(runtime.state(of: 2))
-    XCTAssertTrue(coordinator.finishLifecycle(runtime: &runtime, at: 4_000).isEmpty)
+    XCTAssertTrue(coordinator.finishLifecycle(runtime: &runtime, updates: &updates, at: 4_000).isEmpty)
   }
 }

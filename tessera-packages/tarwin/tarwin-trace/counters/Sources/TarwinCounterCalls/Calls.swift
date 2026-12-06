@@ -30,17 +30,22 @@ extension CounterTargetScope {
 /// or the selection is refused for its scope or finds no room.
 public func performanceSessionCall<Hardware: CounterHardware & ~Copyable>(
   _ call: UInt64, _ session: inout PerformanceSession, caller: UInt64,
-  selection: CounterSelection?, on cpu: inout CpuCounters<Hardware>, elsewhere: () -> Void
+  selection: CounterSelection?, on cpu: inout CpuCounters<Hardware>, elsewhere: () -> Void,
+  publishing: (UInt64) -> Bool = { _ in true }, withdrawing: (UInt64) -> Void = { _ in }
 ) -> UInt64? {
   if call == TarwinCall.performanceSessionStart {
     guard let selection else { return nil }
     let scope = CounterTargetScope(session.scope)
     let target = scope == .system ? 0 : session.target
-    return session.start(caller: caller) { _ in cpu.start(scope, target: target, selection) }
-      ? 0 : nil
+    return session.start(caller: caller) { _ in
+      cpu.start(scope, target: target, selection, publishing: publishing)
+    } ? 0 : nil
   }
   if call == TarwinCall.performanceSessionStop {
-    return session.stop(caller: caller) { cpu.stop($0, elsewhere: elsewhere) ?? 0 } ? 0 : nil
+    let token = session.hardware
+    let stopped = session.stop(caller: caller) { cpu.stop($0, elsewhere: elsewhere) ?? 0 }
+    if stopped { withdrawing(token) }
+    return stopped ? 0 : nil
   }
   if call != TarwinCall.performanceSessionRead { return nil }
   return session.read(caller: caller) { cpu.read($0) ?? 0 }

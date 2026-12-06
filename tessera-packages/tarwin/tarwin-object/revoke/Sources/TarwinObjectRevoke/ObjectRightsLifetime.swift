@@ -535,9 +535,13 @@ public enum ObjectRightsLifetime {
   /// Propagate a replacement downgrade. Only operations whose admission-time
   /// rights dependency intersects the withdrawn mask are cancelled; userspace
   /// waits are exactly such operations because wait admission always depends
-  /// on Wait. The replacement capability and every unaffected operation stay
-  /// live, so each cancelled wait and registered operation settles its exact
-  /// route individually inside this same object-lock edge.
+  /// on Wait. Every surviving registered operation, synchronous wait and
+  /// asynchronous wait then migrates its revocation identity from the
+  /// invalidated old name to `replacementHandle`: replacement is one narrowed
+  /// capability, so closing that replacement must still revoke the work it
+  /// inherited. Cancelled operations settle the old route individually before
+  /// survivor migration; the surviving route population is moved or merged
+  /// beneath the same object-lock edge.
   @_semantics("tarwin.context.any")
   @discardableResult
   public static func downgradeHandle<
@@ -545,7 +549,7 @@ public enum ObjectRightsLifetime {
     ObserverSink: ObjectRightsObserverEndSink
   >(
     router: borrowing ObjectRevocationRouter,
-    owner: UInt64, handle: UInt64, revokedRights: UInt64,
+    owner: UInt64, handle: UInt64, replacementHandle: UInt64, revokedRights: UInt64,
     withObject: (
       UInt64,
       inout Sink,
@@ -556,7 +560,9 @@ public enum ObjectRightsLifetime {
     sink: inout Sink,
     observerSink: inout ObserverSink
   ) -> ObjectRevocationEdgePropagation {
-    guard owner != 0, handle != 0 else { return .invalid }
+    guard owner != 0, handle != 0, replacementHandle != 0,
+      replacementHandle != handle
+    else { return .invalid }
     let objectKoid: UInt64
     switch router.edge(owner: owner, handle: handle) {
     case .invalid:
@@ -587,6 +593,27 @@ public enum ObjectRightsLifetime {
         }
       }
       let cancelled = report.cancelled + observersCancelled
+      // Survivors remain the same in-flight operations, but their owning
+      // capability is now the replacement name. Migrate both object-owned
+      // registries before moving their router population so a later close of
+      // the replacement selects exactly this inherited work. The scan cost is
+      // the exact old-handle chain in each registry, never object population.
+      let operationsMigrated = operations.migrateHandle(
+        owner: owner, handle: handle, replacement: replacementHandle)
+      let observersMigrated = observers.migrateHandle(
+        owner: owner, handle: handle, replacement: replacementHandle)
+      let survivors = operationsMigrated + observersMigrated
+      switch router.replace(
+        owner: owner, handle: handle, replacement: replacementHandle,
+        objectKoid: objectKoid)
+      {
+      case .missing:
+        if survivors != 0 { consistent = false }
+      case .migrated:
+        if survivors == 0 { consistent = false }
+      case .invalid, .objectMismatch, .inconsistent:
+        consistent = false
+      }
       if !consistent {
         return .inconsistent(objectKoid: objectKoid, cancelled: cancelled)
       }

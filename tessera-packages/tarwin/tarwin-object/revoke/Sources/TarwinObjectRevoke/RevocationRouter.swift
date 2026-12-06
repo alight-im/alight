@@ -69,6 +69,19 @@ public enum ObjectRevocationCloseRoute: Equatable, Sendable {
   case withdrawn(objectKoid: UInt64, activeOperations: UInt64)
 }
 
+/// The outcome of moving the surviving operations of a replacement capability
+/// from its invalidated old name to the atomically substituted new name.
+/// `merged` means an admission through the replacement won the object-lock
+/// race before migration and already created the destination route; merging is
+/// exact because both names are generations of one replacement capability.
+public enum ObjectRevocationReplacementRoute: Equatable, Sendable {
+  case invalid
+  case missing
+  case objectMismatch
+  case inconsistent
+  case migrated(activeOperations: UInt64, merged: Bool)
+}
+
 /// Fixed, exact-handle routing from handle-table edges to the one object that
 /// owns the matching in-flight operations.
 ///
@@ -184,8 +197,11 @@ public struct ObjectRevocationRouter: ~Copyable {
     buckets[bucket].first = slot
   }
 
+  /// Unlink a live route from the bucket its current owner/handle selects.
+  /// This helper deliberately does not alter population accounting: normal
+  /// removal, replacement migration and replacement merging account differently.
   @_semantics("tarwin.context.any")
-  private func remove(_ slot: Int) {
+  private func unlinkFromBucket(_ slot: Int) {
     let bucket = bucketIndex(routes[slot].owner, routes[slot].handle)
     let previous = routes[slot].previous
     let next = routes[slot].next
@@ -197,6 +213,11 @@ public struct ObjectRevocationRouter: ~Copyable {
     if next != -1 {
       routes[next].previous = previous
     }
+  }
+
+  @_semantics("tarwin.context.any")
+  private func remove(_ slot: Int) {
+    unlinkFromBucket(slot)
     state.pointee.activeRoutes -= 1
     state.pointee.activeOperations -= routes[slot].operations
     routes[slot] = ObjectRevocationRoute()
@@ -274,6 +295,52 @@ public struct ObjectRevocationRouter: ~Copyable {
     return .found(
       objectKoid: routes[slot].objectKoid,
       activeOperations: routes[slot].operations)
+  }
+
+  /// Move every surviving operation route of a replacement capability from
+  /// the invalidated old handle name to the atomically substituted replacement
+  /// name. Selective downgrade settles cancelled operations before this edge;
+  /// what remains is exactly the population whose admitted authority survived
+  /// the narrowing. The move is metadata-only and preserves the total active
+  /// operation count.
+  ///
+  /// Replacement publishes the new handle before the object lock can migrate
+  /// these survivors, so a concurrent admission through the replacement may
+  /// already have created its destination route. Both names are generations
+  /// of the same logical capability and, inside one object, necessarily name
+  /// the same object; in that race the routes merge rather than failing or
+  /// losing either population. A destination route for another object is
+  /// composition corruption and nothing is mutated.
+  @_semantics("tarwin.context.any")
+  public func replace(
+    owner: UInt64, handle: UInt64, replacement: UInt64, objectKoid: UInt64
+  ) -> ObjectRevocationReplacementRoute {
+    guard owner != 0, handle != 0, replacement != 0, objectKoid != 0,
+      replacement != handle
+    else { return .invalid }
+    let source = find(owner, handle)
+    guard source != -1 else { return .missing }
+    guard routes[source].objectKoid == objectKoid else { return .objectMismatch }
+    let moved = routes[source].operations
+    let destination = find(owner, replacement)
+    if destination != -1 {
+      guard routes[destination].objectKoid == objectKoid else { return .objectMismatch }
+      guard moved <= UInt64.max - routes[destination].operations else { return .inconsistent }
+      unlinkFromBucket(source)
+      routes[destination].operations += moved
+      // The route population drops by one while the operation population is
+      // unchanged: every operation represented by the source now belongs to
+      // the destination route.
+      state.pointee.activeRoutes -= 1
+      routes[source] = ObjectRevocationRoute()
+      routes[source].next = state.pointee.freeHead
+      state.pointee.freeHead = source
+      return .migrated(activeOperations: routes[destination].operations, merged: true)
+    }
+    unlinkFromBucket(source)
+    routes[source].handle = replacement
+    insertIntoBucket(source)
+    return .migrated(activeOperations: moved, merged: false)
   }
 
   /// Withdraw routing for a close while the affected object's operation lock

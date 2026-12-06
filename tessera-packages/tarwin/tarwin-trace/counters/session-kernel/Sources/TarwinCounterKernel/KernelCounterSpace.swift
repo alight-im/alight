@@ -11,7 +11,7 @@ import TarwinTrace
 /// machine (Tarwin §28.3): the counters of the CPU the caller runs on, and
 /// the remote call a stop sends to the CPUs still counting for a session.
 public protocol CounterCallMachine: CallMachine {
-  associatedtype Hardware: CounterHardware & ~Copyable
+  associatedtype Hardware: CounterHardware
   /// Run `body` on the counters of the calling CPU with interrupts masked,
   /// so neither the context switch nor the unit's overflow interrupt runs
   /// on them meanwhile. No lock is held around the body.
@@ -22,9 +22,17 @@ public protocol CounterCallMachine: CallMachine {
 }
 
 /// The space's record for one PerformanceSession object.
+@safe
 public struct PerformanceSessionRecord: ~Copyable {
   // The session, owned by whoever holds `busy`; nil in a free slot.
   fileprivate var session: PerformanceSession? = nil
+  // The persistent producing end of the session's TPSR transport when its
+  // creation requested sampling. Keeping the producer here preserves its
+  // multi-CPU writer admission state; reconstructing one per overflow would
+  // silently reset that state.
+  fileprivate var sampleProducer: PerformanceSampleRingProducer? = nil
+  // The kernel reference keeping the sample ring's Memory object alive.
+  fileprivate var sampleRingHeader: UnsafePointer<ObjectHeader>? = nil
   // One call at a time works on the session. A second is refused, never
   // made to wait: the holder may be inside a remote call to every CPU.
   fileprivate let busy = Atomic<Bool>(false)
@@ -62,9 +70,20 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
       | TarwinRights.inspect
   }
 
+  /// The rights of the owner-visible Memory handle to a sample ring. The
+  /// owner and the trace service may duplicate or transfer read access and
+  /// map it, but no user handle can write the kernel-backed transport or
+  /// manage away its canonical header.
+  public static var sampleRingRights: UInt64 {
+    TarwinRights.duplicate | TarwinRights.transfer | TarwinRights.read | TarwinRights.map
+      | TarwinRights.inspect
+  }
+
   public let objects: UnsafePointer<KernelObjectSpace>
   let koids: UnsafePointer<KoidSource>
   let resources: UnsafePointer<ResourceDirectory>
+  let sampleIndex: UnsafePointer<KernelCounterSampleIndex>?
+  public let sampleRingCapacity: UInt64
   private let records: CounterSlab<PerformanceSessionRecord>
   private let headers: CounterSlab<ObjectHeader>
   private let gate = KernelSpinLock()
@@ -87,14 +106,19 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
     objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
     resources: UnsafePointer<ResourceDirectory>,
     records: UnsafeMutableBufferPointer<PerformanceSessionRecord>,
-    headers: UnsafeMutableBufferPointer<ObjectHeader>
+    headers: UnsafeMutableBufferPointer<ObjectHeader>,
+    sampleIndex: UnsafePointer<KernelCounterSampleIndex>? = nil,
+    sampleRingCapacity: UInt64 = 4096
   ) {
     guard let records = unsafe CounterSlab(records), let headers = unsafe CounterSlab(headers),
-      records.count == headers.count
+      records.count == headers.count,
+      PerformanceSampleRingLayout.validCapacity(sampleRingCapacity)
     else { return nil }
     unsafe self.objects = objects
     unsafe self.koids = koids
     unsafe self.resources = resources
+    unsafe self.sampleIndex = sampleIndex
+    self.sampleRingCapacity = sampleRingCapacity
     self.records = records
     self.headers = headers
     var slot = records.count - 1
@@ -123,9 +147,17 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
   /// creator's reference. Nil when the pool is empty.
   // Invariant: `koids` is the pinned source the initializer was promised;
   // the slot is the caller's alone until its header is published.
-  func create(_ session: consuming PerformanceSession, ownerJob: UInt64)
-    -> UnsafePointer<ObjectHeader>?
-  {
+  func create(
+    _ session: consuming PerformanceSession, ownerJob: UInt64,
+    sampleRing: CounterSampleRingAllocation? = nil
+  ) -> UnsafePointer<ObjectHeader>? {
+    var sampleMemory: PerformanceSampleRingMemory? = nil
+    if let sampleRing {
+      guard let memory = unsafe PerformanceSampleRingMemory(
+        region: sampleRing.region, capacity: sampleRing.capacity)
+      else { return nil }
+      sampleMemory = memory
+    }
     guard
       let header = unsafe ObjectHeader(
         source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.performanceSession,
@@ -144,6 +176,10 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
     gate.unlock()
     headers.initialize(slot, to: header)
     records[slot].session = consume session
+    if let sampleMemory, let sampleRing {
+      records[slot].sampleProducer = PerformanceSampleRingProducer(memory: sampleMemory)
+      unsafe records[slot].sampleRingHeader = sampleRing.header
+    }
     records[slot].busy.store(false, ordering: .releasing)
     live.wrappingAdd(1, ordering: .relaxed)
     return unsafe UnsafePointer(headers.address(slot))
@@ -179,10 +215,25 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
       // No reference is left, so no call holds the session; a call that
       // was finishing has released it before dropping its reference.
       if var session = records[slot].session.take() {
+        let token = session.hardware
         machine.withCpuCounters { cpu in
           _ = performanceSessionDestroyed(
             &session, on: &cpu, elsewhere: { machine.reapCountersElsewhere() })
         }
+        if token != 0, let sampleIndex = unsafe sampleIndex {
+          unsafe sampleIndex.pointee.withdraw(token: token)
+        }
+      }
+      // Dropping the persistent producer ends kernel writes before the
+      // transport's kernel reference can be released. The owner may keep a
+      // user handle and therefore the Memory object itself alive; this is
+      // only the session's writing reference.
+      if let producer = records[slot].sampleProducer.take() {
+        _ = consume producer
+      }
+      if let ring = unsafe records[slot].sampleRingHeader {
+        unsafe records[slot].sampleRingHeader = nil
+        if unsafe ring.pointee.release() == .destroy { unsafe machine.destroy(ring) }
       }
       gate.lock()
       records[slot].next = retiredHead.load(ordering: .relaxed)
@@ -230,13 +281,99 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
     return freed
   }
 
+  /// Publish a counter token started for the session in object slot
+  /// `sessionSlot`. Publication happens before the token can be adopted by
+  /// another CPU; failure means the direct index is absent or already
+  /// inconsistent and the start must not be treated as sample-capable.
+  func publishSampling(token: UInt64, sessionSlot: Int) -> Bool {
+    guard token != 0, let sampleIndex = unsafe sampleIndex else { return false }
+    return unsafe sampleIndex.pointee.publish(token: token, sessionSlot: sessionSlot)
+  }
+
+  /// Withdraw one stopped counter token. It is harmless for a session with
+  /// no sample transport: the index simply has no association to remove.
+  func withdrawSampling(token: UInt64) {
+    guard token != 0, let sampleIndex = unsafe sampleIndex else { return }
+    unsafe sampleIndex.pointee.withdraw(token: token)
+  }
+
+  /// Run `body` on the session and persistent sample-ring producer that own
+  /// the live counter `token`. Nil means the token is not published, its
+  /// session has no transport, or the object is busy. The counter interrupt
+  /// never waits for the object or mutates ring memory outside that
+  /// exclusion; once object admission succeeds, writer collision and
+  /// backpressure loss remain explicit ring evidence.
+  // Invariant: The caller is in the architecture counter-overflow path and
+  // supplies a token the PMU still owns. `busy` bounds access to the object
+  // record; no slot is recycled while that exclusion is held.
+  public func withSamplingSession<R>(
+    token: UInt64,
+    _ body: (inout PerformanceSession, inout PerformanceSampleRingProducer) -> R
+  ) -> R? {
+    guard let sampleIndex = unsafe sampleIndex,
+      let found = unsafe sampleIndex.pointee.sessionSlot(for: token),
+      found < records.count
+    else { return nil }
+    let slot = found
+    guard records[slot].busy.compareExchange(
+      expected: false, desired: true, ordering: .acquiringAndReleasing
+    ).exchanged else { return nil }
+    defer { records[slot].busy.store(false, ordering: .releasing) }
+    guard var session = records[slot].session.take() else { return nil }
+    guard var producer = records[slot].sampleProducer.take() else {
+      records[slot].session = consume session
+      return nil
+    }
+    let value = body(&session, &producer)
+    records[slot].sampleProducer = consume producer
+    records[slot].session = consume session
+    return value
+  }
+
+  /// Serialize one architecture counter-overflow sample into the transport
+  /// owned by the session that started `token`. The token carries no session
+  /// pointer through the PMU; the direct published index resolves it in
+  /// bounded time, and object admission is the same nonwaiting exclusion as
+  /// a system call. The kernel overflow is object authority rather than a
+  /// user call, so the session writer is authorized as its creator/owner.
+  /// `callerPC` is the interrupted instruction used when no statistical
+  /// profiling extension supplied `precise`.
+  // Invariant: The caller is the architecture counter-overflow path, with
+  // `scratch` pinned kernel memory at least one maximum sample record; the
+  // frame and shadow iterators are architecture-validated and bounded.
+  @_semantics("tarwin.context.any")
+  public func performanceOverflowSample(
+    token: UInt64, cpu: UInt64, monotonicNanos: UInt64, target: UInt64,
+    precise: PreciseSample?, interruptedPC: UInt64,
+    framePointer: Bool, shadowStack: Bool, firstFrame: UInt64,
+    targetInScope: (CounterScope, UInt64, UInt64) -> Bool,
+    frameStep: (UInt64) -> (next: UInt64, pc: UInt64)?,
+    shadowPC: (UInt64) -> UInt64?,
+    scratch: UnsafeMutableRawBufferPointer
+  ) -> PerformanceSampleRingWriteResult {
+    guard let source = performanceSampleSource(
+      precise, interruptedPC: interruptedPC, framePointer: framePointer,
+      shadowStack: shadowStack)
+    else { return .invalid }
+    return withSamplingSession(token: token) { session, producer in
+      unsafe producer.publishSessionSample(
+        session, caller: session.owner, monotonicNanos: monotonicNanos, target: target,
+        targetInScope: targetInScope, backend: source.backend,
+        capabilities: source.capabilities, sampledPC: source.sampledPC,
+        firstFrame: firstFrame, frameStep: frameStep, shadowPC: shadowPC,
+        scratch: scratch, cpu: cpu)
+    } ?? .noSample
+  }
+
   /// Run `body` on the session of `header`, which the caller holds a
   /// reference to, as the only call working on it. Nil when the header is
-  /// not this space's or another call holds the session.
+  /// not this space's or another call holds the session. The object slot is
+  /// exposed to the caller only for publishing the counter token the call
+  /// starts; it is never a handle or user-visible identity.
   // Invariant: The address is only located in the slab; the reference keeps
   // the slot from being recycled and `busy` makes the access exclusive.
   func withSession<R>(
-    _ header: UnsafePointer<ObjectHeader>, _ body: (inout PerformanceSession) -> R
+    _ header: UnsafePointer<ObjectHeader>, _ body: (Int, Bool, inout PerformanceSession) -> R
   ) -> R? {
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)),
       records[slot].busy.compareExchange(
@@ -245,7 +382,8 @@ public struct KernelCounterSpace: ~Copyable, @unchecked Sendable {
     else { return nil }
     defer { records[slot].busy.store(false, ordering: .releasing) }
     guard var session = records[slot].session.take() else { return nil }
-    let value = body(&session)
+    let sampling = unsafe records[slot].sampleRingHeader != nil
+    let value = body(slot, sampling, &session)
     records[slot].session = consume session
     return value
   }

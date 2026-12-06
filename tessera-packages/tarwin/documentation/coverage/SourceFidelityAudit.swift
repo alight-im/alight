@@ -3,15 +3,16 @@ import DocKit
 /// Source-snapshot fidelity audit for the Tarwin coverage conversion.
 ///
 /// This page is conversion metadata rather than implementation evidence. It
-/// records the exact source snapshot, replay dimensions and relative-link
-/// resolution contract used to audit the surrounding coverage pages.
+/// records the exact source snapshot, replay dimensions, line-coverage
+/// reconciliation, per-page shape and relative-link resolution contract used
+/// to audit the surrounding coverage pages.
 @DocPage(title: "Tarwin coverage source fidelity audit", path: "tarwin/coverage/source-fidelity-audit")
 enum CoverageSourceFidelityAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown("Purpose and audit boundary").docHeading(1).tocID("purpose-and-audit-boundary")
 
         DocMarkdown(#"""
-        This audit page makes the coverage conversion checkable as conversion rather than as new implementation evidence. It adds no evidence, changes no requirement status and does not weaken the release-blocked state. The canonical evidence remains in `tarwin/coverage`, the thirty-five sequence-supplement pages and `tarwin/coverage/evidence-open-gates`; `tarwin/coverage/conversion-integrity` remains the transformation contract and source-line map.
+        This audit page makes the coverage conversion checkable as conversion rather than as new implementation evidence. It adds no evidence, changes no requirement status and does not weaken the release-blocked state. Within the DocKit tree the evidence of record resides in `tarwin/coverage`, the thirty-five sequence-supplement pages and `tarwin/coverage/evidence-open-gates`; `tarwin/coverage/conversion-integrity` remains the transformation contract and source-line map. The markdown source remains the input ledger of record until the DocKit pipeline renders this tree end-to-end.
         """#)
 
         DocMarkdown(#"""
@@ -30,6 +31,178 @@ enum CoverageSourceFidelityAudit {
 
         DocMarkdown(#"""
         Additive navigation and explanatory nodes are not counted as source evidence and deliberately do not carry `tarwin.coverage.source-lines`. That separation is part of the audit: a source-attributed node must replay to the markdown span named by its attribute, while an unattributed node must never be mistaken for a new evidence claim.
+        """#)
+
+        DocMarkdown("Line-coverage reconciliation").docHeading(1).tocID("line-coverage-reconciliation")
+
+        DocMarkdown(#"""
+        The 3,085-line source reconciles exactly at the audited snapshot: 140 lines are blank separators, four lines are structural rather than source-attributed content and 2,941 unique lines are covered by `tarwin.coverage.source-lines`. The four structural lines are line 1 (the document title, carried by the `@DocPage` title), lines 5 and 6 (the requirement table header and separator, whose first-column identity survives in column attributes and whose two evidence-column names survive as visible cell labels) and line 3048 (the hosted-QEMU table separator). Line 3047 is attributed because its first-column header becomes the matrix heading; its other two column names survive as the `Demonstrated:` and `Still unverified:` labels. No blank line or table separator carries a source-line attribute.
+        """#)
+
+        DocMarkdown(#"""
+        The twenty table-row lines (seventeen requirement rows and three hosted-QEMU rows) fan out to sixty source-attributed nodes, exactly three column nodes per line. The other 297 source-attributed nodes cover the remaining 2,921 unique lines. Thus 60 + 297 reconstructs the 357-node replay dimension while 20 + 2,921 reconstructs the 2,941 unique content lines. Outside those intentional table-row fan-outs, no two source-attributed nodes overlap a source line and no non-empty non-structural line is unattributed.
+        """#)
+
+        DocMarkdown(#"""
+        Link attribution reconciles the same way: ten source-attributed nodes in `tarwin/coverage` and eight in `tarwin/coverage/evidence-open-gates` contain inline markdown links, while no source-attributed node in any sequence supplement does. Those eighteen nodes are exactly the nodes carrying `tarwin.coverage.link-base`; there is no missing or extra link-base attribute at the audited snapshot.
+        """#)
+
+        DocMarkdown("Per-page replay shape").docHeading(1).tocID("per-page-replay-shape")
+
+        DocMarkdown(#"""
+        The inventory below records the shape an independent replay must reproduce page by page. Attributed-node counts include only nodes carrying `tarwin.coverage.source-lines`, not additive navigation or explanatory nodes. Sequence pages have one heading, one introduction and the stated number of evidence bullets; at this snapshot none of their source-attributed nodes contains an inline markdown link. The sequence order remains the source's newest-first order.
+        """#)
+
+        DocMarkdown(#"""
+        Lines 1-23 / `tarwin/coverage`: 52 attributed nodes, one release-status paragraph plus seventeen requirement rows with three column nodes each; ten link-bearing nodes.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 25-128 / `tarwin/coverage/sequences-19105-19160`: 12 attributed nodes, comprising the heading, introduction and 10 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 129-293 / `tarwin/coverage/sequences-19053-19104`: 14 attributed nodes, comprising the heading, introduction and 12 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 294-380 / `tarwin/coverage/sequences-19035-19052`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 381-443 / `tarwin/coverage/sequences-19022-19034`: 6 attributed nodes, comprising the heading, introduction and 4 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 444-540 / `tarwin/coverage/sequences-18996-19021`: 8 attributed nodes, comprising the heading, introduction and 6 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 541-675 / `tarwin/coverage/sequences-18947-18995`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 676-822 / `tarwin/coverage/sequences-18863-18946`: 11 attributed nodes, comprising the heading, introduction and 9 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 823-937 / `tarwin/coverage/sequences-18820-18862`: 13 attributed nodes, comprising the heading, introduction and 11 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 938-1051 / `tarwin/coverage/sequences-18789-18819`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1052-1166 / `tarwin/coverage/sequences-18716-18788`: 12 attributed nodes, comprising the heading, introduction and 10 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1167-1271 / `tarwin/coverage/sequences-18649-18715`: 11 attributed nodes, comprising the heading, introduction and 9 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1272-1394 / `tarwin/coverage/sequences-18573-18648`: 10 attributed nodes, comprising the heading, introduction and 8 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1395-1489 / `tarwin/coverage/sequences-18540-18572`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1490-1589 / `tarwin/coverage/sequences-18510-18539`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1590-1678 / `tarwin/coverage/sequences-18487-18509`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1679-1726 / `tarwin/coverage/sequences-18472-18486`: 6 attributed nodes, comprising the heading, introduction and 4 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1727-1812 / `tarwin/coverage/sequences-18365-18471`: 8 attributed nodes, comprising the heading, introduction and 6 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1813-1936 / `tarwin/coverage/sequences-18293-18364`: 9 attributed nodes, comprising the heading, introduction and 7 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1937-1993 / `tarwin/coverage/sequences-18265-18292`: 6 attributed nodes, comprising the heading, introduction and 4 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 1994-2096 / `tarwin/coverage/sequences-18102-18264`: 8 attributed nodes, comprising the heading, introduction and 6 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2097-2214 / `tarwin/coverage/sequences-18032-18101`: 12 attributed nodes, comprising the heading, introduction and 10 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2215-2286 / `tarwin/coverage/sequences-18015-18031`: 8 attributed nodes, comprising the heading, introduction and 6 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2287-2335 / `tarwin/coverage/sequences-17986-18014`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2336-2406 / `tarwin/coverage/sequences-17966-17985`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2407-2471 / `tarwin/coverage/sequences-17943-17965`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2472-2532 / `tarwin/coverage/sequences-17900-17942`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2533-2586 / `tarwin/coverage/sequences-17880-17899`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2587-2626 / `tarwin/coverage/sequences-17865-17879`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2627-2676 / `tarwin/coverage/sequences-17837-17864`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2677-2722 / `tarwin/coverage/sequences-17816-17836`: 5 attributed nodes, comprising the heading, introduction and 3 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2723-2784 / `tarwin/coverage/sequences-17697-17815`: 7 attributed nodes, comprising the heading, introduction and 5 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2785-2835 / `tarwin/coverage/sequences-17645-17696`: 6 attributed nodes, comprising the heading, introduction and 4 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2836-2892 / `tarwin/coverage/sequences-17593-17644`: 7 attributed nodes, comprising the heading, introduction and 5 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2893-2937 / `tarwin/coverage/sequences-17543-17592`: 6 attributed nodes, comprising the heading, introduction and 4 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2938-2986 / `tarwin/coverage/sequences-17489-17542`: 7 attributed nodes, comprising the heading, introduction and 5 evidence bullets.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        Lines 2987-3085 / `tarwin/coverage/evidence-open-gates`: 24 attributed nodes, comprising three section headings, one hosted-QEMU matrix heading, three device headings, six matrix evidence cells and eleven closing paragraphs; eight link-bearing nodes.
+        """#).docListItem()
+
+        DocMarkdown(#"""
+        The page shapes sum to the replay dimensions without hidden nodes: 52 + 281 + 24 = 357 source-attributed nodes, where 281 is the total across the thirty-five sequence pages. Link-bearing nodes sum as 10 + 0 + 8 = 18. Those totals close independently against the role census above and the line-coverage reconciliation, so a lost page, duplicated supplement, dropped bullet or misattributed link cannot cancel out invisibly across the tree.
         """#)
 
         DocMarkdown("Whitespace and inline-markdown exactness").docHeading(1).tocID("whitespace-inline-markdown-exactness")
@@ -152,6 +325,10 @@ enum CoverageSourceFidelityAudit {
 
         DocMarkdown(#"""
         The index intentionally does not harvest classification statements from the requirement table, closing paragraphs or non-terminal supplement sentences. Those statements remain canonical in their own source-derived nodes. This boundary prevents an additive index from broadening a caveat or turning a host, emulator, compile-only, package-test or firmware-interop result into physical or reference-ISA acceptance.
+        """#)
+
+        DocMarkdown(#"""
+        The audited replay dimension for that index is 211 supplement bullets examined and 99 indexed terminal-classification instances. Those 99 instances contain 90 distinct sentences; the repetitions are the intentional per-supplement instances of shared boilerplate. Each indexed quotation was compared byte for byte, after the same hard-wrap joining rule, with the terminal sentence of a bullet in the supplement range named after it, and no quotation appeared without that verbatim terminal occurrence. The other 112 supplement bullets have no index entry at this snapshot.
         """#)
 
         DocMarkdown("Open-gate preservation gate").docHeading(1).tocID("open-gate-preservation-gate")

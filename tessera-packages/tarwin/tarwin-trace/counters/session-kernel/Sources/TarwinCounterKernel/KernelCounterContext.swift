@@ -14,13 +14,22 @@ import TarwinTrace
 public struct KernelCounterContext<M: CounterCallMachine> {
   public var calls: KernelCallContext<M>
   public let space: UnsafePointer<KernelCounterSpace>
+  /// The memory composition's TPSR-object creation endpoint. Nil in a
+  /// kernel composition without performance sampling; a sampling creation
+  /// then fails bounded as resource exhaustion rather than producing an
+  /// unexportable session.
+  public let sampleRingProvider: CounterSampleRingProvider?
 
   /// `space` is the pinned counter space of the kernel `calls` belongs to.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
-  public init(calls: KernelCallContext<M>, space: UnsafePointer<KernelCounterSpace>) {
+  public init(
+    calls: KernelCallContext<M>, space: UnsafePointer<KernelCounterSpace>,
+    sampleRingProvider: CounterSampleRingProvider? = nil
+  ) {
     self.calls = calls
     unsafe self.space = space
+    self.sampleRingProvider = sampleRingProvider
   }
 
   /// Resolve a handle of the caller to an object of `kind` carrying `need`
@@ -60,12 +69,37 @@ public struct KernelCounterContext<M: CounterCallMachine> {
     let job = unsafe calls.process.pointee.job
     let space = unsafe self.space
     let call = TarwinCall.performanceSessionCreate
+    guard scope & ~PerformanceSessionCreateFlags.validMask == 0 else {
+      return .refused(.invalidArgument)
+    }
+    let baseScope = scope & 0xff
+    let sampling = scope & PerformanceSessionCreateFlags.sampleRing != 0
+    let sampleRingProvider = self.sampleRingProvider
+    let machine = calls.machine
     func object(_ session: consuming PerformanceSession?) -> Made {
       guard let session else { return .denied }
-      guard let header = unsafe space.pointee.create(session, ownerJob: job) else { return .full }
-      return unsafe .made(header)
+      // Allocate the transport only after the target object's type, rights
+      // and scope authority have all resolved. A refused target then cannot
+      // allocate memory it will never use, and allocation failure is the
+      // bounded object-creation resource failure `.limit` already reports.
+      var ring: CounterSampleRingAllocation? = nil
+      if sampling {
+        guard let sampleRingProvider,
+          let made = sampleRingProvider.ring(
+            ownerJob: job, capacity: unsafe space.pointee.sampleRingCapacity)
+        else { return .full }
+        ring = made
+      }
+      guard let header = unsafe space.pointee.create(session, ownerJob: job, sampleRing: ring)
+      else {
+        if let ring, unsafe ring.header.pointee.release() == .destroy {
+          unsafe machine.destroy(ring.header)
+        }
+        return .full
+      }
+      return unsafe .made(header, ring)
     }
-    switch scope {
+    switch baseScope {
     case 1:
       // A thread handle never leaves its process, so the thread is the
       // caller's own.
@@ -86,7 +120,8 @@ public struct KernelCounterContext<M: CounterCallMachine> {
           createSystemPerformanceSession(
             call, 0, caller, debugResource: $0.pointee, resources: resources.pointee))
       }
-    default: return .refused(.invalidArgument)
+    default:
+      return .refused(.invalidArgument)
     }
   }
 
@@ -103,7 +138,7 @@ public struct KernelCounterContext<M: CounterCallMachine> {
     let done = unsafe resolve(name, kind: TarwinKind.performanceSession, need: need) {
       header -> PerformanceSessionOutcome in
       let outcome: PerformanceSessionOutcome? = unsafe space.pointee.withSession(header) {
-        session in
+        slot, sampling, session in
         // The creator alone uses a session, whoever holds a handle (OB-010).
         guard session.usable(by: caller) else { return .accessDenied }
         if let selection, !selection.allowed(in: CounterTargetScope(session.scope)) {
@@ -115,7 +150,11 @@ public struct KernelCounterContext<M: CounterCallMachine> {
         let answer = machine.withCpuCounters { cpu in
           performanceSessionCall(
             call, &session, caller: caller, selection: selection, on: &cpu,
-            elsewhere: { machine.reapCountersElsewhere() })
+            elsewhere: { machine.reapCountersElsewhere() },
+            publishing: { token in
+              !sampling || (unsafe space.pointee.publishSampling(token: token, sessionSlot: slot))
+            },
+            withdrawing: { token in unsafe space.pointee.withdrawSampling(token: token) })
         }
         // What is left to refuse a start is the counters' table.
         guard let answer else { return .limit }
@@ -139,28 +178,57 @@ extension KernelCounterContext: PerformanceSessionContext {
     let space = unsafe self.space
     unsafe space.pointee.settle(machine: machine)
     let header: UnsafePointer<ObjectHeader>
+    var ring: CounterSampleRingAllocation? = nil
     switch make(scope: scope, target: target) {
     case .refused(let outcome): return outcome
     case .value(.denied): return .accessDenied
     case .value(.full): return .limit
-    case .value(.made(let made)): unsafe header = made
+    case .value(.made(let made, let ringAllocation)): unsafe header = made; ring = ringAllocation
     }
-    let name: UInt64? = calls.withWriter { table, lifecycle in
-      var installed: UInt64? = nil
-      if case .installed(let name) = unsafe table.install(
+    // Install the owner-visible Memory handle before the session handle. If
+    // the session table entry cannot be made, the unpublished ring handle is
+    // closed again inside the same table write, so user space can never
+    // observe half of the pair. The kernel reference stays in the session
+    // record and is released by object destruction.
+    let installed: (session: UInt64, ring: UInt64?)? = calls.withWriter { table, lifecycle in
+      var failed = false
+      var ringName: UInt64? = nil
+      if let ring {
+        // The record's kernel reference pins the input here; installation
+        // takes its own reference only when it succeeds.
+        if case .installed(let name) = unsafe table.install(
+          ring.header, rights: KernelCounterSpace.sampleRingRights)
+        {
+          ringName = name
+        } else {
+          failed = true
+        }
+      }
+      var sessionName: UInt64? = nil
+      if !failed, case .installed(let name) = unsafe table.install(
         header, rights: KernelCounterSpace.sessionRights)
       {
-        installed = name
+        sessionName = name
+      } else if !failed {
+        failed = true
+      }
+      if failed, let ringName {
+        _ = unsafe table.close(ringName, retire: { unsafe lifecycle.retire($0) })
       }
       if unsafe header.pointee.release() == .destroy { unsafe lifecycle.retire(header) }
-      return installed
+      guard let sessionName, !failed else { return nil }
+      return (sessionName, ringName)
     }
-    guard let name else {
+    guard let installed else {
       unsafe space.pointee.settle(machine: machine)
       return .limit
     }
-    return .ok(name)
+    if let ringName = installed.ring {
+      return .okWithSampleRing(installed.session, ringName)
+    }
+    return .ok(installed.session)
   }
+
 
   public mutating func startSession(_ session: UInt64, word: UInt64, raw: UInt64, period: UInt64)
     -> PerformanceSessionOutcome
@@ -195,5 +263,5 @@ private enum Made {
   case denied
   /// No session object is free.
   case full
-  case made(UnsafePointer<ObjectHeader>)
+  case made(UnsafePointer<ObjectHeader>, CounterSampleRingAllocation?)
 }

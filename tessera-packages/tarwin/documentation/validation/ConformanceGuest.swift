@@ -2,12 +2,11 @@ import DocKit
 
 /// Conformance guest build, execution and evidence contract.
 ///
-/// Converted from `tessera-packages/tarwin/conformance/guest/README.md`. The markdown original remains
-/// canonical until the DocKit pipeline renders this tree end-to-end;
-/// do not delete it yet. The conversion preserves the source prose, tables, links and command
-/// blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and
-/// represents the first markdown heading by the page title. No source statement is intentionally
-/// summarised or dropped.
+/// Converted from `tessera-packages/tarwin/conformance/guest/README.md`. The conversion preserves the source prose, tables, links
+/// and command blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and represents
+/// the first markdown heading by the page title. No source statement is intentionally
+/// summarised or dropped. The markdown original remains in the tree pending the
+/// coordinated markdown-retirement migration; do not delete it in a conversion request.
 @DocPage(title: "Conformance guest", path: "tarwin/validation/conformance-guest")
 enum ConformanceGuest {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -18,7 +17,11 @@ enum ConformanceGuest {
         `tarwin-qemu-suite` contract described in the [conformance README](../README.md):
         it reads the collection, plan and definitions from firmware configuration,
         runs the planned cases it implements in plan order, writes the framed
-        transcript to the first serial port and powers the machine off.
+        transcript to the first serial port and powers the machine off. Finite behavior
+        cases write their strict health prefix before raw observations; the trace
+        suite in particular records completion of its ring, monotonicity, counter,
+        call-chain, dump and debugger-stop sequences in `tarwin-trace-health` rows,
+        so raw evidence can never be mistaken for the machine-readable outcome.
 
         ```sh
         sh conformance/guest/build.sh <build> <image-directory> [aarch64|x64|rv64 ...]

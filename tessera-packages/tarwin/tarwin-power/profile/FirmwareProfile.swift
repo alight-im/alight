@@ -71,7 +71,9 @@ public func firmwarePowerLinkProfile(
   _ dependencies: UnsafeMutablePointer<DeviceTreeFirmwareLinkDependency>,
   _ scratch: UnsafeMutablePointer<DeviceTreeFirmwareLinkScanFrame>, _ depthCount: Int,
   _ referenceScratch: UnsafeMutablePointer<DeviceTreeFirmwareReference>,
-  _ regulatorScratch: UnsafeMutablePointer<DeviceTreeRegulatorScanFrame>
+  _ regulatorScratch: UnsafeMutablePointer<DeviceTreeRegulatorScanFrame>,
+  _ constraints: UnsafeMutablePointer<DeviceTreeRegulatorConstraints>, _ constraintCount: Int,
+  _ constraintScratch: UnsafeMutablePointer<DeviceTreeRegulatorConstraintScanFrame>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
@@ -104,6 +106,13 @@ public func firmwarePowerLinkProfile(
       references: UnsafeBufferPointer(start: references, count: tables.referenceCount),
       providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
       into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
+  }
+  if case .success(let count) = deviceTreeRegulatorConstraints(
+    tree,
+    into: UnsafeMutableBufferPointer(start: constraints, count: constraintCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: constraintScratch, count: depthCount))
+  {
+    total += count
   }
   return total
 }

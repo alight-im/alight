@@ -37,7 +37,7 @@ enum HandlesAndRights {
         """#)
 
         DocText(#"""
-        Derivation is monotonic reduction. Duplicate produces a second handle naming the same object with at most the same rights. Replace is a downgrade of the same capability rather than close-plus-create: the object identity of the capability never changes across replacement, and operations already admitted keep their exact terminal ownership. Both derivations refuse amplification and object-ceiling violations by construction, because the derivation operation computes the intersection and refuses the empty or widening cases.
+        Derivation is monotonic reduction. Duplicate produces a second handle naming the same object with at most the same rights. Replace is a downgrade of the same capability rather than close-plus-create: the object identity of the capability never changes across replacement, and operations already admitted keep their exact terminal ownership while their revocation identity migrates to the replacement name, so closing that replacement later cancels precisely the surviving work the narrowed capability inherited. Both derivations refuse amplification and object-ceiling violations by construction, because the derivation operation computes the intersection and refuses the empty or widening cases.
         """#)
 
         DocText("Enforcement boundary").docHeading(1).tocID("enforcement")

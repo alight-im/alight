@@ -124,3 +124,52 @@ import Testing
   #expect(totals.allSatisfy { $0 == 3 * 2_000 })
   #expect(sessions.targeted == 0)
 }
+
+@Test func anUnpublishedSessionIsInvisibleUntilPublished() throws {
+  let table = try #require(Table(capacity: 64))
+  let sessions = table.sessions
+  let token = sessions.openUnpublished(.thread, target: 19, try selection(.cycles))
+  #expect(token != 0)
+  let key = try #require(CounterSessions.key(.thread, 19))
+  var found = 0
+  sessions.each(key) { held in
+    found += 1
+    sessions.unhold(held.index)
+  }
+  #expect(found == 0)
+  #expect(sessions.targeted == 0)
+  #expect(!sessions.close(token))
+
+  #expect(sessions.publish(token, scope: .thread, target: 19))
+  #expect(sessions.targeted == 1)
+  sessions.each(key) { held in
+    found += 1
+    sessions.unhold(held.index)
+  }
+  #expect(found == 1)
+  #expect(!sessions.publish(token, scope: .thread, target: 19))
+  #expect(sessions.close(token))
+  #expect(sessions.finish(token) == .finished(0))
+}
+
+@Test func anUnpublishedSessionRollsBackWithoutTouchingAdoptionCounts() throws {
+  let table = try #require(Table(capacity: 64))
+  let sessions = table.sessions
+  let change = sessions.change
+  let token = sessions.openUnpublished(.process, target: 23, try selection(.instructions))
+  #expect(token != 0)
+  #expect(sessions.change == change)
+  #expect(sessions.targeted == 0)
+  #expect(sessions.discardUnpublished(token))
+  #expect(!sessions.discardUnpublished(token))
+  #expect(sessions.total(token) == nil)
+  #expect(sessions.change == change)
+  #expect(sessions.targeted == 0)
+
+  // The record can be reused, but the dead token's generation cannot.
+  let again = sessions.open(.process, target: 23, try selection(.instructions))
+  #expect(again != 0)
+  #expect(again != token)
+  #expect(sessions.total(token) == nil)
+  #expect(sessions.total(again) == 0)
+}

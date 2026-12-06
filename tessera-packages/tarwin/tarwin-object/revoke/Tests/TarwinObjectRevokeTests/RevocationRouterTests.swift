@@ -304,7 +304,7 @@ final class RevocationRouterTests: XCTestCase {
 
         var sink = CompletionListSink()
         let result = ObjectRevocationEdgeCoordinator.downgrade(
-          router: router, owner: 77, handle: 100, revokedRights: TarwinRights.write,
+          router: router, owner: 77, handle: 100, replacementHandle: 101, revokedRights: TarwinRights.write,
           withOperations: { koid, operationSink, body in
             guard koid == 501 else { return nil }
             return body(set, &operationSink)

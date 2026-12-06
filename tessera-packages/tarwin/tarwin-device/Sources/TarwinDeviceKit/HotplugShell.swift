@@ -58,7 +58,7 @@ public protocol DeviceKitHotplugShellCapabilities: Sendable {
 /// be executed a second time by the caller.
 ///
 /// The executor is not thread-safe. Serialize it with the manager runtime,
-/// registry, mirror and capability implementations.
+/// driver-update center, registry, mirror and capability implementations.
 public struct DeviceKitHotplugShellExecutor<C: DeviceKitHotplugShellCapabilities> {
   public private(set) var transaction: DeviceKitHotplugReconciliation
   public let capabilities: C
@@ -127,13 +127,14 @@ public struct DeviceKitHotplugShellExecutor<C: DeviceKitHotplugShellCapabilities
   @discardableResult
   public mutating func start(
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     mirror: inout DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     discovery input: DeviceKitHotplugDiscoveryInput,
     at now: UInt64
   ) -> DeviceKitHotplugStart {
     let outcome = transaction.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: input, at: now)
     for call in outcome.calls { invoke(call) }
     execute(outcome.lifecycle)
@@ -160,13 +161,14 @@ public struct DeviceKitHotplugShellExecutor<C: DeviceKitHotplugShellCapabilities
   public mutating func complete(
     _ call: HardwareRemovalBatchCall, result: Result<Void, DriverError>,
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     mirror: inout DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     discovery input: DeviceKitHotplugDiscoveryInput,
     at now: UInt64
   ) -> DeviceKitHotplugCompletion {
     let outcome = transaction.complete(
-      call, result: result, runtime: &runtime, mirror: &mirror,
+      call, result: result, runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: input, at: now)
     if case .issued(let next) = outcome.batch { invoke(next) }
     execute(outcome.lifecycle)
@@ -181,11 +183,12 @@ public struct DeviceKitHotplugShellExecutor<C: DeviceKitHotplugShellCapabilities
     mirror: inout DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     discovery input: DeviceKitHotplugDiscoveryInput,
     at now: UInt64
   ) -> DeviceKitHotplugPublication {
     let publication = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input, at: now)
     execute(publication.lifecycle)
     return publication

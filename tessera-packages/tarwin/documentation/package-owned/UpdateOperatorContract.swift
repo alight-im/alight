@@ -2,12 +2,11 @@ import DocKit
 
 /// Package-owned operator, validation and architecture contract for Tarwin update trains and soft reboot.
 ///
-/// Converted from `tessera-packages/tarwin/tarwin-update/README.md`. The markdown original remains
-/// canonical until the DocKit pipeline renders this tree end-to-end;
-/// do not delete it yet. The conversion preserves the source prose, tables, links and command
-/// blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and
-/// represents the first markdown heading by the page title. No source statement is intentionally
-/// summarised or dropped.
+/// Converted from `tessera-packages/tarwin/tarwin-update/README.md`. The conversion preserves the source prose, tables, links
+/// and command blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and represents
+/// the first markdown heading by the page title. No source statement is intentionally
+/// summarised or dropped. The markdown original remains in the tree pending the
+/// coordinated markdown-retirement migration; do not delete it in a conversion request.
 @DocPage(title: "tarwin-update", path: "tarwin/update/operator-contract")
 enum UpdateOperatorContract {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -42,8 +41,8 @@ enum UpdateOperatorContract {
         | `Sources/TarwinUpdate/TrainSwitch.swift` | §29: the switch to an installed train. `switchToInstalledTrain` takes what the installation reported and makes the soft reboot, the restart through firmware (after applications saved state) or, when a failed soft reboot left measurements ahead of what runs and the restart in order is refused, the machine reset (UP-050). `TrainSwitchPlatform` adds the two ways through firmware to `SoftRebootPlatform`; the hosted machine conforms in `TarwinUpdateHosted`. |
         | `Sources/TarwinUpdate/SoftRebootMemory.swift` | §29.3 steps 2 and 3: the layout of the memory reserved for soft reboot, the next kernel's memory map and the composed handoff. |
         | `Sources/TarwinUpdate/SoftRebootJump.swift` | §29.3 step 3: the trampoline's arguments per ISA and the x64 identity root it switches to (one PDPT page per 512 GiB across the four-level identity half). |
-        | `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, protection-key, memory-tagging, supervisor-access, non-argument integer-register and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084, UP-085, UP-086, UP-087, UP-088). |
-        | `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including the x64 upper-half LASS pre-jump helper, neutralisation of inherited control-flow-integrity, protection-key and supervisor-access-control state and register hygiene, and the routine that copies it to its page. |
+        | `Sources/TarwinUpdate/TrampolineEntryState.swift` | §29.3 step 3: `SoftRebootTrampolineEntryControl`, the entered kernel's allocation-free proof that the trampoline left control-flow, protection-key, memory-tagging, pointer-masking, supervisor-access, write-enforcement, non-argument integer-register and stale translation state neutral on aarch64, x64 or rv64 (UP-083, UP-084, UP-085, UP-086, UP-087, UP-088, UP-089, UP-090). |
+        | `trampoline/` | The reserved trampoline for aarch64, x64 and rv64, including the x64 upper-half LASS pre-jump helper, neutralisation of inherited control-flow-integrity, protection-key, pointer-masking, supervisor-access-control and write-enforcement state and register hygiene, and the routine that copies it to its page. |
         | `Sources/TarwinUpdate/Measurement.swift` | §6.4.3: PCR 11 for a system snapshot and PCR 12 for a soft-reboot boot set, through TarwinBoot's TPM port and event log. |
         | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
         | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032), repairs one by rewriting only what differs from the train (`repairSlot`), and does either from a completed download (`restoreSlot`, UP-036). |
@@ -62,7 +61,7 @@ enum UpdateOperatorContract {
         | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
         | `Sources/tarwin-probe-train` | Hosted: packs and signs the train the soft-reboot probe reboots into (UP-033). |
         | `tests/KernelImageFixture` | Hosted: a kernel image linked by `tarwin-image` and signed with a train signing identity, for the tests and the benchmark of UP-047. |
-        | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it and its kernel image with the platform authority, measures it, installs the kernel image relocated at fresh bases and enters it, and that kernel (a linked, signed, position-independent kernel image) checks how it was entered, what it was relocated for and whether control-flow and integer-register state is neutral (UP-049, UP-083, UP-088); before that it parks the other processor and releases it again (UP-048). |
+        | `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it and its kernel image with the platform authority, measures it, installs the kernel image relocated at fresh bases and enters it, and that kernel (a linked, signed, position-independent kernel image) checks how it was entered, what it was relocated for and whether control-flow, access-control, write-enforcement, pointer-masking and integer-register state is neutral (UP-049, UP-083, UP-088, UP-089, UP-090); before that it parks the other processor and releases it again (UP-048). |
 
         Integration points with other kernel packages are the protocols in
         `TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift`,
@@ -104,7 +103,7 @@ enum UpdateOperatorContract {
         `PlatformTrainAuthority` (UP-033, UP-049). It records and validates the
         control-flow and supervisor-access state the trampoline leaves (PAN and GCS
         where implemented, aarch64 BT0/EPAN/MTE controls and all ten PAC-key words, x64 CET/LASS/PKS/PKE/SMEP/
-        SMAP/UMIP and rv64 `senvcfg`) through the shared UP-083/UP-084/UP-085/UP-086
+        SMAP/UMIP, CR0.WP and RFLAGS.AC, and rv64 `senvcfg` PMM/LPE/SSE with `sstatus.SUM`) through the shared UP-083/UP-084/UP-085/UP-086/UP-089/UP-090
         predicates. Its TPM and slot variable are models in machine memory and its interval ends
         when the new kernel has accepted the handoff (UP-022).
         """#)

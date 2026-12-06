@@ -2,12 +2,11 @@ import DocKit
 
 /// Release packaging validation for Tarwin trains.
 ///
-/// Converted from `tessera-packages/tarwin/packaging/README.md`. The markdown original remains
-/// canonical until the DocKit pipeline renders this tree end-to-end;
-/// do not delete it yet. The conversion preserves the source prose, tables, links and command
-/// blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and
-/// represents the first markdown heading by the page title. No source statement is intentionally
-/// summarised or dropped.
+/// Converted from `tessera-packages/tarwin/packaging/README.md`. The conversion preserves the source prose, tables, links
+/// and command blocks as DocKit markdown nodes, represents lower-level headings as typed DocKit headings and represents
+/// the first markdown heading by the page title. No source statement is intentionally
+/// summarised or dropped. The markdown original remains in the tree pending the
+/// coordinated markdown-retirement migration; do not delete it in a conversion request.
 @DocPage(title: "packaging", path: "tarwin/release-packaging")
 enum ReleasePackaging {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -1004,6 +1003,42 @@ enum ReleasePackaging {
         it against the reproduced digest the report carries.
         """#)
 
+        DocText("Offline validation evidence").docHeading(1).tocID("offline-validation-evidence")
+
+        DocMarkdown(#"""
+        The validation commands can retain their successful result as one canonical
+        TVV1 validation-evidence record by passing `--evidence <path>` to `validate`,
+        `releasecheck`, `macosarchivecheck`, `macosimagecheck` or
+        `releasebundlecheck`. TVV1 is a fixed-width digest-trailered record binding
+        the operation, train, kernel architecture, security facts, certificate-validation
+        instant, anti-rollback floor, root/driver/revocation population, target root,
+        kernel digest, validation subject and two canonical digests: one over the
+        complete semantic report and one over the exact ordered installation-policy
+        inputs. It is audit and reproduction evidence, not installation trust and not
+        a signature.
+
+        For a single artifact the validation subject is that artifact's whole byte
+        object. Train-package evidence uses the size and digest the archive validation
+        pass itself proved rather than reopening the mutable artifact path afterward.
+        For a release layout it is the canonical TRL1 inventory whose object
+        digests bind the tree, and for a release bundle it is the canonical TRB1
+        family inventory. This keeps evidence small while still tying it to the
+        artifact boundary validation actually checked. Evidence output uses the same
+        atomic no-overwrite durability contract as every other packaging artifact.
+
+        `tarwin-package-pack evidencecheck --evidence <tvv>` takes the artifact input
+        matching the operation stored in the record (`--package`, `--release`,
+        `--release-archive`, `--release-disk-image` or `--release-bundle`) and the
+        same explicit trust options as validation. It decodes the retained evidence,
+        runs the complete validation again, reconstructs the evidence and requires
+        bit-for-bit structural equality. The validation instant and security floor
+        recorded in the evidence are reused unless the operator explicitly overrides
+        them; roots, trust class, revocation bytes and boot drivers remain explicit
+        operator inputs. A stale artifact, changed trust policy, deliberately wrong
+        validation instant or floor, or evidence from a different operation therefore
+        fails closed instead of being accepted as an audit trail.
+        """#)
+
         DocText("Output durability").docHeading(1).tocID("output-durability")
 
         DocMarkdown(#"""
@@ -1028,7 +1063,9 @@ enum ReleasePackaging {
         `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
         `TrainPublicationValidationError` cases a caller can present, with the report
         carrying the kernel architecture established by boot-set artifact validation,
-        plus `validateTrainPackage` for the end-to-end artifact gate,
+        plus `validateTrainPackage` for the end-to-end artifact gate and
+        `validateTrainPackageArtifact` for the same gate together with the verified
+        package size and whole-object digest evidence needs,
         `stageTrainMirrorLayout` and `validateTrainMirrorLayout` for the exact
         pre-upload mirror document tree,
         `validateTrainMirror` and the host-side `TrainMirrorConnection` for the
@@ -1067,6 +1104,11 @@ enum ReleasePackaging {
         layout/ZIP64/UDIF release family and its mixed-artifact validation, plus the
         `encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec
         for its canonical TRB1 family inventory,
+        the `make*ValidationEvidence` constructors for offline package, layout,
+        transport and bundle evidence, `emitTrainValidationEvidence`,
+        `verifyTrainValidationEvidence`, `checkTrainValidationEvidence` and the
+        `encodeTrainValidationEvidence`/`decodeTrainValidationEvidence` codec for the
+        canonical TVV1 audit record,
         plus `packTrainPublication`, `verifyTrainPackage` and
         `extractTrainPackage` for the reproducible artifact,
         `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

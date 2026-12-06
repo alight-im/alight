@@ -780,6 +780,41 @@ public struct ObjectRightsRevocationSet: ~Copyable {
     return cancelled
   }
 
+  /// Move every surviving operation admitted through a replaced capability
+  /// from the invalidated old name to the atomically substituted replacement
+  /// name. Downgrade cancellation has already removed operations whose rights
+  /// dependency was withdrawn; the operations moved here are exactly those
+  /// still authorized. The scan follows only the old exact-handle hash chain,
+  /// never the object's unrelated operation population. Collision entries are
+  /// skipped by equality, and relinking preserves registration order because
+  /// the primary list is not touched.
+  ///
+  /// The completion ownership of an in-flight operation does not become a new
+  /// admission: key, argument, port token and admitted rights dependency are
+  /// unchanged. Only the revocation identity advances with the capability so
+  /// closing the replacement later revokes precisely these survivors.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func migrateHandle(
+    owner: UInt64, handle: UInt64, replacement: UInt64
+  ) -> Int {
+    guard owner != 0, handle != 0, replacement != 0, replacement != handle else { return 0 }
+    var migrated = 0
+    let bucket = handleBucketIndex(owner, handle)
+    var slot = handleBuckets[bucket].first
+    while slot != -1 {
+      let next = operations[slot].nextInHandle
+      if operations[slot].handleOwner == owner, operations[slot].handle == handle {
+        unlinkHandle(slot, owner: owner, handle: handle)
+        operations[slot].handle = replacement
+        appendHandle(slot, owner: owner, handle: replacement)
+        migrated += 1
+      }
+      slot = next
+    }
+    return migrated
+  }
+
   /// Replacement cancellation with exact route settlement in the same object
   /// operation lock. This entry point exists for the edge coordinator: unlike
   /// the general callback form, no completion can escape before its router

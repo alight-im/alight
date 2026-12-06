@@ -130,6 +130,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let addition = registryNode(1)
     let plan = mirror.planSnapshot([addition], registry: registry)!
     var transaction = DeviceKitHotplugReconciliation(plan: plan)!
@@ -138,7 +139,7 @@ final class DeviceKitHotplugTests: XCTestCase {
       overrides: [.pin(package: "generic-package", driver: "GenericNvme")])
 
     let start = transaction.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: input(policies: [stableID(of: addition): pin]), at: 100)
 
     XCTAssertEqual(start.calls, [])
@@ -154,12 +155,14 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertEqual(registry.node(1)?.state, .matching)
     XCTAssertEqual(registry.matchOverrides(for: 1), pin.overrides)
     XCTAssertEqual(runtime.state(of: 1), .matching)
+    XCTAssertEqual(updates.supervisedNodeCount, 1)
   }
 
   func testRemovalBarrierAtomicallyOrdersRetirementRegistryMutationAndAdditionProbe() {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     let child = registryNode(2, parent: 1)
     mirrorExisting([root, child], registry: &registry, mirror: &mirror)
@@ -175,16 +178,20 @@ final class DeviceKitHotplugTests: XCTestCase {
       origin: .certifiedDevicePolicy,
       overrides: [.pin(package: "generic-package", driver: "GenericNvme")])
     let discovery = input(policies: [stableID(of: addition): pin])
+    updates.nodeDiscovered(1)
+    updates.nodeDiscovered(2)
+    XCTAssertEqual(updates.supervisedNodeCount, 2)
 
     let start = transaction.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: discovery, at: 10)
     XCTAssertEqual(start.calls.count, 1)
     XCTAssertNil(start.publication)
     XCTAssertEqual(start.calls.first?.step, .prepareForRemoval(node: 2))
+    XCTAssertEqual(updates.supervisedNodeCount, 0)
 
     var outcome = transaction.complete(
-      start.calls[0], result: .success(()), runtime: &runtime, mirror: &mirror,
+      start.calls[0], result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 11)
     guard case .issued(let second) = outcome.batch else {
       return XCTFail("first prepare did not issue the parent's prepare")
@@ -194,7 +201,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertNil(registry.node(3))
 
     outcome = transaction.complete(
-      second, result: .success(()), runtime: &runtime, mirror: &mirror,
+      second, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 12)
     guard case .issued(let third) = outcome.batch else {
       return XCTFail("second prepare did not issue the leaf stop")
@@ -202,7 +209,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertEqual(third.step, .stopRemoved(node: 2))
 
     outcome = transaction.complete(
-      third, result: .success(()), runtime: &runtime, mirror: &mirror,
+      third, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 13)
     guard case .issued(let fourth) = outcome.batch else {
       return XCTFail("leaf stop did not issue the root stop")
@@ -214,7 +221,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertNotNil(runtime.state(of: 1))
 
     outcome = transaction.complete(
-      fourth, result: .success(()), runtime: &runtime, mirror: &mirror,
+      fourth, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 14)
 
     XCTAssertEqual(outcome.batch, .finished)
@@ -225,6 +232,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertEqual(registry.node(3)?.state, .matching)
     XCTAssertNil(runtime.state(of: 1))
     XCTAssertEqual(runtime.state(of: 3), .matching)
+    XCTAssertEqual(updates.supervisedNodeCount, 1)
     XCTAssertEqual(
       outcome.lifecycle.nodeActions,
       [
@@ -240,6 +248,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let addition = registryNode(1)
     let plan = mirror.planSnapshot([addition], registry: registry)!
     let capabilities = HotplugCapabilityRecorder()
@@ -249,7 +258,7 @@ final class DeviceKitHotplugTests: XCTestCase {
       overrides: [.pin(package: "generic-package", driver: "GenericNvme")])
 
     let start = executor.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: input(policies: [stableID(of: addition): pin]), at: 100)
 
     XCTAssertTrue(start.publication?.committed == true)
@@ -264,6 +273,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     let child = registryNode(2, parent: 1)
     mirrorExisting([root, child], registry: &registry, mirror: &mirror)
@@ -282,7 +292,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     let discovery = input(policies: [stableID(of: addition): pin])
 
     let start = executor.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: discovery, at: 10)
     XCTAssertEqual(start.calls.count, 1)
     XCTAssertEqual(capabilities.records.count, 1)
@@ -292,25 +302,25 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertEqual(first.step, .prepareForRemoval(node: 2))
 
     var outcome = executor.complete(
-      first, result: .success(()), runtime: &runtime, mirror: &mirror,
+      first, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 11)
     guard case .issued(let second) = outcome.batch else {
       return XCTFail("first prepare did not issue parent prepare")
     }
     outcome = executor.complete(
-      second, result: .success(()), runtime: &runtime, mirror: &mirror,
+      second, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 12)
     guard case .issued(let third) = outcome.batch else {
       return XCTFail("second prepare did not issue leaf stop")
     }
     outcome = executor.complete(
-      third, result: .success(()), runtime: &runtime, mirror: &mirror,
+      third, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 13)
     guard case .issued(let fourth) = outcome.batch else {
       return XCTFail("leaf stop did not issue root stop")
     }
     outcome = executor.complete(
-      fourth, result: .success(()), runtime: &runtime, mirror: &mirror,
+      fourth, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 14)
 
     XCTAssertEqual(outcome.batch, .finished)
@@ -333,6 +343,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     mirrorExisting([root], registry: &registry, mirror: &mirror)
     let plan = mirror.planEvents([.removed(1, .surprise)], registry: registry)!
@@ -341,7 +352,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     let discovery = input()
 
     let start = executor.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: discovery, at: 20)
     guard let first = start.calls.first else { return XCTFail("expected stop call") }
     guard let retry = executor.retry(first) else { return XCTFail("expected retokened retry") }
@@ -350,13 +361,13 @@ final class DeviceKitHotplugTests: XCTestCase {
 
     let recordsBeforeStale = capabilities.records
     let stale = executor.complete(
-      first, result: .success(()), runtime: &runtime, mirror: &mirror,
+      first, result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 21)
     XCTAssertEqual(stale.batch, .rejected(.staleCall))
     XCTAssertEqual(capabilities.records, recordsBeforeStale)
 
     let outcome = executor.complete(
-      retry, result: .failure(.deviceNotResponding), runtime: &runtime, mirror: &mirror,
+      retry, result: .failure(.deviceNotResponding), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 22)
     XCTAssertEqual(outcome.batch, .finished)
     XCTAssertEqual(executor.failures.count, 1)
@@ -369,6 +380,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let addition = registryNode(1)
     let plan = mirror.planSnapshot([addition], registry: registry)!
     let capabilities = HotplugCapabilityRecorder()
@@ -382,14 +394,14 @@ final class DeviceKitHotplugTests: XCTestCase {
     let stable = stableID(of: addition)
 
     let rejected = executor.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: input(policies: [stable: malformed]), at: 30)
     XCTAssertEqual(rejected.publication?.policyFailure?.phase, .validation)
     XCTAssertTrue(capabilities.records.isEmpty)
     XCTAssertFalse(executor.finished)
 
     let corrected = executor.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input(), at: 31)
     XCTAssertTrue(corrected.committed)
     XCTAssertEqual(
@@ -398,7 +410,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertTrue(executor.finished)
 
     let repeated = executor.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input(), at: 32)
     XCTAssertTrue(repeated.lifecycle.isEmpty)
     XCTAssertEqual(capabilities.records.count, 1)
@@ -408,6 +420,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     mirrorExisting([root], registry: &registry, mirror: &mirror)
     let addition = registryNode(2)
@@ -416,11 +429,11 @@ final class DeviceKitHotplugTests: XCTestCase {
     var transaction = DeviceKitHotplugReconciliation(plan: plan)!
     let discovery = input()
     _ = transaction.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: discovery, at: 10)
 
     let early = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: discovery, at: 11)
 
     XCTAssertFalse(early.removalComplete)
@@ -437,6 +450,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let root = registryNode(1)
     mirrorExisting([root], registry: &registry, mirror: &mirror)
     let addition = registryNode(2)
@@ -452,12 +466,12 @@ final class DeviceKitHotplugTests: XCTestCase {
       ])
     let discovery = input(policies: [stable: malformed])
     let start = transaction.start(
-      runtime: &runtime, mirror: &mirror, registry: &registry,
+      runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
       discovery: discovery, at: 15)
     XCTAssertEqual(start.calls.count, 1)
 
     let outcome = transaction.complete(
-      start.calls[0], result: .success(()), runtime: &runtime, mirror: &mirror,
+      start.calls[0], result: .success(()), runtime: &runtime, updates: &updates, mirror: &mirror,
       registry: &registry, discovery: discovery, at: 16)
 
     XCTAssertEqual(outcome.batch, .finished)
@@ -465,13 +479,15 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertNil(registry.node(1), "physical removal waited on addition policy")
     XCTAssertFalse(mirror.nodes.contains(1))
     XCTAssertNil(registry.node(2), "addition was published without valid policy")
+    XCTAssertEqual(updates.supervisedNodeCount, 0)
     XCTAssertFalse(transaction.finished)
 
     let corrected = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input(), at: 17)
     XCTAssertTrue(corrected.committed)
     XCTAssertEqual(registry.node(2)?.state, .matching)
+    XCTAssertEqual(updates.supervisedNodeCount, 1)
     XCTAssertTrue(transaction.finished)
   }
 
@@ -479,6 +495,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let addition = registryNode(1)
     let plan = mirror.planSnapshot([addition], registry: registry)!
     var transaction = DeviceKitHotplugReconciliation(plan: plan)!
@@ -491,7 +508,7 @@ final class DeviceKitHotplugTests: XCTestCase {
       ])
 
     let rejected = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input(policies: [stable: malformed]), at: 20)
 
     XCTAssertEqual(rejected.policyFailure?.node, 1)
@@ -502,13 +519,15 @@ final class DeviceKitHotplugTests: XCTestCase {
     XCTAssertNil(registry.node(1))
     XCTAssertFalse(mirror.nodes.contains(1))
     XCTAssertNil(runtime.state(of: 1))
+    XCTAssertEqual(updates.supervisedNodeCount, 0)
     XCTAssertFalse(transaction.finished)
 
     let corrected = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: input(), at: 21)
     XCTAssertTrue(corrected.committed)
     XCTAssertEqual(registry.node(1)?.state, .matching)
+    XCTAssertEqual(updates.supervisedNodeCount, 1)
     XCTAssertTrue(transaction.finished)
   }
 
@@ -516,6 +535,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 2)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     XCTAssertNil(
       registry.insert(
         id: 9, stableID: StableNodeID(high: 9, low: 9), name: "unrelated", provider: 0,
@@ -527,7 +547,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     let discovery = input()
 
     let partial = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: discovery, at: 30)
 
     XCTAssertEqual(partial.registryRejection, .capacity)
@@ -544,7 +564,7 @@ final class DeviceKitHotplugTests: XCTestCase {
 
     registry.removeSubtree(root: 9)
     let retry = transaction.publish(
-      mirror: &mirror, registry: &registry, runtime: &runtime,
+      mirror: &mirror, registry: &registry, runtime: &runtime, updates: &updates,
       discovery: discovery, at: 31)
 
     XCTAssertNil(retry.registryRejection)
@@ -563,19 +583,21 @@ final class DeviceKitHotplugTests: XCTestCase {
     unrelated: Int
   ) -> (
     registry: DeviceKitRegistry, mirror: DeviceRootInventoryMirror,
-    runtime: DeviceKitManagerRuntime
+    runtime: DeviceKitManagerRuntime, updates: DeviceKitDriverUpdateCenter
   ) {
     var registry = DeviceKitRegistry(nodeLimit: 4096)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let existing = (UInt64(1)...UInt64(unrelated)).map { registryNode($0) }
     mirrorExisting(existing, registry: &registry, mirror: &mirror)
     for node in existing {
       _ = runtime.nodeDiscovered(
         node: node.id, stableID: stableID(of: node), candidates: [], overrides: [], at: 1)
+      updates.nodeDiscovered(node.id)
     }
     _ = runtime.drainLogs()
-    return (registry, mirror, runtime)
+    return (registry, mirror, runtime, updates)
   }
 
   private func measureShellExecutorFanout(_ count: Int) -> Double {
@@ -589,6 +611,7 @@ final class DeviceKitHotplugTests: XCTestCase {
     var registry = DeviceKitRegistry(nodeLimit: 16)!
     var mirror = DeviceRootInventoryMirror()
     var runtime = DeviceKitManagerRuntime()
+    var updates = DeviceKitDriverUpdateCenter()
     let capabilities = HotplugBenchmarkCapabilities()
     let rounds = max(1, 8_192 / count)
     var best = UInt64.max
@@ -598,7 +621,7 @@ final class DeviceKitHotplugTests: XCTestCase {
         var executor = DeviceKitHotplugShellExecutor(
           plan: plan, capabilities: capabilities)!
         let outcome = executor.start(
-          runtime: &runtime, mirror: &mirror, registry: &registry,
+          runtime: &runtime, updates: &updates, mirror: &mirror, registry: &registry,
           discovery: discovery, at: 1)
         if outcome.calls.count != count { XCTFail("missing fan-out invocation") }
       }
@@ -640,8 +663,8 @@ final class DeviceKitHotplugTests: XCTestCase {
           var transaction = DeviceKitHotplugReconciliation(
             plan: HardwareReconciliationPlan(additions: [addition]))!
           let outcome = transaction.start(
-            runtime: &setup.runtime, mirror: &setup.mirror, registry: &setup.registry,
-            discovery: input(candidates: candidates), at: 1_000)
+            runtime: &setup.runtime, updates: &setup.updates, mirror: &setup.mirror,
+            registry: &setup.registry, discovery: input(candidates: candidates), at: 1_000)
           if outcome.publication?.committed == true { total += 1 }
         }
         let end = Self.nanoseconds()

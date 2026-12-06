@@ -83,12 +83,16 @@ public enum ObjectRevocationEdgeCoordinator {
   }
 
   /// Propagate a replacement downgrade. Every cancellation the object posts
-  /// also settles exactly one operation in the still-live route. Unaffected
-  /// operations remain admitted and keep their original completion ownership.
+  /// also settles exactly one operation in the old-generation route. Surviving
+  /// operations remain the same in-flight admissions but migrate their exact
+  /// revocation ownership to `replacementHandle`; their route population then
+  /// moves or merges beneath the same object-lock edge. This operation-only
+  /// surface exists for objects with no asynchronous observer half; complete
+  /// userspace object composition uses `ObjectRightsLifetime.downgradeHandle`.
   @_semantics("tarwin.context.any")
   public static func downgrade<Sink: ObjectRightsOperationCompletionSink>(
     router: borrowing ObjectRevocationRouter,
-    owner: UInt64, handle: UInt64, revokedRights: UInt64,
+    owner: UInt64, handle: UInt64, replacementHandle: UInt64, revokedRights: UInt64,
     withOperations: (
       UInt64,
       inout Sink,
@@ -96,7 +100,9 @@ public enum ObjectRevocationEdgeCoordinator {
     ) -> ObjectRevocationEdgePropagation?,
     sink: inout Sink
   ) -> ObjectRevocationEdgePropagation {
-    guard owner != 0, handle != 0 else { return .invalid }
+    guard owner != 0, handle != 0, replacementHandle != 0,
+      replacementHandle != handle
+    else { return .invalid }
     let objectKoid: UInt64
     switch router.edge(owner: owner, handle: handle) {
     case .invalid:
@@ -110,7 +116,21 @@ public enum ObjectRevocationEdgeCoordinator {
       let report = operations.downgradeHandleSettlingRoutes(
         owner: owner, handle: handle, revokedRights: revokedRights,
         objectKoid: objectKoid, router: router, sink: &operationSink)
-      if !report.consistent {
+      var consistent = report.consistent
+      let survivors = operations.migrateHandle(
+        owner: owner, handle: handle, replacement: replacementHandle)
+      switch router.replace(
+        owner: owner, handle: handle, replacement: replacementHandle,
+        objectKoid: objectKoid)
+      {
+      case .missing:
+        if survivors != 0 { consistent = false }
+      case .migrated:
+        if survivors == 0 { consistent = false }
+      case .invalid, .objectMismatch, .inconsistent:
+        consistent = false
+      }
+      if !consistent {
         return .inconsistent(objectKoid: objectKoid, cancelled: report.cancelled)
       }
       return .propagated(objectKoid: objectKoid, cancelled: report.cancelled)

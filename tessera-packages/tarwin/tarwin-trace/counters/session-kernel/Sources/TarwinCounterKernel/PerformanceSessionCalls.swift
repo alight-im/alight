@@ -5,6 +5,9 @@ import TarwinSyscall
 public enum PerformanceSessionOutcome: Equatable {
   /// The new handle, the events counted, or zero.
   case ok(UInt64)
+  /// A sampling session's object handle and the handle of its TPSR Memory
+  /// object, in first and second result order.
+  case okWithSampleRing(UInt64, UInt64)
   case invalidArgument, invalidHandle, wrongType, accessDenied
   /// Another call on the same session is in progress.
   case busy
@@ -49,6 +52,7 @@ public struct PerformanceSessionCalls<C: PerformanceSessionContext>: CallProvide
   private static func map(_ outcome: PerformanceSessionOutcome) -> CallResult {
     switch outcome {
     case .ok(let first): return CallResult(first: first)
+    case .okWithSampleRing(let first, let second): return CallResult(first: first, second: second)
     case .invalidArgument: return error(1)
     case .invalidHandle: return error(2)
     case .wrongType: return error(3)

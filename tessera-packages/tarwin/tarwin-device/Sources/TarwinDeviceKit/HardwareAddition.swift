@@ -57,9 +57,12 @@ public struct DeviceKitHardwareAdditionBatch: Equatable, Sendable {
 /// Stateless hot-add matching composition. It is invoked after
 /// `DeviceRootInventoryMirror.apply` and after the external device-policy
 /// store has installed any stable-identity overrides for the inserted nodes,
-/// while the manager still holds its serialization. Keeping the two steps
-/// separate is deliberate: section 6.5 policy must be present before the
-/// first candidate is chosen, and insertion itself must not race it.
+/// while the manager still holds its serialization. Keeping the policy and
+/// insertion steps separate is deliberate: section 6.5 policy must be present
+/// before the first candidate is chosen, and insertion itself must not race
+/// it. Lifecycle supervision and driver-update rows are admitted in this same
+/// serialized boundary, so no probe or unmatched report can precede update
+/// ownership of its exact node lifetime.
 ///
 /// The operation follows only the addition records in the plan. It never
 /// scans unrelated registry nodes to find work, and repeated presentation of
@@ -83,6 +86,7 @@ public enum DeviceKitHardwareAdditionDiscovery {
     mirror: DeviceRootInventoryMirror,
     registry: inout DeviceKitRegistry,
     runtime: inout DeviceKitManagerRuntime,
+    updates: inout DeviceKitDriverUpdateCenter,
     installedCandidates: [MatchCandidate],
     driverAPIWindowEnd: DriverAPIVersion,
     at now: UInt64
@@ -96,6 +100,7 @@ public enum DeviceKitHardwareAdditionDiscovery {
         continue
       }
       guard runtime.state(of: node) == nil else {
+        updates.nodeDiscovered(node)
         batch.rows.append(
           DeviceKitHardwareAdditionRow(node: node, disposition: .alreadySupervised))
         continue
@@ -127,6 +132,7 @@ public enum DeviceKitHardwareAdditionDiscovery {
       let decision = runtime.nodeDiscovered(
         node: node, stableID: info.stableID, candidates: ranked, overrides: overrides,
         at: now)
+      updates.nodeDiscovered(node)
       merge(decision, into: &batch.lifecycle)
       if effective.isEmpty {
         batch.rows.append(DeviceKitHardwareAdditionRow(node: node, disposition: .unmatched))

@@ -13,7 +13,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Purpose").docHeading(1).tocID("purpose")
 
         DocText(#"""
-        Tarwin's validation and operator documents are operational contracts: they name exact harness behavior, evidence boundaries, machine-readable formats, trust decisions and failure semantics. Their DocKit conversion is therefore auditable rather than editorial. A reader must be able to tell which page carries each markdown source, what representation the markdown structure received and which invariants a later edit must preserve. This page records that contract for the central validation shard, the end-to-end boot-validation contract, the package-owned boot, platform, image, update and panic-recovery operator contracts, the release-packaging contract and the package-owned validation probes and hosted harnesses.
+        Tarwin's validation and operator documents are operational contracts: they name exact harness behavior, evidence boundaries, machine-readable formats, trust decisions and failure semantics. Their DocKit conversion is therefore auditable rather than editorial. A reader must be able to tell which page carries each markdown source, what representation the markdown structure received and which invariants a later edit must preserve. This page records that contract for the central validation shard, the end-to-end boot-validation contract, the package-owned boot, platform, image, update and panic-recovery operator contracts, the release-packaging contract, the package-owned validation probes and hosted harnesses, and the remaining package-owned operator README contracts across the driver, LibTessera, hosted layer-zero, block, device, GPU, IPC, loader, networking, power, security, task and TRFS packages.
         """#)
 
         DocText(#"""
@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains thirty-nine source/page pairs carrying 6,360 ordered nonheading content lines, thirty-nine first headings represented exactly as page titles and eighty-nine typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-2 contract, including positional rows, execution identity uniqueness, reference-ISA logical-CPU population evidence and the `unique-execution-required` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains ninety-seven source/page pairs carrying 15,926 ordered nonheading content lines, ninety-seven first headings represented exactly as page titles and 298 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-2 contract, including positional rows, execution identity uniqueness, reference-ISA logical-CPU population evidence and the `unique-execution-required` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -47,7 +47,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("End-to-end render gate").docHeading(1).tocID("end-to-end-render-gate")
 
         DocText(#"""
-        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,417 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
+        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,481 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
         """#)
 
         DocText("Source-pair map").docHeading(1).tocID("source-pair-map")
@@ -69,7 +69,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `conformance/guest/README.md` — 725 carried lines, 4 typed headings, page `tarwin/validation/conformance-guest`, `validation/ConformanceGuest.swift`.
+        `conformance/guest/README.md` — 729 carried lines, 4 typed headings, page `tarwin/validation/conformance-guest`, `validation/ConformanceGuest.swift`.
         """#)
 
         DocText(#"""
@@ -93,7 +93,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — 897 carried lines, 23 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
+        `packaging/README.md` — 933 carried lines, 24 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
         """#)
 
         DocText(#"""
@@ -117,7 +117,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-panic/README.md` — 528 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
+        `tarwin-panic/README.md` — 531 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -206,6 +206,238 @@ enum OperatorGuideConversionIntegrity {
 
         DocText(#"""
         `trfs/tests/GuestIO/README.md` — 27 carried lines, page `tarwin/validation/debug-guest-storage-check`, `package-owned/GuestIOValidation.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/acpi-ec/README.md` — 96 carried lines, 3 typed headings, page `tarwin/drivers/acpi-ec/operator-contract`, `package-owned/TarwinDriversAcpiEcOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/acpi-power/README.md` — 54 carried lines, 1 typed heading, page `tarwin/drivers/acpi-power/operator-contract`, `package-owned/TarwinDriversAcpiPowerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/acpi-thermal/README.md` — 74 carried lines, 1 typed heading, page `tarwin/drivers/acpi-thermal/operator-contract`, `package-owned/TarwinDriversAcpiThermalOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/adreno-gpu/README.md` — 55 carried lines, 1 typed heading, page `tarwin/drivers/adreno-gpu/operator-contract`, `package-owned/TarwinDriversAdrenoGpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/gpio/README.md` — 75 carried lines, 2 typed headings, page `tarwin/drivers/gpio/operator-contract`, `package-owned/TarwinDriversGpioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/hid-sensors/README.md` — 73 carried lines, 2 typed headings, page `tarwin/drivers/hid-sensors/operator-contract`, `package-owned/TarwinDriversHidSensorsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/i2c-designware/README.md` — 55 carried lines, page `tarwin/drivers/i2c-designware/operator-contract`, `package-owned/TarwinDriversI2cDesignwareOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/i2c-hid/README.md` — 65 carried lines, page `tarwin/drivers/i2c-hid/operator-contract`, `package-owned/TarwinDriversI2cHidOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/input/README.md` — 38 carried lines, page `tarwin/drivers/input/operator-contract`, `package-owned/TarwinDriversInputOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/mac-audio/README.md` — 214 carried lines, 5 typed headings, page `tarwin/drivers/mac-audio/operator-contract`, `package-owned/TarwinDriversMacAudioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/mac-display/README.md` — 165 carried lines, 4 typed headings, page `tarwin/drivers/mac-display/operator-contract`, `package-owned/TarwinDriversMacDisplayOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/mac-hid/README.md` — 251 carried lines, 5 typed headings, page `tarwin/drivers/mac-hid/operator-contract`, `package-owned/TarwinDriversMacHidOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/mac-power/README.md` — 128 carried lines, 2 typed headings, page `tarwin/drivers/mac-power/operator-contract`, `package-owned/TarwinDriversMacPowerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/metal-gpu/README.md` — 70 carried lines, page `tarwin/drivers/metal-gpu/operator-contract`, `package-owned/TarwinDriversMetalGpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/nvme/README.md` — 128 carried lines, page `tarwin/drivers/nvme/operator-contract`, `package-owned/TarwinDriversNvmeOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/pinctrl/README.md` — 50 carried lines, 2 typed headings, page `tarwin/drivers/pinctrl/operator-contract`, `package-owned/TarwinDriversPinctrlOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/platform/README.md` — 229 carried lines, 5 typed headings, page `tarwin/drivers/platform/operator-contract`, `package-owned/TarwinDriversPlatformOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/ps2/README.md` — 145 carried lines, 1 typed heading, page `tarwin/drivers/ps2/operator-contract`, `package-owned/TarwinDriversPs2OperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/rtc/README.md` — 85 carried lines, 2 typed headings, page `tarwin/drivers/rtc/operator-contract`, `package-owned/TarwinDriversRtcOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/scmi/README.md` — 102 carried lines, 2 typed headings, page `tarwin/drivers/scmi/operator-contract`, `package-owned/TarwinDriversScmiOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/tvgpu/README.md` — 20 carried lines, page `tarwin/drivers/tvgpu/operator-contract`, `package-owned/TarwinDriversTvgpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/ufs/README.md` — 89 carried lines, page `tarwin/drivers/ufs/operator-contract`, `package-owned/TarwinDriversUfsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-audio/README.md` — 65 carried lines, 2 typed headings, page `tarwin/drivers/usb-audio/operator-contract`, `package-owned/TarwinDriversUsbAudioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-bluetooth/README.md` — 81 carried lines, 3 typed headings, page `tarwin/drivers/usb-bluetooth/operator-contract`, `package-owned/TarwinDriversUsbBluetoothOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-ccid/README.md` — 101 carried lines, 4 typed headings, page `tarwin/drivers/usb-ccid/operator-contract`, `package-owned/TarwinDriversUsbCcidOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-dfu/README.md` — 46 carried lines, 4 typed headings, page `tarwin/drivers/usb-dfu/operator-contract`, `package-owned/TarwinDriversUsbDfuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-net/README.md` — 73 carried lines, 2 typed headings, page `tarwin/drivers/usb-net/operator-contract`, `package-owned/TarwinDriversUsbNetOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-printer/README.md` — 58 carried lines, 2 typed headings, page `tarwin/drivers/usb-printer/operator-contract`, `package-owned/TarwinDriversUsbPrinterOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-serial/README.md` — 110 carried lines, 2 typed headings, page `tarwin/drivers/usb-serial/operator-contract`, `package-owned/TarwinDriversUsbSerialOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-storage/README.md` — 192 carried lines, page `tarwin/drivers/usb-storage/operator-contract`, `package-owned/TarwinDriversUsbStorageOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-typec/README.md` — 51 carried lines, 1 typed heading, page `tarwin/drivers/usb-typec/operator-contract`, `package-owned/TarwinDriversUsbTypecOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb-video/README.md` — 81 carried lines, 2 typed headings, page `tarwin/drivers/usb-video/operator-contract`, `package-owned/TarwinDriversUsbVideoOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb/README.md` — 299 carried lines, 8 typed headings, page `tarwin/drivers/usb/operator-contract`, `package-owned/TarwinDriversUsbOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/usb4/README.md` — 133 carried lines, 3 typed headings, page `tarwin/drivers/usb4/operator-contract`, `package-owned/TarwinDriversUsb4OperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `drivers/virtio/README.md` — 176 carried lines, 8 typed headings, page `tarwin/drivers/virtio/operator-contract`, `package-owned/TarwinDriversVirtioOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `libtessera/README.md` — 416 carried lines, 4 typed headings, page `tarwin/libtessera/operator-contract`, `package-owned/TarwinLibtesseraOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-arch-hosted/README.md` — 1150 carried lines, 2 typed headings, page `tarwin/arch-hosted/operator-contract`, `package-owned/TarwinArchHostedOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-block/README.md` — 147 carried lines, 6 typed headings, page `tarwin/block/operator-contract`, `package-owned/TarwinBlockOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-block/kernel-ports/README.md` — 157 carried lines, 3 typed headings, page `tarwin/block/kernel-ports/operator-contract`, `package-owned/TarwinBlockKernelPortsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-block/qos/README.md` — 116 carried lines, 2 typed headings, page `tarwin/block/qos/operator-contract`, `package-owned/TarwinBlockQosOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-block/qos/kernel/README.md` — 23 carried lines, page `tarwin/block/qos/kernel/operator-contract`, `package-owned/TarwinBlockQosKernelOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-block/qos/lifecycle-consumer/README.md` — 42 carried lines, 1 typed heading, page `tarwin/block/qos/lifecycle-consumer/operator-contract`, `package-owned/TarwinBlockQosLifecycleConsumerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-device/README.md` — 493 carried lines, 24 typed headings, page `tarwin/device/operator-contract`, `package-owned/TarwinDeviceOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-device/device-memory/README.md` — 42 carried lines, 3 typed headings, page `tarwin/device/device-memory/operator-contract`, `package-owned/TarwinDeviceDeviceMemoryOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-device/restart-paths/README.md` — 75 carried lines, 6 typed headings, page `tarwin/device/restart-paths/operator-contract`, `package-owned/TarwinDeviceRestartPathsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-device/restart/README.md` — 84 carried lines, page `tarwin/device/restart/operator-contract`, `package-owned/TarwinDeviceRestartOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-gpu/README.md` — 76 carried lines, page `tarwin/gpu/operator-contract`, `package-owned/TarwinGpuOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-gpu/kmetal-driver/README.md` — 458 carried lines, 15 typed headings, page `tarwin/gpu/kmetal-driver/operator-contract`, `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-ipc/README.md` — 635 carried lines, 20 typed headings, page `tarwin/ipc/operator-contract`, `package-owned/TarwinIpcOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-ipc/ring-memory/README.md` — 37 carried lines, page `tarwin/ipc/ring-memory/operator-contract`, `package-owned/TarwinIpcRingMemoryOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-loader/w0/README.md` — 159 carried lines, 1 typed heading, page `tarwin/loader/w0/operator-contract`, `package-owned/TarwinLoaderW0OperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-net/README.md` — 106 carried lines, 1 typed heading, page `tarwin/net/operator-contract`, `package-owned/TarwinNetOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-power/README.md` — 1030 carried lines, 18 typed headings, page `tarwin/power/operator-contract`, `package-owned/TarwinPowerOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-security/random/README.md` — 121 carried lines, page `tarwin/security/random/operator-contract`, `package-owned/TarwinSecurityRandomOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-task/README.md` — 106 carried lines, 1 typed heading, page `tarwin/task/operator-contract`, `package-owned/TarwinTaskOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `trfs/README.md` — 171 carried lines, 18 typed headings, page `tarwin/trfs/operator-contract`, `package-owned/TarwinTrfsOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `trfs/external-reference/README.md` — 100 carried lines, 4 typed headings, page `tarwin/trfs/external-reference/operator-contract`, `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift`.
+        """#)
+
+        DocText(#"""
+        `trfs/journal/README.md` — 52 carried lines, page `tarwin/trfs/journal/operator-contract`, `package-owned/TarwinTrfsJournalOperatorContract.swift`.
         """#)
 
         DocText("Maintenance rule").docHeading(1).tocID("maintenance-rule")
