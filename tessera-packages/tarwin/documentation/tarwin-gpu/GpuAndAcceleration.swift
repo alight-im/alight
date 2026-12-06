@@ -57,6 +57,24 @@ enum GpuAndAccelerationGuide {
         Accelerator power management is part of the same ownership contract. Quiescing closes new admission but allows already executing work to finish. Live execution may enter a suspended or off state only when the trusted family capability and the current firmware evidence both prove exact execution-state preservation; otherwise the work must drain or fail first. Resumption is valid only in the same device epoch. An epoch change, reset or power loss uses explicit recovery draining rather than in-place retry, so batching, firmware scheduling and power management preserve per-process memory and timeline isolation together.
         """#)
 
+        DocText("Firmware and adapter power ownership").docHeading(1).tocID("firmware-power")
+
+        DocText(#"""
+        Firmware is trusted device state, not client-supplied program content. `KMetalFirmwareController` admits only a frozen verified image whose nonzero verifier identity, exact family and hardware revision, nonzero family interface and nonzero digest compose with memory evidence owned by the driver composition. That memory evidence names the exact allocation, translation binding, device-visible extent, access and device slot epoch. The image extent is device-read and immutable: device-writable firmware bytes would let execution redefine the authority that admitted it, and a digest over mutable bytes would be a fact about the past rather than evidence about the image.
+        """#)
+
+        DocText(#"""
+        Loading, starting, stopping, reset, suspend, resume, power-on and power-off are separate one-at-a-time transactions. The family backend performs the device operation and reports both whether the operation completed and the whole state it positively observed; the controller consumes exactly one generation ticket and never lets a stale completion mutate a later transaction. The distinction matters when the requested and refused states are the same: a stopped-state reply proves a reset only when the device also says the reset operation completed. An honest refusal is exact state, not success: a stop request may end with the firmware still running, and power-on may end still off. Unknown firmware state or a reply impossible for the transaction is loss evidence, because retrying an indeterminate firmware operation would violate exact ownership.
+        """#)
+
+        DocText(#"""
+        Firmware image memory lifetime is independent of whether the image is currently executing. Every start transaction counts one device reference before the family may install state, including a start that is later refused. That count leaves only through positive device and IOMMU drain evidence. Closing an image ends new starts immediately but releases neither memory nor fixed slot storage while start references or translations remain. This keeps reset, power transition and driver teardown from turning a firmware unload into backing reuse while the device can still reach it.
+        """#)
+
+        DocText(#"""
+        Adapter power management is ordered evidence rather than a side effect of firmware messages. Power-off is admitted only from stopped firmware. A running adapter may enter suspension with live execution only when the trusted adapter capability and the current driver evidence both prove bit-exact execution-state preservation; otherwise execution must already be drained or absent. Resume succeeds only into the exact state from which the adapter suspended. Reset may adopt a newer device epoch only after positive completion to stopped state, so work admitted in the old epoch cannot reinterpret the replacement as continuation. Power removal outside the admitted power-off transaction and firmware faults whose state cannot be reconstructed exactly are terminal loss for the epoch; execution objects separately fail their outstanding timelines exactly once.
+        """#)
+
         DocText("User-mode queue transport").docHeading(1).tocID("user-mode-queue-transport")
 
         DocText(#"""

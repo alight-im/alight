@@ -568,6 +568,29 @@ public struct SwiftPMDriver: Sendable {
             "-Xcc", "-isysroot", "-Xcc", sdk.url.path]
   }
 
+  /// The `swift build --build-tests` command used when a destination cannot
+  /// host `swift test` directly. Product and target selection are deliberately
+  /// removed: a test run covers the package's test products, not only the app
+  /// target a scheme happens to build. Every other compile setting is exactly
+  /// the build command's setting.
+  public func testBuildCommand(
+    for request: BuildRequest,
+    kiosModules: KiosModuleSet = .none
+  ) throws -> Command {
+    var buildRequest = request
+    buildRequest.product = nil
+    buildRequest.target = nil
+    var command = try buildCommand(for: buildRequest, kiosModules: kiosModules)
+    guard command.arguments.first == "build" else {
+      throw KCodeError.invalidArgument("the build command did not start with `swift build`")
+    }
+    command.arguments.insert("--build-tests", at: 1)
+    if request.codeCoverage {
+      command.arguments.insert("--enable-code-coverage", at: 2)
+    }
+    return command
+  }
+
   /// The `swift test` command for `request`; `filter` narrows to matching
   /// tests and `skip` excludes matching ones (`swift test --filter` /
   /// `--skip`). `kiosModules` is the set from
@@ -1298,10 +1321,283 @@ public struct SwiftPMDriver: Sendable {
     }
   }
 
+  /// Products directories to inspect after a test build, with SwiftPM's own
+  /// answer first and the established Swift Build/native layouts following as
+  /// fallbacks. The query can lag Swift Build's platform-variant layout, but
+  /// it remains authoritative when it is correct.
+  func productsDirectoryCandidates(for request: BuildRequest) async throws -> [URL] {
+    var candidates = [try await binPath(for: request)]
+    for inferred in inferredProductsDirectories(for: request)
+    where !candidates.contains(where: { $0.path == inferred.path }) {
+      candidates.append(inferred)
+    }
+    return candidates
+  }
+
+  /// The `.xctest` products a completed test build left in `directories`.
+  /// Products for another platform or architecture are not executable in the
+  /// selected simulator; skipping them matters because SwiftPM's products
+  /// query can lag Swift Build's platform-variant directory layout while a
+  /// stale host build still occupies the unvarianted one.
+  func simulatorTestBundles(
+    in directories: [URL],
+    for destination: Destination
+  ) throws -> [SimulatorTestBundle] {
+    guard let triple = destination.targetTriple,
+          let architecture = triple.split(separator: "-").first
+    else {
+      throw KCodeError.invalidArgument("the iOS Simulator destination has no target triple")
+    }
+    var incompatible: [URL] = []
+    for directory in directories where FileManager.default.fileExists(atPath: directory.path) {
+      var directoryBundles: [SimulatorTestBundle] = []
+      let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+      for entry in entries where entry.hasSuffix(".xctest") {
+        let bundle = try SimulatorTestBundle(
+          bundle: directory.appending(path: entry, directoryHint: .isDirectory))
+        let image = try MachOImage.read(at: bundle.binary)
+        // PLATFORM_IOSSIMULATOR in mach-o/loader.h. An exact architecture
+        // match keeps a universal host products directory from supplying a
+        // stale sibling of the destination build.
+        if image.platform == 7, image.architecture == String(architecture) {
+          directoryBundles.append(bundle)
+        } else {
+          incompatible.append(bundle.binary)
+        }
+      }
+      // One build's test products share one products directory. Returning
+      // the first compatible set prevents a stale fallback layout from
+      // adding a second copy of the same tests to the run.
+      if !directoryBundles.isEmpty {
+        return directoryBundles
+      }
+    }
+    if let first = incompatible.first {
+      throw KCodeError.invalidArgument(
+        "the test product at \(first.path) is not an iOS Simulator \(architecture) binary")
+    }
+    throw KCodeError.artifactMissing(
+      "a built .xctest product in \(directories.map(\.path).joined(separator: ", "))")
+  }
+
+  /// Builds the small launcher Swift Testing needs in the simulator. SwiftPM
+  /// ships its launcher only as a macOS host binary, and iOS test bundles are
+  /// loadable bundles without a generated executable entry point. The launcher
+  /// therefore dlopens the destination bundle and enters Swift Testing's own
+  /// SwiftPM entry point after the image is loaded.
+  func simulatorTestHelper(for request: BuildRequest, platform: URL) async throws -> URL {
+    let root = derivedData(for: request)
+      .appending(path: "KCodeSimulatorTestHelper", directoryHint: .isDirectory)
+    let package = try SimulatorTestHelperPackage.write(in: root)
+    var helper = BuildRequest(package: package, configuration: request.configuration)
+    helper.product = "KCodeSimulatorTestHelper"
+    helper.destination = request.destination
+    helper.buildSystem = request.buildSystem
+    helper.jobs = request.jobs
+    helper.toolchain = request.toolchain
+    helper.derivedData = root.appending(path: "Products", directoryHint: .isDirectory)
+    helper.indexStoreDisabled = request.indexStoreDisabled
+    helper.automaticallyResolveDependencies = false
+    helper.kiosAliasing = false
+    let frameworks = platform.appending(path: "Developer/Library/Frameworks", directoryHint: .isDirectory).path
+    helper.extraSwiftFlags = [
+      "-Xswiftc", "-F", "-Xswiftc", frameworks,
+      "-Xlinker", "-F", "-Xlinker", frameworks,
+    ]
+    try await build(helper)
+
+    for products in try await productsDirectoryCandidates(for: helper) {
+      let executable = products.appending(path: "KCodeSimulatorTestHelper")
+      if FileManager.default.isExecutableFile(atPath: executable.path) {
+        let image = try MachOImage.read(at: executable)
+        let architecture = request.destination?.targetTriple?.split(separator: "-").first.map(String.init)
+        guard image.platform == 7, image.architecture == architecture else {
+          throw KCodeError.invalidArgument(
+            "the KCodeSimulatorTestHelper at \(executable.path) does not match the iOS Simulator destination")
+        }
+        return executable
+      }
+    }
+    throw KCodeError.artifactMissing("the KCodeSimulatorTestHelper executable")
+  }
+
+  /// Prefixes environment entries in the shape CoreSimulator passes to a
+  /// spawned process.
+  static func simctlChildEnvironment(_ environment: [String: String]) -> [String: String] {
+    Dictionary(uniqueKeysWithValues: environment.map { ("SIMCTL_CHILD_\($0.key)", $0.value) })
+  }
+
+  /// The environment a test process receives inside the simulator. XCTest,
+  /// Swift Testing and their support libraries are in the host platform
+  /// directory rather than the runtime root, so dyld needs the same search
+  /// paths Xcode's test daemon arranges. KiOS's resource and host-bridge
+  /// variables are translated through `SIMCTL_CHILD_` because simctl — not
+  /// the spawned test binary — consumes the launcher environment.
+  func simulatorChildEnvironment(
+    for request: BuildRequest,
+    products: URL,
+    platform: URL
+  ) async throws -> [String: String] {
+    var probe = Command(executable: "true")
+    try await addKiosRuntimeEnvironment(to: &probe, for: request, products: products)
+
+    let ambient = ProcessInfo.processInfo.environment
+    var variables: [String: String] = [:]
+    for name in [
+      "KIOS_HOST_BRIDGE",
+      "PACKAGE_RESOURCE_BUNDLE_PATH",
+      "SWIFT_TESTING_XCTEST_INTEROP_MODE",
+      "LLVM_PROFILE_FILE",
+    ] {
+      if let value = ambient[name], !value.isEmpty {
+        variables[name] = value
+      }
+    }
+    for (name, value) in probe.environment where variables[name] == nil {
+      variables[name] = value
+    }
+
+    func prependSearchPath(_ name: String, directories: [URL]) {
+      var paths = directories.map(\.path)
+      if let existing = variables[name], !existing.isEmpty {
+        paths += existing.split(separator: ":").map(String.init)
+      }
+      var unique: [String] = []
+      for path in paths where !unique.contains(path) {
+        unique.append(path)
+      }
+      variables[name] = unique.joined(separator: ":")
+    }
+    prependSearchPath("DYLD_FRAMEWORK_PATH", directories: [
+      platform.appending(path: "Developer/Library/Frameworks", directoryHint: .isDirectory),
+      platform.appending(path: "Developer/Library/PrivateFrameworks", directoryHint: .isDirectory),
+    ])
+    prependSearchPath("DYLD_LIBRARY_PATH", directories: [
+      platform.appending(path: "Developer/usr/lib", directoryHint: .isDirectory),
+      products,
+    ])
+    if variables["SWIFT_TESTING_XCTEST_INTEROP_MODE"] == nil {
+      variables["SWIFT_TESTING_XCTEST_INTEROP_MODE"] = "complete"
+    }
+    if variables["NO_COLOR"] == nil {
+      variables["NO_COLOR"] = "1"
+    }
+    return variables
+  }
+
+  /// Builds the package's test products for an iOS Simulator destination,
+  /// boots the destination device, and runs each test bundle there. SwiftPM's
+  /// host `swift test` cannot execute a cross-built iOS binary: compilation
+  /// therefore uses `swift build --build-tests`, while execution follows
+  /// SwiftPM's own two harnesses — the runtime's XCTest runner for XCTest and
+  /// a destination-built helper for Swift Testing.
+  func testOnSimulator(
+    _ request: BuildRequest,
+    filter: String?,
+    skip: String?
+  ) async throws {
+    if request.codeCoverage {
+      throw KCodeError.invalidArgument(
+        "code coverage is not supported for iOS Simulator tests yet")
+    }
+    if request.destination?.generic == true {
+      throw KCodeError.invalidArgument("a generic iOS Simulator destination has no device tests can run on")
+    }
+    let kiosModules = try await resolvableKiosModules(for: request)
+    let buildCommand = try testBuildCommand(for: request, kiosModules: kiosModules)
+    console(buildCommand.display)
+    let buildStatus = try await ProcessRunner.run(buildCommand) { console($0) }
+    guard buildStatus == 0 else {
+      throw KCodeError.commandFailed(command: buildCommand.display, status: buildStatus)
+    }
+
+    let productsDirectories = try await productsDirectoryCandidates(for: request)
+    guard let destination = request.destination else {
+      throw KCodeError.invalidArgument("simulator tests need an explicit destination")
+    }
+    guard !destination.generic else {
+      throw KCodeError.invalidArgument("a generic iOS Simulator destination has no device tests can run on")
+    }
+    let bundles = try simulatorTestBundles(in: productsDirectories, for: destination)
+    // Resource bundles and package frameworks belong beside the compatible
+    // test product, which is not necessarily the first products candidate:
+    // an unvarianted host directory can still exist from an earlier build.
+    let products = bundles[0].bundle.deletingLastPathComponent()
+
+    let control = SimulatorControl()
+    let device = try await control.selection(for: destination)
+    console("Using iOS simulator \(device.name) (\(device.udid))")
+    try await control.boot(device)
+    let platform = try await control.iPhoneSimulatorPlatformPath()
+    let helper = try await simulatorTestHelper(for: request, platform: platform)
+    let childEnvironment = try await simulatorChildEnvironment(
+      for: request, products: products, platform: platform)
+    let xctest = device.runtimeRoot.appending(path: "Developer/usr/bin/xctest")
+    guard FileManager.default.isExecutableFile(atPath: xctest.path) else {
+      throw KCodeError.artifactMissing("the simulator XCTest runner at \(xctest.path)")
+    }
+
+    var failures: [(command: String, status: Int32)] = []
+    for bundle in bundles {
+      if filter == nil, skip == nil {
+        var xctestEnvironment = childEnvironment
+        // XCTest must not also invoke Swift Testing at the end of its run;
+        // the destination-built Swift Testing launcher below owns those tests.
+        xctestEnvironment["SWIFT_TESTING_ENABLED"] = "0"
+        let xctestCommand = control.spawnCommand(
+          device: device,
+          executable: xctest,
+          arguments: [bundle.bundle.path],
+          childEnvironment: Self.simctlChildEnvironment(xctestEnvironment)
+        )
+        console(xctestCommand.display)
+        let status = try await ProcessRunner.run(xctestCommand) { console($0) }
+        if status != 0 {
+          failures.append((command: xctestCommand.display, status: status))
+        }
+      } else {
+        console(
+          "note: XCTest test enumeration is unavailable in the simulator for a filtered run; "
+            + "Swift Testing filters still apply at runtime")
+      }
+
+      var arguments = ["--test-bundle-path", bundle.binary.path]
+      if let filter {
+        arguments += ["--filter", filter]
+      }
+      if let skip {
+        arguments += ["--skip", skip]
+      }
+      arguments += [bundle.binary.path, "--testing-library", "swift-testing"]
+      let testCommand = control.spawnCommand(
+        device: device,
+        executable: helper,
+        arguments: arguments,
+        childEnvironment: Self.simctlChildEnvironment(childEnvironment)
+      )
+      console(testCommand.display)
+      let status = try await ProcessRunner.run(testCommand) { console($0) }
+      // Swift Testing uses EX_UNAVAILABLE (69 on Darwin) when no tests match.
+      // SwiftPM reports that as "no matching tests" rather than a test failure;
+      // an XCTest-only product reaches the same state because Swift Testing is
+      // enabled by default even when the product declares no Swift Testing tests.
+      if status != 0, status != 69 {
+        failures.append((command: testCommand.display, status: status))
+      }
+    }
+    if let failure = failures.first {
+      throw KCodeError.commandFailed(command: failure.command, status: failure.status)
+    }
+  }
+
   /// Runs the package's tests, optionally narrowed by `filter` and
   /// excluding tests matching `skip`.
   public func test(_ request: BuildRequest, filter: String? = nil, skip: String? = nil) async throws {
     try Self.requirePackage(at: request.package)
+    if request.destination?.platform == .iOSSimulator {
+      try await testOnSimulator(request, filter: filter, skip: skip)
+      return
+    }
     let command = try testCommand(
       for: request, filter: filter, skip: skip,
       kiosModules: try await resolvableKiosModules(for: request))

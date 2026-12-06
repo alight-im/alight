@@ -70,6 +70,15 @@ public enum ProtectedBootSetAdmission {
     return .authenticationRefused(refusal)
   }
 
+  // Signature allowance is necessary but not sufficient: bits 2 and 3 are
+  // valid only when the same signed configuration sets the debug-image flag.
+  // Refuse that inconsistent authority here, before rollback admission,
+  // measurement or image installation can give it any boot effect.
+  guard validBootCommandOptionSecurityRelation(
+    flags: bootSet.configuration.flags,
+    kernelOptions: bootSet.configuration.kernelOptions)
+  else { return .authenticationRefused(.debugOnlyKernelOptionsOnNonDebugImage) }
+
   switch admitBootConfiguration(
     bootSet.configuration, selection: selection, securityFloor: securityFloor)
   {

@@ -18,6 +18,10 @@ public enum BootSetMemberRole: Equatable, Sendable {
 /// damaged signed boot set into ambiguous boot authority.
 public enum BootSetAuthenticationRefusal: Equatable, Sendable {
   case invalidDriverPolicy
+  /// The authenticated configuration requests a debug-only command option
+  /// without the authenticated debug-image flag. Masking such a bit would
+  /// hide corruption of the signed security relation; the set is refused.
+  case debugOnlyKernelOptionsOnNonDebugImage
   case archiveSignatureInvalid
   case invalidArchive
   case missing(BootSetMemberRole)
@@ -228,7 +232,10 @@ private func validMember(_ member: BootMember) -> BootMember {
 /// in load order, then overlays in application order. `scratch` is private
 /// exclusive loader storage of at least 4,096 bytes,
 /// disjoint from the archive, used only to copy `boot.json` once before
-/// parsing.
+/// parsing. After signature policy parsing, the configuration must also
+/// satisfy this train's debug-only command-option security relation; a
+/// non-debug image requesting those bits is exact authentication evidence,
+/// never a configuration tarboot may mask or measure.
 @unsafe public func authenticateBootSet<S: ByteSource>(
   archive: S,
   driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
@@ -348,6 +355,9 @@ private func validMember(_ member: BootMember) -> BootMember {
   guard let configuration = parseBootConfiguration(
     configurationBytes, allowedKernelOptions: allowedKernelOptions(), flagBit: flagBit)
   else { return .refused(.malformed(.configuration)) }
+  guard validBootCommandOptionSecurityRelation(
+    flags: configuration.flags, kernelOptions: configuration.kernelOptions)
+  else { return .refused(.debugOnlyKernelOptionsOnNonDebugImage) }
 
   var validDrivers = InlineArray<16, BootMember>(repeating: emptyMember())
   for index in 0..<driverNames.count { validDrivers[index] = validMember(drivers[index]) }

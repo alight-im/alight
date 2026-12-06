@@ -21,6 +21,23 @@ private func policyConfig(
     #expect(BootCommandOptionBit.verboseBootstrapLog.rawValue == 3)
     #expect(BootCommandOptionBit.extendedStartupChecks.rawValue == 4)
     #expect(bootCommandOptionAssignmentMask == 0x1f)
+    #expect(bootCommandOptionDebugOnlyMask == 0x0c)
+  }
+
+  @Test func debugOnlyOptionsRequireTheDebugImageFlag() {
+    let keep = UInt64(1) << BootCommandOptionBit.keepEarlyConsole.rawValue
+    let verbose = UInt64(1) << BootCommandOptionBit.verboseBootstrapLog.rawValue
+    let ordinary = (UInt64(1) << BootCommandOptionBit.suppressBootSplash.rawValue)
+      | (UInt64(1) << BootCommandOptionBit.suppressEarlyConsole.rawValue)
+      | (UInt64(1) << BootCommandOptionBit.extendedStartupChecks.rawValue)
+
+    #expect(!validBootCommandOptionSecurityRelation(flags: 0, kernelOptions: keep))
+    #expect(!validBootCommandOptionSecurityRelation(flags: 0, kernelOptions: verbose))
+    #expect(!validBootCommandOptionSecurityRelation(flags: 0, kernelOptions: keep | verbose))
+    #expect(validBootCommandOptionSecurityRelation(flags: 0, kernelOptions: ordinary))
+    #expect(
+      validBootCommandOptionSecurityRelation(
+        flags: debugImageBootFlag, kernelOptions: bootCommandOptionAssignmentMask))
   }
 
   @Test func bootSetSigningClassesAllowEveryAssignedOption() {
