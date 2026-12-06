@@ -49,6 +49,10 @@ enum FoundationSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
+        The ledger check, node-boundary check, residue scan, provenance scan, shard-index scan and list-level metadata census have a reference implementation in `spec-audit/foundation/verify-foundation-spec-audit.py`, run as `python3 verify-foundation-spec-audit.py` with the repository root as its default or explicit `--repo` argument. The checker exits nonzero and prints the first differing line or offending scan row when any of those scans fail, so a ledger fold is checked mechanically rather than by rereading prose. The parse gate, typecheck gate and strict structural extraction remain separate compiler and `dockit` invocations because they need the Swift toolchain.
+        """#)
+
+        DocText(#"""
         The syntax check parses every Swift file in `tessera-packages/tarwin/documentation/spec-audit/foundation` in the Swift compiler's parse mode. The typecheck gate copies those sources outside the repository, removes only the source-only `@DocPage` attribute line and typechecks the page bodies together against the built DocKit core module. Neither gate is a claim that the whole DocKit package or the central documentation index has been type-checked in the same operation.
         """#)
 

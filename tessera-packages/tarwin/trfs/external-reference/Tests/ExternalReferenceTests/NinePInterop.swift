@@ -14,10 +14,13 @@ import TarwinReadOnlyFS
 /// its stdin, reply frames read from its stdout. Nothing in the volume,
 /// client or server is stubbed, and no file descriptor number, host path or
 /// host credential crosses the protocol boundary.
+private struct NinePInteropError: Error {}
+
 final class NinePProcessTransport: NinePByteTransport {
   let process: Process
   let input: FileHandle
   let output: FileHandle
+  let exact: NinePFileDescriptorTransport
 
   init(python: String, script: String, arguments: [String] = []) throws {
     process = Process()
@@ -29,39 +32,24 @@ final class NinePProcessTransport: NinePByteTransport {
     process.standardOutput = stdoutPipe
     input = stdinPipe.fileHandleForWriting
     output = stdoutPipe.fileHandleForReading
+    guard let exact = NinePFileDescriptorTransport(
+      readDescriptor: output.fileDescriptor, writeDescriptor: input.fileDescriptor,
+      closeOnInvalidate: false)
+    else { throw NinePInteropError() }
+    self.exact = exact
     try process.run()
   }
 
   deinit {
+    exact.invalidate()
     try? input.close()
     process.terminate()
     process.waitUntilExit()
   }
 
-  func writeAll(_ bytes: [UInt8]) -> Bool {
-    do {
-      try input.write(contentsOf: bytes)
-      return true
-    } catch {
-      return false
-    }
-  }
+  func writeAll(_ bytes: [UInt8]) -> Bool { exact.writeAll(bytes) }
 
-  func readAll(_ count: Int) -> [UInt8]? {
-    var result: [UInt8] = []
-    while result.count < count {
-      let piece: Data
-      if #available(macOS 26, *) {
-        guard let read = try? output.read(upToCount: count - result.count) else { return nil }
-        piece = read ?? Data()
-      } else {
-        piece = output.readData(ofLength: count - result.count)
-      }
-      if piece.isEmpty { return nil }
-      result += piece
-    }
-    return result
-  }
+  func readAll(_ count: Int) -> [UInt8]? { exact.readAll(count) }
 }
 
 final class NinePInteropTests: XCTestCase {
@@ -97,6 +85,15 @@ final class NinePInteropTests: XCTestCase {
 
     try mounted.link(file, into: mounted.root, name: Array("hard".utf8))
     XCTAssertEqual(try mounted.lookup(parent: mounted.root, name: Array("hard".utf8)), file)
+    try mounted.remove(parent: mounted.root, name: Array("hard".utf8))
+    XCTAssertThrowsError(try mounted.lookup(parent: mounted.root, name: Array("hard".utf8)))
+    XCTAssertEqual(try mounted.read(file, offset: 0, count: 32), Array("interop".utf8))
+    try mounted.link(file, into: mounted.root, name: Array("hard".utf8))
+    try mounted.rename(
+      parent: mounted.root, name: Array("hard".utf8), to: mounted.root,
+      newName: Array("hard-renamed".utf8), mode: .replace)
+    XCTAssertThrowsError(try mounted.lookup(parent: mounted.root, name: Array("hard".utf8)))
+    XCTAssertEqual(try mounted.lookup(parent: mounted.root, name: Array("hard-renamed".utf8)), file)
 
     try mounted.setXattr(file, name: Array("user.interop".utf8), value: [9, 0, 7])
     XCTAssertEqual(try mounted.getXattr(file, name: Array("user.interop".utf8)), [9, 0, 7])
@@ -118,8 +115,14 @@ final class NinePInteropTests: XCTestCase {
     }
     XCTAssertTrue(names.contains(Array("dir".utf8)))
     XCTAssertTrue(names.contains(Array("sym".utf8)))
-    XCTAssertTrue(names.contains(Array("hard".utf8)))
+    XCTAssertTrue(names.contains(Array("hard-renamed".utf8)))
     XCTAssertTrue(names.contains(Array("moved".utf8)))
+
+    try mounted.remove(parent: mounted.root, name: Array("hard-renamed".utf8))
+    try mounted.remove(parent: mounted.root, name: Array("moved".utf8))
+    XCTAssertEqual(try mounted.read(file, offset: 0, count: 16), Array("inte".utf8))
+    XCTAssertEqual(try mounted.write(file, offset: 4, bytes: Array("!".utf8)), 1)
+    XCTAssertEqual(try mounted.read(file, offset: 0, count: 16), Array("inte!".utf8))
   }
 
   /// With the independent server answering `unknown` to 9P2000.L, the
@@ -132,6 +135,13 @@ final class NinePInteropTests: XCTestCase {
     let client = NinePClient(transport: transport)
     let mounted = try NinePVolume(client: client, user: Array("tarwin".utf8))
     XCTAssertEqual(client.dialect, .base)
+
+    let blocked = try mounted.create(parent: mounted.root, name: Array("blocked".utf8), directory: true)
+    _ = try mounted.create(parent: blocked, name: Array("child".utf8), directory: false)
+    XCTAssertThrowsError(try mounted.remove(parent: mounted.root, name: Array("blocked".utf8))) {
+      XCTAssertEqual(($0 as? FsFailure)?.status, .notEmpty)
+    }
+    XCTAssertEqual(try mounted.attributes(blocked).type, .directory)
 
     let directory = try mounted.create(parent: mounted.root, name: Array("dir".utf8), directory: true)
     let file = try mounted.create(parent: directory, name: Array("file".utf8), directory: false)

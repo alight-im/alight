@@ -95,6 +95,20 @@ enum GpuAndAccelerationGuide {
         Closing a command queue ends admission immediately but does not release device ownership. The table then walks the section 22.8 rule 7 teardown order as positive family evidence: stop notification, stop interrupts, stop device consumption, drain GPU access, drain CPU access and invalidate device/IOMMU mappings. A completed step is never repolled for that generation and later evidence is not consumed behind an incomplete earlier step. GPU drain cannot honestly complete while execution uses remain counted. The generation is released only after mapping invalidation, and only then may queue memory leave or be reused; stale references fail under generation comparison rather than resolving into replacement storage.
         """#)
 
+        DocText("Validated command execution ownership").docHeading(1).tocID("command-execution")
+
+        DocText(#"""
+        `KMetalExecutionEngine` is the family-independent owner between a committed command buffer and a device engine. It does not treat encoding, a shared ring position, the existence of a local object or a deadline as execution. Admission revalidates the frozen private command records against the live context and device epoch, the exact queue generation, the engine identity, the queue and context operation masks, the family command validator, a strictly increasing queue-local serial and an exact nonzero work-interval/deadline pair when a deadline is carried. Pipeline commands must name programs admitted for the same engine. Only after those proofs does the executor count one queue use and return a generation-tagged execution ticket.
+        """#)
+
+        DocText(#"""
+        Timeline operations are part of admission rather than annotations. A wait must resolve with wait authority and a signal with signal authority through the driver's object resolver. Signal values are nonzero and strictly increasing in formation order for each timeline identity; an equal or lower value is a regression even when the device has not yet run the earlier work. The executor publishes the oldest owned execution only after every wait is reached, preserving serial ordering even when a family completion ring is unordered. It is deliberately conservative because correctness of ownership is the portable contract; family firmware parallelism must still preserve these queue and timeline facts.
+        """#)
+
+        DocText(#"""
+        Completion evidence is exact attribution. It must name the active execution ticket, the published queue serial and a previously unfinished command index. Positive evidence is never rewritten, while duplicate, stale, foreign or out-of-range evidence faults that execution instead of completing neighbouring work. When every command is terminal the executor delivers signal operations once in submission order, ends the queue use once and publishes one terminal event carrying success or failure. Admission also holds an exact execution lease on the command buffer's caller-owned record storage; every finish overload refuses while that lease exists, so object memory cannot drain because a family called finish early. The lease is released only after drained terminal ownership and only to the same record storage. A failed batch still advances its signal points as failure so no waiter is left indeterminate. Quiescing closes new admission, suspension accepts no completion evidence, and resumption is valid only for the same device epoch with positive execution-state preservation when work was active. Reset and power loss fail unfinished ownership exactly once without rewriting positive command evidence, and retirement releases fixed storage only after the lease ends and the caller proves that software, completion-ring, trace and diagnostic references are gone.
+        """#)
+
         DocText("Fault reports and recovery evidence").docHeading(1).tocID("fault-reports")
 
         DocText(#"""

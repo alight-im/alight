@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Executable fidelity checker for the foundation specification-audit conversion.
+
+Reference implementation of the ledger check, node-boundary check, residue
+scan, provenance scan, shard-index scan and list-level metadata census
+documented in `FoundationSpecAuditConversionVerification.swift`. Run as
+`python3 verify-foundation-spec-audit.py` with the repository root as its
+default or explicit `--repo` argument. The checker exits nonzero and prints
+the first differing line or offending scan row when any scan fails, so a
+ledger fold is checked mechanically rather than by rereading prose. The
+parse gate, typecheck gate and strict structural extraction remain separate
+compiler and `dockit` invocations because they need the Swift toolchain.
+
+The transformation rules applied to the markdown ledger before comparison:
+
+- top-level dash bullets become `•`, first-level nested dash bullets become
+  `◦` and second-level nested dash bullets become `▪`, with the bullet
+  marker replaced in place and all indentation preserved;
+- continuation lines of a bullet are not transformed at all;
+- blank markdown lines are dropped (they are layout separation, not
+  content);
+- markdown strong-emphasis delimiters are removed;
+- plain single-asterisk emphasis is removed only when it is paired prose
+  emphasis outside backtick code spans;
+- markdown links are flattened so `[label](target)` becomes the label alone
+  when label and target are identical, and otherwise becomes the label, one
+  space and the target in parentheses.
+
+No other citation, identifier, punctuation or line-break evidence is
+normalised; backtick code-span delimiters themselves are source text and
+are preserved.
+"""
+
+import os
+import re
+import sys
+
+SECTION_FILES = {
+    1: "SpecAudit01StatusScopeAndRules.swift",
+    2: "SpecAudit02Terminology.swift",
+    3: "SpecAudit03GoalsNonGoalsAndRelatedWork.swift",
+    4: "SpecAudit04Architecture.swift",
+    5: "SpecAudit05HardwareRequirements.swift",
+    6: "SpecAudit06Boot.swift",
+    7: "SpecAudit07ImagesAndTheLoader.swift",
+    8: "SpecAudit08TheSwiftKernelProfile.swift",
+    9: "SpecAudit09ObjectsHandlesAndRights.swift",
+    10: "SpecAudit10SystemCalls.swift",
+    11: "SpecAudit11ProcessesJobsAndThreads.swift",
+    12: "SpecAudit12Scheduling.swift",
+    13: "SpecAudit13VirtualMemory.swift",
+    14: "SpecAudit14KernelMemoryAllocation.swift",
+    15: "SpecAudit15Synchronization.swift",
+    16: "SpecAudit16InterProcessCommunication.swift",
+    17: "SpecAudit17TimeAndTimers.swift",
+    18: "SpecAudit18InterruptsExceptionsAndTraps.swift",
+}
+
+BULLET_MARKERS = {0: "•", 1: "◦", 2: "▪"}
+
+failures = []
+
+
+def fail(check, message):
+    failures.append((check, message))
+    print(f"FAIL [{check}] {message}")
+
+
+def flatten_links(line):
+    def rep(m):
+        label, target = m.group(1), m.group(2)
+        if label == target:
+            return label
+        return f"{label} ({target})"
+
+    return re.sub(r"\[([^\]]+)\]\(([^)]+)\)", rep, line)
+
+
+def strip_emphasis(line):
+    # Split into backtick code spans and prose; transform prose only.
+    parts = re.split(r"(`+[^`]*`+)", line)
+    out = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        part = part.replace("**", "")
+        part = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", part)
+        out.append(part)
+    return "".join(out)
+
+
+def transform_body(body_lines):
+    """Transform markdown section body lines into payload nodes.
+
+    Returns a list of (level_or_None, [payload_lines]) in source scan order.
+    Each bullet is one node, including nested bullets; continuation lines
+    append to the open node. An unbulleted informative body is a single
+    node with level None.
+    """
+    nodes = []
+    cur = None
+
+    def flush():
+        nonlocal cur
+        if cur is not None:
+            while cur[1] and not cur[1][-1].strip():
+                cur[1].pop()
+            if cur[1]:
+                nodes.append((cur[0], cur[1]))
+            cur = None
+
+    for line in body_lines:
+        if not line.strip():
+            if cur is not None:
+                cur[1].append("")
+            continue
+        m = re.match(r"^( *)- (.*)$", line)
+        if m and len(m.group(1)) % 2 == 0 and len(m.group(1)) // 2 in BULLET_MARKERS:
+            indent = len(m.group(1))
+            level = indent // 2
+            flush()
+            newline = " " * indent + BULLET_MARKERS[level] + " " + m.group(2)
+            cur = [level, [newline]]
+            continue
+        if cur is None:
+            cur = [None, [line]]
+        else:
+            cur[1].append(line)
+    flush()
+
+    final = []
+    for level, lines in nodes:
+        transformed = []
+        for ln in lines:
+            if not ln.strip():
+                continue
+            transformed.append(strip_emphasis(flatten_links(ln)))
+        if transformed:
+            final.append((level, transformed))
+    return final
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().split("\n")
+
+
+def section_spans(md_lines):
+    """Map section number to (start, end) 1-based inclusive line spans.
+
+    The span starts at the `### §N` heading line and ends at the final
+    nonblank line before the next section heading.
+    """
+    heads = []
+    for i, ln in enumerate(md_lines):
+        m = re.match(r"^### §(\d+) ", ln)
+        if m:
+            heads.append((int(m.group(1)), i))
+    spans = {}
+    titles = {}
+    for idx, (num, hline) in enumerate(heads):
+        end = heads[idx + 1][1] if idx + 1 < len(heads) else len(md_lines)
+        last = end - 1
+        while last > hline and not md_lines[last].strip():
+            last -= 1
+        spans[num] = (hline + 1, last + 1)
+        titles[num] = md_lines[hline]
+    return spans, titles
+
+
+def extract_swift_blocks(text):
+    """Extract every raw-string DocText block as (level_or_None, [lines]).
+
+    Plain-string DocText nodes (the leading status node) are not raw-string
+    blocks and do not appear here.
+    """
+    pattern = re.compile(
+        r'DocText\(#"""\n(.*?)\n\s*"""#\)((?:\n\s*\.docAttribute\("[^"]+", "[^"]+"\))*)',
+        re.S,
+    )
+    blocks = []
+    for m in pattern.finditer(text):
+        content = m.group(1)
+        attrs = m.group(2) or ""
+        lines = []
+        for ln in content.split("\n"):
+            if ln.startswith("        "):
+                lines.append(ln[8:])
+            else:
+                lines.append(ln)
+        level = None
+        lm = re.search(r'docAttribute\("audit-list-level", "(\d)"\)', attrs)
+        if lm:
+            level = int(lm.group(1))
+        blocks.append((level, [l for l in lines if l.strip()]))
+    return blocks
+
+
+def check_section(num, md_lines, span, shard_dir):
+    path = os.path.join(shard_dir, SECTION_FILES[num])
+    if not os.path.exists(path):
+        fail("presence", f"§{num}: missing {SECTION_FILES[num]}")
+        return None
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+
+    start, end = span
+    body = md_lines[start:end]
+    md_nodes = transform_body(body)
+    blocks = extract_swift_blocks(text)
+    # The first raw-string block is the fidelity note; the rest are payload.
+    payload = blocks[1:]
+
+    # Ledger check and node-boundary check.
+    if len(payload) != len(md_nodes):
+        fail(
+            "ledger",
+            f"§{num}: payload node count {len(payload)} != markdown node count {len(md_nodes)}",
+        )
+    else:
+        for i, ((mlvl, mlines), (slvl, slines)) in enumerate(zip(md_nodes, payload)):
+            if mlvl != slvl:
+                fail(
+                    "node-boundary",
+                    f"§{num} node {i}: markdown list level {mlvl} != swift list level {slvl}",
+                )
+            if mlines != slines:
+                for j in range(max(len(mlines), len(slines))):
+                    a = mlines[j] if j < len(mlines) else "<missing>"
+                    b = slines[j] if j < len(slines) else "<missing>"
+                    if a != b:
+                        fail(
+                            "ledger",
+                            f"§{num} node {i} line {j}:\n  markdown: {a!r}\n  payload : {b!r}",
+                        )
+                        break
+
+    # Residue scan: no markdown residue may survive in payload lines.
+    for i, (_, slines) in enumerate(payload):
+        for ln in slines:
+            if "**" in ln:
+                fail("residue", f"§{num} node {i}: strong-emphasis delimiter residue: {ln!r}")
+            if re.search(r"\[[^\]]+\]\([^)]+\)", ln):
+                fail("residue", f"§{num} node {i}: inline-link residue: {ln!r}")
+            if re.match(r"^( *)- ", ln):
+                fail("residue", f"§{num} node {i}: dash bullet residue: {ln!r}")
+            prose = re.sub(r"`+[^`]*`+", "", ln)
+            if re.search(r"(?<![\w*])\*[^*\n]+\*(?![\w*])", prose):
+                fail("residue", f"§{num} node {i}: prose emphasis residue: {ln!r}")
+
+    # Provenance scan: span metadata, page title, status node, doc comment.
+    want_span_en = f"{start}–{end}"
+    if f"lines {want_span_en}" not in text:
+        fail("provenance", f"§{num}: visible source span lines {want_span_en} missing")
+    if f'"audit-source-lines", "{start}-{end}"' not in text:
+        fail("provenance", f"§{num}: audit-source-lines metadata {start}-{end} missing")
+
+    heading = md_lines[start - 1]
+    hm = re.match(r"^### §\d+ (.*) — (\w+)$", heading)
+    if not hm:
+        fail("provenance", f"§{num}: unparseable markdown heading {heading!r}")
+        return md_nodes
+    title_part, status = hm.group(1), hm.group(2)
+    want_title = f"§{num} {title_part} — {status}"
+    tm = re.search(r'@DocPage\(title: "([^"]+)", path: "([^"]+)"\)', text)
+    if not tm:
+        fail("provenance", f"§{num}: no @DocPage attribute found")
+    else:
+        if tm.group(1) != want_title:
+            fail("provenance", f"§{num}: page title {tm.group(1)!r} != {want_title!r}")
+    sm = re.search(r'DocText\("Status: (\w+)"\)\s*\n\s*\.docAttribute\("audit-status", "(\w+)"\)', text)
+    if not sm:
+        fail("provenance", f"§{num}: leading status node missing")
+    else:
+        if sm.group(1).lower() != status.lower() or sm.group(2) != status.lower():
+            fail(
+                "provenance",
+                f"§{num}: status node {sm.group(1)!r}/{sm.group(2)!r} != heading status {status!r}",
+            )
+    if f"Status: {status}." not in text.split("\n")[2]:
+        fail("provenance", f"§{num}: documentation comment status mismatch")
+    return md_nodes, tm.group(1) if tm else None, tm.group(2) if tm else None, status
+
+
+def main():
+    repo = os.getcwd()
+    argv = sys.argv[1:]
+    if "--repo" in argv:
+        repo = argv[argv.index("--repo") + 1]
+    elif argv:
+        repo = argv[0]
+    md_path = os.path.join(repo, "tessera-packages/tarwin/docs/spec-audit.md")
+    shard_dir = os.path.join(repo, "tessera-packages/tarwin/documentation/spec-audit/foundation")
+
+    md_lines = read_lines(md_path)
+    spans, _ = section_spans(md_lines)
+    for num in sorted(SECTION_FILES):
+        if num not in spans:
+            fail("provenance", f"§{num}: no markdown heading found")
+
+    level_census = {0: 0, 1: 0, 2: 0}
+    total_nodes = 0
+    total_lines = 0
+    per_section = {}
+    page_meta = {}
+    for num in sorted(SECTION_FILES):
+        if num not in spans:
+            continue
+        result = check_section(num, md_lines, spans[num], shard_dir)
+        if result is None:
+            continue
+        md_nodes, title, docpath, status = result
+        page_meta[num] = (title, docpath, status)
+        nnodes = len(md_nodes)
+        nlines = sum(len(lines) for _, lines in md_nodes)
+        ntop = sum(1 for level, _ in md_nodes if level == 0)
+        per_section[num] = (ntop, nlines, nnodes)
+        total_nodes += nnodes
+        total_lines += nlines
+        for level, _ in md_nodes:
+            if level is not None:
+                level_census[level] = level_census.get(level, 0) + 1
+
+    # Shard-index scan: the index names every section page exactly once with
+    # the same title, status and canonical path.
+    index_path = os.path.join(shard_dir, "FoundationSpecAuditIndex.swift")
+    if not os.path.exists(index_path):
+        fail("shard-index", "FoundationSpecAuditIndex.swift missing")
+    else:
+        with open(index_path, encoding="utf-8") as f:
+            index_text = f.read()
+        for num, (title, docpath, status) in sorted(page_meta.items()):
+            if title is None or docpath is None:
+                continue
+            if index_text.count(f'destination: "doc:{docpath}"') != 1:
+                fail("shard-index", f"§{num}: index destination doc:{docpath} count != 1")
+            want_link_text = f"{title}. DocKit path `{docpath}`."
+            if index_text.count(want_link_text) != 1:
+                fail(
+                    "shard-index",
+                    f"§{num}: index visible link text {want_link_text!r} count != 1",
+                )
+
+    # List-level metadata census in the Swift sources must equal the
+    # markdown-derived census.
+    attr_census = {0: 0, 1: 0, 2: 0}
+    for num in sorted(SECTION_FILES):
+        path = os.path.join(shard_dir, SECTION_FILES[num])
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for lm in re.finditer(r'docAttribute\("audit-list-level", "(\d)"\)', text):
+            attr_census[int(lm.group(1))] += 1
+    for level in (0, 1, 2):
+        if attr_census[level] != level_census.get(level, 0):
+            fail(
+                "list-level-census",
+                f"level {level}: {attr_census[level]} attributes != {level_census.get(level, 0)} markdown rows",
+            )
+
+    # The verification page census must agree with the markdown-derived
+    # census, so a stale count is a conversion failure rather than a fact.
+    verify_path = os.path.join(shard_dir, "FoundationSpecAuditConversionVerification.swift")
+    if not os.path.exists(verify_path):
+        fail("verification-census", "FoundationSpecAuditConversionVerification.swift missing")
+    else:
+        with open(verify_path, encoding="utf-8") as f:
+            vtext = f.read()
+        cm = re.search(
+            r"exactly (\d+) `audit-list-level` attributes at level `0`, (\d+) at level `1` and (\d+) at level `2`",
+            vtext,
+        )
+        if not cm:
+            fail("verification-census", "list-level census sentence missing from verification page")
+        else:
+            documented = {0: int(cm.group(1)), 1: int(cm.group(2)), 2: int(cm.group(3))}
+            for level in (0, 1, 2):
+                if documented[level] != level_census.get(level, 0):
+                    fail(
+                        "verification-census",
+                        f"documented level {level} census {documented[level]} != actual {level_census.get(level, 0)}",
+                    )
+        tm = re.search(r"(\d+) payload nodes and ([\d,]+) nonblank transformed payload lines", vtext)
+        if not tm:
+            fail("verification-census", "payload totals sentence missing from verification page")
+        else:
+            if int(tm.group(1)) != total_nodes:
+                fail("verification-census", f"documented payload nodes {tm.group(1)} != actual {total_nodes}")
+            if int(tm.group(2).replace(",", "")) != total_lines:
+                fail(
+                    "verification-census",
+                    f"documented payload lines {tm.group(2)} != actual {total_lines}",
+                )
+        for num, (ntop, nlines, nnodes) in sorted(per_section.items()):
+            if ntop:
+                pm = re.search(rf"§{num} [^\n]*: {ntop} entries, {nlines:,} payload lines, {nnodes} payload nodes", vtext)
+                if not pm:
+                    fail(
+                        "verification-census",
+                        f"§{num}: documented census row missing or stale "
+                        f"(expected {ntop} entries, {nlines} payload lines, {nnodes} payload nodes)",
+                    )
+            else:
+                pm = re.search(rf"§{num} [^\n]*one unbulleted body, {nlines} payload lines, {nnodes} payload node", vtext)
+                if not pm:
+                    fail(
+                        "verification-census",
+                        f"§{num}: documented census row missing or stale "
+                        f"(expected one unbulleted body, {nlines} payload lines, {nnodes} payload node)",
+                    )
+
+    if failures:
+        print(f"\n{len(failures)} check failure(s)")
+        return 1
+    print(
+        f"all checks pass: {total_nodes} payload nodes, {total_lines} nonblank payload lines, "
+        f"list-level census {level_census[0]}/{level_census[1]}/{level_census[2]}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

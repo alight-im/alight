@@ -83,7 +83,10 @@ public final class NinePClient {
     if decoded.0 == .rError {
       guard decoded.2.count >= 2 else { throw NinePClientError.malformed }
       let count = Int(NinePWire.readU16(decoded.2, 0))
-      guard decoded.2.count >= 2 + count else { throw NinePClientError.malformed }
+      // Rerror is exactly one string. Accepting trailing bytes would let a
+      // peer smuggle malformed extension data into a reply whose wire shape
+      // this client claims to have validated.
+      guard decoded.2.count == 2 + count else { throw NinePClientError.malformed }
       throw NinePClientError.remote(Array(decoded.2[2..<(2 + count)]))
     }
     if decoded.0 == .rLError {

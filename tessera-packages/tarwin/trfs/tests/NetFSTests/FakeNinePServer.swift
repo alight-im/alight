@@ -42,6 +42,8 @@ final class FakeNinePServerTransport: NinePByteTransport {
   var failTransport = false
   var linux = false
   private(set) var framesSeen = 0
+  private(set) var clunksSeen = 0
+  var fidCount: Int { fids.count }
 
   func writeAll(_ bytes: [UInt8]) -> Bool {
     guard !failTransport else { return false }
@@ -417,6 +419,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
       return (.rUnlinkat, [])
     case .tClunk:
       guard payload.count == 4 else { throw FakeFailure.bad }
+      clunksSeen += 1
       let fid = u32(payload, 0)
       if let stream = xattrWriteFids.removeValue(forKey: fid) {
         // Exactly the declared byte count commits the attribute; a short or
@@ -431,9 +434,12 @@ final class FakeNinePServerTransport: NinePByteTransport {
       return (.rClunk, [])
     case .tRemove:
       guard payload.count == 4, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }
+      // Remove is also a clunk even when the file itself cannot be removed.
+      let fid = u32(payload, 0)
+      fids.removeValue(forKey: fid)
+      openFids.remove(fid)
       if !node.children.isEmpty { throw FakeFailure.notEmpty }
       if let parent = node.parent { parent.children.removeValue(forKey: node.name) }
-      fids.removeValue(forKey: u32(payload, 0))
       return (.rRemove, [])
     case .tStat:
       guard payload.count == 4, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }

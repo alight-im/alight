@@ -145,9 +145,9 @@ public protocol KMetalCommandQueueDrainEvidence: ~Copyable {
 /// accounting, close and one drain poll are constant work independent of
 /// other queues, contexts and retired history.
 public struct KMetalCommandQueueTable: ~Copyable {
-  private static let indexBits: UInt64 = 20
-  private static let indexMask: UInt64 = (1 << 20) - 1
-  private static let maximumGeneration: UInt64 = (1 << 44) - 1
+  internal static let indexBits: UInt64 = 20
+  internal static let indexMask: UInt64 = (1 << 20) - 1
+  internal static let maximumGeneration: UInt64 = (1 << 44) - 1
 
   private let slots: UnsafeMutableBufferPointer<KMetalCommandQueueSlot>
   private var freeHead: Int32 = -1
@@ -260,10 +260,26 @@ public struct KMetalCommandQueueTable: ~Copyable {
     _ queue: KMetalCommandQueue, context: borrowing KMetalContext,
     operation: UInt64, realtimeAuthority: Bool
   ) -> Bool {
-    guard operation != 0, operation & (operation - 1) == 0,
-      Self.validOperations(operation), context.permits(operation),
+    guard operation != 0, operation & (operation - 1) == 0 else { return false }
+    return beginUse(
+      queue, context: context, operations: operation, realtimeAuthority: realtimeAuthority)
+  }
+
+  /// Count one execution reference covering a mask of operation classes.
+  ///
+  /// Execution engines need this form when one validated command stream
+  /// contains more than one operation class. Every bit in `operations` must
+  /// still be present in both the queue creation mask and the context's
+  /// operation mask; the plural form widens the classes covered by one use
+  /// without widening either authority. The use is ended exactly once by
+  /// ``endUse(_:)``.
+  public mutating func beginUse(
+    _ queue: KMetalCommandQueue, context: borrowing KMetalContext,
+    operations: UInt64, realtimeAuthority: Bool
+  ) -> Bool {
+    guard operations != 0, Self.validOperations(operations), context.permits(operations),
       let index = open(queue.raw, context: context),
-      slots[index].operations & operation != 0,
+      slots[index].operations & operations == operations,
       slots[index].priority != .realtime || realtimeAuthority,
       slots[index].uses != .max
     else { return false }

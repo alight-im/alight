@@ -57,6 +57,7 @@ public struct NinePLDirectoryEntry: Equatable, Sendable {
 public enum NinePL {
   /// Linux file type bits as they appear in `getattr` mode.
   public static let typeMask: UInt32 = 0o170000
+  public static let typeRegular: UInt32 = 0o100000
   public static let typeDirectory: UInt32 = 0o040000
   public static let typeSymlink: UInt32 = 0o120000
   public static let qidSymlink: UInt8 = 0x02
