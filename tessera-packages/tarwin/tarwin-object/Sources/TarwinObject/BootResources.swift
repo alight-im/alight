@@ -11,6 +11,53 @@ public enum BootResourceCreation: Equatable, Sendable {
   case registrationRejected(TarwinResourceKind, ResourceRegistration)
 }
 
+/// The ten handle names installed in tessera.init's table, indexed by the
+/// fixed boot-resource population order. Zero means no name was installed;
+/// successful handoff never exposes a zero member because zero is never a
+/// valid handle.
+public struct BootResourceHandles: Equatable, Sendable {
+  public internal(set) var names = InlineArray<10, UInt64>(repeating: 0)
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public static func == (left: BootResourceHandles, right: BootResourceHandles) -> Bool {
+    for index in 0..<TarwinResourceKind.kindCount where left.names[index] != right.names[index] {
+      return false
+    }
+    return true
+  }
+
+  /// The handle tessera.init holds for `kind` after a successful handoff.
+  @_semantics("tarwin.context.any")
+  public func name(for kind: TarwinResourceKind) -> UInt64 {
+    names[Int(kind.rawValue)]
+  }
+}
+
+/// The result of giving the boot-resource population to tessera.init.
+public enum BootResourceHandoff: Equatable, Sendable {
+  /// Every resource became a closeable Transfer+Inspect capability in the
+  /// init process's handle table. Installation is intentionally not move
+  /// installation: Transfer must survive in init so the one mandated service
+  /// handoff can happen, and is narrowed only when that handoff is installed
+  /// in the receiving service.
+  case installed(BootResourceHandles)
+  /// The object storage had fewer than ten entries.
+  case insufficientStorage
+  /// An entry was not a live, correctly registered Resource object with the
+  /// exact boot maximum rights. Nothing was installed.
+  case invalidPopulation(TarwinResourceKind)
+  /// The init table could not hold the fixed population. Nothing was
+  /// installed, because preflight happens before publication.
+  case tableLimit
+  /// A theoretically impossible installation refusal after preflight. Every
+  /// earlier name was removed before return, so the edge still has no partial
+  /// user-visible result.
+  case installationRefused(TarwinResourceKind)
+}
+
 /// Atomic creation of the ten privileged Resource objects named by Tarwin
 /// §9.4. Boot has one exact publication edge: either every singleton exists,
 /// is registered under its own kind and the directory is sealed, or no object
@@ -23,11 +70,12 @@ public enum BootResourceCreation: Equatable, Sendable {
 /// read or deinitialize them. The created objects never duplicate one
 /// another's identity: koid issuance is monotonic and never reused.
 public enum BootResources {
-  /// The resource kind occupying `index` in the fixed boot population. The
-  /// explicit mapping is deliberate: the boot population is exactly the ten
-  /// §9.4 authorities, not a reflection-driven scan that can drift silently.
+  /// The resource kind occupying `index` in the fixed boot population, or nil
+  /// outside it. The explicit mapping is deliberate: the boot population is
+  /// exactly the ten §9.4 authorities, not a reflection-driven scan that can
+  /// drift silently.
   @_semantics("tarwin.context.any")
-  private static func kind(at index: Int) -> TarwinResourceKind {
+  public static func populationKind(at index: Int) -> TarwinResourceKind? {
     switch index {
     case 0: return .launch
     case 1: return .deviceRoot
@@ -39,8 +87,16 @@ public enum BootResources {
     case 7: return .security
     case 8: return .network
     case 9: return .hypervisor
-    default: preconditionFailure("boot resource index outside the fixed population")
+    default: return nil
     }
+  }
+
+  @_semantics("tarwin.context.any")
+  private static func kind(at index: Int) -> TarwinResourceKind {
+    guard let kind = populationKind(at: index) else {
+      preconditionFailure("boot resource index outside the fixed population")
+    }
+    return kind
   }
 
   /// Destroy resources `0..<count` in reverse creation order. A registration
@@ -109,5 +165,64 @@ public enum BootResources {
     }
     directory.seal()
     return .created
+  }
+
+  /// Give the complete registered boot-resource population to tessera.init.
+  /// This is the second half of §9.4's boot edge after `create`: init receives
+  /// every singleton as a closeable capability carrying Transfer and Inspect,
+  /// so it can make exactly the one service handoff. `install` is used rather
+  /// than move installation because the narrowing of RS-001 belongs at the
+  /// receiving service boundary, not in init's own authority.
+  ///
+  /// The edge is atomic even though table insertion is naturally sequential:
+  /// the whole fixed population and capacity are validated before the first
+  /// publication, and an impossible post-preflight refusal closes precisely
+  /// the names installed by this call while they are still inside the locked
+  /// boot handoff. No rollback name can have escaped to userspace or admitted
+  /// an operation, so withdrawal has no revocation propagation.
+  // Invariant: `storage` is the pinned initialized population produced by
+  // `create` and stays alive independently of the handles installed here;
+  // `retire` is the composition's object retirement lane used only for the
+  // logically impossible destruction of a rollback object.
+  @_semantics("tarwin.context.any")
+  @unsafe public static func installInInit(
+    from storage: UnsafeBufferPointer<ObjectHeader>,
+    directory: borrowing ResourceDirectory,
+    into table: inout HandleTable,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> BootResourceHandoff {
+    guard storage.count >= TarwinResourceKind.kindCount else { return .insufficientStorage }
+    guard let base = storage.baseAddress else { return .insufficientStorage }
+    for index in 0..<TarwinResourceKind.kindCount {
+      let resourceKind = kind(at: index)
+      let object = unsafe base.advanced(by: index)
+      guard unsafe object.pointee.kind == TarwinKind.resource,
+        unsafe object.pointee.maximumRights == ResourceDirectory.maximumRights,
+        unsafe object.pointee.released == false,
+        directory.registers(koid: unsafe object.pointee.koid, kind: resourceKind)
+      else { return .invalidPopulation(resourceKind) }
+    }
+    guard table.freeCount >= TarwinResourceKind.kindCount else { return .tableLimit }
+
+    var handles = BootResourceHandles()
+    var installed = 0
+    for index in 0..<TarwinResourceKind.kindCount {
+      let resourceKind = kind(at: index)
+      let object = unsafe base.advanced(by: index)
+      switch unsafe table.install(object, rights: ResourceDirectory.maximumRights) {
+      case .installed(let name):
+        handles.names[index] = name
+        installed += 1
+      case .invalidHandle, .accessDenied, .limit:
+        while installed > 0 {
+          installed -= 1
+          let name = handles.names[installed]
+          handles.names[installed] = 0
+          _ = unsafe table.closeDetailed(name, retire: retire)
+        }
+        return .installationRefused(resourceKind)
+      }
+    }
+    return .installed(handles)
   }
 }

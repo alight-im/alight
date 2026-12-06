@@ -102,9 +102,14 @@ public struct ObjectMappingRecord {
 /// is the same backing-frame exhaustion classification a processor fault
 /// uses; the resolution remains the permission or exception the device layer
 /// may act on when no wait is needed.
-struct DeviceFaultServiceAttempt {
-  let resolution: ObjectFaultResolution
-  let waitForMemory: Bool
+public struct DeviceFaultServiceAttempt {
+  public let resolution: ObjectFaultResolution
+  public let waitForMemory: Bool
+
+  public init(resolution: ObjectFaultResolution, waitForMemory: Bool) {
+    self.resolution = resolution
+    self.waitForMemory = waitForMemory
+  }
 }
 
 /// The kernel's Memory objects and user address spaces (Tarwin sections 12.2
@@ -179,8 +184,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// veneer is constructed where it is used. An empty buffer is a kernel
   /// without devices that share process addressing: binding fails and
   /// revocation enumerates nothing.
-  private let deviceBindingStorage: UnsafeMutableBufferPointer<SharedVirtualBinding>
-  private let deviceBindingIndex: UnsafeMutablePointer<SharedVirtualAddressingIndex>
+  let deviceBindingStorage: UnsafeMutableBufferPointer<SharedVirtualBinding>
+  let deviceBindingIndex: UnsafeMutablePointer<SharedVirtualAddressingIndex>
 
   /// `objects` and `koids` are the kernel's pinned object space and koid
   /// source. `composition` is the pinned, initialized composition every

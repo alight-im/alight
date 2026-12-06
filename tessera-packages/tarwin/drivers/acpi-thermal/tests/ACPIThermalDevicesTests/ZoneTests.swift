@@ -328,14 +328,14 @@ final class ZoneTests: XCTestCase {
     XCTAssertEqual(first.trips.active.first?.millidegrees, 85_050)
     XCTAssertEqual(first.cooling.map(\.device), ["\\_SB_.FAN0"])
 
-    // A negative offset is a temperature above critical: ten tenths here.
-    methods.objects["_TMP"] = .success(.integer(UInt64(bitPattern: Int64(-10))))
+    // Zero is exactly critical. The interface has no above-critical
+    // representation; a larger unsigned offset is malformed evidence.
+    methods.objects["_TMP"] = .success(.integer(0))
     let hot = try driver.refresh().get().reading
-    XCTAssertEqual(hot.millidegrees, 101_050)
+    XCTAssertEqual(hot.millidegrees, 100_050)
     XCTAssertTrue(hot.critical)
-    XCTAssertEqual(
-      hot.cooling,
-      [CoolingAssignment(device: "\\_SB_.FAN0", request: .active(tripPoint: 0, step: 1, of: 1))])
+    methods.objects["_TMP"] = .success(.integer(3733))
+    refused(driver.refresh())
   }
 
   func testRegistrationRefusedFailsTheStart() async throws {

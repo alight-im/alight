@@ -143,6 +143,187 @@ final class BootResourceTests: XCTestCase {
     XCTAssertFalse(directory.registers(koid: 1, kind: .launch))
   }
 
+  func testBootHandoffGivesInitEveryTransferableSingletonCapability() {
+    let ids = KoidSource()
+    let objects = bootObjectStorage()
+    let directoryStorage = resourceDirectoryStorage()
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
+    defer {
+      cells.deinitialize()
+      cells.deallocate()
+      destroyDirectoryStorage(directoryStorage)
+    }
+    guard var directory = ResourceDirectory(slots: directoryStorage),
+      var table = HandleTable(storage: cells, salt: 0x42)
+    else { return XCTFail() }
+    XCTAssertEqual(
+      BootResources.create(into: objects, source: ids, ownerJob: 77, directory: &directory),
+      .created)
+
+    var handles = BootResourceHandles()
+    switch BootResources.installInInit(
+      from: UnsafeBufferPointer(objects), directory: directory, into: &table, retire: { _ in
+        XCTFail("boot object retired while its kernel reference exists")
+      })
+    {
+    case .installed(let installed): handles = installed
+    default:
+      XCTFail("boot handoff refused a valid population")
+      objects.deallocate()
+      return
+    }
+
+    XCTAssertEqual(table.count, TarwinResourceKind.kindCount)
+    var names = Set<UInt64>()
+    for index in 0..<TarwinResourceKind.kindCount {
+      let kind = TarwinResourceKind(rawValue: UInt32(index))!
+      let object = objects.baseAddress!.advanced(by: index)
+      let name = handles.name(for: kind)
+      XCTAssertNotEqual(name, 0)
+      XCTAssertTrue(names.insert(name).inserted)
+      XCTAssertEqual(object.pointee.handleReferenceCount, 1)
+      guard case .found(let pin) = table.reader.pinWithinEpoch(
+        name, kind: TarwinKind.resource,
+        need: TarwinRights.transfer | TarwinRights.inspect)
+      else {
+        XCTFail("init resource capability did not resolve")
+        continue
+      }
+      XCTAssertEqual(pin.header, UnsafePointer(object))
+      XCTAssertEqual(pin.rights, ResourceDirectory.maximumRights)
+      pin.drop { _ in XCTFail("pinned resource retired") }
+    }
+    XCTAssertEqual(names.count, TarwinResourceKind.kindCount)
+
+    for index in 0..<TarwinResourceKind.kindCount {
+      let kind = TarwinResourceKind(rawValue: UInt32(index))!
+      XCTAssertTrue(table.close(handles.name(for: kind)) { _ in XCTFail("resource retired early") })
+      let object = objects.baseAddress!.advanced(by: index)
+      XCTAssertEqual(object.pointee.handleReferenceCount, 0)
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      object.deinitialize(count: 1)
+    }
+    objects.deallocate()
+  }
+
+  func testBootHandoffPreflightFailuresInstallNoPartialCapability() {
+    let ids = KoidSource()
+    let objects = bootObjectStorage()
+    let directoryStorage = resourceDirectoryStorage()
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: TarwinResourceKind.kindCount - 1)
+    defer {
+      cells.deinitialize()
+      cells.deallocate()
+      destroyDirectoryStorage(directoryStorage)
+    }
+    guard var directory = ResourceDirectory(slots: directoryStorage),
+      var table = HandleTable(storage: cells, salt: 0x42)
+    else { return XCTFail() }
+    XCTAssertEqual(
+      BootResources.create(into: objects, source: ids, ownerJob: 1, directory: &directory),
+      .created)
+
+    XCTAssertEqual(
+      BootResources.installInInit(
+        from: UnsafeBufferPointer(objects), directory: directory, into: &table,
+        retire: { _ in XCTFail("retired") }),
+      .tableLimit)
+    XCTAssertEqual(table.count, 0)
+    for index in 0..<TarwinResourceKind.kindCount {
+      XCTAssertEqual(objects.baseAddress!.advanced(by: index).pointee.handleReferenceCount, 0)
+    }
+
+    let power = objects.baseAddress!.advanced(by: Int(TarwinResourceKind.power.rawValue))
+    XCTAssertTrue(directory.remove(power.pointee, kind: .power))
+    XCTAssertEqual(
+      BootResources.installInInit(
+        from: UnsafeBufferPointer(objects), directory: directory, into: &table,
+        retire: { _ in XCTFail("retired") }),
+      .invalidPopulation(.power))
+    XCTAssertEqual(table.count, 0)
+
+    for index in 0..<TarwinResourceKind.kindCount {
+      let object = objects.baseAddress!.advanced(by: index)
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      object.deinitialize(count: 1)
+    }
+    objects.deallocate()
+  }
+
+  func testBootHandoffRejectsShortStorageBeforeTouchingTheTable() {
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: TarwinResourceKind.kindCount)
+    let objects = bootObjectStorage(TarwinResourceKind.kindCount - 1)
+    let directoryStorage = resourceDirectoryStorage()
+    defer {
+      cells.deinitialize()
+      cells.deallocate()
+      objects.deallocate()
+      destroyDirectoryStorage(directoryStorage)
+    }
+    guard let directory = ResourceDirectory(slots: directoryStorage),
+      var table = HandleTable(storage: cells, salt: 0x42)
+    else { return XCTFail() }
+    XCTAssertEqual(
+      BootResources.installInInit(
+        from: UnsafeBufferPointer(objects), directory: directory, into: &table,
+        retire: { _ in XCTFail("retired") }),
+      .insufficientStorage)
+    XCTAssertEqual(table.count, 0)
+  }
+
+  /// Handoff is a fixed ten-installation boot edge. Repeating it in one table
+  /// measures publication itself while the closes that restore the table are
+  /// deliberately outside the measured interval.
+  func testBootHandoffBenchmarkUsesTheFixedPopulationOnly() {
+    let repetitions = 1_000
+    let ids = KoidSource()
+    let objects = bootObjectStorage()
+    let directoryStorage = resourceDirectoryStorage()
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: TarwinResourceKind.kindCount)
+    defer {
+      cells.deinitialize()
+      cells.deallocate()
+      destroyDirectoryStorage(directoryStorage)
+    }
+    guard var directory = ResourceDirectory(slots: directoryStorage),
+      var table = HandleTable(storage: cells, salt: 0x42)
+    else { return XCTFail() }
+    XCTAssertEqual(
+      BootResources.create(into: objects, source: ids, ownerJob: 1, directory: &directory),
+      .created)
+
+    var elapsed: UInt64 = 0
+    var completed = 0
+    for _ in 0..<repetitions {
+      let started = DispatchTime.now()
+      let outcome = BootResources.installInInit(
+        from: UnsafeBufferPointer(objects), directory: directory, into: &table,
+        retire: { _ in XCTFail("retired") })
+      elapsed += DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
+      guard case .installed(let handles) = outcome else {
+        XCTFail("handoff failed")
+        break
+      }
+      completed += 1
+      for index in 0..<TarwinResourceKind.kindCount {
+        let kind = TarwinResourceKind(rawValue: UInt32(index))!
+        XCTAssertTrue(table.close(handles.name(for: kind)) { _ in XCTFail("retired") })
+      }
+    }
+    print(
+      "BootResources.installInInit: \(Double(elapsed) / Double(max(1, completed))) ns per complete handoff"
+    )
+    XCTAssertEqual(completed, repetitions)
+
+    for index in 0..<TarwinResourceKind.kindCount {
+      let object = objects.baseAddress!.advanced(by: index)
+      XCTAssertEqual(object.pointee.handleReferenceCount, 0)
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      object.deinitialize(count: 1)
+    }
+    objects.deallocate()
+  }
+
   /// Boot creation is a fixed ten-object operation. Repeating complete fresh
   /// populations beside thousands of already created resource objects proves
   /// the edge does not scan or grow with unrelated object population; cleanup

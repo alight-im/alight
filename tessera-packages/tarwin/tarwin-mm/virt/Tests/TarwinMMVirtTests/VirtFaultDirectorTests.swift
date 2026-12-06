@@ -131,6 +131,50 @@ final class VirtFaultDirectorTests: XCTestCase {
     return found
   }
 
+  /// Section 13.12 device publication writes the process page table as well
+  /// as answering the device. Those are two independent reverse-index
+  /// relations even though one joint publication operation creates them:
+  /// PASID teardown may remove the device's grant, but it is not evidence
+  /// that the processor's own table entry or cached translation is gone.
+  func testDevicePublicationIndexesTheSharedTableCpuCompanionSeparately() {
+    withDirector { director in
+      let device = VirtConsumer.devicePageRequest(device: 4, pasid: 8, addressSpace: 9)
+      let request = VirtFaultRequest(
+        consumer: device, address: 0x1000, access: .write, origin: .device,
+        cause: .translation, userBits: 47, pageSize: 4096, architecture: .x64,
+        deviceBinding: VirtDeviceBindingSnapshot(consumer: device, pageTableEpoch: 11))
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request, lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident device write must reach backing resolution") }
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
+      guard case .publish(backingID, _) = advanced.step else {
+        return XCTFail("resident device write must publish")
+      }
+      XCTAssertEqual(
+        director.finishPublication(
+          transaction, published: true, pageBase: 0x1000, consumer: device,
+          permission: .writable),
+        .completed)
+
+      XCTAssertNotNil(director.shares.lookup(backingID, consumer: device, virtualAddress: 0x1000))
+      XCTAssertNotNil(
+        director.shares.lookup(
+          backingID, consumer: .cpu(addressSpace: 9), virtualAddress: 0x1000))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 2)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 2)
+
+      XCTAssertEqual(director.dropConsumer(device), 1)
+      XCTAssertNil(director.shares.lookup(backingID, consumer: device, virtualAddress: 0x1000))
+      XCTAssertNotNil(
+        director.shares.lookup(
+          backingID, consumer: .cpu(addressSpace: 9), virtualAddress: 0x1000))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 1)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 1)
+    }
+  }
+
   func testCopyOnWriteFaultRevokesEveryConsumerBeforeCopyAndPublishesPrivateFrame() {
     withDirector { director in
       let device = VirtConsumer.deviceTranslatedAccess(device: 3, pasid: 7, addressSpace: 9)

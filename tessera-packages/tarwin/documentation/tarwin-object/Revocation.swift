@@ -50,5 +50,17 @@ enum Revocation {
         DocText(#"""
         The revocation package supplies the machinery as fixed-capacity caller-pinned primitives and composition coordinators: the revoking handle table wraps table mutation with route propagation, and the edge coordinator joins the router and the per-object operation sets in the required lock order. ObjectRightsLifetime is the complete per-object composition surface. It reserves and publishes admission as one transaction, makes normal completion and explicit cancellation retire the generationed operation ticket and its exact route in the same object-lock edge, propagates close and replacement downgrade, and implements destruction in the fixed cross-half order: operations complete object-destroyed in registration order with route settlement first, then observers drain in arming order with in-flight repeating completions identified rather than duplicated. Kernel object spaces compose this surface rather than re-pairing router and registry edges by hand, because the exactness invariants — generationed tickets, exactly-once terminal publication, exactly-once route settlement and population-independent cost — are the properties every object kind must share.
         """#)
+
+        DocText("Asynchronous waits").docHeading(1).tocID("async-waits")
+
+        DocText(#"""
+        An Object.waitAsync observer is itself an operation in flight through the capability that armed it, for the whole time the observer remains armed. Userspace-admitted observers therefore carry the exact process and handle identity in the object-owned observer slot, and rights-aware admission reserves the same exact revocation route used by every other in-flight operation. Closing that capability drains those waits in arming order and hands their opaque completion destinations back to the cancellation path; a duplicate handle to the same object, the same numeric handle in another process and kernel-owned internal observers all remain live. Because every waitAsync admission requires Wait, replacement revocation cancels those waits exactly when the withdrawn rights intersect Wait and leaves them armed when they do not. The observer set uses fixed per-object handle buckets for that lookup, so exact cancellation does not scan unrelated objects or collapse all waits on one object into a shared fate. If a repeating wait already has one completion in flight, that queued completion remains the terminal-reporting owner and close must not synthesize a second terminal packet for the same operation.
+        """#)
+
+        DocText("Wait route lifetime").docHeading(2).tocID("wait-route-lifetime")
+
+        DocText(#"""
+        The route lives exactly as long as the wait operation. A terminal one-shot signal delivery settles its route in the signal-publication edge; explicit cancellation, replacement revocation and object destruction do the same in their terminal edges. Repeating and edge-triggered deliveries are not terminal because the observer remains armed. Close is different by design: withdrawing the exact-handle route retires the aggregate operation-plus-wait population atomically, and the object scan must account for exactly that population. Copied owner, handle and terminal evidence travels in every signal posting and observer end because the fixed observer slot may be recycled before the composition finishes accounting the edge.
+        """#)
     }
 }

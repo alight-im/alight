@@ -121,22 +121,19 @@ public final class ACPIThermalZoneDriver: Driver, ThermalZoneEndpoint {
 
   /// A temperature interface's answer converted to absolute millidegrees
   /// Celsius. With `_RTV` nonzero ACPI makes the critical trip point the
-  /// zero point and every other temperature a signed offset below it in
-  /// tenths of a degree. `_CRT` itself is the reference and is therefore
+  /// zero point and every other temperature an unsigned offset below it in
+  /// tenths of a degree; the interface has no above-critical representation.
+  /// `_CRT` itself is the reference and is therefore
   /// read as the absolute value that defines that zero point; without it a
   /// relative zone has no representable temperature scale.
   private static func temperature(
     _ object: ACPIObject, _ method: String, relative: Bool, criticalTenths: UInt64?
   ) throws(DriverError) -> Int {
     guard relative else { return try millidegrees(object, method) }
-    guard case .integer(let raw) = object, let criticalTenths,
-      criticalTenths <= UInt64(Int64.max)
+    guard case .integer(let raw) = object, let criticalTenths, raw <= criticalTenths,
+      criticalTenths <= UInt64(UInt32.max)
     else { throw ThermalRefusal.shape(method) }
-    // Positive values are tenths below critical. A two's-complement
-    // negative value is the only representation of a temperature above it.
-    let tenths = Int64(criticalTenths) - Int64(bitPattern: raw)
-    guard tenths >= 0, tenths <= Int64(UInt32.max) else { throw ThermalRefusal.shape(method) }
-    return Int(tenths) * 100 - 273_150
+    return Int(criticalTenths - raw) * 100 - 273_150
   }
 
   /// One `_ART` table. Every entry is validated; unlike a lenient parser,

@@ -1,6 +1,53 @@
 import TarwinMM
 import TarwinMMVirt
 
+/// Facts the SVA device/IOMMU owner needs for one joint device publication.
+/// The shared process page table entry and the PRI/ATS response are one
+/// publication operation: answering the device before the table edit would
+/// let it walk a missing entry, while editing the table and then silently
+/// dropping the answer would strand the device fault.
+public struct DirectedDevicePublication {
+  public let consumer: VirtConsumer
+  public let pageBase: UInt64
+  public let object: MemoryObjectHandle
+  public let objectPage: Int
+  public let permission: VirtPublicationPermission
+  public let cachePolicy: MemoryCachePolicy
+  public let largePage: LargePagePromotionProof?
+
+  public init(
+    consumer: VirtConsumer, pageBase: UInt64, object: MemoryObjectHandle,
+    objectPage: Int, permission: VirtPublicationPermission,
+    cachePolicy: MemoryCachePolicy, largePage: LargePagePromotionProof?
+  ) {
+    self.consumer = consumer
+    self.pageBase = pageBase
+    self.object = object
+    self.objectPage = objectPage
+    self.permission = permission
+    self.cachePolicy = cachePolicy
+    self.largePage = largePage
+  }
+}
+
+/// Exact completion evidence returned by the device/IOMMU owner after the
+/// joint publication is live. Anything that does not echo the faulting
+/// consumer, page and permission is malformed evidence and is refused.
+public struct DirectedDevicePublicationProof: Equatable, Sendable {
+  public let consumer: VirtConsumer
+  public let pageBase: UInt64
+  public let permission: VirtPublicationPermission
+
+  public init(
+    consumer: VirtConsumer, pageBase: UInt64,
+    permission: VirtPublicationPermission
+  ) {
+    self.consumer = consumer
+    self.pageBase = pageBase
+    self.permission = permission
+  }
+}
+
 // Fault publication composition in depth. `VirtFaultDirector` proves when a
 // backing operation may become a translation, while `KernelAddressTranslations`
 // owns the only store that can actually write processor page tables. Until
@@ -46,7 +93,7 @@ extension KernelMemorySpace {
   ///
   /// Correctness requirements:
   ///
-  /// - `translations` must be the raw CPU translation owner, not
+  /// - `translations` must be the raw shared-table translation owner, not
   ///   `VirtTranslationReverseIndex`. The director owns reverse-index
   ///   reservation and commit for directed publication; wrapping it again
   ///   would account one translation twice. The reverse-index decorator
@@ -55,18 +102,22 @@ extension KernelMemorySpace {
   /// - `backing` must be the final backing identity returned in the
   ///   transaction's publish step. It is revalidated against the memory
   ///   owner's current object entry before any table edit.
-  /// - `consumer` must be the CPU consumer of the fault. Device page-request
-  ///   publication belongs to the IOMMU owner and is refused here rather
-  ///   than being approximated through processor tables.
+  /// - A CPU consumer invokes the shared-table publication closure directly.
+  ///   A device consumer must supply `publishDevice`, whose owner performs
+  ///   the shared-table edit and PRI/ATS answer as one joint operation and
+  ///   returns exact completion evidence. Without that evidence the device
+  ///   relation fails closed rather than being approximated.
   /// - The call runs inside `serialized`, satisfying the director's
   ///   publication critical-section rule: unmap/protect teardown cannot
   ///   interleave between the table edit and `finishPublication`.
   ///
-  /// Large-page promotion is intentionally conservative in this first
-  /// composition edge: publication is page-granular unless a future bridge
-  /// carries the memory owner's `LargePagePromotionProof`. That costs a
-  /// repeat fault for an extent that could have promoted; it never publishes
-  /// broader authority than the exact backing proof established.
+  /// Large-page evidence in the director plan is a validated span, not a
+  /// reusable ownership proof: backing I/O may have run between lookup and
+  /// publication. This bridge therefore re-proves the same extent through the
+  /// serialized memory owner immediately before publication and hands the
+  /// fresh `LargePagePromotionProof` to the translation owner. A span whose
+  /// population, contiguity or mapping uniformity changed in between remains
+  /// base-page publication rather than widening stale authority.
   ///
   /// Nil means the caller is not serialized-owner capable. Stale or malformed
   /// evidence is still answered to the director as failed publication so the
@@ -80,11 +131,12 @@ extension KernelMemorySpace {
     pageBase: UInt64,
     consumer: VirtConsumer,
     translations: Translations,
-    director: borrowing VirtFaultDirector
+    director: borrowing VirtFaultDirector,
+    publishDevice: ((DirectedDevicePublication, () -> Bool) -> DirectedDevicePublicationProof?)? = nil
   ) -> VirtFaultStep? {
     serialized {
       var published = false
-      if consumer.kind == .cpu,
+      if (consumer.kind == .cpu || publishDevice != nil),
         let slot = slot(ofAddressSpace: consumer.addressSpace),
         let object = reacquireObject(forBacking: backing),
         backing.page >= 0,
@@ -100,14 +152,41 @@ extension KernelMemorySpace {
         {
           let writable = publication.permission == .writable
           let executable = publication.permission == .executable
-          let outcome = PageFaultOutcome.publish(
-            PageFaultPublication(
-              pageBase: pageBase, object: object, objectPage: backing.page,
-              writable: writable, executable: executable,
-              cachePolicy: publication.cachePolicy, largePage: nil))
-          let settlement = translations.settleReporting(
-            slot: slot, outcome, objects: unsafe composition.pointee.objects)
-          published = settlement.disposition == .resume && settlement.publicationPresent
+          // The plan's span is only a hint because backing resolution may
+          // itself have populated the final missing page. Re-run the memory
+          // owner's sampled candidate scan and exact contiguous-frame proof
+          // after that mutation, in the same serialized critical section as
+          // publication. A hint widened by the operation is therefore still
+          // promoted, while any span invalidated by intervening ownership
+          // state fails closed to base pages.
+          var largePage: LargePagePromotionProof? = nil
+          if let info = spaces[slot].lookup(pageBase, write: writable, execute: executable) {
+            largePage = unsafe spaces[slot].largePageForFault(
+              space: composition.pointee.objects, info: info, address: pageBase, probes: nil)
+          }
+          let compositionPointer = unsafe composition
+          let publishSharedTable = {
+            let outcome = PageFaultOutcome.publish(
+              PageFaultPublication(
+                pageBase: pageBase, object: object, objectPage: backing.page,
+                writable: writable, executable: executable,
+                cachePolicy: publication.cachePolicy, largePage: largePage))
+            let settlement = translations.settleReporting(
+              slot: slot, outcome, objects: unsafe compositionPointer.pointee.objects)
+            return settlement.disposition == .resume && settlement.publicationPresent
+          }
+          if consumer.kind == .cpu {
+            published = publishSharedTable()
+          } else if let publishDevice {
+            let devicePublication = DirectedDevicePublication(
+              consumer: consumer, pageBase: pageBase, object: object,
+              objectPage: backing.page, permission: publication.permission,
+              cachePolicy: publication.cachePolicy, largePage: largePage)
+            if let proof = publishDevice(devicePublication, publishSharedTable) {
+              published = proof.consumer == consumer && proof.pageBase == pageBase
+                && proof.permission == publication.permission
+            }
+          }
         }
       }
       // Even malformed, stale or non-CPU evidence must answer the director:
