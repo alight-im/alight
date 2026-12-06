@@ -11,7 +11,7 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 22338–24155. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 22338–24155. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "22338-24155")
@@ -36,6 +36,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "22340-22352")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15912, 15992, 15999, 16073, 16144, 16153 and
@@ -52,6 +54,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "22354-22364")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15836, PD-134; read, not run), USB
@@ -67,6 +71,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "22366-22375")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15782, DV-147; read, not run),
@@ -84,6 +90,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "22377-22388")
 
         DocMarkdown(#"""
         Folded at 15604 (the change of 15602, the PCI DV-143; read, not
@@ -105,6 +113,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "22391-22406")
 
         DocMarkdown(#"""
         Folded at 15580 (the change of 15575; read, not run), §19.2. The
@@ -116,6 +126,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "22408-22413")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15457, 15506 and 15515; read, not
@@ -135,6 +147,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "22415-22428")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15309; read, not run), §19.1. Platform
@@ -149,6 +163,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "22430-22438")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14863, PD-133; read, not run): a native
@@ -170,6 +186,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "22440-22455")
 
         DocMarkdown(#"""
         Folded at 14096 (the change of 14040, PD-129 and PD-130;
@@ -185,6 +203,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "22458-22467")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13776, PD-125/PD-126; read, not run):
@@ -205,6 +225,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "22469-22483")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13706; read, not run): the virtio hostile
@@ -216,6 +238,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "22485-22490")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13573; read, not run): the AML
@@ -229,6 +253,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "22492-22499")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13358 and 13528; read, not run): USB HID
@@ -245,6 +271,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "22501-22511")
 
         DocMarkdown(#"""
         Folded at 13072 (AH-080, the change of 13023; read, not run), §19.1's
@@ -263,6 +291,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "22513-22525")
 
         DocMarkdown(#"""
         §19.1: hardware registry and unplug
@@ -287,6 +317,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "22526-22544")
 
         DocMarkdown(#"""
         §19.1 registry record, read at 2449: `HardwareDevice`
@@ -297,6 +329,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "22545-22549")
 
         DocMarkdown(#"""
         Folded at 11892 (DV-122, the change of 11852; read; the three focused
@@ -341,6 +375,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "22550-22588")
 
         DocMarkdown(#"""
         §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
@@ -457,12 +493,16 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "22589-22699")
 
         DocMarkdown(#"""
         §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "22700-22700")
 
         DocMarkdown(#"""
         §19.4: random IOVA and invalidation before reuse
@@ -476,6 +516,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "22701-22708")
 
         DocMarkdown(#"""
         §19.3: `mapSlotRegisters` (`Slot.swift:89`) refuses a range outside the
@@ -485,6 +527,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "22709-22712")
 
         DocMarkdown(#"""
         §19.5: see §37 A.4; the idle declaration that gates notifications is
@@ -510,6 +554,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "22713-22732")
 
         DocMarkdown(#"""
         At 2467: `drivers/ps2` drives the 8042 controller and translates PS/2
@@ -529,6 +575,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "22733-22746")
 
         DocMarkdown(#"""
         User-space USB (DeviceKit.md section 10.2), at 2443: `drivers/usb`
@@ -551,6 +599,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "22747-22763")
 
         DocMarkdown(#"""
         DeviceKit `Driver` conformers (DeviceKit.md section 8.2), at 2467: no
@@ -651,6 +701,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "22764-22858")
 
         DocMarkdown(#"""
         At 2594, §19.4 rules 1 to 3 on a target. The statement above, read at
@@ -683,6 +735,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "22859-22885")
 
         DocMarkdown(#"""
         At 2594 (AH-029, landed at 2580), §5.2 and §19.4 on the hosted machine:
@@ -704,6 +758,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "22886-22901")
 
         DocMarkdown(#"""
         At 2645, the hosted machine's hardware models landed since 2594, read
@@ -712,6 +768,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "22902-22904")
 
         DocMarkdown(#"""
         §19.4 rule 5 with §13.12: PASIDs and page requests on the hosted
@@ -720,6 +778,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "22905-22907")
 
         DocMarkdown(#"""
         §19.4 rule 4 ("only when both slots' drivers agree through DeviceKit and
@@ -733,6 +793,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "22908-22915")
 
         DocMarkdown(#"""
         §13.2: large pages in the kernel-maintained translation unit,
@@ -743,6 +805,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "22916-22920")
 
         DocMarkdown(#"""
         §23: stage two, guest entry and exits and list registers,
@@ -751,6 +815,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "22921-22923")
 
         DocMarkdown(#"""
         §25.8 (the guest and same-core rows): buffer clearing at the guest
@@ -761,6 +827,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "22924-22928")
 
         DocMarkdown(#"""
         Each has host tests in `Tests/TarwinArchHostedMachineTests`. **Gap,
@@ -781,6 +849,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         (`tarwin-panic/tests/HostedPanic`).
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "22929-22944")
 
         DocMarkdown(#"""
         At 2679, the hosted machine models added since 2645: execution
@@ -795,6 +865,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "22946-22954")
 
         DocMarkdown(#"""
         At 2839, the change of 2806 (decisions PD-045 to PD-047), §19 with
@@ -820,6 +892,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "22956-22975")
 
         DocMarkdown(#"""
         Folded at 3028 (PD-049, PD-050 and PD-051, the changes of 3009 and
@@ -846,6 +920,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "22976-22996")
 
         DocMarkdown(#"""
         Folded at 3525 (PD-052 to PD-054, the change of 3106; read, not
@@ -867,6 +943,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "22997-23012")
 
         DocMarkdown(#"""
         `ACPIThermalEnvironment` (`Sources/ACPIThermalDevices/Environment.swift:10`)
@@ -877,6 +955,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "23013-23017")
 
         DocMarkdown(#"""
         14.2 has the family carry "zone temperatures, trip points from
@@ -894,6 +974,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "23018-23029")
 
         DocMarkdown(#"""
         Not implemented, as its README states: passive cooling (`_PSL`,
@@ -903,6 +985,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "23030-23033")
 
         DocMarkdown(#"""
         Folded at 3633 (PD-055 and PD-056, the change of 3621; tests
@@ -923,6 +1007,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "23035-23049")
 
         DocMarkdown(#"""
         `SCMIEnvironment` has no conformer and no source outside
@@ -933,6 +1019,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "23050-23054")
 
         DocMarkdown(#"""
         14.3 has "Consumers reach them through `PowerControl` (section 9.2),
@@ -942,6 +1030,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "23055-23058")
 
         DocMarkdown(#"""
         Of 14.3's families, `PinControl` and `Interconnect` still have no
@@ -953,6 +1043,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "23059-23064")
 
         DocMarkdown(#"""
         §19.1 at 3633, found by the fuzzer (FZ-019, the change of 3610).
@@ -975,6 +1067,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "23065-23081")
 
         DocMarkdown(#"""
         Folded at 4111 (PD-057 to PD-061, the changes of 4021 and 4087; read,
@@ -994,6 +1088,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "23082-23095")
 
         DocMarkdown(#"""
         Folded at 4400 (PD-062, PD-063, the change of 4286; read, tests not
@@ -1018,6 +1114,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "23097-23115")
 
         DocMarkdown(#"""
         Folded at 4484 (PD-064 and PD-065, the change of 4477; read, tests
@@ -1041,6 +1139,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "23116-23133")
 
         DocMarkdown(#"""
         Re-read at 4705, clause by clause, caller by caller. What the entries
@@ -1060,6 +1160,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "23135-23148")
 
         DocMarkdown(#"""
         **Gap, §19.2 ("PCIe configuration access, filtered: writes that move
@@ -1086,6 +1188,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "23149-23169")
 
         DocMarkdown(#"""
         §19.3 ("Device-nGnRE on aarch64"), corrected at 14781 by AA-083
@@ -1116,6 +1220,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "23170-23194")
 
         DocMarkdown(#"""
         §19.3 ("never executable and never shared with another process"):
@@ -1129,6 +1235,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "23195-23202")
 
         DocMarkdown(#"""
         **Gap, §19.4 rule 4 ("only when both slots' drivers agree through
@@ -1148,6 +1256,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "23203-23216")
 
         DocMarkdown(#"""
         **Gap, §19.5 ("fixed-size descriptor rings in shared Memory")**: the
@@ -1164,6 +1274,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "23217-23227")
 
         DocMarkdown(#"""
         **Gap, §19.1 ("its changes (hot-plug, removal, surprise
@@ -1181,6 +1293,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "23228-23239")
 
         DocMarkdown(#"""
         §19.1, the defect of FZ-019: read again, still present
@@ -1189,6 +1303,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "23240-23242")
 
         DocMarkdown(#"""
         **Gap, §19.6 rules 2 to 4:** two mechanisms exist and are not
@@ -1209,6 +1325,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "23243-23257")
 
         DocMarkdown(#"""
         Folded at 5156 (PD-066 to PD-070, the change of 5115; read, tests not
@@ -1240,6 +1358,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "23259-23284")
 
         DocMarkdown(#"""
         Folded at 5363 (DV-102 and DV-103, the change of 5294;
@@ -1252,6 +1372,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "23286-23292")
 
         DocMarkdown(#"""
         Rule 1 and rule 2: the composition's group teardown is wrapped in
@@ -1262,6 +1384,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "23293-23297")
 
         DocMarkdown(#"""
         Rule 3: a lease is admitted from the new
@@ -1274,12 +1398,16 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "23298-23304")
 
         DocMarkdown(#"""
         Rule 4: `signalStreamGap` (`:28`) is the hook for `OVERRUN`.
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "23305-23305")
 
         DocMarkdown(#"""
         Rule 5: `KernelDeviceSpace.commit(restarts:teardown:hardware:)`
@@ -1289,6 +1417,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "23306-23309")
 
         DocMarkdown(#"""
         Rule 6: the downtime is measured from the first failure and
@@ -1298,6 +1428,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "23310-23313")
 
         DocMarkdown(#"""
         "DeviceKit's watchdog declares it hung": `fail(group:failure:)`
@@ -1307,6 +1439,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "23314-23317")
 
         DocMarkdown(#"""
         A benchmark holds one whole restart and one declaration flat
@@ -1315,6 +1449,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "23318-23320")
 
         DocMarkdown(#"""
         **Gaps that stand:** `DeviceRestartHardware` has no conformer
@@ -1330,6 +1466,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "23321-23330")
 
         DocMarkdown(#"""
         **The decisions are not on main.** The rows DV-102 and DV-103 were
@@ -1348,6 +1486,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "23331-23343")
 
         DocMarkdown(#"""
         A question §19.6 leaves open, answered by DV-103 and recorded
@@ -1358,6 +1498,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "23344-23348")
 
         DocMarkdown(#"""
         At 6174, the change of 6075 (AH-054) was folded in: the hosted
@@ -1366,6 +1508,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "23350-23352")
 
         DocMarkdown(#"""
         What it is:
@@ -1383,6 +1527,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "23353-23364")
 
         DocMarkdown(#"""
         What the decision bounds (AH-054, `docs/decisions.md`): only the
@@ -1394,6 +1540,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "23365-23370")
 
         DocMarkdown(#"""
         What has not happened: no source outside `tarwin-arch-hosted`
@@ -1413,6 +1561,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "23371-23384")
 
         DocMarkdown(#"""
         Folded at 6370 (DV-106 and the closing of FZ-019, the change of 6268;
@@ -1421,6 +1571,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "23385-23387")
 
         DocMarkdown(#"""
         **The defect of FZ-019 is closed.** The entries above ("§19.1 at
@@ -1442,6 +1594,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "23388-23403")
 
         DocMarkdown(#"""
         The function's ACS, ATS, PRI and PASID capabilities are now in its
@@ -1452,6 +1606,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "23404-23408")
 
         DocMarkdown(#"""
         `PciConfigClassifier`
@@ -1465,6 +1621,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "23409-23416")
 
         DocMarkdown(#"""
         **Gap that stands, §19.2.** The only callers of the `classifying:`
@@ -1478,6 +1636,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "23417-23424")
 
         DocMarkdown(#"""
         **The rows DV-102 and DV-103 are back** (the change of 6268;
@@ -1487,6 +1647,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "23425-23428")
 
         DocMarkdown(#"""
         Folded at 6511 (PD-073 to PD-077, the change of 6421; read, tests
@@ -1497,6 +1659,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "23429-23433")
 
         DocMarkdown(#"""
         The family is the target `SerialPort`
@@ -1509,6 +1673,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "23434-23440")
 
         DocMarkdown(#"""
         The class driver is `UsbSerialDriver`
@@ -1521,6 +1687,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "23441-23447")
 
         DocMarkdown(#"""
         **Gaps.** `UsbSerialEnvironment` (`NodeDriver.swift:35`) has one
@@ -1538,6 +1706,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "23448-23459")
 
         DocMarkdown(#"""
         Not a gap of §19: the kernel side of DeviceKit names no family.
@@ -1546,6 +1716,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "23460-23462")
 
         DocMarkdown(#"""
         Folded at 7069 (PD-078, the change of 6809; read, tests not run),
@@ -1565,6 +1737,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-source-lines", "23464-23477")
 
         DocMarkdown(#"""
         Folded at 7069 (PD-079 to PD-083, the change of 7059; read, tests
@@ -1577,6 +1751,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-source-lines", "23478-23484")
 
         DocMarkdown(#"""
         The family is the target `AudioDevice`
@@ -1594,6 +1770,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "89")
+            .docAttribute("audit-node-source-lines", "23485-23496")
 
         DocMarkdown(#"""
         The class driver is `UsbAudioDriver`
@@ -1607,6 +1785,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "90")
+            .docAttribute("audit-node-source-lines", "23497-23504")
 
         DocMarkdown(#"""
         **Gaps.** There is no DeviceKit node driver around
@@ -1627,6 +1807,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "91")
+            .docAttribute("audit-node-source-lines", "23505-23519")
 
         DocMarkdown(#"""
         Not a gap of §19: the kernel side of DeviceKit names no family.
@@ -1635,6 +1817,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "92")
+            .docAttribute("audit-node-source-lines", "23520-23522")
 
         DocMarkdown(#"""
         Folded at 7069 (AH-058, the change of 6879; read, tests not run),
@@ -1659,6 +1843,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "93")
+            .docAttribute("audit-node-source-lines", "23523-23541")
 
         DocMarkdown(#"""
         At 7240 (DV-108, DV-109; tests run), §19.1 and DeviceKit.md 10.3 and
@@ -1666,6 +1852,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "94")
+            .docAttribute("audit-node-source-lines", "23542-23543")
 
         DocMarkdown(#"""
         "`TarwinFirmware`'s device-tree inventory refuses the trees QEMU
@@ -1688,6 +1876,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "95")
+            .docAttribute("audit-node-source-lines", "23544-23560")
 
         DocMarkdown(#"""
         "DeviceKit's match forms compare a whole property": a comparing
@@ -1703,6 +1893,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "96")
+            .docAttribute("audit-node-source-lines", "23561-23570")
 
         DocMarkdown(#"""
         It changes no status. Still open in §19: no system call creates a
@@ -1713,6 +1905,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "97")
+            .docAttribute("audit-node-source-lines", "23571-23575")
 
         DocMarkdown(#"""
         Read against its sources at 7358; it stands. `memoryMapped`
@@ -1733,6 +1927,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "98")
+            .docAttribute("audit-node-source-lines", "23576-23590")
 
         DocMarkdown(#"""
         Folded at 7266 (PD-084, the change of 7118; read, tests not run),
@@ -1743,6 +1939,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "99")
+            .docAttribute("audit-node-source-lines", "23592-23596")
 
         DocMarkdown(#"""
         `ACPITimeAlarmClock`
@@ -1758,6 +1956,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "100")
+            .docAttribute("audit-node-source-lines", "23597-23606")
 
         DocMarkdown(#"""
         The control methods come from the platform's AML namespace:
@@ -1769,6 +1969,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "101")
+            .docAttribute("audit-node-source-lines", "23607-23612")
 
         DocMarkdown(#"""
         Tests: 17 in `drivers/rtc/tests/RealTimeClockDriverTests/TimeAlarmTests.swift`
@@ -1777,6 +1979,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "102")
+            .docAttribute("audit-node-source-lines", "23613-23615")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the driver, `PlatformClocks`
@@ -1792,6 +1996,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "103")
+            .docAttribute("audit-node-source-lines", "23616-23625")
 
         DocMarkdown(#"""
         Folded at 7347 (the change of 7292; read, tests not run),
@@ -1800,6 +2006,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "104")
+            .docAttribute("audit-node-source-lines", "23627-23629")
 
         DocMarkdown(#"""
         `UsbAudioNodeDriver`
@@ -1813,6 +2021,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "105")
+            .docAttribute("audit-node-source-lines", "23630-23637")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `drivers/usb-audio` names
@@ -1822,6 +2032,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "106")
+            .docAttribute("audit-node-source-lines", "23638-23641")
 
         DocMarkdown(#"""
         Folded at 7724 (DV-110, DV-111, the change of 7672; read, tests
@@ -1831,6 +2043,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "107")
+            .docAttribute("audit-node-source-lines", "23643-23646")
 
         DocMarkdown(#"""
         `DeviceDmaHardware` gains `prepare(_:span:)`
@@ -1842,6 +2056,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "108")
+            .docAttribute("audit-node-source-lines", "23647-23652")
 
         DocMarkdown(#"""
         The new package `tarwin-device/device-memory` (`TarwinDeviceMemory`)
@@ -1856,6 +2072,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "109")
+            .docAttribute("audit-node-source-lines", "23653-23661")
 
         DocMarkdown(#"""
         This supersedes "`DmaMemoryPins` ... has no conformer outside
@@ -1867,6 +2085,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "110")
+            .docAttribute("audit-node-source-lines", "23662-23667")
 
         DocMarkdown(#"""
         Folded at 7798 (PD-085 to PD-088, the change of 7775; read, tests
@@ -1879,6 +2099,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "111")
+            .docAttribute("audit-node-source-lines", "23669-23675")
 
         DocMarkdown(#"""
         The family is `BluetoothFamily`
@@ -1890,6 +2112,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "112")
+            .docAttribute("audit-node-source-lines", "23676-23681")
 
         DocMarkdown(#"""
         `UsbBluetoothDriver` (`Sources/UsbBluetooth/Driver.swift`) holds
@@ -1907,6 +2131,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "113")
+            .docAttribute("audit-node-source-lines", "23682-23693")
 
         DocMarkdown(#"""
         Not in the specification, chosen by PD-085 to PD-088 and recorded
@@ -1918,6 +2144,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "114")
+            .docAttribute("audit-node-source-lines", "23694-23699")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside the package names
@@ -1935,6 +2163,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "115")
+            .docAttribute("audit-node-source-lines", "23700-23711")
 
         DocMarkdown(#"""
         Folded at 8572 (PD-089 to PD-091, the change of 8513; read,
@@ -1946,6 +2176,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "116")
+            .docAttribute("audit-node-source-lines", "23713-23718")
 
         DocMarkdown(#"""
         DeviceKit.md 12.5 names two families for a camera, `CameraSensor`
@@ -1963,6 +2195,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "117")
+            .docAttribute("audit-node-source-lines", "23719-23730")
 
         DocMarkdown(#"""
         Not in the specification, chosen by PD-089 to PD-091 and recorded
@@ -1975,6 +2209,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "118")
+            .docAttribute("audit-node-source-lines", "23731-23737")
 
         DocMarkdown(#"""
         **Gaps that stand.** `UsbVideoEnvironment` has no conformer
@@ -1992,6 +2228,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "119")
+            .docAttribute("audit-node-source-lines", "23738-23749")
 
         DocMarkdown(#"""
         Folded at 9032 (AH-064, the change of 8620; DV-115, the change of
@@ -1999,6 +2237,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "120")
+            .docAttribute("audit-node-source-lines", "23751-23752")
 
         DocMarkdown(#"""
         AH-064, §19.3 ("`MmioRange.map` maps registers into the driver
@@ -2019,6 +2259,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "121")
+            .docAttribute("audit-node-source-lines", "23753-23767")
 
         DocMarkdown(#"""
         DV-115, §19.2 ("`DeviceSlot.reset(kind)`") and §19.6 step 1
@@ -2038,6 +2280,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "122")
+            .docAttribute("audit-node-source-lines", "23768-23781")
 
         DocMarkdown(#"""
         Not in the specification, chosen by DV-115: a function request
@@ -2050,6 +2294,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "123")
+            .docAttribute("audit-node-source-lines", "23782-23788")
 
         DocMarkdown(#"""
         **Gap that stands.** `PciFunctionReset`, `PciResetRoutes` and
@@ -2060,6 +2306,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "124")
+            .docAttribute("audit-node-source-lines", "23789-23793")
 
         DocMarkdown(#"""
         PD-092 and PD-093, §19.2 (the platform driver) with §5.2 (ACPI tables).
@@ -2079,11 +2327,15 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "125")
+            .docAttribute("audit-node-source-lines", "23794-23807")
 
         DocMarkdown(#"""
         It changes no status.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "126")
+            .docAttribute("audit-node-source-lines", "23808-23808")
 
         DocMarkdown(#"""
         Folded at 9418 (PD-095 to PD-097, the change of 9356; read), §19
@@ -2101,6 +2353,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "127")
+            .docAttribute("audit-node-source-lines", "23809-23820")
 
         DocMarkdown(#"""
         What the package says of its own evidence (`README.md`,
@@ -2111,6 +2365,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "128")
+            .docAttribute("audit-node-source-lines", "23821-23825")
 
         DocMarkdown(#"""
         **Gaps that stand.** No source outside `drivers/usb-typec` imports
@@ -2122,6 +2378,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "129")
+            .docAttribute("audit-node-source-lines", "23826-23831")
 
         DocMarkdown(#"""
         Folded at 9959 (DV-116; read, not run: QEMU here is 6.2 and the
@@ -2160,6 +2418,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "130")
+            .docAttribute("audit-node-source-lines", "23833-23865")
 
         DocMarkdown(#"""
         Folded at 10008 (AH-071; read; `PCIExpressIsolationTests` run
@@ -2191,6 +2451,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "131")
+            .docAttribute("audit-node-source-lines", "23867-23892")
 
         DocMarkdown(#"""
         Folded at 10047 (AH-072; read; `PlatformPowerTests` run here, 12
@@ -2226,6 +2488,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "132")
+            .docAttribute("audit-node-source-lines", "23894-23923")
 
         DocMarkdown(#"""
         Folded at 10241 (DV-117 and DV-118, the change of 10211; read;
@@ -2250,6 +2514,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "133")
+            .docAttribute("audit-node-source-lines", "23925-23943")
 
         DocMarkdown(#"""
         no source outside the two files and their tests names
@@ -2261,6 +2527,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "134")
+            .docAttribute("audit-node-source-lines", "23944-23949")
 
         DocMarkdown(#"""
         `removed` with the surprise reason reaches no driver's pending
@@ -2269,6 +2537,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "135")
+            .docAttribute("audit-node-source-lines", "23950-23952")
 
         DocMarkdown(#"""
         by DV-117 and DV-118 themselves: latch sensors and interlocks,
@@ -2279,6 +2549,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "136")
+            .docAttribute("audit-node-source-lines", "23953-23957")
 
         DocMarkdown(#"""
         Both run against a model of a port in the tests; neither was run
@@ -2286,6 +2558,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         no status.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "137")
+            .docAttribute("audit-node-source-lines", "23958-23960")
 
         DocMarkdown(#"""
         Folded at 10423 (PD-098 to PD-108, the change of 10401; read, not
@@ -2305,6 +2579,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "138")
+            .docAttribute("audit-node-source-lines", "23961-23974")
 
         DocMarkdown(#"""
         Folded at 11326 (PD-118, the change of 11271; read, tests not run),
@@ -2332,6 +2608,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "139")
+            .docAttribute("audit-node-source-lines", "23976-23997")
 
         DocMarkdown(#"""
         Folded at 11387 (DV-120, the change of 11336; read, tests not run),
@@ -2353,6 +2631,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "140")
+            .docAttribute("audit-node-source-lines", "23999-24014")
 
         DocMarkdown(#"""
         Folded at 12129 (DV-123, the change of 12049; read, tests not run),
@@ -2375,6 +2655,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "141")
+            .docAttribute("audit-node-source-lines", "24016-24032")
 
         DocMarkdown(#"""
         Folded at 12584 (AH-077 and the change of 12544; read, the filtered
@@ -2399,6 +2681,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "142")
+            .docAttribute("audit-node-source-lines", "24034-24052")
 
         DocMarkdown(#"""
         Folded at 12609 (AH-078, the change of 12607; read, the tests not
@@ -2418,6 +2702,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "143")
+            .docAttribute("audit-node-source-lines", "24054-24067")
 
         DocMarkdown(#"""
         Folded at 12750 (DV-127 of 12655, AH-079 of 12679 and the LibTessera
@@ -2440,6 +2726,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "144")
+            .docAttribute("audit-node-source-lines", "24069-24085")
 
         DocMarkdown(#"""
         Folded at 13079 (AH-080's test completion of 13079; read, not run), the
@@ -2458,6 +2746,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "145")
+            .docAttribute("audit-node-source-lines", "24087-24099")
 
         DocMarkdown(#"""
         Folded at 13119 (PD-124, the change of 13106; read, tests not run),
@@ -2483,6 +2773,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "146")
+            .docAttribute("audit-node-source-lines", "24101-24120")
 
         DocMarkdown(#"""
         Folded at 13139 and 13162 (both read, neither run), host-machine and
@@ -2504,6 +2796,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "147")
+            .docAttribute("audit-node-source-lines", "24122-24137")
 
         DocMarkdown(#"""
         Folded at 15123 (DV-138, the change of 14638; read, tests not run),
@@ -2526,6 +2820,8 @@ enum Section19DeviceAccessAndKernelSideOfDeviceKitAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "148")
+            .docAttribute("audit-node-source-lines", "24139-24155")
 
     }
 }

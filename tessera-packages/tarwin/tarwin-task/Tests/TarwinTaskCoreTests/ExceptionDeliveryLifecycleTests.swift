@@ -58,7 +58,7 @@ private func exceptionResources(job: UInt64 = 2) -> ProcessResourceSummary {
 
 private func exceptionPolicy(maxThreads: UInt32 = 65_536) -> JobPolicy {
   JobPolicy(
-    memoryLimit: .max, jetsamBand: 0, qosCeiling: .max,
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
     cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
     ioCeiling: .max, maximumProcesses: 64,
     maximumThreadsPerProcess: maxThreads, maximumHandlesPerProcess: 1_024,

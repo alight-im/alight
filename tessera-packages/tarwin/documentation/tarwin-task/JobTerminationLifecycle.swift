@@ -42,7 +42,7 @@ enum JobTerminationLifecycleGuide {
         """#)
 
         DocText(#"""
-        `drainDeadJobPublications` consumes a bounded prefix of the FIFO. A job record cannot be removed or recycled while its death transition is pending, mirroring the process lifecycle rule that fixed identity storage cannot be reused beneath an in-flight publication. Draining with a no-op observer is an explicit choice to consume the transition; merely removing process population never silently loses it.
+        `drainDeadJobPublications` consumes a bounded prefix of the FIFO. A job record cannot be removed or recycled while its death transition is pending, mirroring the process lifecycle rule that fixed identity storage cannot be reused beneath an in-flight publication. Draining with a no-op observer is an explicit choice to consume the transition; merely removing process population never silently loses it. `JobInfo.state` is derived from the same terminal and population truth rather than from the drain's progress: a terminal job with population is killing, and it becomes dead exactly when recursive population reaches zero even while the publication or empty child-job retirement is still catching up.
         """#)
 
         DocText("Scale boundary").docHeading(1).tocID("scale-boundary")

@@ -11,7 +11,7 @@ enum Section31LibTesseraOnTarwinAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 33276–34037. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 33276–34037. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "33276-34037")
@@ -29,6 +29,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "33278-33283")
 
         DocMarkdown(#"""
         Folded at 16161 (the change of 16117; read, not run), §31. LibTessera's
@@ -42,6 +44,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "33285-33292")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15781, LT-069; read, not run),
@@ -56,6 +60,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "33294-33302")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15678; read, not run). LibTessera's
@@ -65,6 +71,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "33304-33307")
 
         DocMarkdown(#"""
         Folded at 14905 (the changes of 14753 and 14890, LT-066 and LT-067;
@@ -82,6 +90,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "33309-33320")
 
         DocMarkdown(#"""
         Folded at 13808 (the changes of 13758 and 13771, LT-060; read, not run):
@@ -97,6 +107,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "33323-33332")
 
         DocMarkdown(#"""
         Folded at 13729 (the change of 13721, LT-059; read, not run): positional
@@ -109,6 +121,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "33334-33340")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13628, LT-058; read, not run):
@@ -123,6 +137,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "33342-33350")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13410; read, not run), §31.1's native
@@ -135,6 +151,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "33352-33358")
 
         DocMarkdown(#"""
         Kernel side present for objects, ports, memory, threads, time, events,
@@ -145,6 +163,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "33360-33364")
 
         DocMarkdown(#"""
         User side: `libtessera/Sources/LibTesseraNative` has one typed method per
@@ -157,6 +177,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "33365-33371")
 
         DocMarkdown(#"""
         On a target: `libtessera/Tests/TargetProbe/run.sh` runs an unprivileged
@@ -172,6 +194,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "33372-33381")
 
         DocMarkdown(#"""
         At 2609 the target probe also runs the events, event pairs,
@@ -187,6 +211,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "33382-33391")
 
         DocMarkdown(#"""
         At 2767 the target probe also runs `Channel.create`, `Channel.write`,
@@ -202,6 +228,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "33392-33401")
 
         DocMarkdown(#"""
         At 3018 the target probe also runs `Port.create`, `Port.post`,
@@ -221,6 +249,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "33402-33415")
 
         DocMarkdown(#"""
         The hypervisor domain (§33 rule 5): `libtessera/Sources/LibTesseraNative/Hypervisor.swift`
@@ -236,6 +266,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "33416-33425")
 
         DocMarkdown(#"""
         Gaps: on a target only the calls of the target probe have been made
@@ -251,6 +283,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "33426-33435")
 
         DocMarkdown(#"""
         Read at 2465. "Device streams": the provider is `StreamCalls`
@@ -278,6 +312,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "33436-33457")
 
         DocMarkdown(#"""
         At 2436: `Thread.spawn` is composed in the library from `Memory.reserve`,
@@ -290,6 +326,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "33458-33464")
 
         DocMarkdown(#"""
         At 2511: `Tests/LibTesseraNativeTests/ObjectKernelTests.swift` runs
@@ -308,6 +346,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "33465-33477")
 
         DocMarkdown(#"""
         At 2632: `Tests/LibTesseraNativeTests/TaskKernelTests.swift` runs
@@ -327,6 +367,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "33478-33491")
 
         DocMarkdown(#"""
         At 4197 (written as "At 3814"; the change landed as 4197):
@@ -351,6 +393,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "33492-33510")
 
         DocMarkdown(#"""
         After 6690: `Sources/LibTesseraNative/Performance.swift` and `Probes.swift`
@@ -370,6 +414,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "33511-33524")
 
         DocMarkdown(#"""
         After 7424: `Sources/LibTesseraNative/TraceRing.swift` adds the writing
@@ -400,6 +446,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "33525-33549")
 
         DocMarkdown(#"""
         After 7400 (section 21.2, "Operations are submitted through port
@@ -426,6 +474,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "33550-33570")
 
         DocMarkdown(#"""
         At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
@@ -446,6 +496,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "33571-33585")
 
         DocMarkdown(#"""
         **Disagreement between two kernel readers of a buffer list.**
@@ -472,6 +524,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "33586-33606")
 
         DocMarkdown(#"""
         The entry the change of 3077 wrote above (plain ports in the target
@@ -484,6 +538,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "33607-33613")
 
         DocMarkdown(#"""
         The rows "Time" and "Namespace" at 3717. "Time": the timer objects of
@@ -500,6 +556,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "33615-33625")
 
         DocMarkdown(#"""
         The row "GPU devices, buffers and fences" and section 10.1 at 4486
@@ -522,6 +580,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "33627-33643")
 
         DocMarkdown(#"""
         Re-read row by row, caller by caller, at 4581 (last at 2465). What
@@ -530,6 +590,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "33645-33647")
 
         DocMarkdown(#"""
         **Gap, the section's first sentence ("Tarwin is LibTessera's native
@@ -543,6 +605,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "33648-33655")
 
         DocMarkdown(#"""
         **Gap, "Every LibTessera guarantee is enforced by the kernel":** the
@@ -565,6 +629,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "33656-33672")
 
         DocMarkdown(#"""
         Objects and handles; Events; Threads and synchronization; Processes
@@ -585,6 +651,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "33673-33687")
 
         DocMarkdown(#"""
         Ports and completions: `KernelPortContext` and
@@ -594,6 +662,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "33688-33691")
 
         DocMarkdown(#"""
         Memory: `MemoryCallContext`
@@ -607,6 +677,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "33692-33699")
 
         DocMarkdown(#"""
         Time: `TimePage` reads the counter through `CounterSource`
@@ -619,6 +691,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "33700-33706")
 
         DocMarkdown(#"""
         Channels and IPC: `KernelChannelContext` conforms to the creation
@@ -628,6 +702,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "33707-33710")
 
         DocMarkdown(#"""
         The System channel: the client is
@@ -636,6 +712,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "33711-33713")
 
         DocMarkdown(#"""
         Namespace: `NamespaceContext` and `FileIoContext` have conformers
@@ -648,6 +726,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "33714-33720")
 
         DocMarkdown(#"""
         Grants and presence: the rule on rights is enforced where a handle
@@ -659,6 +739,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "33721-33726")
 
         DocMarkdown(#"""
         Network: `EndpointCallContext` has a conformer in the hosted kernel
@@ -674,6 +756,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "33727-33736")
 
         DocMarkdown(#"""
         Device streams: unchanged. `StreamContext` has no conformer outside
@@ -685,6 +769,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "33737-33742")
 
         DocMarkdown(#"""
         GPU devices, buffers and fences: the fence and doorbell contexts
@@ -694,6 +780,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "33743-33746")
 
         DocMarkdown(#"""
         Power and thermal: `PowerCallBridge`
@@ -705,6 +793,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "33747-33752")
 
         DocMarkdown(#"""
         Random: **gap, "reseeds them when the kernel reports a
@@ -730,6 +820,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "33753-33772")
 
         DocMarkdown(#"""
         Diagnostics: `LogCallContext` is implemented by tests and the
@@ -739,6 +831,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "33773-33776")
 
         DocMarkdown(#"""
         The row "Processes and jobs" on a target, and section 11.5, at 5565.
@@ -755,6 +849,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "33778-33788")
 
         DocMarkdown(#"""
         **Gap, section 11.5 (a job with no process left that can have none
@@ -782,6 +878,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "33789-33810")
 
         DocMarkdown(#"""
         The rows "Time" and "Random" on the process side, at 5802 (LT-031,
@@ -817,6 +915,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "33812-33841")
 
         DocMarkdown(#"""
         Folded at 11219 (LT-046, the change of 11201; read, not run here),
@@ -840,6 +940,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "33842-33859")
 
         DocMarkdown(#"""
         Folded at 6370 (the change of 6253; read, tests not run), the Time
@@ -854,6 +956,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "33860-33868")
 
         DocMarkdown(#"""
         Folded at 8572 (LT-038, the change of 8421; read, tests not run),
@@ -870,6 +974,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "33870-33880")
 
         DocMarkdown(#"""
         **Gaps that stand**, in the test file's own words: the test
@@ -884,6 +990,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "33881-33889")
 
         DocMarkdown(#"""
         Folded at 9247 (LT-040 and PR-048 to PR-050, the changes of 9205 and
@@ -907,6 +1015,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "33890-33907")
 
         DocMarkdown(#"""
         Read at 9247: the entry above on LT-039 (the target probe's time
@@ -917,6 +1027,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "33908-33912")
 
         DocMarkdown(#"""
         Folded at 9418 (EX-171, the change of 9276; read), LibTessera.md
@@ -930,6 +1042,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "33913-33920")
 
         DocMarkdown(#"""
         Not in the specification, chosen by EX-171: the page's layout and
@@ -939,6 +1053,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "33921-33924")
 
         DocMarkdown(#"""
         **Gaps that stand.** `SystemInfoMachine` has no conformer outside
@@ -952,6 +1068,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "33925-33932")
 
         DocMarkdown(#"""
         Folded at 9418 (LT-041, the change of 9268; read): the time
@@ -961,6 +1079,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "33933-33936")
 
         DocMarkdown(#"""
         Folded at 9598 (LT-042, the change of 9528; read, run):
@@ -972,6 +1092,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "33937-33942")
 
         DocMarkdown(#"""
         Folded at 10157 (LT-043; see section 16 for what it does), §31's
@@ -986,6 +1108,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "33944-33952")
 
         DocMarkdown(#"""
         Folded at 12129 (LT-049, the change of 12055), §31's Time row. The
@@ -999,6 +1123,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "33954-33961")
 
         DocMarkdown(#"""
         Folded at 12584 (LT-051 and LT-052, the change of 12562; read, the
@@ -1021,6 +1147,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "33963-33979")
 
         DocMarkdown(#"""
         LT-055 adds the user side of the power service's train-private resource
@@ -1037,6 +1165,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "33981-33991")
 
         DocMarkdown(#"""
         LT-056 adds the user side of the train-private WorkInterval calls of
@@ -1050,6 +1180,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "33993-34000")
 
         DocMarkdown(#"""
         LT-057 adds the user side of `Power.sleep` (sections 26.1–3, PW-117):
@@ -1064,6 +1196,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "34002-34010")
 
         DocMarkdown(#"""
         Read at 13327: the LT-056 and LT-057 entries immediately above, written
@@ -1079,6 +1213,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "34012-34021")
 
         DocMarkdown(#"""
         Folded at 15123 (LT-065, the change of 14643; read, tests not run),
@@ -1099,6 +1235,8 @@ enum Section31LibTesseraOnTarwinAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "34023-34037")
 
     }
 }

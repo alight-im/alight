@@ -11,7 +11,7 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 32524–33275. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 32524–33275. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "32524-33275")
@@ -30,6 +30,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "32526-32532")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15929 and 16002; read, not run), §30.2 with
@@ -41,6 +43,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "32534-32539")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15789, PN-066 and PN-067; read, not
@@ -65,6 +69,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "32541-32559")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15760, AR-074 and AR-075; read, not
@@ -86,6 +92,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "32561-32576")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15416, 15464 and 15526; read, not
@@ -101,6 +109,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "32579-32588")
 
         DocMarkdown(#"""
         Folded at 13568 (the change of 13390, PN-065; read, not run), §30.2 rules
@@ -115,6 +125,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "32590-32598")
 
         DocMarkdown(#"""
         Package `tarwin-panic` (depends on kcore only; host tests
@@ -123,6 +135,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "32600-32602")
 
         DocMarkdown(#"""
         §30.1: causes `tarwin-panic/Sources/TarwinPanic/PanicCause.swift`; stop
@@ -133,6 +147,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "32603-32607")
 
         DocMarkdown(#"""
         §30.2 rule 1: servicing policy `Watchdog.swift` (`WatchdogServicer` over
@@ -149,6 +165,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "32608-32618")
 
         DocMarkdown(#"""
         §30.3: the recovery session's rules (repair, reinstall, erase only after
@@ -156,6 +174,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "32619-32620")
 
         DocMarkdown(#"""
         **Gaps:** nothing implements `PanicPlatform` or drives `WatchdogServicer`
@@ -172,6 +192,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "32621-32631")
 
         DocMarkdown(#"""
         At 2445: `tarwin-panic/tests/LivePanicProbe/run.sh` boots the package,
@@ -186,6 +208,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "32632-32640")
 
         DocMarkdown(#"""
         At 2499 the probe runs five boots and every panic in it goes through
@@ -208,6 +232,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "32641-32657")
 
         DocMarkdown(#"""
         At 2451: the hosted machine has the two halves a panic needs from a
@@ -219,6 +245,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "32659-32664")
 
         DocMarkdown(#"""
         At 2475: **Gap** (§30.2 rule 1, the chipset watchdog). A firmware
@@ -234,6 +262,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "32665-32674")
 
         DocMarkdown(#"""
         At 2487: `TarwinPanicEntry`
@@ -251,6 +281,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "32675-32686")
 
         DocMarkdown(#"""
         At 2466: the hosted machine resets (`reset(_:)`,
@@ -264,6 +296,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "32687-32694")
 
         DocMarkdown(#"""
         At 2538 (decisions PN-035, PN-036): `tarwin-panic/tests/HostedPanic`, a
@@ -286,6 +320,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "32695-32711")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2604; nothing has moved since 2538. No
@@ -302,6 +338,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "32712-32722")
 
         DocMarkdown(#"""
         At 2620 (landed at 2607), §30.1 with §28.4: the live probe's panic
@@ -317,6 +355,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "32723-32732")
 
         DocMarkdown(#"""
         After 2607 (decision PN-039): what a composition's `publish` and
@@ -333,6 +373,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "32734-32744")
 
         DocMarkdown(#"""
         At 2660 (PN-040), §30.1 and §30.2 rule 1: the live panic probe also
@@ -346,6 +388,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "32746-32753")
 
         DocMarkdown(#"""
         §30.1 at 2903 (PN-042, PN-043, folded at 2904): the nested package
@@ -361,6 +405,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "32755-32764")
 
         DocMarkdown(#"""
         **§30.1 composed in the linked kernel at 2983** (request #3537; read
@@ -371,6 +417,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "32765-32769")
 
         DocMarkdown(#"""
         `build-kernel.sh:100` and `:101` compile `TarwinPanic` and
@@ -387,6 +435,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "32770-32780")
 
         DocMarkdown(#"""
         Read against §30.1 ("A panic stops other CPUs, writes the panic
@@ -416,6 +466,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "32781-32804")
 
         DocMarkdown(#"""
         Evidence: read, not run here. The panic boot check
@@ -431,6 +483,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "32805-32814")
 
         DocMarkdown(#"""
         Overall item 1's "any exception halts" and item 4's list (no
@@ -444,6 +498,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "32815-32822")
 
         DocMarkdown(#"""
         **§30.3 has operations since 3081** (PN-044 to PN-048, package
@@ -456,6 +512,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "32823-32829")
 
         DocMarkdown(#"""
         "repair": `repairSlot`
@@ -470,6 +528,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "32830-32838")
 
         DocMarkdown(#"""
         "reinstall": `reinstallSlot` (`Slots.swift`) runs
@@ -478,6 +538,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "32839-32841")
 
         DocMarkdown(#"""
         "erase the device after confirming the user's credential":
@@ -488,6 +550,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "32842-32846")
 
         DocMarkdown(#"""
         "export diagnostics": `exportDiagnostics` (`Export.swift`) streams
@@ -497,11 +561,15 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "32847-32850")
 
         DocMarkdown(#"""
         **Gaps that stand:**
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "32851-32851")
 
         DocMarkdown(#"""
         Nothing outside the package's tests and its benchmark
@@ -514,6 +582,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "32852-32858")
 
         DocMarkdown(#"""
         Two repairs carry one name and are not joined. This `repairSlot`
@@ -533,6 +603,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "32859-32872")
 
         DocMarkdown(#"""
         "both slots": each operation takes one slot; nothing iterates the
@@ -541,6 +613,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "32873-32875")
 
         DocMarkdown(#"""
         §30.3 at 3683 (PN-049, folded at 3717; read, tests not run). The
@@ -566,6 +640,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "32876-32895")
 
         DocMarkdown(#"""
         The change of 3088 (`tarwin-panic/README.md`) restates, in the
@@ -574,6 +650,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "32896-32898")
 
         DocMarkdown(#"""
         Folded at 4111 (PN-050, the change of 3985; read, tests not run),
@@ -588,6 +666,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "32899-32907")
 
         DocMarkdown(#"""
         Folded at 4484 (PN-051 and PN-052, the change of 4444; read, the
@@ -595,6 +675,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "32908-32909")
 
         DocMarkdown(#"""
         §30.3 ("export diagnostics"): `BootDiagnosticSource`
@@ -613,6 +695,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "32910-32922")
 
         DocMarkdown(#"""
         §30.2 (the watchdog): the live probe now asks each machine's
@@ -628,6 +712,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "32923-32932")
 
         DocMarkdown(#"""
         Folded at 4705 (PN-053, the change of 4639; read, tests not run),
@@ -652,6 +738,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "32934-32952")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 4943 (last at 2604;
@@ -663,6 +751,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "32954-32959")
 
         DocMarkdown(#"""
         §30.1, the causes, one by one, by who raises them in the linked
@@ -671,6 +761,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "32960-32962")
 
         DocMarkdown(#"""
         "an unexpected kernel fault": `panicOnKernelFault`
@@ -679,6 +771,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "32963-32965")
 
         DocMarkdown(#"""
         "a failed internal assertion": one site, the end of the bootstrap
@@ -688,6 +782,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "32966-32969")
 
         DocMarkdown(#"""
         "the kernel's stack protector (`TARWIN-P0003`)": composed since
@@ -698,6 +794,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "32970-32974")
 
         DocMarkdown(#"""
         "a lock-order cycle on debug images": `enterOrPanic`
@@ -709,6 +807,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "32975-32980")
 
         DocMarkdown(#"""
         "memory corruption detected by tagging, the allocator": no source
@@ -721,6 +821,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "32981-32987")
 
         DocMarkdown(#"""
         "a kernel trap (`TARWIN-P` codes, section 35)": `.kernelTrap`
@@ -728,6 +830,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "32988-32989")
 
         DocMarkdown(#"""
         "the loss of `tessera.init` or of a system-critical process that
@@ -735,6 +839,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "32990-32991")
 
         DocMarkdown(#"""
         §13.10 rule 5 ("the system panics with a diagnostic") and §18.5
@@ -748,6 +854,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "32992-32999")
 
         DocMarkdown(#"""
         §30.1 ("A panic stops other CPUs, writes the panic record (section
@@ -758,6 +866,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "33000-33004")
 
         DocMarkdown(#"""
         §30.1 ("Repeated panics on an unconfirmed slot exhaust its tries
@@ -774,6 +884,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "33005-33015")
 
         DocMarkdown(#"""
         §30.2 rule 1 ("The kernel services the platform's hardware
@@ -789,6 +901,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "33016-33025")
 
         DocMarkdown(#"""
         §30.2 rule 2 ("A soft-lockup detector flags a CPU that has not
@@ -813,6 +927,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "33026-33044")
 
         DocMarkdown(#"""
         The live probe has an rv64 machine since PN-041
@@ -823,6 +939,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "33045-33049")
 
         DocMarkdown(#"""
         §30.2 rule 3 ("`tessera.init` watches the system-critical
@@ -836,6 +954,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "33050-33057")
 
         DocMarkdown(#"""
         No source outside the package's tests and the fuzz target
@@ -850,6 +970,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "33058-33066")
 
         DocMarkdown(#"""
         `register` and `restartFailed` are what `tessera.init` would
@@ -858,6 +980,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "33067-33069")
 
         DocMarkdown(#"""
         No `tessera.init` exists as a program. The name is in the
@@ -867,6 +991,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "33070-33073")
 
         DocMarkdown(#"""
         §30.3: nothing moved since the fold of 4705. `RecoveryProgram`,
@@ -888,6 +1014,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "33074-33089")
 
         DocMarkdown(#"""
         The decisions of this section (PN-001 to PN-053) are in
@@ -897,6 +1025,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "33090-33093")
 
         DocMarkdown(#"""
         Status stays Partial: of the section's sentences the linked kernel
@@ -907,6 +1037,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "33094-33098")
 
         DocMarkdown(#"""
         Folded at 5719 (PN-055, the change of 5696; read, the gate and the
@@ -937,6 +1069,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "33100-33124")
 
         DocMarkdown(#"""
         Folded at 8572 (PN-056 to PN-058, the change of 8514; read,
@@ -951,6 +1085,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "33126-33134")
 
         DocMarkdown(#"""
         `RecoveryLink` has its first conformer that is a device:
@@ -962,6 +1098,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "33135-33140")
 
         DocMarkdown(#"""
         `recovery/LiveRecoveryProbe` (PN-057) runs `RecoveryProgram` as
@@ -977,6 +1115,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "33141-33150")
 
         DocMarkdown(#"""
         PN-058: recovery restores from a train's whole system image only,
@@ -986,6 +1126,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "33151-33154")
 
         DocMarkdown(#"""
         **Gaps that stand.** The probe is a program started bare, not a
@@ -999,6 +1141,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "33155-33162")
 
         DocMarkdown(#"""
         Folded at 9247 (PN-059, the change of 9244; read, not run), §30.3
@@ -1023,6 +1167,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "33163-33181")
 
         DocMarkdown(#"""
         Not in the specification, chosen by PN-059: that the recovery
@@ -1032,6 +1178,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "33182-33185")
 
         DocMarkdown(#"""
         **Gaps that stand** (`tarwin-panic/README.md:380` to `:392`,
@@ -1048,6 +1196,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "33186-33196")
 
         DocMarkdown(#"""
         Folded at 9959 (AX-060; read; `HardLockupSourceTests` run here, 6
@@ -1067,6 +1217,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "33198-33211")
 
         DocMarkdown(#"""
         No source outside the file and its tests names either type: no
@@ -1076,6 +1228,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "33212-33215")
 
         DocMarkdown(#"""
         It has run on no processor, real or emulated: "no emulator
@@ -1084,6 +1238,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "33216-33218")
 
         DocMarkdown(#"""
         Where a processor has no usable counter (`X64LockupCounter` is
@@ -1094,6 +1250,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "33219-33223")
 
         DocMarkdown(#"""
         rv64, as the entry on this rule above found and AX-060 point 6 now
@@ -1106,6 +1264,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "33224-33230")
 
         DocMarkdown(#"""
         AX-060 point 5 gives the counter to the watchdog and takes it
@@ -1117,11 +1277,15 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "33231-33236")
 
         DocMarkdown(#"""
         The status stays Partial.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "33237-33237")
 
         DocMarkdown(#"""
         Folded at 13119 (PN-063 and PN-064, the change of 13119; read, probe not
@@ -1146,6 +1310,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "33239-33257")
 
         DocMarkdown(#"""
         Folded at 15123 (IM-054, the change of 14662; read, tests not run),
@@ -1168,6 +1334,8 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "33259-33275")
 
     }
 }

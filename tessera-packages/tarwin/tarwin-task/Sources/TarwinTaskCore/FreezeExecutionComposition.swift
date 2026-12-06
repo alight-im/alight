@@ -20,6 +20,10 @@ public enum FreezeExecutionAdmissionOutcome: Equatable, Sendable {
 /// evaluated; an otherwise runnable thread is the only one freeze may stop.
 public enum FreezeUserReturnOutcome: Equatable, Sendable {
   case resumed
+  /// Process suspension held the boundary before job-freeze policy was
+  /// evaluated. This stop is process-local level state: it neither creates
+  /// nor erases a freeze-stopped registration and cannot be released by thaw.
+  case heldByProcessSuspension
   case stoppedByFreeze
   /// Terminal job standing, rather than freeze policy, committed the thread
   /// at the user-return boundary. Thaw can never release this stop.
@@ -148,6 +152,14 @@ extension ProcessExecutionLifecycle {
         return .inconsistentThreadAccounting
       }
     case .running:
+      // Terminal job standing is irreversible death-adjacent evidence and
+      // must win even over process suspension. Ordinary freeze policy does
+      // not need a registration while the process-local veto already prevents
+      // dispatch; if the job is still frozen when resume later reaches this
+      // same boundary, the freeze owner commits its stop then.
+      if isSuspended, !jobs.isTerminal(job) {
+        return .heldByProcessSuspension
+      }
       switch freeze.returnToUser(token.id, in: jobs, installStop: installStop) {
       case .resumed:
         return .resumed

@@ -3,9 +3,10 @@ import Foundation
 /// Executable fidelity checker for the systems specification-audit conversion.
 ///
 /// This is the reference implementation of the ledger check, node-boundary
-/// check, list-structure scan, provenance and source-digest scan, shard-index
-/// scan, list-level metadata census, typed-list census and flat-node census
-/// documented in `SystemsSpecAuditConversionVerification.swift`. It preserves
+/// check, list-structure scan, node-provenance scan, provenance and
+/// source-digest scan, shard-index scan, list-level metadata census,
+/// node-provenance census, typed-list census and flat-node census documented
+/// in `SystemsSpecAuditConversionVerification.swift`. It preserves
 /// the exact transformation contract of the original conversion checker while
 /// following the repository rule that tools are Swift packages.
 struct SystemsSpecAuditVerifier {
@@ -44,12 +45,18 @@ struct SystemsSpecAuditVerifier {
     var continuationLevel: Int?
     var lines: [String]
     var bullet: Int?
+    /// One-based inclusive source lines bounding the node's nonblank content.
+    var sourceStart: Int
+    var sourceEnd: Int
   }
 
   struct PayloadNode {
     var level: Int?
     var typedListLevel: Int?
     var continuationLevel: Int?
+    var nodeIndex: Int?
+    var sourceStart: Int?
+    var sourceEnd: Int?
     var lines: [String]
   }
 
@@ -94,7 +101,7 @@ struct SystemsSpecAuditVerifier {
   /// that resumes after nested rows starts an unlisted continuation node whose
   /// minimum indentation is structural metadata. Blank rows are layout and are
   /// dropped only after node boundaries have been determined.
-  mutating func transformBody(_ bodyLines: [String]) -> [MarkdownNode] {
+  mutating func transformBody(_ bodyLines: [String], firstSourceLine: Int) -> [MarkdownNode] {
     var nodes: [MarkdownNode] = []
     var current: MarkdownNode?
     var stack: [OpenBullet] = []
@@ -112,17 +119,20 @@ struct SystemsSpecAuditVerifier {
       current = nil
     }
 
-    func startNode(level: Int?, continuationLevel: Int?, lines: [String], bullet: Int?) {
+    func startNode(level: Int?, continuationLevel: Int?, lines: [String], bullet: Int?, sourceLine: Int) {
       flush()
       current = MarkdownNode(
         level: level,
         continuationLevel: continuationLevel,
         lines: lines,
-        bullet: bullet
+        bullet: bullet,
+        sourceStart: sourceLine,
+        sourceEnd: sourceLine
       )
     }
 
-    for line in bodyLines {
+    for (lineOffset, line) in bodyLines.enumerated() {
+      let sourceLine = firstSourceLine + lineOffset
       if line.trimmingCharacters(in: .whitespaces).isEmpty {
         if current != nil {
           current?.lines.append("")
@@ -135,7 +145,7 @@ struct SystemsSpecAuditVerifier {
         let level = indent / 2
         if indent % 2 != 0 || !Self.bulletLevels.contains(level) {
           fail("node-boundary", "unsupported systems ledger bullet nesting: \(debug(line))")
-          startNode(level: -1, continuationLevel: nil, lines: [line], bullet: nil)
+          startNode(level: -1, continuationLevel: nil, lines: [line], bullet: nil, sourceLine: sourceLine)
           continue
         }
         while let last = stack.last, last.level >= level {
@@ -148,7 +158,7 @@ struct SystemsSpecAuditVerifier {
         )
         nextBulletID += 1
         stack.append(bullet)
-        startNode(level: level, continuationLevel: nil, lines: [bulletMatch.text], bullet: bullet.id)
+        startNode(level: level, continuationLevel: nil, lines: [bulletMatch.text], bullet: bullet.id, sourceLine: sourceLine)
         continue
       }
 
@@ -167,9 +177,10 @@ struct SystemsSpecAuditVerifier {
         // conversion made the same mistake.
         if current == nil || current?.level != -1 {
           fail("node-boundary", "unbulleted systems ledger line outside a bullet: \(debug(line))")
-          startNode(level: -1, continuationLevel: nil, lines: [line], bullet: nil)
+          startNode(level: -1, continuationLevel: nil, lines: [line], bullet: nil, sourceLine: sourceLine)
         } else {
           current?.lines.append(line)
+          current?.sourceEnd = sourceLine
         }
         continue
       }
@@ -184,12 +195,14 @@ struct SystemsSpecAuditVerifier {
         } else {
           current?.lines.append(line)
         }
+        current?.sourceEnd = sourceLine
       } else {
         startNode(
           level: nil,
           continuationLevel: target.level,
           lines: [stripContinuation(line, level: target.level)],
-          bullet: target.id
+          bullet: target.id,
+          sourceLine: sourceLine
         )
       }
     }
@@ -203,7 +216,9 @@ struct SystemsSpecAuditVerifier {
         level: node.level,
         continuationLevel: node.continuationLevel,
         lines: transformed,
-        bullet: node.bullet
+        bullet: node.bullet,
+        sourceStart: node.sourceStart,
+        sourceEnd: node.sourceEnd
       )
     }
   }
@@ -264,7 +279,7 @@ struct SystemsSpecAuditVerifier {
     return spans
   }
 
-  /// Extract every `DocMarkdown` payload block and its list metadata.
+  /// Extract every `DocMarkdown` payload block and its structural and provenance metadata.
   func extractSwiftBlocks(_ text: String) -> [PayloadNode] {
     let pattern = ##"DocMarkdown\(#"""\n(.*?)\n[ \t]*"""#\)((?:\n[ \t]*\.(?:docListItem\([^\n)]*\)|docAttribute\("[^"]+", "[^"]+"\)))*)"##
     var blocks: [PayloadNode] = []
@@ -287,11 +302,24 @@ struct SystemsSpecAuditVerifier {
       if let continuationMatch = firstMatch(pattern: ##"docAttribute\("audit-continuation-level", "([0-9])"\)"##, in: modifiers) {
         continuationLevel = Int(capture(continuationMatch, 1, in: modifiers))
       }
+      var nodeIndex: Int?
+      if let nodeIndexMatch = firstMatch(pattern: ##"docAttribute\("audit-node-index", "([0-9]+)"\)"##, in: modifiers) {
+        nodeIndex = Int(capture(nodeIndexMatch, 1, in: modifiers))
+      }
+      var sourceStart: Int?
+      var sourceEnd: Int?
+      if let sourceLinesMatch = firstMatch(pattern: ##"docAttribute\("audit-node-source-lines", "([0-9]+)-([0-9]+)"\)"##, in: modifiers) {
+        sourceStart = Int(capture(sourceLinesMatch, 1, in: modifiers))
+        sourceEnd = Int(capture(sourceLinesMatch, 2, in: modifiers))
+      }
 
       blocks.append(PayloadNode(
         level: level,
         typedListLevel: typedLevel,
         continuationLevel: continuationLevel,
+        nodeIndex: nodeIndex,
+        sourceStart: sourceStart,
+        sourceEnd: sourceEnd,
         lines: lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
       ))
     }
@@ -317,7 +345,7 @@ struct SystemsSpecAuditVerifier {
 
     let (start, end) = span
     let body = Array(markdownLines[start..<end])
-    let markdownNodes = transformBody(body)
+    let markdownNodes = transformBody(body, firstSourceLine: start + 1)
     let payload = extractSwiftBlocks(text)
 
     // Ledger check, node-boundary check and typed-list check.
@@ -337,6 +365,19 @@ struct SystemsSpecAuditVerifier {
           fail(
             "node-boundary",
             "§\(number) node \(index): markdown continuation level \(optionalDescription(markdownNode.continuationLevel)) != swift continuation level \(optionalDescription(swiftNode.continuationLevel))"
+          )
+        }
+        let wantedNodeIndex = index + 1
+        if swiftNode.nodeIndex != wantedNodeIndex {
+          fail(
+            "node-provenance",
+            "§\(number) node \(index): audit-node-index \(optionalDescription(swiftNode.nodeIndex)) != expected \(wantedNodeIndex)"
+          )
+        }
+        if swiftNode.sourceStart != markdownNode.sourceStart || swiftNode.sourceEnd != markdownNode.sourceEnd {
+          fail(
+            "node-provenance",
+            "§\(number) node \(index): audit-node-source-lines \(optionalDescription(swiftNode.sourceStart))-\(optionalDescription(swiftNode.sourceEnd)) != expected \(markdownNode.sourceStart)-\(markdownNode.sourceEnd)"
           )
         }
         let wantedTypedLevel = markdownNode.level.map { $0 + 1 }
@@ -646,7 +687,8 @@ struct SystemsSpecAuditVerifier {
       let typedCensus = checkListCensuses(
         shardDirectory: shardDirectory,
         levelCensus: levelCensus,
-        continuationCount: continuationCount
+        continuationCount: continuationCount,
+        totalNodes: totalNodes
       )
 
       checkVerificationCensus(
@@ -668,7 +710,7 @@ struct SystemsSpecAuditVerifier {
         "all checks pass: \(totalNodes) payload nodes, \(totalLines) nonblank payload lines, "
           + "list-level census \(levelCensus[0] ?? 0)/\(levelCensus[1] ?? 0)/\(levelCensus[2] ?? 0), "
           + "typed list census \(typedCensus[1] ?? 0)/\(typedCensus[2] ?? 0)/\(typedCensus[3] ?? 0), "
-          + "\(continuationCount) continuation blocks, source digests verified, "
+          + "\(continuationCount) continuation blocks, node provenance and source digests verified, "
           + "flat-node census \(flatCensus.pages) pages/\(flatCensus.nodes) nodes"
       )
       return 0
@@ -704,11 +746,14 @@ struct SystemsSpecAuditVerifier {
   mutating func checkListCensuses(
     shardDirectory: String,
     levelCensus: [Int: Int],
-    continuationCount: Int
+    continuationCount: Int,
+    totalNodes: Int
   ) -> [Int: Int] {
     var attributeCensus = [0: 0, 1: 0, 2: 0]
     var typedCensus = [1: 0, 2: 0, 3: 0]
     var continuationAttributeCount = 0
+    var nodeIndexAttributeCount = 0
+    var nodeSourceLinesAttributeCount = 0
 
     for number in Self.sectionFiles.keys.sorted() {
       guard let fileName = Self.sectionFiles[number] else { continue }
@@ -728,8 +773,22 @@ struct SystemsSpecAuditVerifier {
         pattern: ##"docAttribute\("audit-continuation-level", "[0-9]"\)"##,
         in: text
       ).count
+      nodeIndexAttributeCount += allMatches(
+        pattern: ##"docAttribute\("audit-node-index", "[0-9]+"\)"##,
+        in: text
+      ).count
+      nodeSourceLinesAttributeCount += allMatches(
+        pattern: ##"docAttribute\("audit-node-source-lines", "[0-9]+-[0-9]+"\)"##,
+        in: text
+      ).count
     }
 
+    if nodeIndexAttributeCount != totalNodes || nodeSourceLinesAttributeCount != totalNodes {
+      fail(
+        "node-provenance-census",
+        "node provenance attributes \(nodeIndexAttributeCount)/\(nodeSourceLinesAttributeCount) != \(totalNodes)/\(totalNodes) markdown payload nodes"
+      )
+    }
     if continuationAttributeCount != continuationCount {
       fail(
         "list-level-census",
@@ -796,6 +855,18 @@ struct SystemsSpecAuditVerifier {
       }
     } else {
       fail("verification-census", "list-level census sentence missing from verification page")
+    }
+
+    if let nodeProvenanceMatch = firstMatch(
+      pattern: ##"exactly ([\d,]+) `audit-node-index`/`audit-node-source-lines` pairs"##,
+      in: verificationText
+    ) {
+      let documented = parseIntegerWithCommas(capture(nodeProvenanceMatch, 1, in: verificationText))
+      if documented != totalNodes {
+        fail("verification-census", "documented node-provenance pairs \(documented) != actual \(totalNodes)")
+      }
+    } else {
+      fail("verification-census", "node-provenance census sentence missing from verification page")
     }
 
     let entryPattern = ##"carries ([\d,]+) top-level audit ledger entries and ([\d,]+) nested audit list rows: ([\d,]+) first-level rows and ([\d,]+) second-level rows"##

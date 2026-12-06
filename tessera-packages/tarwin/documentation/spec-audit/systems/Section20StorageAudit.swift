@@ -11,7 +11,7 @@ enum Section20StorageAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 24156–24821. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 24156–24821. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "24156-24821")
@@ -32,6 +32,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "24158-24166")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16163, 16176, 16190 and 16197; read, not
@@ -47,6 +49,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "24168-24177")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15936, 15991, 15995, 15999, 16000 and 16160;
@@ -63,6 +67,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "24179-24189")
 
         DocMarkdown(#"""
         Folded at 15879 (the changes of 15788, ST-087, and 15799; read, not
@@ -83,6 +89,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "24191-24205")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15630, 15655, 15690 and 15696; read,
@@ -101,6 +109,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "24207-24219")
 
         DocMarkdown(#"""
         Folded at 15604 (the change of 15583; read, not run), §20. The whole
@@ -116,6 +126,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "24221-24230")
 
         DocMarkdown(#"""
         Folded at 15557 (the change of 15534; read, not run), §20. Block QoS
@@ -127,6 +139,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "24232-24237")
 
         DocMarkdown(#"""
         Folded at 15526 (the changes of 15414, 15428 and 15511; read, not
@@ -144,6 +158,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "24239-24250")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15363; read, not run), §20.2. The
@@ -157,6 +173,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "24252-24259")
 
         DocMarkdown(#"""
         Folded at 15365 (the change of 15308; read, not run), §20.3. The TRFS
@@ -170,6 +188,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "24261-24268")
 
         DocMarkdown(#"""
         Folded at 15225 (the changes of 15148, 15152 and 15218; read, not
@@ -195,6 +215,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "24271-24290")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14767, ST-085; read, not run): the
@@ -210,6 +232,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "24292-24301")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13808; read, not run), §20.3's CPU-AES
@@ -223,6 +247,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "24304-24311")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13352, 13378 and 13537; read, not run),
@@ -239,6 +265,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "24313-24323")
 
         DocMarkdown(#"""
         §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -248,6 +276,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "24325-24328")
 
         DocMarkdown(#"""
         §20.3: `trfs/Sources/TRFS/EncryptedVolume.swift:86`, sector encryption
@@ -264,6 +294,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "24329-24339")
 
         DocMarkdown(#"""
         TRFS.md index: `trfs/Sources/TRFS/SnapshotIndex.swift`, held equal to the
@@ -272,6 +304,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "24340-24342")
 
         DocMarkdown(#"""
         §20.5: wire operations, including extended attributes,
@@ -279,6 +313,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "24343-24344")
 
         DocMarkdown(#"""
         TRFS write path: a file write is one transaction
@@ -289,6 +325,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "24345-24349")
 
         DocMarkdown(#"""
         A writable encrypted volume on a block device, in a guest (ST-056):
@@ -306,6 +344,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "24350-24361")
 
         DocMarkdown(#"""
         Re-read at 2443. §20.1: the operation set is complete in
@@ -321,6 +361,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "24362-24371")
 
         DocMarkdown(#"""
         At 2448 (ST-053): a positional or scatter/gather file write of any size
@@ -330,6 +372,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "24372-24375")
 
         DocMarkdown(#"""
         Swap file (ST-055, §13.7): reserved extents `TrfsVolume.reserveExtent`,
@@ -341,6 +385,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "24376-24381")
 
         DocMarkdown(#"""
         Re-read caller by caller at 2557. The rules are present in `tarwin-block`
@@ -348,6 +394,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "24382-24383")
 
         DocMarkdown(#"""
         §20.2 ("queued by the issuing thread's QoS"), closed in the packages
@@ -366,6 +414,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "24384-24396")
 
         DocMarkdown(#"""
         §20.3 ("Its pager supplies the pages of file memory objects"),
@@ -408,6 +458,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "24397-24433")
 
         DocMarkdown(#"""
         §20.3 ("kernel objects derived through the security service
@@ -425,6 +477,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "24434-24445")
 
         DocMarkdown(#"""
         §20.4: the `Node` and `File` calls end at context protocols without a
@@ -432,6 +486,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "24446-24447")
 
         DocMarkdown(#"""
         The entry the change of 3050 wrote above (§20.2, ST-058) was read
@@ -449,6 +505,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "24448-24459")
 
         DocMarkdown(#"""
         §20.4 at 3707 (ST-059, ST-060, package `trfs/kernel`, module
@@ -476,6 +534,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "24461-24482")
 
         DocMarkdown(#"""
         The calls still end where they did. `NamespaceContext` and
@@ -492,6 +552,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "24483-24493")
 
         DocMarkdown(#"""
         No source outside the package's tests constructs a
@@ -500,6 +562,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "24494-24496")
 
         DocMarkdown(#"""
         The cursor of a snapshot answered from the record chain counts
@@ -510,6 +574,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "24497-24501")
 
         DocMarkdown(#"""
         §20.5: no object here stands for a node of a file-system server;
@@ -517,6 +583,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "24502-24503")
 
         DocMarkdown(#"""
         The specification named no `Watch` in §20.4 or §20.5 until this
@@ -527,6 +595,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "24504-24508")
 
         DocMarkdown(#"""
         Folded at 4111 (the change of 3999; read, tests not run), §20.4: the
@@ -546,6 +616,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "24509-24522")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 4484 (last at 2557).
@@ -559,6 +631,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "24523-24530")
 
         DocMarkdown(#"""
         §20.1 ("Storage drivers (NVMe, UFS, virtio-blk, USB mass storage)
@@ -578,6 +652,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "24531-24544")
 
         DocMarkdown(#"""
         **Gap, §20.1 ("one ring pair per hardware queue", as corrected by
@@ -593,6 +669,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "24545-24554")
 
         DocMarkdown(#"""
         **Gap, §20.1 ("zone operations on zoned devices, and atomic writes
@@ -615,6 +693,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "24555-24571")
 
         DocMarkdown(#"""
         §20.1 ("The block layer issues reads, writes, flushes,
@@ -635,6 +715,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "24572-24586")
 
         DocMarkdown(#"""
         **Gap:** no kernel package issues a write-zeroes; ST-068 (f)
@@ -644,6 +726,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "24587-24590")
 
         DocMarkdown(#"""
         Read against its sources at 7724 (tests not run here); it
@@ -665,6 +749,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "24591-24606")
 
         DocMarkdown(#"""
         §20.2 ("`Background` I/O is throttled to a share of device
@@ -693,6 +779,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "24607-24629")
 
         DocMarkdown(#"""
         §20.2 target ("a `UserInteractive` 4 KiB read waits at most one
@@ -704,6 +792,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "24630-24635")
 
         DocMarkdown(#"""
         §20.3 rules 1 to 3: unchanged. `programWrappedKey`
@@ -719,6 +809,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "24636-24645")
 
         DocMarkdown(#"""
         §20.4 ("A `Watch` is made from a `Node` handle under that handle's
@@ -735,6 +827,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "24646-24656")
 
         DocMarkdown(#"""
         §20.5, the kernel side, not described in this entry before:
@@ -747,6 +841,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "24657-24663")
 
         DocMarkdown(#"""
         Folded here (ST-065, ST-066): the kernel presents a server's
@@ -795,6 +891,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "24664-24706")
 
         DocMarkdown(#"""
         Folded here (ST-067): "and caches their data in memory objects".
@@ -813,6 +911,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "24707-24719")
 
         DocMarkdown(#"""
         No source outside tests constructs an `FsRingSession`
@@ -820,6 +920,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "24720-24721")
 
         DocMarkdown(#"""
         The servers (`TarwinReadOnlyFS/Server.swift:68` to `:117`) answer
@@ -833,6 +935,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "24722-24729")
 
         DocMarkdown(#"""
         FAT removable media can be written since ST-069:
@@ -851,6 +955,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "24730-24742")
 
         DocMarkdown(#"""
         exFAT removable media can be written since ST-070:
@@ -875,6 +981,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 3)
             .docAttribute("audit-list-level", "2")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "24743-24761")
 
         DocMarkdown(#"""
         Folded at 11219 (ST-071 and ST-072, the change of 11189; read,
@@ -905,6 +1013,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "24762-24786")
 
         DocMarkdown(#"""
         The specification was corrected here: §20.1 said "block rings, one
@@ -913,6 +1023,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "24787-24789")
 
         DocMarkdown(#"""
         Folded at 12129 (ST-076, the change of 12026; read, tests not run),
@@ -928,6 +1040,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "24791-24800")
 
         DocMarkdown(#"""
         Folded at 13273 (ST-078, the change of 13273; read, tests not run),
@@ -953,6 +1067,8 @@ enum Section20StorageAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "24802-24821")
 
     }
 }

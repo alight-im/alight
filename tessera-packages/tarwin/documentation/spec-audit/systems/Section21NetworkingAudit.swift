@@ -11,7 +11,7 @@ enum Section21NetworkingAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 24823–25972. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 24823–25972. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "24823-25972")
@@ -34,6 +34,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "24825-24835")
 
         DocMarkdown(#"""
         Folded at 16204 (the changes of 16163 and 16196; read, not run), §21.4 and
@@ -48,6 +50,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "24837-24845")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15930, 15931, 15944, 15949 and 15964; read,
@@ -62,6 +66,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "24847-24855")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15795; read, not run), §21 with
@@ -77,6 +83,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "24857-24866")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15762, NET-103; read, not run),
@@ -95,6 +103,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "24868-24880")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15766, under the TCP-001 storage
@@ -113,6 +123,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "24882-24894")
 
         DocMarkdown(#"""
         Folded at 15710 (the changes of 15626, 15650, 15658 and 15683; read,
@@ -132,6 +144,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "24897-24910")
 
         DocMarkdown(#"""
         Folded at 15526 (the change of 15436; read, not run), §21. tarwin-net
@@ -144,6 +158,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "24912-24918")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15398; read, not run), §21.1 and
@@ -157,6 +173,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "24920-24927")
 
         DocMarkdown(#"""
         Folded at 15319 (the changes of 15266 and 15267, NET-099; read, not
@@ -181,6 +199,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "24929-24947")
 
         DocMarkdown(#"""
         Folded at 15225 (the change of 15158, DV-141; read, not run), §21.4.
@@ -198,6 +218,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "24950-24961")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14921, NET-097; read, not run): a TCP
@@ -212,6 +234,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "24963-24971")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14797, FZ-044; read, not run): the fuzz
@@ -230,6 +254,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "24974-24986")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14756, DV-139; read, not run): the
@@ -248,6 +274,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "24987-24999")
 
         DocMarkdown(#"""
         Folded at 14737 (the changes of 14597 and 14702, NET-095 and NET-096;
@@ -279,6 +307,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "25002-25027")
 
         DocMarkdown(#"""
         Folded at 14096 (the change of 14059, DV-135; read, not run), §21.4's
@@ -297,6 +327,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "25029-25041")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13793, NET-090; read, not run), §21.1's
@@ -315,6 +347,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "25043-25055")
 
         DocMarkdown(#"""
         Folded at 13693 (the change of 13668, DV-133; read, not run), §21.4's
@@ -335,6 +369,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "25057-25071")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13360, 13434, 13528 and 13531; read, not
@@ -351,6 +387,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "25073-25083")
 
         DocMarkdown(#"""
         §21.1: SACK, RACK, AccECN, congestion controls, neighbor discovery and
@@ -359,24 +397,32 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "25085-25087")
 
         DocMarkdown(#"""
         §21.2: registered receive buffers `Receive.swift:36`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "25088-25088")
 
         DocMarkdown(#"""
         §21.3 rule 1: entitlement checks `NetWorker.swift:445`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "25089-25089")
 
         DocMarkdown(#"""
         §21.5: departure-time queueing `InterfaceTx.swift:112`.
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "25090-25090")
 
         DocMarkdown(#"""
         §21.3 rule 2: per-application interface policy
@@ -386,6 +432,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "25091-25094")
 
         DocMarkdown(#"""
         §21.2 zero-copy stream send: large stream spans transmit from pinned
@@ -393,6 +441,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "25095-25096")
 
         DocMarkdown(#"""
         Gaps: the hosted composition does not yet supply
@@ -415,6 +465,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "25097-25113")
 
         DocMarkdown(#"""
         Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
@@ -429,6 +481,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "25114-25122")
 
         DocMarkdown(#"""
         `NetInterface.swift:163` (`rssIndirection: [Int]?`) is one of the
@@ -437,6 +491,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "25123-25125")
 
         DocMarkdown(#"""
         At 2645 (NET-042, landed at 2626), §21.4 ("one ring pair per hardware
@@ -453,6 +509,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "25126-25136")
 
         DocMarkdown(#"""
         At 2557 (NET-038, landed at 2553) the gate
@@ -462,6 +520,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "25137-25140")
 
         DocMarkdown(#"""
         Closed at 2693 (NET-044, see the re-read at 2695 below). §21.5
@@ -479,6 +539,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "25141-25152")
 
         DocMarkdown(#"""
         At 2594 (NET-040, landed at 2578), §21.1 ("The kernel implements IPv6
@@ -494,6 +556,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "25153-25162")
 
         DocMarkdown(#"""
         At 2620 (NET-041, landed at 2617), §21.1 ("neighbor discovery and
@@ -511,6 +575,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "25163-25174")
 
         DocMarkdown(#"""
         At 2662 (NET-043), §21.3 rule 3 with §27.3 and §8.2: a packet-filter
@@ -525,12 +591,16 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "25176-25184")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2695, with the change of 2693 (NET-044).
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "25186-25186")
 
         DocMarkdown(#"""
         §21.5 ("Endpoint traffic carries the QoS of the thread that created
@@ -554,6 +624,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "25187-25204")
 
         DocMarkdown(#"""
         §21.5 ("pacing from departure times set by congestion control,
@@ -577,6 +649,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "25205-25222")
 
         DocMarkdown(#"""
         §21.5 ("fair queuing per flow") against the workspace rule that no
@@ -595,6 +669,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "25223-25235")
 
         DocMarkdown(#"""
         §21.1: TCP timestamps and window scaling are negotiated in
@@ -607,6 +683,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "25236-25242")
 
         DocMarkdown(#"""
         §21.3 rule 1: the bits are `NetWorker.networkClient`, `networkServer`
@@ -617,6 +695,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "25243-25247")
 
         DocMarkdown(#"""
         §21.3 rule 2 ("which interfaces an application may use"): a worker
@@ -628,6 +708,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "25248-25253")
 
         DocMarkdown(#"""
         §21.4: `InterfaceKind` has two cases, `hardware` and `loopback`
@@ -640,6 +722,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "25254-25260")
 
         DocMarkdown(#"""
         `check-kernel-profile.sh:13` names 33 of the module's 75 files at
@@ -647,6 +731,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "25261-25262")
 
         DocMarkdown(#"""
         §21.6: still unmeasured; the three targets need a kernel that runs
@@ -654,6 +740,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "25263-25264")
 
         DocMarkdown(#"""
         At 2721, §21.1 (the stack in the kernel) against §34.2: a segment for
@@ -668,6 +756,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "25265-25273")
 
         DocMarkdown(#"""
         At 2839, the change of 2829 (NET-046), §21.1 (MPTCP) against §8.1
@@ -683,6 +773,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "25275-25284")
 
         DocMarkdown(#"""
         Folded at 3028 (NET-048, the change of 2974; read, the script not
@@ -696,6 +788,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "25285-25292")
 
         DocMarkdown(#"""
         Folded at 3525 (NET-049, the change of 3087; read, the script not
@@ -712,6 +806,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "25293-25303")
 
         DocMarkdown(#"""
         Folded at 4111 (NET-050 and NET-051, the change of 3950; read, tests
@@ -732,6 +828,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "25304-25318")
 
         DocMarkdown(#"""
         §21.4 at 4400, found by the fuzzer (FZ-021, the change of 4349; read
@@ -753,6 +851,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "25320-25335")
 
         DocMarkdown(#"""
         Folded at 4705 (NET-053, the change of 4635; read, tests not run),
@@ -770,6 +870,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "51")
+            .docAttribute("audit-node-source-lines", "25337-25348")
 
         DocMarkdown(#"""
         Folded at 4824 (NET-054, the change of 4770; read, tests not run),
@@ -786,6 +888,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "52")
+            .docAttribute("audit-node-source-lines", "25349-25359")
 
         DocMarkdown(#"""
         Folded at 5046 (NET-055, the change of 4961; read, tests not run),
@@ -807,6 +911,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "53")
+            .docAttribute("audit-node-source-lines", "25360-25375")
 
         DocMarkdown(#"""
         Folded at 5719 (NET-056, the change of 5700; read, tests not run),
@@ -832,6 +938,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "54")
+            .docAttribute("audit-node-source-lines", "25377-25396")
 
         DocMarkdown(#"""
         Re-read at 5751, clause by clause, caller by caller (last re-read at
@@ -850,6 +958,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "55")
+            .docAttribute("audit-node-source-lines", "25397-25409")
 
         DocMarkdown(#"""
         §21.1 "TCP (RFC 9293 with SACK, timestamps, window scaling,
@@ -869,6 +979,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "56")
+            .docAttribute("audit-node-source-lines", "25410-25423")
 
         DocMarkdown(#"""
         §21.1 "UDP with segmentation and receive offload in both
@@ -895,6 +1007,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "57")
+            .docAttribute("audit-node-source-lines", "25424-25444")
 
         DocMarkdown(#"""
         §21.1 last sentence, "DHCPv4 and DHCPv6 clients, DNS, TLS, QUIC and
@@ -906,6 +1020,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "58")
+            .docAttribute("audit-node-source-lines", "25445-25450")
 
         DocMarkdown(#"""
         §21.2 "`Endpoint` objects (LibTessera.md section 15) are the
@@ -921,6 +1037,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "59")
+            .docAttribute("audit-node-source-lines", "25451-25460")
 
         DocMarkdown(#"""
         §21.2 "Operations are submitted through port rings." **Gap that
@@ -946,6 +1064,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "60")
+            .docAttribute("audit-node-source-lines", "25461-25480")
 
         DocMarkdown(#"""
         §21.2 "Sends of large buffers pin pages and transmit without
@@ -958,6 +1078,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "61")
+            .docAttribute("audit-node-source-lines", "25481-25487")
 
         DocMarkdown(#"""
         §21.2 "receives may use buffers registered in advance, which the
@@ -970,6 +1092,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "62")
+            .docAttribute("audit-node-source-lines", "25488-25494")
 
         DocMarkdown(#"""
         §21.3 rule 1. The four entitlement bits match
@@ -988,6 +1112,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "63")
+            .docAttribute("audit-node-source-lines", "25495-25507")
 
         DocMarkdown(#"""
         §21.3 rule 2 "The network service, holding the `Network` resource,
@@ -1004,6 +1130,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "64")
+            .docAttribute("audit-node-source-lines", "25508-25518")
 
         DocMarkdown(#"""
         §21.3 rule 3 "VPN applications with `tessera.network.vpn` receive
@@ -1018,6 +1146,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "65")
+            .docAttribute("audit-node-source-lines", "25519-25527")
 
         DocMarkdown(#"""
         §21.4. No program registers an interface from a driver: no source
@@ -1031,6 +1161,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "66")
+            .docAttribute("audit-node-source-lines", "25528-25535")
 
         DocMarkdown(#"""
         §21.5. `EndpointIoCalls.swift:105` still refuses send flag bit 2
@@ -1040,6 +1172,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "67")
+            .docAttribute("audit-node-source-lines", "25536-25539")
 
         DocMarkdown(#"""
         §21.6. No target of the table is measured on a reference machine
@@ -1048,6 +1182,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "68")
+            .docAttribute("audit-node-source-lines", "25540-25542")
 
         DocMarkdown(#"""
         Folded at 6370 (NET-057, the change of 6213; read, `MessageRing`
@@ -1069,6 +1205,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "69")
+            .docAttribute("audit-node-source-lines", "25543-25558")
 
         DocMarkdown(#"""
         Folded at 6511 (NET-058, the change of 6400; read, tests not run),
@@ -1090,6 +1228,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "70")
+            .docAttribute("audit-node-source-lines", "25559-25574")
 
         DocMarkdown(#"""
         Folded at 7266 (NET-061 and NET-062, the changes of 7073 and 7146;
@@ -1100,6 +1240,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "71")
+            .docAttribute("audit-node-source-lines", "25576-25580")
 
         DocMarkdown(#"""
         The VPN mechanism has fixed forms in `Tunnel.swift`.
@@ -1118,6 +1260,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "72")
+            .docAttribute("audit-node-source-lines", "25581-25593")
 
         DocMarkdown(#"""
         A stream's untransmitted payload is `TcpOutputRing`
@@ -1129,6 +1273,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "73")
+            .docAttribute("audit-node-source-lines", "25594-25599")
 
         DocMarkdown(#"""
         `tarwin-net/check-kernel-profile.sh:14` now names 50 of the
@@ -1140,6 +1286,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "74")
+            .docAttribute("audit-node-source-lines", "25600-25605")
 
         DocMarkdown(#"""
         **Gaps that stand.** The users of the three forms are unconverted
@@ -1162,6 +1310,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "75")
+            .docAttribute("audit-node-source-lines", "25606-25622")
 
         DocMarkdown(#"""
         Folded at 7724 (NET-063, the change of 7561;
@@ -1177,6 +1327,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "76")
+            .docAttribute("audit-node-source-lines", "25624-25633")
 
         DocMarkdown(#"""
         `tarwin-net/check-kernel-profile.sh:14` now names 51 of the
@@ -1186,6 +1338,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "77")
+            .docAttribute("audit-node-source-lines", "25634-25637")
 
         DocMarkdown(#"""
         **Standing:** the connection does not use the ring.
@@ -1197,6 +1351,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "78")
+            .docAttribute("audit-node-source-lines", "25638-25643")
 
         DocMarkdown(#"""
         Folded at 7912 (NET-064, the change of 7890; read, tests run), §21.1
@@ -1214,12 +1370,16 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "79")
+            .docAttribute("audit-node-source-lines", "25645-25656")
 
         DocMarkdown(#"""
         Run here: `TcpPathTests` (12 passed).
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "80")
+            .docAttribute("audit-node-source-lines", "25657-25657")
 
         DocMarkdown(#"""
         **Standing:** the array-returning `encode`, `tcpTimestamp` and
@@ -1230,6 +1390,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "81")
+            .docAttribute("audit-node-source-lines", "25658-25662")
 
         DocMarkdown(#"""
         Folded at 8240 (NET-065, the change of 8156; read, tests run), §21.1
@@ -1249,6 +1411,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "82")
+            .docAttribute("audit-node-source-lines", "25664-25677")
 
         DocMarkdown(#"""
         Run here: `MpMappingRingTests` (11 passed, among them agreement
@@ -1258,6 +1422,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "83")
+            .docAttribute("audit-node-source-lines", "25678-25681")
 
         DocMarkdown(#"""
         **Standing:** the connection holds the ring through
@@ -1271,6 +1437,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "84")
+            .docAttribute("audit-node-source-lines", "25682-25689")
 
         DocMarkdown(#"""
         Folded at 9032 (NET-066 and NET-067, the change of 8701; read),
@@ -1287,6 +1455,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "85")
+            .docAttribute("audit-node-source-lines", "25691-25701")
 
         DocMarkdown(#"""
         **Gap that stands.** `TcpConnection` still uses the growing forms
@@ -1298,6 +1468,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "86")
+            .docAttribute("audit-node-source-lines", "25702-25707")
 
         DocMarkdown(#"""
         Folded at 9247 (NET-068, the change of 9118; read), §21 with §8.1
@@ -1317,6 +1489,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "87")
+            .docAttribute("audit-node-source-lines", "25708-25721")
 
         DocMarkdown(#"""
         **Gap that stands.** `TcpOptionSpace` is compiled by
@@ -1329,6 +1503,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "88")
+            .docAttribute("audit-node-source-lines", "25722-25728")
 
         DocMarkdown(#"""
         Folded at 9418 (NET-069, the change of 9396; read, not run), §21
@@ -1344,6 +1520,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "89")
+            .docAttribute("audit-node-source-lines", "25729-25738")
 
         DocMarkdown(#"""
         **What stands**, by the row's own words: `TcpSegmentScratch` is
@@ -1355,6 +1533,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "90")
+            .docAttribute("audit-node-source-lines", "25739-25744")
 
         DocMarkdown(#"""
         Folded at 9598 (NET-070, the change of 9583; read,
@@ -1369,6 +1549,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "91")
+            .docAttribute("audit-node-source-lines", "25745-25753")
 
         DocMarkdown(#"""
         **What stands**, read here and in the row's words:
@@ -1382,6 +1564,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "92")
+            .docAttribute("audit-node-source-lines", "25754-25761")
 
         DocMarkdown(#"""
         Folded at 10423 (NET-071 and NET-072, the change of 10408; read, not
@@ -1404,6 +1588,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "93")
+            .docAttribute("audit-node-source-lines", "25762-25778")
 
         DocMarkdown(#"""
         Folded at 10557 (NET-073 and NET-074, which landed with the change
@@ -1426,6 +1612,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "94")
+            .docAttribute("audit-node-source-lines", "25780-25796")
 
         DocMarkdown(#"""
         Folded at 10557 (NET-075, the change of 10516; read,
@@ -1441,6 +1629,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "95")
+            .docAttribute("audit-node-source-lines", "25797-25806")
 
         DocMarkdown(#"""
         Folded at 11219 (NET-076, the change of 11176; read, not run),
@@ -1463,6 +1653,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "96")
+            .docAttribute("audit-node-source-lines", "25808-25824")
 
         DocMarkdown(#"""
         Folded at 11264 (NET-077, the change of 11254; read, not run), the
@@ -1476,6 +1668,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "97")
+            .docAttribute("audit-node-source-lines", "25826-25833")
 
         DocMarkdown(#"""
         Folded at 11387 (NET-078, the change of 11345, and the `tcp-stream`
@@ -1499,6 +1693,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "98")
+            .docAttribute("audit-node-source-lines", "25835-25852")
 
         DocMarkdown(#"""
         Folded at 12129 (NET-080, the change of 12070; `TcpReferenceReleaseTableTests`
@@ -1518,6 +1714,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "99")
+            .docAttribute("audit-node-source-lines", "25854-25867")
 
         DocMarkdown(#"""
         Folded at 12609 (the change of 12592; read, the networking tests not
@@ -1537,6 +1735,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "100")
+            .docAttribute("audit-node-source-lines", "25869-25882")
 
         DocMarkdown(#"""
         Folded at 12654 (the change of 12638; read, tests not run), §21's
@@ -1551,6 +1751,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "101")
+            .docAttribute("audit-node-source-lines", "25884-25892")
 
         DocMarkdown(#"""
         Folded at 13079 (NET-084 and DV-130, the changes of 13076 and 13077;
@@ -1578,6 +1780,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "102")
+            .docAttribute("audit-node-source-lines", "25894-25915")
 
         DocMarkdown(#"""
         Folded at 13253 (the change of 13253; read, tests not run), the kernel
@@ -1598,6 +1802,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "103")
+            .docAttribute("audit-node-source-lines", "25917-25931")
 
         DocMarkdown(#"""
         Folded at 13262 (DV-131, the change of 13262; read, tests not run),
@@ -1617,6 +1823,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "104")
+            .docAttribute("audit-node-source-lines", "25932-25945")
 
         DocMarkdown(#"""
         Folded at 15123 (FZ-042 and FZ-043, the changes of 14611 and 14672;
@@ -1635,6 +1843,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "105")
+            .docAttribute("audit-node-source-lines", "25947-25959")
 
         DocMarkdown(#"""
         Folded at 15123 (the packetdrill Fast Open change of 14754; read, not
@@ -1653,6 +1863,8 @@ enum Section21NetworkingAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "106")
+            .docAttribute("audit-node-source-lines", "25960-25972")
 
     }
 }

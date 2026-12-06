@@ -66,7 +66,12 @@ final class JobTablePerformanceTests: XCTestCase {
           random ^= random >> 7
           random ^= random << 17
           let id = 1 + random % 1800
-          if table.policy(of: id) == nil || !table.canCreateThread(in: id, existingThreadsInProcess: 0) {
+          if table.policy(of: id) == nil || table.cpuTime(of: id) == nil
+            || table.jobInformation(of: id) == nil
+            || !table.canCreateThread(in: id, existingThreadsInProcess: 0)
+            || !table.chargeKernelMemory(in: id, bytes: 1)
+            || !table.unchargeKernelMemory(in: id, bytes: 1)
+          {
             failed = true
           }
         }

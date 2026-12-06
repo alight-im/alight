@@ -11,7 +11,7 @@ enum Section25SecurityAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29104. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29104. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "28313-29104")
@@ -34,6 +34,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "28315-28325")
 
         DocMarkdown(#"""
         Folded at 16161 (the changes of 15945, 16007, 16118 and 16145; read, not
@@ -49,6 +51,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "28327-28336")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15768, SE-070; read, not run),
@@ -66,6 +70,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "28338-28349")
 
         DocMarkdown(#"""
         Folded at 15783 (the change of 15781, LT-069; read, not run),
@@ -80,6 +86,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "28351-28359")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15684; read, not run), §25.
@@ -92,6 +100,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "28361-28367")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15375; read, not run), §25.1 and
@@ -109,6 +119,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "28369-28380")
 
         DocMarkdown(#"""
         Folded at 14948 (the change of 14926; read, not run): page-table entry
@@ -120,6 +132,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "28382-28387")
 
         DocMarkdown(#"""
         Folded at 14905 (the change of 14804, AC-048; read, not run): the
@@ -136,6 +150,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "28389-28399")
 
         DocMarkdown(#"""
         Folded at 14593 (the change of 14571, SE-067; read, not run), §25.1
@@ -155,6 +171,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "28402-28415")
 
         DocMarkdown(#"""
         Folded at 13568 (the changes of 13330 and 13394, GP-073; section 22's
@@ -167,6 +185,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "28417-28423")
 
         DocMarkdown(#"""
         §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
@@ -225,6 +245,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "28425-28477")
 
         DocMarkdown(#"""
         Folded at 5046 (AH-049, the change of 5006; read, tests not run),
@@ -253,6 +275,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "28478-28500")
 
         DocMarkdown(#"""
         §25.3: page-in verification
@@ -261,6 +285,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "28501-28503")
 
         DocMarkdown(#"""
         Corrected at 2839 (TW-038): §25.4 now lists `tessera.power.wake` and
@@ -284,6 +310,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "28504-28521")
 
         DocMarkdown(#"""
         §25.4 by entitlement, read at 2494: the signed note becomes a mask in
@@ -329,6 +357,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "28522-28561")
 
         DocMarkdown(#"""
         §25.5: installation kind, developer mode and debug image in the
@@ -338,6 +368,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "28562-28565")
 
         DocMarkdown(#"""
         §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`;
@@ -350,6 +382,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "28566-28572")
 
         DocMarkdown(#"""
         §25.8: prediction barrier on process switch
@@ -372,6 +406,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "28573-28589")
 
         DocMarkdown(#"""
         §25.2, §34.1 "Security" on target:
@@ -389,6 +425,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "28590-28601")
 
         DocMarkdown(#"""
         §25.8 "no kernel data accessed speculatively from user-controlled indices
@@ -406,6 +444,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "28602-28613")
 
         DocMarkdown(#"""
         §34.1 "speculative-execution test suites per CPU model":
@@ -429,6 +469,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "28614-28631")
 
         DocMarkdown(#"""
         Gaps: no kernel path yet keeps its state in the protected records of
@@ -455,6 +497,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "28632-28652")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 3633. Searches were
@@ -464,6 +508,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "28654-28657")
 
         DocMarkdown(#"""
         §25.2, row "Heap and stack safety" ("stack protector"): the last
@@ -485,6 +531,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "28658-28673")
 
         DocMarkdown(#"""
         §25.2.1 and §25.4: `KernelProtectedData` is still constructed only
@@ -511,6 +559,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "28674-28694")
 
         DocMarkdown(#"""
         §25.4, the decisions: `deadlineSchedulingPermitted`,
@@ -526,6 +576,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "28695-28704")
 
         DocMarkdown(#"""
         §25.3 rule 3, the trust-store table, was not cited above: it is
@@ -544,6 +596,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "28705-28717")
 
         DocMarkdown(#"""
         §25.8 "without masking": `speculationSafeIndex` has a third user,
@@ -556,6 +610,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "28718-28724")
 
         DocMarkdown(#"""
         **Gap, §25.6 and §25.7, new in this reading.** §25.7 has "Keys are
@@ -582,6 +638,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "28725-28745")
 
         DocMarkdown(#"""
         Everything else in the entries above was searched again and stands:
@@ -594,6 +652,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "28746-28752")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 10377 (sources only:
@@ -604,6 +664,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "28753-28757")
 
         DocMarkdown(#"""
         §25.8, changed: the statement of 3633 above that "no boot path
@@ -652,6 +714,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "28758-28800")
 
         DocMarkdown(#"""
         §25.8, stands: "Process to process: indirect-branch prediction
@@ -677,6 +741,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "28801-28820")
 
         DocMarkdown(#"""
         §25.2 and §25.2.1, stands with moved evidence: `KernelProtectedData`
@@ -704,6 +770,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "28821-28842")
 
         DocMarkdown(#"""
         Corrected: older text of this entry (the fold of LD-127) says the
@@ -720,6 +788,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "28843-28853")
 
         DocMarkdown(#"""
         §25.3: rule 1 to 3's decision `signerPermitted`
@@ -739,6 +809,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "28854-28867")
 
         DocMarkdown(#"""
         §25.4, changed in three ways, none of which closes a gap:
@@ -793,6 +865,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "28868-28916")
 
         DocMarkdown(#"""
         §25.4, new findings in the hosted kernel (the one composition where
@@ -827,6 +901,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "28917-28945")
 
         DocMarkdown(#"""
         §25.4, `tessera.hypervisor`: `admitGuest` takes the answer as two
@@ -837,6 +913,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "28946-28950")
 
         DocMarkdown(#"""
         §25.5 to §25.7, stands: the bootloader sets the boot information's
@@ -857,6 +935,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "28951-28965")
 
         DocMarkdown(#"""
         §25.1 and §25.9: no user or group identity and no superuser is
@@ -866,6 +946,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "28966-28969")
 
         DocMarkdown(#"""
         Run for this entry (`nice -n 10 swift test -j 2 --filter
@@ -878,6 +960,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "28970-28976")
 
         DocMarkdown(#"""
         Folded at 11421 (SE-063, the change of 11393; read, tests not run),
@@ -895,6 +979,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "28978-28989")
 
         DocMarkdown(#"""
         Folded at 12129 (FZ-033 and the rv64 probe, the changes of 12043 and
@@ -921,6 +1007,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "28991-29011")
 
         DocMarkdown(#"""
         Folded at 12537 (the change of 12468; `PageTableEntryValidationTests`
@@ -940,6 +1028,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "29013-29026")
 
         DocMarkdown(#"""
         Folded at 12750 (SE-065, the change of 12736; `KernelProtectedPageTableTests`
@@ -959,6 +1049,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "29028-29041")
 
         DocMarkdown(#"""
         Folded at 13079 (FZ-038, the change of 13078; read, not run), §25.3
@@ -976,6 +1068,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "29043-29054")
 
         DocMarkdown(#"""
         Folded at 13243 (SE-066, the change of 13243; read, tests not run),
@@ -996,6 +1090,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "29056-29070")
 
         DocMarkdown(#"""
         Folded at 15123 (SE-068, the change of 14773; read, tests not run),
@@ -1016,6 +1112,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "29072-29086")
 
         DocMarkdown(#"""
         Folded at 15123 (LD-155, the change of 14681; read, tests not run),
@@ -1039,6 +1137,8 @@ enum Section25SecurityAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "50")
+            .docAttribute("audit-node-source-lines", "29087-29104")
 
     }
 }

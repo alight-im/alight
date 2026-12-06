@@ -94,6 +94,13 @@ public struct ProcessTerminationContract: Equatable, Sendable {
   public var isTerminated: Bool { effects != nil }
   public var termination: ProcessTerminationEffects? { effects }
 
+  /// Whether the mandated termination effects have all committed. A claimed
+  /// process whose close, memory-release, observer or accounting step is still
+  /// pending is already dying at the execution boundary, but it is not yet the
+  /// fully terminated public state because observers and job accounting have
+  /// not necessarily seen the terminal edge.
+  public var terminationEffectsCommitted: Bool { commitProgress == .complete }
+
   /// Number of thread execution slots still counted as live process
   /// membership. A death claim withdraws all remaining membership atomically
   /// even while condemned threads still owe execution safe points; before that

@@ -11,7 +11,7 @@ enum Section27ProbesAudit {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30035–30594. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs; parent continuation indentation is structural metadata rather than whitespace that extraction can normalise away. Every payload node carries one-based `audit-node-index` and exact `audit-node-source-lines` provenance metadata. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 30035–30594. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "30035-30594")
@@ -31,6 +31,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "1")
+            .docAttribute("audit-node-source-lines", "30037-30044")
 
         DocMarkdown(#"""
         Folded at 15879 (the change of 15785, PR-060; read, not run), §27.4
@@ -49,6 +51,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "2")
+            .docAttribute("audit-node-source-lines", "30046-30058")
 
         DocMarkdown(#"""
         Folded at 15710 (the change of 15670; read, not run), §27.4 with
@@ -63,6 +67,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "3")
+            .docAttribute("audit-node-source-lines", "30060-30068")
 
         DocMarkdown(#"""
         Folded at 15557 (the change of 15527; read, not run), §27. The new
@@ -75,6 +81,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "4")
+            .docAttribute("audit-node-source-lines", "30070-30076")
 
         DocMarkdown(#"""
         Folded at 15432 (the change of 15394; read, not run), §27.2. Probe
@@ -89,6 +97,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "5")
+            .docAttribute("audit-node-source-lines", "30078-30086")
 
         DocMarkdown(#"""
         Folded at 14096 (the change of 14050, OB-097; read, not run):
@@ -107,6 +117,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "6")
+            .docAttribute("audit-node-source-lines", "30088-30100")
 
         DocMarkdown(#"""
         Folded at 13808 (the change of 13786, OB-093; read, not run), §27.2
@@ -123,6 +135,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "7")
+            .docAttribute("audit-node-source-lines", "30102-30112")
 
         DocMarkdown(#"""
         Folded at 13659 (the change of 13610, AC-047; read, not run), §27.4
@@ -137,6 +151,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "8")
+            .docAttribute("audit-node-source-lines", "30114-30122")
 
         DocMarkdown(#"""
         §27.2: budget `tarwin-probe/compiler/Sources/ProbeAnalysis/Analyze.swift:139`.
@@ -150,6 +166,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "9")
+            .docAttribute("audit-node-source-lines", "30124-30131")
 
         DocMarkdown(#"""
         §27.1/§27.2 front end: `tarwin-probe/compiler/Sources/ProbeFrontend`
@@ -163,6 +181,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "10")
+            .docAttribute("audit-node-source-lines", "30132-30139")
 
         DocMarkdown(#"""
         §27.4 rule 1 linking and §27.2 rule 4 helpers: `linkProbeObject`
@@ -186,6 +206,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "11")
+            .docAttribute("audit-node-source-lines", "30140-30157")
 
         DocMarkdown(#"""
         Scheduler events: `tarwin-sched` raises every committed switch, wake-up
@@ -198,6 +220,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "12")
+            .docAttribute("audit-node-source-lines", "30158-30164")
 
         DocMarkdown(#"""
         Block and file events: `tarwin-block` raises every request that reached a
@@ -211,6 +235,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "13")
+            .docAttribute("audit-node-source-lines", "30165-30172")
 
         DocMarkdown(#"""
         Observation points: `KernelObserver`
@@ -237,6 +263,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "14")
+            .docAttribute("audit-node-source-lines", "30173-30193")
 
         DocMarkdown(#"""
         Network filters: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
@@ -253,6 +281,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "15")
+            .docAttribute("audit-node-source-lines", "30194-30204")
 
         DocMarkdown(#"""
         **Gap:** the callers of `tarwin-object`'s handle table and of
@@ -263,6 +293,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "16")
+            .docAttribute("audit-node-source-lines", "30205-30209")
 
         DocMarkdown(#"""
         Re-read clause by clause at 2645. The entries above stand (the
@@ -273,6 +305,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "17")
+            .docAttribute("audit-node-source-lines", "30210-30214")
 
         DocMarkdown(#"""
         §27.3, rows "Tracepoint", "Function entry and exit" and "Security
@@ -289,6 +323,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "18")
+            .docAttribute("audit-node-source-lines", "30215-30225")
 
         DocMarkdown(#"""
         §27.2 rule 3 ("created as kernel objects with fixed capacities"):
@@ -303,6 +339,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "19")
+            .docAttribute("audit-node-source-lines", "30226-30234")
 
         DocMarkdown(#"""
         §27.4 rule 1 ("The compile service verifies ... compiles ... and
@@ -314,6 +352,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "20")
+            .docAttribute("audit-node-source-lines", "30235-30240")
 
         DocMarkdown(#"""
         §27.4 rule 2 ("Attaching a probe requires the `Probe` resource ...
@@ -331,6 +371,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "21")
+            .docAttribute("audit-node-source-lines", "30241-30252")
 
         DocMarkdown(#"""
         §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"): not
@@ -340,6 +382,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "22")
+            .docAttribute("audit-node-source-lines", "30253-30256")
 
         DocMarkdown(#"""
         Folded at 3525 (PR-044 and PR-045, the change of 3086; read, not
@@ -348,6 +392,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "23")
+            .docAttribute("audit-node-source-lines", "30257-30259")
 
         DocMarkdown(#"""
         §27.4 rule 1 ("under the kernel profile's code model and
@@ -362,6 +408,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "24")
+            .docAttribute("audit-node-source-lines", "30260-30268")
 
         DocMarkdown(#"""
         A probe that traps (the specification has no rule for it: §27.2
@@ -377,6 +425,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "25")
+            .docAttribute("audit-node-source-lines", "30269-30278")
 
         DocMarkdown(#"""
         §27.4 rule 1: `tarwin-probe-build`
@@ -388,6 +438,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "26")
+            .docAttribute("audit-node-source-lines", "30279-30284")
 
         DocMarkdown(#"""
         **Gaps that stand:** no architecture port's trap handler calls
@@ -404,6 +456,8 @@ enum Section27ProbesAudit {
         results, not time.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "27")
+            .docAttribute("audit-node-source-lines", "30285-30296")
 
         DocMarkdown(#"""
         PR-046 (the dispatcher): what a composition needs between a hook
@@ -430,6 +484,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "28")
+            .docAttribute("audit-node-source-lines", "30297-30317")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 3633. No gap closed
@@ -462,6 +518,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "29")
+            .docAttribute("audit-node-source-lines", "30319-30345")
 
         DocMarkdown(#"""
         Folded at 6700 (PR-047, the change of 6642; read; the run of
@@ -481,6 +539,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "30")
+            .docAttribute("audit-node-source-lines", "30347-30360")
 
         DocMarkdown(#"""
         Closed in part, the PR-046 entry above ("no architecture port and
@@ -494,6 +554,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "31")
+            .docAttribute("audit-node-source-lines", "30361-30368")
 
         DocMarkdown(#"""
         **Gaps that stand,** stated by the guest's README
@@ -511,6 +573,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "32")
+            .docAttribute("audit-node-source-lines", "30369-30380")
 
         DocMarkdown(#"""
         PR-047 is a row of `tarwin-probe/decisions.md` (`:46`) and not of
@@ -518,6 +582,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "33")
+            .docAttribute("audit-node-source-lines", "30381-30382")
 
         DocMarkdown(#"""
         Run here at 6700 on QEMU 6.2 (`sh conformance/check-probes-guest.sh`):
@@ -528,6 +594,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "34")
+            .docAttribute("audit-node-source-lines", "30383-30387")
 
         DocMarkdown(#"""
         Folded at 9247 (PR-048 to PR-050, the change of 9246; read), §27.4
@@ -553,6 +621,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "35")
+            .docAttribute("audit-node-source-lines", "30388-30407")
 
         DocMarkdown(#"""
         Not in the specification, chosen by PR-048 to PR-050: the seven
@@ -572,6 +642,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "36")
+            .docAttribute("audit-node-source-lines", "30408-30421")
 
         DocMarkdown(#"""
         **Gaps that stand.** `ProbeCallMachine`
@@ -592,6 +664,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "37")
+            .docAttribute("audit-node-source-lines", "30422-30436")
 
         DocMarkdown(#"""
         Folded at 9598 (LT-042, the change of 9528; read,
@@ -615,6 +689,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "38")
+            .docAttribute("audit-node-source-lines", "30437-30454")
 
         DocMarkdown(#"""
         Re-read clause by clause, caller by caller, at 10557 (last re-read
@@ -632,6 +708,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "39")
+            .docAttribute("audit-node-source-lines", "30456-30467")
 
         DocMarkdown(#"""
         §27.1 ("Probes are how Tarwin is extended at run time: there are
@@ -660,6 +738,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "40")
+            .docAttribute("audit-node-source-lines", "30468-30490")
 
         DocMarkdown(#"""
         §27.2 rule 2 ("a verified worst-case instruction count of at
@@ -677,6 +757,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "41")
+            .docAttribute("audit-node-source-lines", "30491-30502")
 
         DocMarkdown(#"""
         §27.2 rule 3 and §27.3, **new finding: a filter probe may touch
@@ -710,6 +792,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "42")
+            .docAttribute("audit-node-source-lines", "30503-30530")
 
         DocMarkdown(#"""
         §27.3, the eight rows: unchanged in the package (the eleven
@@ -725,6 +809,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "43")
+            .docAttribute("audit-node-source-lines", "30531-30540")
 
         DocMarkdown(#"""
         §27.4 rule 1 ("signs it with the device key in the probe role"):
@@ -735,6 +821,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "44")
+            .docAttribute("audit-node-source-lines", "30541-30545")
 
         DocMarkdown(#"""
         §27.4 rule 2 ("requires the `Probe` resource (held by the trace
@@ -747,6 +835,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "45")
+            .docAttribute("audit-node-source-lines", "30546-30552")
 
         DocMarkdown(#"""
         §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"):
@@ -767,11 +857,15 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
+            .docAttribute("audit-node-index", "46")
+            .docAttribute("audit-node-source-lines", "30553-30567")
 
         DocMarkdown(#"""
         The status stays Partial.
         """#)
             .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-node-index", "47")
+            .docAttribute("audit-node-source-lines", "30568-30568")
 
         DocMarkdown(#"""
         Folded at 13181 (PR-055, the change of 13181; read, tests not run),
@@ -794,6 +888,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "48")
+            .docAttribute("audit-node-source-lines", "30570-30586")
 
         DocMarkdown(#"""
         Folded at 15123 (FZ-042 and FZ-043, the changes of 14611 and 14672;
@@ -806,6 +902,8 @@ enum Section27ProbesAudit {
         """#)
             .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
+            .docAttribute("audit-node-index", "49")
+            .docAttribute("audit-node-source-lines", "30588-30594")
 
     }
 }
