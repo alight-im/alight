@@ -163,5 +163,15 @@ func limitVerdict(root: String, ref: Reference, key: String, collection: UUID) -
   guard let requirement = limitRequirements.first(where: { $0.key == key }),
     let health = limitHealth(root: root, ref: ref, key: key, collection: collection)
   else { return .missing }
-  return health.healthy(requirement) ? .passed : .missed
+  guard health.healthy(requirement) else { return .missed }
+  if ref.target == .physical {
+    // AC-027's “every processor of the machine” is the machine population
+    // sealed in the reference-ISA artifact, not a second number the limit
+    // capture may choose independently. A contradiction means the capture did
+    // not measure the machine population its own archive describes.
+    guard let machineProcessors = referenceLogicalCPUs(root: root, ref: ref, collection: collection)
+    else { return .missing }
+    guard health.machineProcessors == machineProcessors else { return .missed }
+  }
+  return .passed
 }

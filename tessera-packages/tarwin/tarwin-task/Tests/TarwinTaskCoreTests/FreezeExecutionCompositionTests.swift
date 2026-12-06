@@ -263,7 +263,7 @@ private func startFreezeTestThread(
     #expect(outcome == .stoppedByFreeze)
 
     guard case .claimed(let effects, let sweep) = lifecycle.terminateWithFreeze(
-      .killedWithManage, resources: freezeTestResources(), freeze: &freeze)
+      .killedWithManage, terminationCode: 0, resources: freezeTestResources(), freeze: &freeze)
     else {
       Issue.record("freeze-aware process termination was not claimed")
       return
@@ -311,7 +311,7 @@ private func startFreezeTestThread(
     #expect(outcome == .stoppedByTermination && stoppedLocation == .stoppedAtTerminalUserReturn)
 
     guard case .claimed(let effects, let sweep) = lifecycle.terminateWithFreeze(
-      .jobKilled, resources: freezeTestResources(), freeze: &freeze)
+      .jobKilled, terminationCode: 0, resources: freezeTestResources(), freeze: &freeze)
     else {
       Issue.record("job-kill termination was not claimed")
       return
@@ -371,7 +371,7 @@ private func startFreezeTestThread(
         }
         #expect(stopFailures == 0)
         guard case .claimed(_, let sweep) = lifecycle.terminateWithFreeze(
-          .processExit, resources: freezeTestResources(), freeze: &freeze)
+          .processExit, terminationCode: 77, resources: freezeTestResources(), freeze: &freeze)
         else {
           Issue.record("scale freeze termination was refused")
           return

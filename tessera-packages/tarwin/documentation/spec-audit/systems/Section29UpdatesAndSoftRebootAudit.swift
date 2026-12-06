@@ -15,6 +15,7 @@ enum Section29UpdatesAndSoftRebootAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "31493-32522")
+            .docAttribute("audit-source-sha256", "eca04111769493d4ccda43ad8710ed3325d8d83ddb9ed4ca05d3c64774d2fa77")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

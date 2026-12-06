@@ -46,6 +46,15 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   try original.write(to: artifact)
   #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
 
+  // A hard link is still a link: the artifact must be one immutable archived
+  // inode, not another name for laboratory-working bytes outside the receipt.
+  try FileManager.default.removeItem(at: artifact)
+  try FileManager.default.linkItem(atPath: outside.path, toPath: artifact.path)
+  #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+  try FileManager.default.removeItem(at: artifact)
+  try original.write(to: artifact)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
   let record = root.appendingPathComponent("board/reference/evidence.tsv")
   let exact = try String(contentsOf: record, encoding: .utf8)
   try exact.replacingOccurrences(of: "approved-inventory", with: "inventory").write(

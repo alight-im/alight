@@ -20,6 +20,7 @@ let package = Package(
     .package(path: "../../tarwin-time"),
     .package(name: "TarwinTimeDeep", path: "../../tarwin-time/deep"),
     .package(path: "../../kcore"),
+    .package(name: "TarwinSchedEnergy", path: "../energy"),
   ],
   targets: [
     .target(
@@ -29,6 +30,7 @@ let package = Package(
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
         .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinSchedEnergy", package: "TarwinSchedEnergy"),
       ],
       swiftSettings: [
         .strictMemorySafety(), .enableExperimentalFeature("RawLayout"),

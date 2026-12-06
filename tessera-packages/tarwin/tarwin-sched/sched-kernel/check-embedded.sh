@@ -50,10 +50,12 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
     compile_module TarwinTimeDeep tarwin-time/deep/Sources/TarwinTimeDeep
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
+    compile_module TarwinSchedEnergy tarwin-sched/energy/Sources/TarwinSchedEnergy \
+        -strict-memory-safety
     compile_module TarwinSchedKernel tarwin-sched/sched-kernel/Sources/TarwinSchedKernel \
         -strict-memory-safety
     compile_module TarwinSchedKernelCheck tarwin-sched/sched-kernel/check -strict-memory-safety
-    for module in TarwinSchedKernel TarwinSchedKernelCheck; do
+    for module in TarwinSchedEnergy TarwinSchedKernel TarwinSchedKernelCheck; do
         if grep -F 'StrictMemorySafety' "$dir/$module.log" >/dev/null; then
             cat "$dir/$module.log" >&2
             echo "$module ($target) has unsafe constructs not marked \`unsafe\`" >&2

@@ -156,7 +156,7 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 }
 
-@Test func performanceExecutionIdentityMustBePresentWellFormedAndV2() throws {
+@Test func performanceExecutionIdentityMustBePresentWellFormedAndV3() throws {
   let (root, ref, budget, collection) = try performanceFixture(key: "switch")
   defer { try? FileManager.default.removeItem(at: root) }
   try writeSeries(
@@ -175,7 +175,7 @@ private func writeSeries(
     .appendingPathComponent("tarwin-2.log")
   let text = try String(contentsOf: log, encoding: .utf8)
   try text.replacingOccurrences(
-    of: "tarwin-performance-health\tv2", with: "tarwin-performance-health\tv1"
+    of: "tarwin-performance-health\tv3", with: "tarwin-performance-health\tv2"
   ).write(to: log, atomically: true, encoding: .utf8)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
 
@@ -260,6 +260,51 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
 }
 
+@Test func performanceMachinePopulationIsBoundToReferenceISAEvidence() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "switch")
+  defer { try? FileManager.default.removeItem(at: root) }
+  try writeSeries(root: root, ref: ref, budget: budget, collection: collection, tarwin: 90, comparator: 100)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // A capture that names a different machine width contradicts the sealed
+  // all-core reference-ISA inventory even when every other method fact is
+  // internally consistent.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection, machineProcessors: 7)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 2, value: 90,
+    collection: collection)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // Recanonicalizing the ISA artifact around a four-processor machine is not
+  // a way to weaken already archived captures: the population is cross-bound,
+  // so the old eight-processor captures now contradict their own reference
+  // evidence. A missing feature artifact is missing evidence instead.
+  let artifact = root.appendingPathComponent("board/reference/reference-isa-features.tsv")
+  let exactISA = try String(contentsOf: artifact, encoding: .utf8)
+  try requiredReferenceISAFeatureEvidence(ref: ref, collection: collection, logicalCPUs: 4)
+    .write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try FileManager.default.removeItem(at: artifact)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+  try exactISA.write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // The width is a bounded positive machine population, not an unvalidated
+  // decimal field. Zero and a population beyond section 32 are method failure.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 3, value: 90,
+    collection: collection, machineProcessors: 0)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 3, value: 90,
+    collection: collection, machineProcessors: referenceMaximumLogicalCPUs + 1)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+}
+
 @Test func performanceScoringCoversTheCanonicalBudgetPopulationAtScale() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -289,8 +334,9 @@ private func writeSeries(
   let text = requiredDefinitions(ref, run: UUID())
   let rows = text.components(separatedBy: "\n").filter { $0.hasPrefix("performance-evidence\t") }
   #expect(rows.count == budgets(true).count)
-  #expect(rows.allSatisfy { $0.contains("tarwin-performance-health\tv2\t") })
+  #expect(rows.allSatisfy { $0.contains("tarwin-performance-health\tv3\t") })
   #expect(rows.allSatisfy { $0.contains("unique-execution-required") })
+  #expect(rows.allSatisfy { $0.contains("machine-processors-cross-bound") })
   let interactive = try #require(rows.first { $0.contains("interactive.wake-p99-us") })
   #expect(interactive.contains("p99-under-load"))
   #expect(interactive.contains("minimum-samples-100"))

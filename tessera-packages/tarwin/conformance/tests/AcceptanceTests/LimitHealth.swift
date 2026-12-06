@@ -126,6 +126,40 @@ private func limitFixture() throws -> (URL, Reference, UUID) {
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
 }
 
+@Test func physicalLimitConcurrencyUsesTheReferenceISAMachinePopulation() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(reference("physical\tx64\tboard\ttarwin-build\tlinux-build\tno\tno\tno\tvmx"))
+  let collection = UUID()
+  try writeReferenceEvidence(root: root, ref: ref, collection: collection)
+  let key = "limits.timers"
+
+  // The feature artifact fixture seals eight logical processors. A limit run
+  // claiming all eight ran together is the complete concurrent measurement;
+  // claiming a narrower machine contradicts the reference evidence even when
+  // the limit count itself is exact.
+  try makeLimitCapture(
+    root: root, ref: ref, key: key, collection: collection,
+    machineProcessors: "8", concurrentActors: "8")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: collection) == .passed)
+
+  try makeLimitCapture(
+    root: root, ref: ref, key: key, collection: collection,
+    machineProcessors: "7", concurrentActors: "7")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: collection) == .missed)
+
+  let artifact = root.appendingPathComponent("board/reference/reference-isa-features.tsv")
+  let exactISA = try String(contentsOf: artifact, encoding: .utf8)
+  try FileManager.default.removeItem(at: artifact)
+  try makeLimitCapture(
+    root: root, ref: ref, key: key, collection: collection,
+    machineProcessors: "8", concurrentActors: "8")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: collection) == .missing)
+  try exactISA.write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: collection) == .passed)
+}
+
 @Test func ringRangePassRequiresBothEndsRejectionOutsideAndANonPower() throws {
   let (root, ref, id) = try limitFixture()
   defer { try? FileManager.default.removeItem(at: root) }

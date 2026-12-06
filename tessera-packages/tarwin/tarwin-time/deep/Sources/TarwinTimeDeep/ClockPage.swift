@@ -49,6 +49,33 @@ public struct DeepTimePageClock: ~Copyable {
     resolution = scale / start.frequency + (scale % start.frequency == 0 ? 0 : 1)
   }
 
+  /// Publish a paravirtual machine's boot clock on a fresh page. The
+  /// synthetic counter domain makes the resolution exact: one tick is one
+  /// nanosecond, so no rounding is introduced anywhere in the publication.
+  /// `verificationCounter` is a synthetic counter sample at or after
+  /// `start.originCounter`, read through the boot lane on the boot CPU —
+  /// never a raw architectural word, which is not the clock's domain.
+  // Invariant: identical to the calibrated initializer's; the page and the
+  // clock object are pinned until every process mapping is destroyed.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    freshPage: UnsafeMutableRawBufferPointer, paravirtualStart start: DeepParavirtualClockStart,
+    clockResource: UInt64, powerResource: UInt64, verificationCounter: UInt64
+  ) {
+    guard
+      let published = unsafe PublishedClocks(
+        freshPage: freshPage, clock: start.clocks, clockResource: clockResource,
+        powerResource: powerResource),
+      let reader = unsafe TimePageReader(page: UnsafeRawBufferPointer(freshPage)),
+      reader.read(counter: { verificationCounter }) != nil
+    else { return nil }
+    self.published = consume published
+    self.reader = reader
+    unsafe page = UnsafeRawBufferPointer(freshPage)
+    frequency = start.frequency
+    resolution = start.resolution
+  }
+
   /// Read as a process does, without touching the writer or taking a clock
   /// lock. Nil while suspend is published or after sequence exhaustion.
   // Invariant: `page` is the pinned initialized time page the initializer

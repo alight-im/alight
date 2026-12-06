@@ -11,15 +11,15 @@ enum SpecAudit08TheSwiftKernelProfile {
             .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 14384–15421. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 14384–15421. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "14384-15421")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 17338 (the change of 17338, NET-114; read, not run), §8.1.
+        DocMarkdown(#"""
+        Folded at 17338 (the change of 17338, NET-114; read, not run), §8.1.
           `TcpListener` joins the allocation-free network compile set. Promotion
           memory is now supplied through a nonescaping composition factory rather
           than allocated by the listener, Fast Open authority is reduced to
@@ -30,10 +30,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           remain outside the complete kernel-profile conversion, so the network
           module as a whole is still not embedded-kernel evidence. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16204 (the changes of 16162, 16169, 16179, 16187 and 16196; read,
+        DocMarkdown(#"""
+        Folded at 16204 (the changes of 16162, 16169, 16179, 16187 and 16196; read,
           not run), §8.1. Platform testing now wires the portable kernel-profile
           checks and the remaining subsystem gates rather than leaving them as
           package-local evidence. `TarwinTimeDeep` and its instantiation object are
@@ -44,10 +45,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           owner-storage component. These are compile and harness gates, not proof that
           the linked kernel image is allocation-free end to end. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 16161 (the changes of 16156 and 16159; read, not run), §8.
+        DocMarkdown(#"""
+        Folded at 16161 (the changes of 16156 and 16159; read, not run), §8.
           `TarwinSyncAdvanced` is now held to the freestanding kernel-profile compile
           boundary instead of being only host-tested Swift, closing one
           architecture-gated instantiation hole in the synchronization package. KCore's
@@ -57,10 +59,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           compile/mechanism evidence, not proof that every package using those forms is
           itself allocation-free or instantiated in a kernel. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 15225 (the changes of 15176 and 15214; read, not run).
+        DocMarkdown(#"""
+        Folded at 15225 (the changes of 15176 and 15214; read, not run).
           `tarwin-ipc/tests/check-kernel-profile.sh` compiles `TarwinIPC`,
           `TarwinIPCChannels` and `TarwinIPCObservers` for all three kernel
           targets with strict memory safety, the kernel checker, `-no-allocations`,
@@ -78,10 +81,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           to `:12`; `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchRv64.swift:643`
           to `:645`). No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 14096 (the change of 14006; read, not run):
+        DocMarkdown(#"""
+        Folded at 14096 (the change of 14006; read, not run):
           `SignalRegistry`'s observer lists now live in initialized
           `SignalObserverStorage` optional payloads inside `IPCPinnedSlab`
           (`tarwin-ipc/Sources/TarwinIPCObservers/SignalRegistry.swift`), rather
@@ -91,29 +95,32 @@ enum SpecAudit08TheSwiftKernelProfile {
           composed kernel creates the registry or routes `Object.waitAsync`
           through it. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13729 (the change of 13714; read, not run): `TimerTable` now
+        DocMarkdown(#"""
+        Folded at 13729 (the change of 13714; read, not run): `TimerTable` now
           holds its fixed-capacity slots in `IPCPinnedSlab` rather than an
           allocating owner, including the inline heap storage used for exact,
           window-end and wake-end ordering. This continues the strict-memory-safety
           conversion of kernel wait state; it is representation hygiene, not new
           timer semantics or composition. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13693 (the changes of 13671 and 13677; read, not run): queued
+        DocMarkdown(#"""
+        Folded at 13693 (the changes of 13671 and 13677; read, not run): queued
           service waits and port completion waits in `tarwin-ipc` now use explicit
           memory-safe owner storage, continuing the kernel-profile conversion of
           §16's wait state. This is source hygiene evidence only; no composed kernel
           reaches those waits. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13659 (the changes of 13625 and 13650; read, not run): the
+        DocMarkdown(#"""
+        Folded at 13659 (the changes of 13625 and 13650; read, not run): the
           update measurement and platform train-authority unsafe calls now state
           their pinning, exclusivity, validity and disjointness invariants at the
           call sites, and the power kernel's energy, thermal and wake-source spaces
@@ -121,10 +128,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           accesses. These are audit-useful profile hygiene changes; they do not
           compose the update or power spaces into a kernel image. No status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13568 (the changes of 13360, 13434, 13442, 13469, 13499,
+        DocMarkdown(#"""
+        Folded at 13568 (the changes of 13360, 13434, 13442, 13469, 13499,
           13524, 13531, 13538 and 13552; read, not run): more network input and
           policy decisions are owner-formatted kernel-profile values (`RawPacketView`,
           `NetworkAuthority`, `udpIcmpErrorClass` and `EthernetFrameView`, NET-085
@@ -139,10 +147,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           `TarwinNet` module or the linked kernel composing the IPC paths. No status
           change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13072 (the changes of 12948 and 13035; read, the image not
+        DocMarkdown(#"""
+        Folded at 13072 (the changes of 12948 and 13035; read, the image not
           built here), §8.1 rules 2 and 3. The whole-link general-register check
           is no longer aarch64-only: `tessera/build/tarwin-kernel/build-kernel.sh:416`
           to `:418` invokes the architecture package's own
@@ -153,15 +162,16 @@ enum SpecAudit08TheSwiftKernelProfile {
           `@_semantics("tarwin.context.any")`
           (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:420`
           to `:422`). This closes the x64 half of the root gap recorded at 9247.
-          Gaps that stand: rv64 still has no `kernel-profile.annotations`
+          **Gaps that stand:** rv64 still has no `kernel-profile.annotations`
           file and `tarwin_rv64_exception_dispatch` no context semantics
           (`ArchRv64.swift:647`); the pending-file list, the image's missing
           strict-memory-safety flags and the unobserved diagnostic counts stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.1 rule 1 (`TARWIN-K0003`): `kcore/Sources/KernelProfileCheck/UnsafeCheck.swift`
+        DocMarkdown(#"""
+        §8.1 rule 1 (`TARWIN-K0003`): `kcore/Sources/KernelProfileCheck/UnsafeCheck.swift`
           refuses an `unsafe` expression with no `// Invariant:` comment on it, its
           statement or an enclosing block up to the function. kcore is compiled with
           strict memory safety, so every unsafe construct in it is written `unsafe`,
@@ -180,10 +190,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           yet compiled with strict memory safety, so their unsafe constructs are not
           yet written `unsafe`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.1 rule 2: save and restore brackets exist per architecture
+        DocMarkdown(#"""
+        §8.1 rule 2: save and restore brackets exist per architecture
           (`tarwin-arch-{aarch64,x64,rv64}/Sources/*/KernelFloatingPoint.swift`);
           the stage-0 objects are built for general registers only
           (`tessera/build/tarwin-stage0/kernel-object.sh:9`). The kernel profile check
@@ -201,10 +212,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           `tarwin-arch-rv64/tests/check-kernel-profile.sh` for rv64 objects
           (`rv64imac`, integer calling convention, decision AR-050).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §8.1 rule 2 ("Everything else is compiled for general-purpose
+        DocMarkdown(#"""
+        **Gap, §8.1 rule 2** ("Everything else is compiled for general-purpose
           registers only, so no other kernel code can touch floating-point or
           vector state"), found at 3778: the gates above compile each package
           their own way, and the linked kernel is not compiled that way.
@@ -232,10 +244,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           here; its flags are as stated. rv64 Swift modules are compiled
           `rv64imac`, which has no floating-point registers.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
+        DocMarkdown(#"""
+        §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
           `@_semantics("tarwin.context.any")` and `@_semantics("tarwin.context.sleepable")`
           (decision KC-020) and checked on the compiler's SIL by `tarwin-kernel-check`
           (`kcore/Sources/KernelProfileCheck/ContextCheck.swift`): direct calls,
@@ -281,10 +294,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           `tarwin-sched`, `tarwin-sync`, `tarwin-object`, `tarwin-syscall`,
           `tarwin-panic`, and `tarwin-net`'s compile gate).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
+        DocMarkdown(#"""
+        §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
           path from the call graph and fails if any exceeds 80% of its stack
           (`TARWIN-K0002`)"): the analysis is `kcore/Sources/KCore/StackAnalysis.swift:11`.
           Each architecture's `tarwin-stack-depth-*` tool builds its input from the
@@ -316,7 +330,7 @@ enum SpecAudit08TheSwiftKernelProfile {
           so; `tarwin-stack-depth-x64` on the linked x64 kernel refuses indirect
           jumps in compiled Swift (compiler jump tables it does not prove). The
           figure is of an image that idled after its established stage; the image
-          of 2604 idles after its memory stage and fails this check when
+          of 2604 idles after its memory stage and **fails this check** when
           rebuilt: `KernelAddressLayout.insertNode`
           (`tarwin-mm/Sources/TarwinMM/KernelAddressSpace.swift:133`) recurses
           with no `activations` bound, so `build-kernel.sh aarch64` stops on
@@ -329,10 +343,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           `tarwin-kernel-check`, so rules 1 and 3 hold in the image only for the
           packages their own scripts hold to them.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
+        DocMarkdown(#"""
+        §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
           lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).
           "Only the Embedded Swift core library is linked into the kernel": the
           memory routines that library and compiled Swift call (`memcpy`, `memmove`,
@@ -357,10 +372,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           conformance guest and three probes still carry their own Swift copies
           instead of linking these.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.3 sizes, at 2532: thread stacks of 32 KiB on aarch64 and 24 KiB on
+        DocMarkdown(#"""
+        §8.3 sizes, at 2532: thread stacks of 32 KiB on aarch64 and 24 KiB on
           x64 and rv64, each checked with the guard page below it and shadow-stack
           storage beside it
           (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelThreadStack.swift:14`,
@@ -378,20 +394,22 @@ enum SpecAudit08TheSwiftKernelProfile {
           feature absent. Tested by
           `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/ShadowStackTests.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`
+        DocMarkdown(#"""
+        §8.4: per-CPU base `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:65`
           (`TPIDR_EL1`); on x64 the kernel `GS` base, exchanged by `swapgs` at entry
           (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:370`, `:1247`); on rv64
           `tp` exchanged with `sscratch` at entry
           (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:359`, `:365`);
           `kcore/Sources/KCore/PerCPU.swift`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.1 recounted at 2532: the packages whose sources declare contexts are
+        DocMarkdown(#"""
+        §8.1 recounted at 2532: the packages whose sources declare contexts are
           kcore, the three architecture packages, `tarwin-time`, `tarwin-sched`,
           `tarwin-sync`, `tarwin-object`, `tarwin-syscall` and `tarwin-panic`, as at
           2501; the seventeen others still declare none. `tarwin-power` has four
@@ -403,10 +421,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           `tessera/build/tarwin-kernel/build-kernel.sh` still runs neither
           `tarwin-kernel-check` nor a `tarwin-stack-depth-*` tool.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §8.3 at 2902 (decision AX-052, not rebuilt here): the x64 and rv64
+        DocMarkdown(#"""
+        §8.3 at 2902 (decision AX-052, not rebuilt here): the x64 and rv64
           kernel builds now run the stack-depth step too.
           `tessera/build/tarwin-kernel/stack-depth-x64.annotations` and
           `stack-depth-rv64.annotations` exist, which is what turns the step of
@@ -424,10 +443,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           of 96 activations, which is a bound the annotation states and the
           tool does not prove.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 5156, clause by clause, caller by caller. The aarch64
+        DocMarkdown(#"""
+        Re-read at 5156, clause by clause, caller by caller. The aarch64
           kernel image was rebuilt here (`build-kernel.sh aarch64`,
           `TARWIN_KERNEL_PARTIAL=1`; `TarwinNet` alone is excluded, as before)
           and disassembled; it was not booted, since `boot-check.sh` needs QEMU
@@ -435,12 +455,13 @@ enum SpecAudit08TheSwiftKernelProfile {
           this round. What the entries above record still holds where this entry
           does not say otherwise:
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §8.1 rule 2 ("Floating-point and vector types appear only in
+        DocMarkdown(#"""
+        §8.1 rule 2 ("Floating-point and vector types appear only in
             functions marked `@KernelFloatingPoint`, which bracket their use
-            with the scheduler's lazy state save"). Gap: the rule has a
+            with the scheduler's lazy state save"). **Gap:** the rule has a
             checker and no subject. No source of any package marks a function
             `@_semantics("tarwin.floatingpoint")`: the string occurs in the
             checker (`kcore/Sources/KernelProfileCheck/ContextCheck.swift:17`)
@@ -464,10 +485,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             `:516`). So no kernel function uses floating point under a bracket,
             and nothing joins the scheduler's bracket to a port's.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.1 rule 2, second sentence: the gap of 3778 stands, smaller.
+        DocMarkdown(#"""
+        §8.1 rule 2, second sentence: **the gap of 3778 stands, smaller.**
             `build-kernel.sh` still gives aarch64 modules `-Xcc
             -mbranch-protection=bti` and `-Xcc -mstrict-align` (`:43`, `:175`)
             and x64 modules `-Xcc -fcf-protection=branch` (`:53`), with no
@@ -490,10 +512,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             stream's `fill`. None is marked for floating point. The x64 image
             was not built here.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.1 rule 3. The modules that declare contexts were recounted.
+        DocMarkdown(#"""
+        §8.1 rule 3. The modules that declare contexts were recounted.
             Beside the ten packages of 2532, these now carry
             `@_semantics("tarwin.context…")`: `TarwinIPCKernel` (12 files of
             `tarwin-ipc/kernel`), `TarwinDeviceKernel` (10 files of
@@ -501,7 +524,7 @@ enum SpecAudit08TheSwiftKernelProfile {
             `TarwinGPUKernel` and `TarwinGPUDonation` (5 files of `tarwin-gpu`),
             `TarwinPowerKernel` (`power-kernel/Sources/TarwinPowerKernel/PowerSlab.swift`),
             `TarwinMM` (`RecordTable.swift`) and `TarwinMMPorts` (two files of
-            `tarwin-mm/ports`). Gap narrowed, not closed:
+            `tarwin-mm/ports`). **Gap narrowed, not closed:**
             `tarwin-kernel-check` is no longer run on `TarwinMM` alone.
             `tarwin-gpu/gpu-kernel/check-embedded.sh` and
             `tarwin-gpu/gpu-donation/check-embedded.sh` build it and hold
@@ -529,10 +552,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             more (`check-acpi-profile.sh`, `check-firmware-profile.sh`), of the
             same compile-only kind as those of 2532.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.1 rule 1. The "To do" of the first item is narrower: strict
+        DocMarkdown(#"""
+        §8.1 rule 1. The "To do" of the first item is narrower: strict
             memory safety is now on in the manifests of the three architecture
             packages, `tarwin-time`, `tarwin-sched`, `tarwin-sync`,
             `tarwin-object`, `tarwin-syscall` with its `providers`, `arch-copy`
@@ -544,37 +568,40 @@ enum SpecAudit08TheSwiftKernelProfile {
             `// Invariant:` rule (`TARWIN-K0003`) is checked only where
             `tarwin-kernel-check` runs (above), so the native kernel packages
             whose scripts do not run it write `unsafe` and are not held to the
-            comment. Unchanged:
+            comment. **Unchanged:**
             `build-kernel.sh` compiles the image's modules without
             `-strict-memory-safety` (its flags are at `:89`) and runs no
             `tarwin-kernel-check`, so in the linked kernel rules 1 and 3 hold
             for the modules their own package's script holds to them and for no
             other.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.1 rule 4 ("the kernel is built without unwind tables"): the
+        DocMarkdown(#"""
+        §8.1 rule 4 ("the kernel is built without unwind tables"): the
             link discards them. `tessera/build/tarwin-kernel/kernel.ld:101`
             drops `.eh_frame` and `.eh_frame_hdr`, and the image built here has
             no `.eh_frame`, `.debug_frame` or exception-table section. `build-kernel.sh` passes
             the compiler no flag about the tables; the object gates of KC-023 check that for kcore
             and the architecture packages as they compile them.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.1 rule 5 and §8.3, the check: run here on the aarch64 link, it
+        DocMarkdown(#"""
+        §8.1 rule 5 and §8.3, the check: run here on the aarch64 link, it
             passes, "stack depth 3344 of 32768 bytes, deepest from
             tarwin_aarch64_thread_entry; 349 functions, 467 call edges" (3,248
             bytes and 289 functions at 2781). The step is at
             `build-kernel.sh:256`. The x64 and rv64 images were not relinked;
             section 34 has their state at 4862 (refused by this check).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.3 ("a shadow stack ... beside it"), in the linked kernel. The
+        DocMarkdown(#"""
+        §8.3 ("a shadow stack ... beside it"), in the linked kernel. The
             memory stage places the first thread's stack and the boot
             processor's exception stack as `KernelStackExtent`s, each a guard
             page, the data stack of the architecture's size and one page of
@@ -583,7 +610,7 @@ enum SpecAudit08TheSwiftKernelProfile {
             `:328`; `tarwin-mm/Sources/TarwinMM/KernelStacks.swift:53`), and
             maps the data stacks only: the shadow storage "stays unmapped ...
             until the architecture's supervisor shadow stack is enabled over it"
-            (`MemoryStage.swift:315`). Gap: nothing enables one over it. The
+            (`MemoryStage.swift:315`). **Gap:** nothing enables one over it. The
             x64 composition makes its contexts with `shadowToken: 0` ("Shadow
             stacks are not enabled in the boot window", `ArchX64.swift:119`) and
             `x64ActivateSupervisorShadowStack`
@@ -601,11 +628,12 @@ enum SpecAudit08TheSwiftKernelProfile {
             No kernel thread other than the first exists, so "Each thread" has
             one subject.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.4 ("Per-CPU variables are declared through `kcore`'s per-CPU
-            storage type, which places them in the per-CPU block"). Gap:
+        DocMarkdown(#"""
+        §8.4 ("Per-CPU variables are declared through `kcore`'s per-CPU
+            storage type, which places them in the per-CPU block"). **Gap:**
             kcore has the types and nothing declares a variable through them.
             `PerCPUVariable` (`kcore/Sources/KCore/PerCPU.swift:5`),
             `PerCPUVariableOffset` and `PerCPUSectionLayout`
@@ -624,19 +652,21 @@ enum SpecAudit08TheSwiftKernelProfile {
             (`MemoryStage.swift:32`), indexed by processor and not in the
             block.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §8.2: unchanged. The link takes the composition's objects, the
+        DocMarkdown(#"""
+        §8.2: unchanged. The link takes the composition's objects, the
             architecture's `Entry.S` and `Memory.S` and `Platform.S`, with
             `--no-undefined` and no library (`build-kernel.sh:243` to `:247`),
             so nothing but compiled Embedded Swift and the kernel's assembly is
             in the image.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • §8.3 ("a shadow stack ... beside it"), changed at 5274 (read at 5284).
+        DocMarkdown(#"""
+        §8.3 ("a shadow stack ... beside it"), changed at 5274 (read at 5284).
           The 5156 re-read said the placed stacks' shadow-stack storage is
           mapped by nothing. Since the scheduler stage it is mapped, as ordinary
           writable data: the first thread's at
@@ -645,8 +675,8 @@ enum SpecAudit08TheSwiftKernelProfile {
           (`Scheduler.swift:133`, the second `mapFreshFrames`, `:151`). The README
           states the consequence itself: "Each kernel stack has its shadow-stack
           storage mapped as plain data: supervisor shadow stacks (GCS, CET,
-          Zicfiss) are not enabled over it" (`README.md:96`). The gap stands
-          and has a second half: the storage is now reachable by an ordinary
+          Zicfiss) are not enabled over it" (`README.md:96`). **The gap stands
+          and has a second half:** the storage is now reachable by an ordinary
           kernel write, which a shadow stack's page protection exists to
           prevent; the x64 contexts are still made with `shadowToken: 0`
           (`ArchX64.swift:123`, `:126`, `:234`). The eight kernel threads of the
@@ -662,10 +692,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           is not read as running into the one placed after it; the row of
           IM-032 says "On x64 and rv64". aarch64 has no such flag in the script.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, new at 6700 (§8.1 rule 2; §1.4 rule 2): `TarwinHV` no longer
+        DocMarkdown(#"""
+        **Gap, new at 6700 (§8.1 rule 2; §1.4 rule 2):** `TarwinHV` no longer
           compiles in the kernel profile. Since HV-030 (the change of 6466)
           `tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift` builds two
           option sets from array literals (`:26`, `all`; `:50`, the empty set
@@ -689,28 +720,31 @@ enum SpecAudit08TheSwiftKernelProfile {
           The repair is the hypervisor owner's: the two sets written from raw
           values (`X64GuestFeatures(rawValue:)`), which allocate nothing.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 7069 (AA-061, the change of 6790; read, and the aarch64
+        DocMarkdown(#"""
+        Folded at 7069 (AA-061, the change of 6790; read, and the aarch64
           image built here at 7069 with `TARWIN_KERNEL_PARTIAL=1`), §8.1
           rule 2 ("Everything else is compiled for general-purpose registers
-          only"). The gap of 3778 is closed for aarch64 and narrowed for
-          x64.
+          only"). **The gap of 3778 is closed for aarch64 and narrowed for
+          x64.**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `tessera/build/tarwin-kernel/build-kernel.sh` now forwards
+        DocMarkdown(#"""
+        `tessera/build/tarwin-kernel/build-kernel.sh` now forwards
             `-Xcc -mgeneral-regs-only` to every aarch64 module (`:46`) and
             `-Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone` to
             every x64 module (`:60`); rv64 modules stay `rv64imac_zicfilp1p0`
             (`:74`), an ISA string with no floating-point or vector extension.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ On aarch64 the build then reads the link
+        DocMarkdown(#"""
+        On aarch64 the build then reads the link
             (`:295`, `tarwin-arch-aarch64/tests/check-image-general-registers.sh`):
             an instruction that names a `v`, `q`, `d`, `s`, `h`, `b`, `z`,
             `p`, `za` or `zt` register, FPCR or FPSR fails the build unless
@@ -718,10 +752,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/floating-point.symbols`,
             and a listed routine that names none fails too.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Built here: the gate printed "general-purpose registers only
+        DocMarkdown(#"""
+        Built here: the gate printed "general-purpose registers only
             outside 11 floating-point routine(s)". Counted independently from
             the disassembly of `tarwin-kernel-aarch64.elf` (431 functions) with
             the gate's own pattern: 325 instructions name such a register, all
@@ -735,10 +770,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             instructions at the last count above). The stack-depth check of
             the same build passed ("stack depth 3392 of 32768 bytes").
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. The x64 link has no such gate: AA-061 says so
+        DocMarkdown(#"""
+        **Gaps that stand.** The x64 link has no such gate: AA-061 says so
             itself ("The x64 image has no equivalent gate yet; the flags alone
             hold it"), and the x64 image was not built here. rv64 has none
             either; its ISA string is what holds it. No function of the
@@ -746,35 +782,39 @@ enum SpecAudit08TheSwiftKernelProfile {
             rule 2 (a bracket around every use) still has no subject in the
             image, as the entries above record.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The image is still partial. The build excluded `TarwinHV`,
+        DocMarkdown(#"""
+        The image is still partial. The build excluded `TarwinHV`,
             `TarwinHVCalls` and `TarwinNet`
             (`tarwin-kernel-aarch64.excluded`): the gap of 6700 above stands
             (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26` still
             builds `all` from an array literal), and `TarwinHVCalls` now falls
             with the module it imports, which the 6700 entry did not name.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 8396 (AX-058 and AR-066, the change of 8324; read, the
+        DocMarkdown(#"""
+        Folded at 8396 (AX-058 and AR-066, the change of 8324; read, the
           images not built here), §8.1 rule 2 ("Everything else is compiled
-          for general-purpose registers only"). The gap of 7069 ("The x64
-          link has no such gate … rv64 has none either") is closed.
+          for general-purpose registers only"). **The gap of 7069 ("The x64
+          link has no such gate … rv64 has none either") is closed.**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `tessera/build/tarwin-kernel/build-kernel.sh:294` now runs the
+        DocMarkdown(#"""
+        `tessera/build/tarwin-kernel/build-kernel.sh:294` now runs the
             architecture's own `tests/check-image-general-registers.sh` on
             every link, not on aarch64 alone.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ x64 (`tarwin-arch-x64/tests/check-image-general-registers.sh`):
+        DocMarkdown(#"""
+        x64 (`tarwin-arch-x64/tests/check-image-general-registers.sh`):
             an instruction naming an `xmm`, `ymm`, `zmm`, `mm`, `st`, `k` or
             `tmm` register, an x87 instruction, LDMXCSR or STMXCSR, or one of
             the XSAVE, FXSAVE or AMX-configuration families fails the build
@@ -785,45 +825,50 @@ enum SpecAudit08TheSwiftKernelProfile {
             code (`legacy-mode.symbols`) are read in their own mode, with no
             exemption.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ rv64 (`tarwin-arch-rv64/tests/check-image-general-registers.sh`):
+        DocMarkdown(#"""
+        rv64 (`tarwin-arch-rv64/tests/check-image-general-registers.sh`):
             an instruction naming an `f` or `v` register, `fcsr`, `frm`,
             `fflags`, `vstart`, `vxsat`, `vxrm` or `vcsr`, or a `vset*`
             instruction fails the build outside the five routines of
             `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/floating-point.symbols`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Each package's `tests/check-kernel-profile.sh` proves both
+        DocMarkdown(#"""
+        Each package's `tests/check-kernel-profile.sh` proves both
             refusals on assembled fixtures (x64 `:117` to `:206`, rv64 `:121`
             on). Not run here, and neither image was rebuilt, so that the
             gate passes on today's x64 and rv64 links is the change's
             statement, not this audit's.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gap that stands: no function of any composition is marked for
+        DocMarkdown(#"""
+        **Gap that stands:** no function of any composition is marked for
             floating point, so the first sentence of rule 2 (a bracket around
             every use) still has no subject in an image.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7069 (AA-060 with KC-027, the change of 6720; read, tests
+        DocMarkdown(#"""
+        Folded at 7069 (AA-060 with KC-027, the change of 6720; read, tests
           not run), §8.4 ("Per-CPU variables are declared through `kcore`'s
           per-CPU storage type, which places them in the per-CPU block").
           The gap above ("kcore has the types and nothing declares a variable
-          through them") is narrowed in the aarch64 package and stands in
-          the image.
+          through them") is **narrowed in the aarch64 package and stands in
+          the image.**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ `ArmPerCPUControl`
+        DocMarkdown(#"""
+        `ArmPerCPUControl`
             (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/PerCPUBlock.swift:11`)
             is the seven words the entry assembly reads through the per-CPU
             base, as one variable placed first in an `ArmPerCPUSection`
@@ -837,10 +882,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             `tests/IPIProbe/run.sh` runs two QEMU CPUs on blocks made this way
             (not run here).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside `tarwin-arch-aarch64` and
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside `tarwin-arch-aarch64` and
             kcore names `ArmPerCPUSection`, `ArmPerCPUControl`,
             `PerCPUVariableOffset` or `PerCPUSectionLayout` (searched in every
             package's sources and in `tessera/build/tarwin-kernel`). The
@@ -853,20 +899,22 @@ enum SpecAudit08TheSwiftKernelProfile {
             still `X64PerCPULayout` and `Rv64PerCPULayout` word tables
             (`ArchX64.swift:161`, `ArchRv64.swift:105`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7266 (AX-057 and AR-065, the change of 7253; read, tests
+        DocMarkdown(#"""
+        Folded at 7266 (AX-057 and AR-065, the change of 7253; read, tests
           and probes not run), §8.4 ("Per-CPU variables are declared through
           `kcore`'s per-CPU storage type, which places them in the per-CPU
           block"). The last sentence of the entry above ("x64 and rv64 have no
-          counterpart") is superseded in the two packages and stands in the
-          images.
+          counterpart") is **superseded in the two packages and stands in the
+          images.**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ x64: `X64PerCPUControl`
+        DocMarkdown(#"""
+        x64: `X64PerCPUControl`
             (`tarwin-arch-x64/Sources/TarwinArchX64/PerCPUBlock.swift:10`) is
             the words the entry assembly reads through the GS base, as one
             variable placed first in an `X64PerCPUSection` (`:59`); `declare`
@@ -874,29 +922,32 @@ enum SpecAudit08TheSwiftKernelProfile {
             `:129`, `x64InstallPerCPUBase(_:section:)` `:157`,
             `x64PerCPUVariable(_:in:)` `:173`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ rv64: `RvPerCPUControl`
+        DocMarkdown(#"""
+        rv64: `RvPerCPUControl`
             (`tarwin-arch-rv64/Sources/TarwinArchRv64/PerCPUBlock.swift:10`),
             read through `tp` and, from user mode, `sscratch`, first in an
             `RvPerCPUSection` (`:64`); `declare` `:89`, `slot` `:114`,
             `initializeBlock` `:133`, `rvPerCPUVariable(_:in:)` `:169`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Evidence in each package: four tests of `PerCPUBlockTests.swift`
+        DocMarkdown(#"""
+        Evidence in each package: four tests of `PerCPUBlockTests.swift`
             (the Swift layout against the assembly source and the word
             layout; one instance per CPU; the same words as the word
             initializer; refused blocks), and `tests/IPIProbe/run.sh`, which
             the registry has as `probe.x64.ipi` and `probe.rv64.ipi`
             (`conformance/Sources/HostSuites/Registry.swift:943`, `:899`).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside the two packages names
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside the two packages names
             `X64PerCPUSection`, `X64PerCPUControl`, `RvPerCPUSection` or
             `RvPerCPUControl` (searched in every package's sources and in
             `tessera/build/tarwin-kernel`). The compositions still build
@@ -911,10 +962,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             variable through it, and no kernel package outside the
             architecture packages declares one of its own.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • §8.3 ("a shadow stack (... aarch64 GCS when present ...) beside it";
+        DocMarkdown(#"""
+        §8.3 ("a shadow stack (... aarch64 GCS when present ...) beside it";
           "Interrupts and exceptions run on per-CPU stacks of the same size"),
           the architecture half on aarch64, added at 7897 (decision AA-062).
           `tarwin-arch-aarch64` can now run the kernel on guarded control
@@ -942,7 +994,7 @@ enum SpecAudit08TheSwiftKernelProfile {
           PATH's 6.2.0 here), failing instead when `TARWIN_REQUIRE_GCS=1`.
           So `armWriteGCSControl` "has no caller" in the entry above is no
           longer the whole state on aarch64: the package has the path.
-          The gap that stands is in the linked kernel, outside this
+          **The gap that stands** is in the linked kernel, outside this
           package: `tessera/build/tarwin-kernel` builds its aarch64 root with
           `layout: .direct` and no optional feature
           (`Sources/TarwinKernel/ArchAarch64.swift:78`), under which no
@@ -952,20 +1004,22 @@ enum SpecAudit08TheSwiftKernelProfile {
           as before. The probe is not in the conformance registry, and the
           registry's emulator was not checked for FEAT_GCS here.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 8572 (AA-063, the change of 8430; read, the probe run
+        DocMarkdown(#"""
+        Folded at 8572 (AA-063, the change of 8430; read, the probe run
           here and passed), §8.1 rule 2 ("functions marked
           `@KernelFloatingPoint`, which bracket their use with the scheduler's
           lazy state save (section 12.10)") with §12.10 rule 2 ("safe under
           nesting and interrupted kernel execution; kernel floating-point
           state must never leak into a user frame").
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ aarch64 now has the architecture half of the bracket:
+        DocMarkdown(#"""
+        aarch64 now has the architecture half of the bracket:
             `ArmKernelFloatingPointLane`
             (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelFloatingPoint.swift:37`),
             a per-thread run of 528-byte, 16-aligned frames, one for each
@@ -979,19 +1033,21 @@ enum SpecAudit08TheSwiftKernelProfile {
             `floating-point.symbols`, the list the general-registers gate
             allows.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Run here: `tests/KernelFloatingPointProbe/run.sh` (QEMU, EL1),
+        DocMarkdown(#"""
+        Run here: `tests/KernelFloatingPointProbe/run.sh` (QEMU, EL1),
             which is entry "probe.aarch64.kernel-floating-point" of the
             host-suite registry
             (`conformance/Sources/HostSuites/Registry.swift:995`, related case
             `sched.kernel-floating-point`). It passed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside the package's tests and
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside the package's tests and
             probe names the lane: no aarch64 `SchedulerMachine` forwards
             `saveUserFPForKernel` and `restoreUserFPForKernel` to it, so
             `SchedulerHeart.enterKernelFloatingPoint` (section 12) still
@@ -1003,18 +1059,20 @@ enum SpecAudit08TheSwiftKernelProfile {
             function of any composition is marked for floating point, so the
             bracket has no subject in an image. It changes no status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9032 (IM-036, the change of 8870, and the change of 8999;
+        DocMarkdown(#"""
+        Folded at 9032 (IM-036, the change of 8870, and the change of 8999;
           read), §8.3 ("The build computes the maximum stack depth of every
           path from the call graph and fails if any exceeds 80% of its stack")
           and §8.1 rule 2.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ IM-036: the stack-depth check reads a function whose last
+        DocMarkdown(#"""
+        IM-036: the stack-depth check reads a function whose last
             instruction is its call of `__stack_chk_fail` as continuing into
             the function placed next; when that was the stack-guard entry,
             each such function of the panic path closed a cycle through the
@@ -1028,24 +1086,26 @@ enum SpecAudit08TheSwiftKernelProfile {
             of fall-through, removed by placement rather than by an
             annotation; the check itself is the architecture packages'.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ 8999: `X64GuestFeatures` no longer builds an option set from an
+        DocMarkdown(#"""
+        8999: `X64GuestFeatures` no longer builds an option set from an
             array literal (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift`
             has no `[.` literal left), which is the cause the gap of 6700
             names for `TarwinHV` leaving the kernel profile. The composition's
             README now lists `TarwinNet` as the one module that does not
             compile with `-no-allocations`
             (`tessera/build/tarwin-kernel/README.md`, "What is not composed
-            yet"). Not confirmed here that the gap of 6700 is closed: no
+            yet"). **Not confirmed here** that the gap of 6700 is closed: no
             image was built this round (the header says why), so the
             paragraph of 6700 is not withdrawn, only its named cause.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 9247 (KC-028, the change of 9200; read, the image not
+        DocMarkdown(#"""
+        Folded at 9247 (KC-028, the change of 9200; read, the image not
           built here), §8.1 rules 1 and 3 and §8.3. `build-kernel.sh` now
           runs `tarwin-kernel-check` over every module of the image together
           (`tessera/build/tarwin-kernel/build-kernel.sh:247`, step `PROFILE`):
@@ -1065,10 +1125,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           and "runs no `tarwin-kernel-check`" in this section's entries
           above.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Gaps that stand. (a) `kernel-profile.pending` lists 35 source
+        DocMarkdown(#"""
+        **Gaps that stand.** (a) `kernel-profile.pending` lists 35 source
             files (9 of `tarwin-device`, 5 of `tarwin-mm`, 4 of `tarwin-ipc`,
             3 each of `tarwin-boot`, `tarwin-net` and the composition, 2 each
             of `tarwin-hv`, `tarwin-loader` and `tarwin-power`, 1 each of
@@ -1087,18 +1148,20 @@ enum SpecAudit08TheSwiftKernelProfile {
             diagnostics the pending files carry is printed by a build and was
             not observed here. The status stays Partial.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 10557 (AX-062 and AR-067, the change of 10444; read, the
+        DocMarkdown(#"""
+        Folded at 10557 (AX-062 and AR-067, the change of 10444; read, the
           host tests run, the two probes not run: QEMU on this machine is
           6.2), §8.1 rule 2 with §12.10 rule 2, as the entry of 8572 above.
-          "x64 and rv64 have no lane" in that entry no longer holds.
+          **"x64 and rv64 have no lane" in that entry no longer holds.**
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ x64: `X64KernelFloatingPointLane`
+        DocMarkdown(#"""
+        x64: `X64KernelFloatingPointLane`
             (`tarwin-arch-x64/Sources/TarwinArchX64/KernelFloatingPoint.swift:88`,
             `enter(depth:)` `:166`, `leave(depth:)` `:192`). What a frame
             holds is decided from the XCR0 the kernel runs under
@@ -1114,10 +1177,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             `tarwin_rv64_fp_kernel_defaults`, `Entry.S:919`), each listed in
             its package's `floating-point.symbols`.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by AX-062 and AR-067 (and by
+        DocMarkdown(#"""
+        Not in the specification, chosen by AX-062 and AR-067 (and by
             AA-063 before them): the control state kernel floating-point code
             runs under, and that APX registers and AMX tiles are not part of
             an x64 frame. On rv64 the trap entry saves no vector register, so
@@ -1125,25 +1189,28 @@ enum SpecAudit08TheSwiftKernelProfile {
             AR-067 reads §12.10 rule 2 as already requiring the bracket
             before the first vector instruction.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ By the rows' own account, not executed anywhere: the x64 frame
+        DocMarkdown(#"""
+        By the rows' own account, not executed anywhere: the x64 frame
             with AVX-512 ("the wide frame has been executed nowhere yet"),
             and on rv64 the vector half natively (the emulator has no vector
             extension; the probe's machine-mode firmware performs the vector
             instructions against a 128-bit register file).
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Run here at 10557: `KernelFloatingPoint` of `tarwin-arch-x64` (5
+        DocMarkdown(#"""
+        Run here at 10557: `KernelFloatingPoint` of `tarwin-arch-x64` (5
             tests) and of `tarwin-arch-rv64` (4), all passed.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. No source outside the three packages' tests
+        DocMarkdown(#"""
+        **Gaps that stand.** No source outside the three packages' tests
             and probes names a lane (searched every package and
             `tessera/build` for the three type names): no `SchedulerMachine`
             of any composition forwards `saveUserFPForKernel` and
@@ -1155,10 +1222,11 @@ enum SpecAudit08TheSwiftKernelProfile {
             only (`conformance/Sources/HostSuites/Registry.swift:1014`;
             section 34). It changes no status.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 10557 (AH-073, the change of 10471; read,
+        DocMarkdown(#"""
+        Folded at 10557 (AH-073, the change of 10471; read,
           `ExceptionStackTests` run here, 12 passed), §8.3 ("Interrupts and
           exceptions run on per-CPU stacks of the same size"). The hosted
           machine can now be given per-CPU exception stacks
@@ -1175,18 +1243,20 @@ enum SpecAudit08TheSwiftKernelProfile {
           to code that can be preempted, which is the rule of the hardware
           ports (AA-046, AX-049, AR-053).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ Not in the specification, chosen by AH-073: what a machine whose
+        DocMarkdown(#"""
+        Not in the specification, chosen by AH-073: what a machine whose
             contexts are host threads does for §8.3, that installing the
             stacks is opt-in, and that code interrupted with interrupts
             masked gets no thread work.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ What stands. `installExceptionStacks`, `requestThreadWork`
+        DocMarkdown(#"""
+        **What stands.** `installExceptionStacks`, `requestThreadWork`
             and `setThreadWorkHandler` are named by no source outside the
             package (searched every package and `tessera/build`), so no
             hosted composition of the kernel packages handles on these
@@ -1197,12 +1267,13 @@ enum SpecAudit08TheSwiftKernelProfile {
             host says nothing of the target's stack. The status
             stays Partial.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Read at 10588 (round 66, with section 12.10), §8.1 rule 2
+        DocMarkdown(#"""
+        Read at 10588 (round 66, with section 12.10), §8.1 rule 2
           ("Everything else is compiled for general-purpose registers only").
-          The whole-link check runs on aarch64 only. The entry of 8396
+          **The whole-link check runs on aarch64 only.** The entry of 8396
           above read `build-kernel.sh:294` as running each architecture's
           `tests/check-image-general-registers.sh` "on every link, not on
           aarch64 alone", and AX-058, AR-066 and `TARWIN-CHANGES.md:416` say
@@ -1213,7 +1284,7 @@ enum SpecAudit08TheSwiftKernelProfile {
           (`tarwin-arch-x64/tests/check-image-general-registers.sh`,
           `tarwin-arch-rv64/tests/check-image-general-registers.sh`) and each
           package's `check-kernel-profile.sh` still tests them on fixtures;
-          the kernel build does not call them. Gap (regression of the
+          the kernel build does not call them. **Gap** (regression of the
           closure of 8396): an x64 or rv64 kernel image is no longer refused
           when a compiled function names a floating-point or vector register;
           the options of `:62` and `:77` are what holds the rule there, as
@@ -1223,10 +1294,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           `$tarwin/$archdir/tests/check-image-general-registers.sh` for every
           `$arch`, as the two decisions state.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12129 (the change of 12018; read, the checker not run),
+        DocMarkdown(#"""
+        Folded at 12129 (the change of 12018; read, the checker not run),
           §8.1 for the recovery kernel. `tarwin-panic/recovery/check-kernel-profile.sh`
           lowers the recovery program's exact embedded module list once per
           kernel target and runs `tarwin-kernel-check` over the linked whole,
@@ -1236,16 +1308,17 @@ enum SpecAudit08TheSwiftKernelProfile {
           (`recovery/kernel-profile.pending`: eight in `tarwin-boot` and
           `tarwin-mm`, one each in `tarwin-object` and `tarwin-update`) whose
           pre-existing diagnostics are counted and reported but not yet refused;
-          a diagnostic anywhere else fails. Gaps: the pending files mean the
+          a diagnostic anywhere else fails. **Gaps:** the pending files mean the
           profile is not yet enforced whole, the script was not run in this round,
           and no recovery boot image was built. This is checking evidence for the
           recovery composition, not a change to the linked kernel's own profile
           gaps.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12537 (the changes of 12459, 12526 and 12537; read, the
+        DocMarkdown(#"""
+        Folded at 12537 (the changes of 12459, 12526 and 12537; read, the
           embedded scripts not run), §8.1. The audit entry of 12459 above already
           records what that change wrote: `tarwin-gpu/gpu-kernel/check-embedded.sh`
           and `tarwin-gpu/gpu-donation/check-embedded.sh` now run
@@ -1258,7 +1331,7 @@ enum SpecAudit08TheSwiftKernelProfile {
           (`conformance/guest/build.sh`), and
           `tarwin-ipc/kernel/check-embedded.sh` now compiles that module too,
           but `TarwinIPCKernel` itself is still only compiled, not passed to
-          `tarwin-kernel-check`. New host evidence: building the filtered
+          `tarwin-kernel-check`. **New host evidence:** building the filtered
           `ServiceContextTests` here emitted strict-memory-safety warnings in
           `tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift`
           for unmarked unsafe constructs (the tests then passed), so even the
@@ -1267,10 +1340,11 @@ enum SpecAudit08TheSwiftKernelProfile {
           (`tessera/build/tarwin-kernel/build-kernel.sh:412` to `:417`); the
           x64 and rv64 regression recorded above stands.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12584 (AX-065 and the changes of 12540 and 12582; read,
+        DocMarkdown(#"""
+        Folded at 12584 (AX-065 and the changes of 12540 and 12582; read,
           nothing run), §8.1 rule 2 with §5.1. The x64 CET execution probe is
           now real bare-metal evidence rather than only a host-suite promise:
           `tarwin-arch-x64/tests/ControlFlowProbe/run.sh` boots the real kernel
@@ -1278,7 +1352,7 @@ enum SpecAudit08TheSwiftKernelProfile {
           shadow-stack and indirect-branch tracking, and checks #CP/ENDBR, a
           valid ENDBR64 target, #CP/NEAR-RET, a shadow-stack page fault for an
           ordinary store and a successful WRSS access; missing CPU features print
-          NOT RUN. It is wired as `probe.x64.control-flow`. Gap: the probe
+          NOT RUN. It is wired as `probe.x64.control-flow`. **Gap:** the probe
           was not run here (QEMU 6.2 and no evidence of CET hardware/KVM), so it
           is target evidence available, not target evidence observed. Separately,
           the change of 12582 extends the GPU kernel/donation floating-point and
@@ -1288,24 +1362,26 @@ enum SpecAudit08TheSwiftKernelProfile {
           scripts is therefore out of date; the whole-kernel image check remains
           aarch64-only as recorded above. No composition gap closes.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 12654 (the change of 12649; `ServiceContextTests` run here,
+        DocMarkdown(#"""
+        Folded at 12654 (the change of 12649; `ServiceContextTests` run here,
           21 passed), §8.1 rule 1. The service kernel now marks the unsafe
           buffer, pointer, precondition and discard accesses in
           `KernelServiceContext.swift` with `unsafe` explicitly. Recompiling that
           file for the filtered test on this machine emitted no StrictMemorySafety
           warning, so the warning recorded at 12537 is closed for this package.
-          Standing: this is source hygiene in one package's host test build,
+          **Standing:** this is source hygiene in one package's host test build,
           not a completed `tarwin-kernel-check` composition; `TarwinIPCKernel`
           is still not passed to that checker by its embedded gate, and the
           whole-kernel general-register check remains aarch64-only.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13119 (IM-045 to IM-048, the change of 13099; read, no kernel
+        DocMarkdown(#"""
+        Folded at 13119 (IM-045 to IM-048, the change of 13099; read, no kernel
           image rebuilt or booted), §8.3's per-thread shadow stacks. The kernel
           composition now maps thread shadow storage through a supervisor
           shadow-stack leaf where the architecture's mandatory mechanism has one:
@@ -1320,16 +1396,17 @@ enum SpecAudit08TheSwiftKernelProfile {
           (`Bootstrap.swift:309` to `:314`); x64 activates supervisor CET in the
           first never-returning frame on that mapped storage (`:327` to `:341`).
           Secondary idle contexts are initialized with their own shadow base and end
-          (`Scheduler.swift:581` to `:590`). Gaps: this is composition source
+          (`Scheduler.swift:581` to `:590`). **Gaps:** this is composition source
           evidence only; no x64 or rv64 image was rebuilt or booted in this round,
           aarch64 GCS remains uncomposed, and the x64 user-entry PL0 token
           publication expressly remains undone. The build-time and target evidence
           gaps of §8 stand.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Folded at 13270 (the change of 13270; read), §8.1 rule 1 hygiene only.
+        DocMarkdown(#"""
+        Folded at 13270 (the change of 13270; read), §8.1 rule 1 hygiene only.
           The two `unsafe names[i]` reads of `moveForLauncher` in
           `tarwin-object/Sources/TarwinObject/HandleTable.swift:575` and `:590`
           now state the invariant that `names` is the caller's kernel-private copy
@@ -1339,6 +1416,7 @@ enum SpecAudit08TheSwiftKernelProfile {
           `kernel-profile.pending` still names many files, and no kernel build was
           run here. Status unchanged.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
     }
 }

@@ -171,12 +171,14 @@ extension ProcessExecutionLifecycle {
   /// stopping safe-point protocol.
   public mutating func terminateWithFreeze(
     _ cause: ProcessTerminationReason,
+    terminationCode: Int64,
     authorizedWithManage: Bool = true,
     resources: ProcessResourceSummary,
     freeze: inout JobFreezeController
   ) -> ProcessExecutionTerminationClaim {
     terminate(
-      cause, authorizedWithManage: authorizedWithManage, resources: resources,
+      cause, terminationCode: terminationCode,
+      authorizedWithManage: authorizedWithManage, resources: resources,
       alreadyAtSafePoint: { token in
         let location = freeze.location(of: token.id)
         guard location == .stoppedAtUserReturn || location == .stoppedAtTerminalUserReturn else {

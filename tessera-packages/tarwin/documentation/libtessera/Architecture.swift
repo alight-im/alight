@@ -43,7 +43,7 @@ enum LibTesseraArchitectureGuide {
         DocText("Shared pages and no-trap fast paths").docHeading(1).tocID("shared-pages")
 
         DocText(#"""
-        Several LibTessera operations are memory protocols rather than system calls. `Time.read` uses the time page and architectural counter for Monotonic, Boottime and Realtime once the time service has published usable parameters. `Random.fill` uses a per-thread generator reseeded only when the generation page proves a new virtual-machine generation. `System.info` has a read-only shared-page form. Port completion rings are read and written in mapped memory, with `Port.enter` reserved for ring consumption and sleeping. Trace events are appended to a per-thread ring without entering the kernel.
+        Several LibTessera operations are memory protocols rather than system calls. `Time.read` uses the time page and architectural counter for Monotonic, Boottime and Realtime once the time service has published usable parameters. `Random.fill` uses a per-thread generator reseeded only when the generation page proves a new virtual-machine generation. `System.info` has a read-only shared-page form. Port completion rings are read and written in mapped memory, with `Port.enter` reserved for ring consumption and sleeping. Trace events are appended to a per-thread ring without entering the kernel. Performance samples are drained from the session's kernel-backed `TPSR` byte ring with the same rule: copy and validate before delivery, then release tail, never enter the kernel per record.
         """#)
 
         DocText(#"""

@@ -139,6 +139,7 @@ extension ProcessExecutionLifecycle {
       }
       let claim = terminate(
         .crashed,
+        terminationCode: Int64(message.runtimeCode ?? 0),
         resources: resources,
         alreadyAtSafePoint: { candidate in
           candidate == token || alreadyAtSafePoint(candidate)

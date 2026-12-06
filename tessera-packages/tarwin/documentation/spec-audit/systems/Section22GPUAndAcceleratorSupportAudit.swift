@@ -15,6 +15,7 @@ enum Section22GPUAndAcceleratorSupportAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "25973-26797")
+            .docAttribute("audit-source-sha256", "c91643a9176aaa9883cbfce5798f3c94ecdcdfc417dd18cd77385cf8b02e3f6a")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

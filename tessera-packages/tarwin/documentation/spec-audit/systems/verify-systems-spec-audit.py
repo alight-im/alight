@@ -2,8 +2,8 @@
 """Executable fidelity checker for the systems specification-audit conversion.
 
 Reference implementation of the ledger check, node-boundary check, residue
-scan, provenance scan, shard-index scan, list-level metadata census and
-verification-page census scan documented in
+scan, provenance and source-digest scan, shard-index scan, list-level
+metadata census and verification-page census scan documented in
 `SystemsSpecAuditConversionVerification.swift`. The repository root is
 inferred from the checker location and can be overridden with `--repo`; from
 the repository root the command is
@@ -37,6 +37,7 @@ are preserved.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -62,6 +63,90 @@ SECTION_FILES = {
 }
 
 BULLET_MARKERS = {0: "•", 1: "◦", 2: "▪"}
+
+
+# Every page in this shard uses the flat `[DocNode]` builder with no
+# conditionals or loops, so each top-level builder expression is exactly one
+# flat node in strict `dockit` extraction. Counting those expressions
+# structurally therefore predicts the extraction census without the Swift
+# toolchain; a stale documented census is a conversion failure.
+def count_flat_builder_items(src):
+    """Count top-level expressions in the DocContentBuilder.build block.
+
+    Strings (raw multiline `#\"\"\"`, raw single-line `#\"\"#` and plain),
+    line comments and nested brackets are skipped so punctuation inside
+    payload text never affects the count. Chainable modifiers such as
+    `.docHeading` do not start a new item.
+    """
+    m = re.search(r"DocContentBuilder\.build\s*\{", src)
+    if not m:
+        return 0
+    i = m.end()
+    n = len(src)
+    depth = 1
+    items = 0
+    expecting_item = True
+    while i < n and depth >= 1:
+        if src.startswith('#"""', i):
+            end = src.find('"""#', i + 4)
+            i = (end + 4) if end != -1 else n
+            continue
+        if src.startswith('"""', i):
+            end = src.find('"""', i + 3)
+            i = (end + 3) if end != -1 else n
+            continue
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            end = src.find("\n", i)
+            i = (end + 1) if end != -1 else n
+            continue
+        if c == "#" and src.startswith('#"', i):
+            j = i + 2
+            while j < n:
+                if src[j] == '"' and j + 1 < n and src[j + 1] == "#":
+                    break
+                j += 1
+            i = j + 2
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    break
+                j += 1
+            i = j + 1
+            continue
+        if c in "{([":
+            depth += 1
+            expecting_item = False
+            i += 1
+            continue
+        if c in "})]":
+            depth -= 1
+            i += 1
+            continue
+        if depth != 1:
+            i += 1
+            continue
+        if c == "\n":
+            expecting_item = True
+        elif c == ".":
+            expecting_item = False
+        elif c.isalpha() or c == "_":
+            if expecting_item:
+                items += 1
+                expecting_item = False
+            j = i
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            i = j
+            continue
+        i += 1
+    return items
+
 
 failures = []
 
@@ -225,6 +310,12 @@ def read_lines(path):
         return f.read().split("\n")
 
 
+def source_span_digest(md_lines, start, end):
+    """Digest the inclusive 1-based source span in canonical LF form."""
+    canonical = "".join(f"{line}\n" for line in md_lines[start - 1 : end])
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def section_spans(md_lines):
     """Map section number to (start, end) 1-based inclusive line spans.
 
@@ -332,6 +423,16 @@ def check_section(num, md_lines, span, shard_dir):
         fail("provenance", f"§{num}: visible source span lines {want_span_en} missing")
     if f'"audit-source-lines", "{start}-{end}"' not in text:
         fail("provenance", f"§{num}: audit-source-lines metadata {start}-{end} missing")
+
+    digest = source_span_digest(md_lines, start, end)
+    digest_matches = re.findall(r'docAttribute\("audit-source-sha256", "([0-9a-f]{64})"\)', text)
+    if digest_matches != [digest]:
+        found = digest_matches[0] if digest_matches else "<missing>"
+        fail(
+            "source-digest",
+            f"§{num}: audit-source-sha256 metadata {found} != recomputed {digest} "
+            f"({len(digest_matches)} digest attributes)",
+        )
 
     heading = md_lines[start - 1]
     hm = re.match(r"^### §\d+ (.*) — (\w+)$", heading)
@@ -533,20 +634,27 @@ def main():
         # The strict-extraction census is metadata rather than ledger
         # fidelity, but a stale count hides failed refreshes. This shard's
         # pages are flat text pages, so the expected flat-node count is the
-        # count of DocText constructions across the shard's Swift sources.
+        # structural count of top-level builder expressions across the
+        # shard's Swift sources.
         fm = re.search(r"strict `dockit` extraction produces ([\d,]+) pages and ([\d,]+) flat nodes", vtext)
         if not fm:
             fail("verification-census", "strict-extraction census missing from verification page")
         else:
             page_count = 0
             flat_nodes = 0
-            for name in os.listdir(shard_dir):
+            for name in sorted(os.listdir(shard_dir)):
                 if not name.endswith(".swift"):
                     continue
                 with open(os.path.join(shard_dir, name), encoding="utf-8") as f:
                     text = f.read()
-                page_count += len(re.findall(r"(?m)^@DocPage\(", text))
-                flat_nodes += len(re.findall(r"(?m)^\s*DocText\(", text))
+                pages = len(re.findall(r"(?m)^@DocPage\(", text))
+                items = count_flat_builder_items(text)
+                page_count += pages
+                flat_nodes += items
+                if pages != 1:
+                    fail("flat-node-census", f"{name}: {pages} @DocPage declarations != 1")
+                if items == 0:
+                    fail("flat-node-census", f"{name}: no flat builder items found")
             if parse_int(fm.group(1)) != page_count:
                 fail(
                     "verification-census",
@@ -555,7 +663,7 @@ def main():
             if parse_int(fm.group(2)) != flat_nodes:
                 fail(
                     "verification-census",
-                    f"documented strict flat-node count {fm.group(2)} != shard DocText count {flat_nodes}",
+                    f"documented strict flat-node count {fm.group(2)} != structural census {flat_nodes}",
                 )
 
     if failures:
@@ -564,7 +672,7 @@ def main():
     print(
         f"all checks pass: {total_nodes} payload nodes, {total_lines} nonblank payload lines, "
         f"list-level census {level_census[0]}/{level_census[1]}/{level_census[2]}, "
-        f"{continuation_count} continuation blocks"
+        f"{continuation_count} continuation blocks, source digests verified"
     )
     return 0
 

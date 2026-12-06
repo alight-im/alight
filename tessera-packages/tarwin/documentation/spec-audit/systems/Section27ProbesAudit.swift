@@ -15,6 +15,7 @@ enum Section27ProbesAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "30035-30594")
+            .docAttribute("audit-source-sha256", "ec9c2ab856d4a2fcb4398e1b7a6bdf62136a6f633dabe0be9ddbceabf27f8a17")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

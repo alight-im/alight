@@ -1303,19 +1303,20 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let resources = ProcessResourceSummary(
     handlesToClose: 3, memoryBytesToRelease: 4096, observersToNotify: 2, job: 9)!
   var process = ProcessTerminationContract(process: 7, initialThreads: 2)!
-  let firstExit = process.threadExited(resources: resources)
+  let firstExit = process.threadExited(code: -42, resources: resources)
   #expect(firstExit == .stillLive)
-  guard case .terminated(let effects) = process.threadExited(resources: resources) else {
+  guard case .terminated(let effects) = process.threadExited(code: -42, resources: resources) else {
     Issue.record("last thread did not terminate process")
     return
   }
   #expect(effects.reason == .lastThreadExited)
+  #expect(effects.exitCode == -42)
   #expect(effects.handlesClosed == 3)
   #expect(effects.memoryBytesReleased == 4096)
   #expect(effects.observersTerminated == 2)
   #expect(effects.jobAccountingUpdatedFor == 9)
-  let repeatedExit = process.exit(resources: resources)
-  let repeatedThreadExit = process.threadExited(resources: resources)
+  let repeatedExit = process.exit(code: 77, resources: resources)
+  let repeatedThreadExit = process.threadExited(code: -42, resources: resources)
   #expect(repeatedExit == nil)
   #expect(repeatedThreadExit == .invalid)
 
@@ -1325,6 +1326,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let repeatedJetsam = killed.jetsam(resources: resources)
   #expect(unauthorizedKill == nil)
   #expect(authorizedKill?.reason == .killedWithManage)
+  #expect(authorizedKill?.exitCode == 0)
   #expect(repeatedJetsam == nil)
 }
 
@@ -1332,14 +1334,17 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let resources = ProcessResourceSummary(
     handlesToClose: 1, memoryBytesToRelease: 4096, observersToNotify: 1, job: 4)!
   var crashed = ProcessTerminationContract(process: 10, initialThreads: 1)!
-  let crash = crashed.crash(resources: resources)
-  let crashThenExit = crashed.exit(resources: resources)
+  let crash = crashed.crash(code: 21, resources: resources)
+  let crashThenExit = crashed.exit(code: 88, resources: resources)
   var jobKilled = ProcessTerminationContract(process: 11, initialThreads: 1)!
   let jobKill = jobKilled.jobKilled(resources: resources)
   let jobThenJetsam = jobKilled.jetsam(resources: resources)
   var jetsammed = ProcessTerminationContract(process: 12, initialThreads: 1)!
   let jetsam = jetsammed.jetsam(resources: resources)
   let jetsamThenJobKill = jetsammed.jobKilled(resources: resources)
+  #expect(crash?.exitCode == 21)
+  #expect(jobKill?.exitCode == 0)
+  #expect(jetsam?.exitCode == 0)
   #expect([
     crash?.reason, crashThenExit?.reason,
     jobKill?.reason, jobThenJetsam?.reason,
@@ -1361,7 +1366,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(noTermination == .notTerminated)
 
   var process = ProcessTerminationContract(process: 7, initialThreads: 1)!
-  #expect(process.exit(resources: resources) != nil)
+  #expect(process.exit(code: 77, resources: resources) != nil)
   var events: [String] = []
   var memoryAttempts = 0
   func commit(_ process: inout ProcessTerminationContract) -> ProcessTerminationCommitResult {

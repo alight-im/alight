@@ -35,6 +35,16 @@ enum TarwinDeviceRestartGuide {
         The manager shell does not interpret raw restart effects piecemeal. `DriverRestartShellExecutor` is the canonical invocation adapter: an event enters the serialized runtime first, only the resulting batch reaches concrete process, kernel, memory, launcher and timer capabilities, and every asynchronous answer re-enters the same serialized edge. Invocation is therefore never confused with completion. Tokened containment and tokened restart-state erasure are invoked exactly once per live attempt, uncertain attempts retry under fresh tokens, replacement timers are armed or disarmed by exact generation, and removal makes late answers inert before they can launch hardware authority.
         """#)
 
+        DocText("Driver updates").docHeading(1).tocID("driver-updates")
+
+        DocText(#"""
+        A driver update is deliberately the ordinary replacement path with a distinct stop reason. `DeviceKitDriverUpdateCenter` owns the continuous 100 ms idle point, exact idle-timer generations and exact replacement-completion generations across live nodes. Hot-plug addition admits the node lifetime and removal commitment retires it before the first prepare or stop invocation, so update work cannot appear without supervision or outlive the hardware it names.
+        """#)
+
+        DocText(#"""
+        `DeviceKitDriverUpdateShellExecutor` is the invocation boundary for that ownership. Installation, outstanding-request, timer and replacement-completion reports enter the center first; only the exact timer arming or replacement start they produce reaches shell capabilities. The returned decision is evidence, not a second work queue. This keeps the section 8.8 rule serialized with process replacement rather than reimplemented by each manager shell.
+        """#)
+
         DocText("Restart state").docHeading(1).tocID("restart-state")
 
         DocText(#"""

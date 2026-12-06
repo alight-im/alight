@@ -96,13 +96,14 @@ final class PL022Tests: XCTestCase {
   func testSuspendedAndRemovedControllersRefuseWithoutTouchingHardware() {
     let model = SimulatedPL022()
     let bus = PL022Bus(registers: model, inputHertz: 10_000_000)!
-    XCTAssertEqual(bus.move(to: .suspended, from: [.running], quiesce: true), .success(()))
+    guard case .success = bus.move(to: .suspended, from: [.running], quiesce: true)
+    else { return XCTFail("suspend failed") }
     let writes = model.writes.count
     XCTAssertEqual(
       bus.transfer(to: target(), outgoing: [1], additionalReadFrames: 0),
       .failure(.invalidRequest("controller is suspended")))
     XCTAssertEqual(model.writes.count, writes)
-    XCTAssertEqual(bus.resume(), .success(()))
+    guard case .success = bus.resume() else { return XCTFail("resume failed") }
     guard case .success = bus.transfer(to: target(), outgoing: [1], additionalReadFrames: 0)
     else { return XCTFail("resume did not restore transfers") }
 
@@ -137,7 +138,8 @@ final class PL022Tests: XCTestCase {
   func testRepeatedTransfersHaveFixedHardwareCostAndNoStaleAnswers() {
     let model = SimulatedPL022(peripheral: PL022RecordingPeripheral(answer: 0x5a))
     let bus = PL022Bus(registers: model, inputHertz: 10_000_000)!
-    XCTAssertEqual(bus.move(to: .running, from: [.running], quiesce: false), .success(()))
+    guard case .success = bus.move(to: .running, from: [.running], quiesce: false)
+    else { return XCTFail("already-running transition failed") }
 
     guard case .success = bus.transfer(to: target(), outgoing: [1], additionalReadFrames: 1)
     else { return XCTFail("first transfer failed") }

@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
 """Executable fidelity checker for the foundation specification-audit conversion.
 
-Reference implementation of the ledger check, node-boundary check, residue
-scan, provenance scan, shard-index scan and list-level metadata census
-documented in `FoundationSpecAuditConversionVerification.swift`. Run as
-`python3 verify-foundation-spec-audit.py` with the repository root as its
-default or explicit `--repo` argument. The checker exits nonzero and prints
-the first differing line or offending scan row when any scan fails, so a
-ledger fold is checked mechanically rather than by rereading prose. The
-parse gate, typecheck gate and strict structural extraction remain separate
-compiler and `dockit` invocations because they need the Swift toolchain.
+Reference implementation of the ledger check, node-boundary check, list-structure
+scan, provenance scan, shard-index scan, list-level metadata census, typed-list
+census and flat-node census documented in
+`FoundationSpecAuditConversionVerification.swift`. Run as
+`python3 verify-foundation-spec-audit.py` with the repository root as its default
+or explicit `--repo` argument. The checker exits nonzero and prints the first
+differing line or offending scan row when any scan fails, so a ledger fold is
+checked mechanically rather than by rereading prose. The parse gate, typecheck
+gate and strict structural extraction remain separate compiler and `dockit`
+invocations because they need the Swift toolchain.
 
 The transformation rules applied to the markdown ledger before comparison:
 
-- top-level dash bullets become `•`, first-level nested dash bullets become
-  `◦` and second-level nested dash bullets become `▪`, with the bullet
-  marker replaced in place and all indentation preserved;
-- continuation lines of a bullet are not transformed at all;
-- blank markdown lines are dropped (they are layout separation, not
-  content);
-- markdown strong-emphasis delimiters are removed;
-- plain single-asterisk emphasis is removed only when it is paired prose
-  emphasis outside backtick code spans;
-- markdown links are flattened so `[label](target)` becomes the label alone
-  when label and target are identical, and otherwise becomes the label, one
-  space and the target in parentheses.
+- markdown list indentation and the dash marker are structural data: a top-level
+  `-` payload is a DocKit markdown node with list level `1` and zero-based
+  `audit-list-level` `0`, a two-space nested `-` is list level `2` and
+  `audit-list-level` `1`, and a four-space nested `-` is list level `3` and
+  `audit-list-level` `2`;
+- the first payload line is the source text after that structural dash marker;
+- continuation lines of a bullet are not transformed at all: their source
+  indentation is part of the payload and is preserved;
+- blank markdown lines are dropped (they are layout separation, not content);
+- inline markdown is not transformed at all. Code-span delimiters, emphasis
+  delimiters, link labels, link targets, arithmetic asterisks and wildcard
+  asterisks remain exact source text inside `DocMarkdown` payload nodes.
 
-No other citation, identifier, punctuation or line-break evidence is
-normalised; backtick code-span delimiters themselves are source text and
-are preserved.
+No citation, identifier, punctuation or line-break evidence is normalised.
 """
 
 import os
@@ -56,7 +55,7 @@ SECTION_FILES = {
     18: "SpecAudit18InterruptsExceptionsAndTraps.swift",
 }
 
-BULLET_MARKERS = {0: "•", 1: "◦", 2: "▪"}
+BULLET_LEVELS = {0, 1, 2}
 
 # Every page in this shard uses the flat `[DocNode]` builder with no
 # conditionals or loops, so each top-level builder expression is exactly one
@@ -69,7 +68,7 @@ def count_flat_builder_items(src):
     Strings (raw multiline `#\"\"\"`, raw single-line `#\"\"#` and plain),
     line comments and nested brackets are skipped so punctuation inside
     payload text never affects the count. Chainable modifiers such as
-    `.docHeading` do not start a new item.
+    `.docHeading`, `.docListItem` and `.docAttribute` do not start a new item.
     """
     m = re.search(r"DocContentBuilder\.build\s*\{", src)
     if not m:
@@ -149,37 +148,15 @@ def fail(check, message):
     print(f"FAIL [{check}] {message}")
 
 
-def flatten_links(line):
-    def rep(m):
-        label, target = m.group(1), m.group(2)
-        if label == target:
-            return label
-        return f"{label} ({target})"
-
-    return re.sub(r"\[([^\]]+)\]\(([^)]+)\)", rep, line)
-
-
-def strip_emphasis(line):
-    # Split into backtick code spans and prose; transform prose only.
-    parts = re.split(r"(`+[^`]*`+)", line)
-    out = []
-    for idx, part in enumerate(parts):
-        if idx % 2 == 1:
-            out.append(part)
-            continue
-        part = part.replace("**", "")
-        part = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", part)
-        out.append(part)
-    return "".join(out)
-
-
 def transform_body(body_lines):
     """Transform markdown section body lines into payload nodes.
 
-    Returns a list of (level_or_None, [payload_lines]) in source scan order.
-    Each bullet is one node, including nested bullets; continuation lines
-    append to the open node. An unbulleted informative body is a single
-    node with level None.
+    Returns a list of (zero_based_level_or_None, [payload_lines]) in source
+    scan order. Each bullet is one node, including nested bullets; continuation
+    lines append to the open node. An unbulleted informative body is a single
+    node with level None. Inline markdown remains exact. Only the structural
+    list indentation and dash marker are removed from the first line of a
+    bullet because they are represented by typed DocKit list metadata.
     """
     nodes = []
     cur = None
@@ -199,12 +176,10 @@ def transform_body(body_lines):
                 cur[1].append("")
             continue
         m = re.match(r"^( *)- (.*)$", line)
-        if m and len(m.group(1)) % 2 == 0 and len(m.group(1)) // 2 in BULLET_MARKERS:
-            indent = len(m.group(1))
-            level = indent // 2
+        if m and len(m.group(1)) % 2 == 0 and len(m.group(1)) // 2 in BULLET_LEVELS:
+            level = len(m.group(1)) // 2
             flush()
-            newline = " " * indent + BULLET_MARKERS[level] + " " + m.group(2)
-            cur = [level, [newline]]
+            cur = [level, [m.group(2)]]
             continue
         if cur is None:
             cur = [None, [line]]
@@ -214,11 +189,7 @@ def transform_body(body_lines):
 
     final = []
     for level, lines in nodes:
-        transformed = []
-        for ln in lines:
-            if not ln.strip():
-                continue
-            transformed.append(strip_emphasis(flatten_links(ln)))
+        transformed = [line for line in lines if line.strip()]
         if transformed:
             final.append((level, transformed))
     return final
@@ -241,31 +212,31 @@ def section_spans(md_lines):
         if m:
             heads.append((int(m.group(1)), i))
     spans = {}
-    titles = {}
     for idx, (num, hline) in enumerate(heads):
         end = heads[idx + 1][1] if idx + 1 < len(heads) else len(md_lines)
         last = end - 1
         while last > hline and not md_lines[last].strip():
             last -= 1
         spans[num] = (hline + 1, last + 1)
-        titles[num] = md_lines[hline]
-    return spans, titles
+    return spans
 
 
 def extract_swift_blocks(text):
-    """Extract every raw-string DocText block as (level_or_None, [lines]).
+    """Extract every `DocMarkdown` payload block.
 
-    Plain-string DocText nodes (the leading status node) are not raw-string
-    blocks and do not appear here.
+    Returns (zero_based_level_or_None, typed_doc_list_level_or_None, [lines]).
+    Plain-string status nodes and `DocText` scaffolding are not payload and do
+    not appear here.
     """
     pattern = re.compile(
-        r'DocText\(#"""\n(.*?)\n\s*"""#\)((?:\n\s*\.docAttribute\("[^"]+", "[^"]+"\))*)',
+        r'DocMarkdown\(#"""\n(.*?)\n[ \t]*"""#\)'
+        r'((?:\n[ \t]*\.(?:docListItem\([^\n)]*\)|docAttribute\("[^"]+", "[^"]+"\)))*)',
         re.S,
     )
     blocks = []
     for m in pattern.finditer(text):
         content = m.group(1)
-        attrs = m.group(2) or ""
+        modifiers = m.group(2) or ""
         lines = []
         for ln in content.split("\n"):
             if ln.startswith("        "):
@@ -273,10 +244,14 @@ def extract_swift_blocks(text):
             else:
                 lines.append(ln)
         level = None
-        lm = re.search(r'docAttribute\("audit-list-level", "(\d)"\)', attrs)
+        lm = re.search(r'docAttribute\("audit-list-level", "(\d)"\)', modifiers)
         if lm:
             level = int(lm.group(1))
-        blocks.append((level, [l for l in lines if l.strip()]))
+        typed_level = None
+        tm = re.search(r'docListItem\(level: (\d+)\)', modifiers)
+        if tm:
+            typed_level = int(tm.group(1))
+        blocks.append((level, typed_level, [line for line in lines if line.strip()]))
     return blocks
 
 
@@ -291,22 +266,26 @@ def check_section(num, md_lines, span, shard_dir):
     start, end = span
     body = md_lines[start:end]
     md_nodes = transform_body(body)
-    blocks = extract_swift_blocks(text)
-    # The first raw-string block is the fidelity note; the rest are payload.
-    payload = blocks[1:]
+    payload = extract_swift_blocks(text)
 
-    # Ledger check and node-boundary check.
+    # Ledger check, node-boundary check and typed-list check.
     if len(payload) != len(md_nodes):
         fail(
             "ledger",
             f"§{num}: payload node count {len(payload)} != markdown node count {len(md_nodes)}",
         )
     else:
-        for i, ((mlvl, mlines), (slvl, slines)) in enumerate(zip(md_nodes, payload)):
+        for i, ((mlvl, mlines), (slvl, typed_level, slines)) in enumerate(zip(md_nodes, payload)):
             if mlvl != slvl:
                 fail(
                     "node-boundary",
-                    f"§{num} node {i}: markdown list level {mlvl} != swift list level {slvl}",
+                    f"§{num} node {i}: markdown list level {mlvl} != swift audit list level {slvl}",
+                )
+            want_typed_level = None if mlvl is None else mlvl + 1
+            if typed_level != want_typed_level:
+                fail(
+                    "list-structure",
+                    f"§{num} node {i}: DocKit list level {typed_level} != expected {want_typed_level}",
                 )
             if mlines != slines:
                 for j in range(max(len(mlines), len(slines))):
@@ -319,18 +298,16 @@ def check_section(num, md_lines, span, shard_dir):
                         )
                         break
 
-    # Residue scan: no markdown residue may survive in payload lines.
-    for i, (_, slines) in enumerate(payload):
-        for ln in slines:
-            if "**" in ln:
-                fail("residue", f"§{num} node {i}: strong-emphasis delimiter residue: {ln!r}")
-            if re.search(r"\[[^\]]+\]\([^)]+\)", ln):
-                fail("residue", f"§{num} node {i}: inline-link residue: {ln!r}")
-            if re.match(r"^( *)- ", ln):
-                fail("residue", f"§{num} node {i}: dash bullet residue: {ln!r}")
-            prose = re.sub(r"`+[^`]*`+", "", ln)
-            if re.search(r"(?<![\w*])\*[^*\n]+\*(?![\w*])", prose):
-                fail("residue", f"§{num} node {i}: prose emphasis residue: {ln!r}")
+    # List-structure scan: no payload may carry the old visible substitution
+    # glyphs as list markers, and every payload block must be a markdown node.
+    # The extraction pattern already guarantees the latter; these rows catch a
+    # hand edit that reintroduces presentational bullets while still matching
+    # the ledger by coincidence in a future source fold.
+    for i, (level, _, slines) in enumerate(payload):
+        if slines and re.match(r"^\s*[•◦▪] ", slines[0]):
+            fail("list-structure", f"§{num} node {i}: visible substitute bullet residue: {slines[0]!r}")
+        if level is not None and level not in BULLET_LEVELS:
+            fail("list-structure", f"§{num} node {i}: unsupported audit-list-level {level}")
 
     # Provenance scan: span metadata, page title, status node, doc comment.
     want_span_en = f"{start}–{end}"
@@ -343,25 +320,24 @@ def check_section(num, md_lines, span, shard_dir):
     hm = re.match(r"^### §\d+ (.*) — (\w+)$", heading)
     if not hm:
         fail("provenance", f"§{num}: unparseable markdown heading {heading!r}")
-        return md_nodes
+        return md_nodes, None, None, None
     title_part, status = hm.group(1), hm.group(2)
     want_title = f"§{num} {title_part} — {status}"
     tm = re.search(r'@DocPage\(title: "([^"]+)", path: "([^"]+)"\)', text)
     if not tm:
         fail("provenance", f"§{num}: no @DocPage attribute found")
-    else:
-        if tm.group(1) != want_title:
-            fail("provenance", f"§{num}: page title {tm.group(1)!r} != {want_title!r}")
+    elif tm.group(1) != want_title:
+        fail("provenance", f"§{num}: page title {tm.group(1)!r} != {want_title!r}")
     sm = re.search(r'DocText\("Status: (\w+)"\)\s*\n\s*\.docAttribute\("audit-status", "(\w+)"\)', text)
     if not sm:
         fail("provenance", f"§{num}: leading status node missing")
-    else:
-        if sm.group(1).lower() != status.lower() or sm.group(2) != status.lower():
-            fail(
-                "provenance",
-                f"§{num}: status node {sm.group(1)!r}/{sm.group(2)!r} != heading status {status!r}",
-            )
-    if f"Status: {status}." not in text.split("\n")[2]:
+    elif sm.group(1).lower() != status.lower() or sm.group(2) != status.lower():
+        fail(
+            "provenance",
+            f"§{num}: status node {sm.group(1)!r}/{sm.group(2)!r} != heading status {status!r}",
+        )
+    source_lines = text.split("\n")
+    if len(source_lines) < 3 or f"Status: {status}." not in source_lines[2]:
         fail("provenance", f"§{num}: documentation comment status mismatch")
     return md_nodes, tm.group(1) if tm else None, tm.group(2) if tm else None, status
 
@@ -377,7 +353,7 @@ def main():
     shard_dir = os.path.join(repo, "tessera-packages/tarwin/documentation/spec-audit/foundation")
 
     md_lines = read_lines(md_path)
-    spans, _ = section_spans(md_lines)
+    spans = section_spans(md_lines)
     for num in sorted(SECTION_FILES):
         if num not in spans:
             fail("provenance", f"§{num}: no markdown heading found")
@@ -413,7 +389,7 @@ def main():
     else:
         with open(index_path, encoding="utf-8") as f:
             index_text = f.read()
-        for num, (title, docpath, status) in sorted(page_meta.items()):
+        for num, (title, docpath, _) in sorted(page_meta.items()):
             if title is None or docpath is None:
                 continue
             if index_text.count(f'destination: "doc:{docpath}"') != 1:
@@ -425,9 +401,10 @@ def main():
                     f"§{num}: index visible link text {want_link_text!r} count != 1",
                 )
 
-    # List-level metadata census in the Swift sources must equal the
-    # markdown-derived census.
+    # List-level metadata and typed DocKit list censuses in the Swift sources
+    # must equal the markdown-derived census.
     attr_census = {0: 0, 1: 0, 2: 0}
+    typed_census = {1: 0, 2: 0, 3: 0}
     for num in sorted(SECTION_FILES):
         path = os.path.join(shard_dir, SECTION_FILES[num])
         if not os.path.exists(path):
@@ -436,11 +413,19 @@ def main():
             text = f.read()
         for lm in re.finditer(r'docAttribute\("audit-list-level", "(\d)"\)', text):
             attr_census[int(lm.group(1))] += 1
+        for tm in re.finditer(r'docListItem\(level: (\d+)\)', text):
+            typed_census[int(tm.group(1))] += 1
     for level in (0, 1, 2):
         if attr_census[level] != level_census.get(level, 0):
             fail(
                 "list-level-census",
                 f"level {level}: {attr_census[level]} attributes != {level_census.get(level, 0)} markdown rows",
+            )
+        typed_level = level + 1
+        if typed_census[typed_level] != level_census.get(level, 0):
+            fail(
+                "list-level-census",
+                f"DocKit list level {typed_level}: {typed_census[typed_level]} items != {level_census.get(level, 0)} markdown rows",
             )
 
     # The verification page census must agree with the markdown-derived
@@ -538,6 +523,7 @@ def main():
     print(
         f"all checks pass: {total_nodes} payload nodes, {total_lines} nonblank payload lines, "
         f"list-level census {level_census[0]}/{level_census[1]}/{level_census[2]}, "
+        f"typed list census {typed_census[1]}/{typed_census[2]}/{typed_census[3]}, "
         f"flat-node census {flat_pages} pages/{flat_nodes} nodes"
     )
     return 0

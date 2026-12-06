@@ -96,9 +96,10 @@ private func admit(
     #expect(registry.start(token, process: process) == .badState)
     #expect(registry.activeCount == 1)
 
-    #expect(registry.threadExited(token) == .ended(processEmpty: true))
+    #expect(registry.threadExited(token, code: -73) == .ended(processEmpty: true))
     #expect(registry.snapshot(of: token)?.endCause == .exited)
-    #expect(registry.threadExited(token) == .alreadyEnded)
+    #expect(registry.snapshot(of: token)?.exitCode == -73)
+    #expect(registry.threadExited(token, code: -73) == .alreadyEnded)
     #expect(registry.endedCount == 1)
 
     var tornDown: [UInt64] = []
@@ -132,10 +133,11 @@ private func admit(
 
     #expect(registry.requestStop(killed) == .stopRequested)
     #expect(registry.snapshot(of: killed)?.phase == .stopping)
-    #expect(registry.threadExited(killed) == .alreadyStopping)
+    #expect(registry.threadExited(killed, code: 5) == .alreadyStopping)
     #expect(registry.activeCount == 2)
     #expect(registry.completeStop(killed) == .ended(processEmpty: false))
     #expect(registry.snapshot(of: killed)?.endCause == .killed)
+    #expect(registry.snapshot(of: killed)?.exitCode == 0)
 
     #expect(registry.requestStop(suspended) == .stoppedBeforeStart(processEmpty: true))
     #expect(registry.snapshot(of: suspended)?.endCause == .killedBeforeStart)
@@ -226,7 +228,7 @@ private func admit(
     #expect(restore?.saveMask.baseFloatingPointAndVector == true)
     #expect(restore?.saveMask.sve == true)
     #expect(restore?.saveMask.sme == false)
-    #expect(registry.threadExited(token) == .ended(processEmpty: true))
+    #expect(registry.threadExited(token, code: -73) == .ended(processEmpty: true))
     #expect(registry.firstUse(.sme, of: token) == nil)
     #expect(registry.restoreContract(for: token, process: process) == nil)
   }

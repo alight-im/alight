@@ -87,6 +87,28 @@ enum TarwinArchRv64InterruptsTimePower {
         Firmware idle states are explicit architectural transactions. A retentive suspend wakes with register context intact. A non-retentive suspend reports context loss, including floating-point and vector state; Tarwin does not pretend those registers survived firmware. The context-save area layout is fixed, exact and large enough for the architecturally required integer and control state, while composition decides when entering a deep state is worth its latency and cache effects. The package also treats malformed suspend outcomes as failure evidence instead of classifying every nonzero return as success.
         """#)
 
+        DocText("RAS error records").docHeading(1).tocID("ras-error-records")
+
+        DocText(#"""
+        RISC-V does not give every platform one architectural machine-check format. Where firmware or hardware exposes the RAS Error-record Register Interface, however, a bank has one exact shape: a 64-byte header followed by 64-byte records, at most 63 records in a 4 KiB bank. Tarwin's RERI surface validates the version, layout, instance identity, record count and valid-record summary as evidence before using any syndrome. A malformed or unreadable header fails closed; it is never treated as an empty bank.
+        """#)
+
+        DocText(#"""
+        Each record separates syndrome evidence from reporting control. Publishing corrected, deferred and uncorrected signaling is a WARL transaction: the package writes the requested configuration while preserving implementation-specific bits and reads back the exact admitted bits. The result distinguishes exact acceptance from narrowed control and from write or access failure. No requested priority that hardware declined is reported as active policy.
+        """#)
+
+        DocText(#"""
+        Status overwrite is modeled with the architecture's class ordering rather than a host convenience merge. A higher severity replaces syndrome and clears multiple-occurrence evidence. An equal severity sets multiple occurrence and replaces syndrome only for a higher priority. Lower-priority repetitions do not erase the original syndrome. Sticky corrected, deferred and uncorrected class bits survive replacement, while the corrected-event counter and overflow bit continue across old and new syndrome. That model is host-testable because it is exact register semantics, independent of any real error injector.
+        """#)
+
+        DocText(#"""
+        Consumption follows the read-in-progress and invalidate contract. A consumer reads the whole record after rdip evidence was already published, issues sinv with the record control preserved, and rereads status. A final valid record with rdip still set is a newly arrived error; a final valid record with rdip clear means hardware overwrote the record while it was being consumed and the snapshot is discarded as ambiguous. Re-arming rdip after an overwrite is explicit, never hidden inside the consuming read. Full-bank scans are bounded by the architectural 63 records and do not allocate a queue or loop on errors arriving during the pass.
+        """#)
+
+        DocText(#"""
+        RERI itself is component-neutral. The architecture package therefore normalizes only portable memory evidence into Tarwin's memory-error action: severity, containment, address type, granularity and ownership. A supervisor physical address can name a retirable page; guest-physical, virtual and component-specific locations are not reverse-translated by guesswork. Noncontainable uncorrected errors, or sticky evidence that an uncorrected error was lost to overwrite, are forced down the panic path even when the address appears user-owned. Platform-specific component classification remains composition evidence rather than an invented RERI property.
+        """#)
+
         DocText("Diagnostics").docHeading(1).tocID("diagnostics")
 
         DocText(#"""

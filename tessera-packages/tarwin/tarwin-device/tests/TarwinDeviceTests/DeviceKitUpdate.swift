@@ -94,6 +94,23 @@ final class DriverUpdateCoordinatorTests: XCTestCase {
   }
 }
 
+private enum UpdateShellRecord: Equatable {
+  case start(DeviceKitDriverUpdateStart)
+  case timer(DeviceKitDriverUpdateTimer)
+}
+
+private final class UpdateShellRecorder: DeviceKitDriverUpdateShellCapabilities, @unchecked Sendable {
+  private(set) var records: [UpdateShellRecord] = []
+
+  func startDriverUpdate(_ start: DeviceKitDriverUpdateStart) {
+    records.append(.start(start))
+  }
+
+  func armDriverUpdateTimer(_ timer: DeviceKitDriverUpdateTimer) {
+    records.append(.timer(timer))
+  }
+}
+
 /// Tests for DV-167 fleet-wide driver-update ownership: live-node admission,
 /// exact idle timer tokens, exact replacement completion tokens and removal
 /// of all update state before hot-unplug.
@@ -293,6 +310,39 @@ final class DeviceKitDriverUpdateCenterTests: XCTestCase {
     XCTAssertTrue(
       updates.replacementFinished(
         node: 2, generation: start.generation, outstandingRequests: 0, at: 201).isEmpty)
+  }
+
+  func testShellExecutorInvokesExactTimerAndStartEffectsOnce() {
+    var updates = center([1])
+    let recorder = UpdateShellRecorder()
+    let executor = DeviceKitDriverUpdateShellExecutor(capabilities: recorder)
+
+    let installed = executor.install(
+      center: &updates, node: 1, offer: offer("2"), currentVersion: "1",
+      outstandingRequests: 1, at: 1_000)
+    XCTAssertTrue(installed.isEmpty)
+    XCTAssertEqual(recorder.records, [])
+
+    let armed = executor.outstandingRequests(center: &updates, node: 1, count: 0, at: 1_010)
+    let timer = try! XCTUnwrap(armed.timers.first)
+    XCTAssertEqual(recorder.records, [.timer(timer)])
+
+    XCTAssertTrue(
+      executor.idleTimerFired(
+        center: &updates, node: 1, generation: timer.generation &+ 1, at: 1_110).isEmpty)
+    XCTAssertEqual(recorder.records, [.timer(timer)])
+
+    let fired = executor.idleTimerFired(
+      center: &updates, node: 1, generation: timer.generation, at: 1_110)
+    let start = try! XCTUnwrap(fired.starts.first)
+    XCTAssertEqual(recorder.records, [.timer(timer), .start(start)])
+    XCTAssertEqual(recorder.records.count, 2)
+
+    let completed = executor.replacementFinished(
+      center: &updates, node: 1, generation: start.generation,
+      outstandingRequests: 0, at: 1_200)
+    XCTAssertTrue(completed.isEmpty)
+    XCTAssertEqual(recorder.records.count, 2)
   }
 }
 

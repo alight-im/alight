@@ -211,26 +211,44 @@ func requiredReferenceISAFeatureEvidence(
 /// logical processors a laboratory machine truly has; it can and does require
 /// one bounded positive population and exact all-core rows for every mandatory
 /// feature. The receipt then seals those bytes so the population reviewed is
-/// the population scored.
-func validReferenceISAFeatureEvidence(_ text: String, ref: Reference, collection: UUID) -> Bool {
-  guard text.hasSuffix("\n"), !text.contains("\r") else { return false }
+/// the population scored. Returning the population lets limit and performance
+/// evidence cross-bind their own machine-width claims to the same artifact
+/// rather than treating two independently invented numbers as consistent.
+func referenceISALogicalCPUs(_ text: String, ref: Reference, collection: UUID) -> UInt64? {
+  guard text.hasSuffix("\n"), !text.contains("\r") else { return nil }
   var lines = text.components(separatedBy: "\n")
-  guard lines.last == "" else { return false }
+  guard lines.last == "" else { return nil }
   lines.removeLast()
   guard lines.count >= 7,
     lines[0] == "tarwin-reference-isa-features\tv2\t26.11.1",
     lines[1] == "collection\t" + collection.uuidString,
     lines[2] == "arch\t" + ref.arch,
     lines[3] == "isa-target\t" + referenceISATarget(ref.arch)
-  else { return false }
+  else { return nil }
   let cpuFields = lines[4].components(separatedBy: "\t")
   guard cpuFields.count == 2, cpuFields[0] == "logical-cpus",
     let logicalCPUs = referenceDecimal(cpuFields[1]),
     logicalCPUs >= 1, logicalCPUs <= referenceMaximumLogicalCPUs
-  else { return false }
+  else { return nil }
   let canonical = requiredReferenceISAFeatureEvidence(
     ref: ref, collection: collection, logicalCPUs: logicalCPUs)
-  return text == canonical
+  return text == canonical ? logicalCPUs : nil
+}
+
+func validReferenceISAFeatureEvidence(_ text: String, ref: Reference, collection: UUID) -> Bool {
+  referenceISALogicalCPUs(text, ref: ref, collection: collection) != nil
+}
+
+/// The logical processor population sealed in one physical reference's
+/// machine-readable ISA evidence, or nil when that artifact itself is absent
+/// or malformed. This is the canonical machine width for evidence that claims
+/// to have run on every processor or normalized a rate per core.
+func referenceLogicalCPUs(root: String, ref: Reference, collection: UUID) -> UInt64? {
+  guard ref.target == .physical else { return nil }
+  let directory = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
+    .appendingPathComponent(ref.serial).appendingPathComponent("reference")
+  guard let text = referenceArtifactText(directory, "reference-isa-features.tsv") else { return nil }
+  return referenceISALogicalCPUs(text, ref: ref, collection: collection)
 }
 
 /// Paths below one reference serial directory that the collection receipt
@@ -240,10 +258,11 @@ func referenceEvidenceRelativePaths() -> [String] {
     + referenceEvidenceArtifacts.map { "reference/" + $0.file }
 }
 
-private func regularNonSymlink(_ url: URL, maximum: Int) -> Bool {
+private func regularUnlinkedFile(_ url: URL, maximum: Int) -> Bool {
   guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
-    let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-    info.isRegularFile == true, let size = info.fileSize, size > 0, size <= maximum
+    let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .linkCountKey]),
+    info.isRegularFile == true, info.linkCount == 1,
+    let size = info.fileSize, size > 0, size <= maximum
   else { return false }
   return true
 }
@@ -251,14 +270,17 @@ private func regularNonSymlink(_ url: URL, maximum: Int) -> Bool {
 /// Whether one reference artifact exists as archived evidence. Artifacts are
 /// bounded so hashing and archival review stay predictable on shared lab
 /// machines; a measured boot log that does not fit is truncated evidence and
-/// cannot satisfy the binding.
+/// cannot satisfy the binding. Refusing additional directory entries for the
+/// same inode keeps the sealed artifact immutable: a hard link outside the
+/// receipt would let laboratory-working bytes change after the receipt was
+/// written.
 func referenceArtifactExists(_ url: URL) -> Bool {
-  regularNonSymlink(url, maximum: referenceEvidenceArtifactMaximumBytes)
+  regularUnlinkedFile(url, maximum: referenceEvidenceArtifactMaximumBytes)
 }
 
 private func referenceArtifactText(_ directory: URL, _ file: String) -> String? {
   let url = directory.appendingPathComponent(file)
-  guard regularNonSymlink(url, maximum: referenceEvidenceArtifactMaximumBytes),
+  guard regularUnlinkedFile(url, maximum: referenceEvidenceArtifactMaximumBytes),
     let text = try? String(contentsOf: url, encoding: .utf8)
   else { return nil }
   return text
@@ -385,7 +407,7 @@ func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> B
   let directory = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial).appendingPathComponent("reference")
   let url = directory.appendingPathComponent("evidence.tsv")
-  guard regularNonSymlink(url, maximum: 16 * 1024),
+  guard regularUnlinkedFile(url, maximum: 16 * 1024),
     let text = try? String(contentsOf: url, encoding: .utf8),
     text.hasSuffix("\n"), !text.contains("\r")
   else { return false }

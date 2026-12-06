@@ -15,6 +15,7 @@ enum Section23HypervisorAudit {
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "26799-27341")
+            .docAttribute("audit-source-sha256", "4f34f822766d5b2d8864aa07b3aac6a3e031f5c9aaf6aec22279a3732997854e")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 

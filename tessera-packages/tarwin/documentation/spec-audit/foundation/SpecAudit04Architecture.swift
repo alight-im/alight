@@ -11,15 +11,15 @@ enum SpecAudit04Architecture {
             .docAttribute("audit-status", "mechanism")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11825–12040. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved. Ledger prose is carried in DocKit markdown nodes, so inline code spans, emphasis and links remain exact markdown rather than being flattened or stripped. Markdown list markers are represented as typed DocKit list levels rather than substitute visible glyphs. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 11825–12040. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
             .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
             .docAttribute("audit-source-lines", "11825-12040")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
-        DocText(#"""
-        • Folded at 16204 (the change of 16164; read, not run), §4.2. `TarwinBoot`
+        DocMarkdown(#"""
+        Folded at 16204 (the change of 16164; read, not run), §4.2. `TarwinBoot`
           gains a Command Response Buffer transport for the platform TPM: locality
           zero only, validated command/response windows, ordered copies through the
           device-published memory, exactly one start and terminal failure for bounded
@@ -28,41 +28,46 @@ enum SpecAudit04Architecture {
           production measured-boot chain or attestation acceptance is claimed. No
           status change.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §4.2 (what is in the kernel): each listed subsystem has a package.
+        DocMarkdown(#"""
+        §4.2 (what is in the kernel): each listed subsystem has a package.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §4.3 rule 2 (authority as handles to resources): the ten resource kinds are
+        DocMarkdown(#"""
+        §4.3 rule 2 (authority as handles to resources): the ten resource kinds are
           in `tarwin-object/Sources/TarwinObject/Resource.swift:4`.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Composition: `tessera/build/tarwin-kernel` links the kernel packages into
+        DocMarkdown(#"""
+        Composition: `tessera/build/tarwin-kernel` links the kernel packages into
           one image per architecture and runs the bootstrap only (see Overall 1).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap: after the bootstrap only the page allocator is started (since
+        DocMarkdown(#"""
+        Gap: after the bootstrap only the page allocator is started (since
           2604, §14), so the kernel of §4.1 does not yet schedule, serve a heap
           allocation or serve a system call; the user-space
           services of §4.1 (`tessera.init`, Launcher, Namespace, Presence, the compile
           service) do not exist as Tarwin processes.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • §4.2 ("Every device driver" in user space): fifteen driver packages under
+        DocMarkdown(#"""
+        §4.2 ("Every device driver" in user space): fifteen driver packages under
           `drivers/` (NVMe, UFS, USB host and storage, virtio, input, RTC, platform,
           the paravirtual and Adreno GPUs, and the hosted Mac drivers of
           TarwinHosted.md). They depend on the wire and DeviceKit modules
           (`TarwinDeviceKit`, `TarwinIPC`, `TarwinBlockWire`, `TarwinNetWire`).
-          Gap (verified at 2604; "to verify" until then):
+          **Gap** (verified at 2604; "to verify" until then):
           `drivers/adreno-gpu/Sources/AdrenoGPU/{Discovery,Platform,Provider}.swift`
           import the kernel module `TarwinDevice` itself
           (`drivers/adreno-gpu/Package.swift:10`) and take the kernel registry's
@@ -75,10 +80,11 @@ enum SpecAudit04Architecture {
           driver packages' sources do not import it (the virtio package's
           `BlockQTest` tool does, as a host test harness).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 2557, the boot-critical drivers of §4.2 one by one. Present
+        DocMarkdown(#"""
+        Re-read at 2557, the boot-critical drivers of §4.2 one by one. Present
           as sources: GICv3 with ITS
           (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3.swift`,
           `GICv3ITS.swift`) and GICv4 (`tarwin-hv/Sources/TarwinHV/GICv4.swift`);
@@ -93,10 +99,11 @@ enum SpecAudit04Architecture {
           the device tree (`tarwin-boot/Sources/TarwinBoot/DeviceTree.swift`).
           `drivers/` holds sixteen packages at 2557.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §4.2 ("the TPM 2.0 interfaces (CRB, TIS, firmware TPMs)"): TIS
+        DocMarkdown(#"""
+        **Gap, §4.2 ("the TPM 2.0 interfaces (CRB, TIS, firmware TPMs)"):** TIS
           only. No source of `tarwin-boot`, `tarboot`, `tarwin-security` or
           `tarwin-device` implements the command-response-buffer interface, which
           is the one x64 firmware TPMs present, nor a firmware TPM reached through
@@ -104,10 +111,11 @@ enum SpecAudit04Architecture {
           (`TPMFIFO.swift:5`); it is used by `tarboot`'s SoC entry
           (`tarboot/soc/aarch64/Main.swift`), a driver test tool and tests.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §4.2 ("the SoC secure element's mailbox"): the code that needs
+        DocMarkdown(#"""
+        **Gap, §4.2 ("the SoC secure element's mailbox"):** the code that needs
           a secure element states it as a protocol or an opaque reference
           (`tarwin-panic/Sources/TarwinPanic/Recovery.swift:47`,
           `tarwin-security/Sources/TarwinSecurity/VolumeKeys.swift:155`); there is
@@ -115,22 +123,25 @@ enum SpecAudit04Architecture {
           `tarwin-boot/Sources/TarwinBoot/SecureElement.swift`, and `tarboot`'s
           raw payload uses it; these two are not bound to it.)
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Gap, §4.2 ("UEFI runtime services"): no kernel package calls a
+        DocMarkdown(#"""
+        **Gap, §4.2 ("UEFI runtime services"):** no kernel package calls a
           runtime service (variables, time, reset, capsule); the UEFI code is
           `tarboot`'s use of boot services before the handoff.
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-        • Re-read at 5495, clause by clause (last at 2557).
+        DocMarkdown(#"""
+        Re-read at 5495, clause by clause (last at 2557).
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ §4.1 and the left column of §4.2, row by row. Each kernel subsystem
+        DocMarkdown(#"""
+        §4.1 and the left column of §4.2, row by row. Each kernel subsystem
             is a package under `tessera-packages/tarwin/`: objects, handles and
             rights `tarwin-object`, IPC `tarwin-ipc`, the system-call layer
             `tarwin-syscall`; scheduler `tarwin-sched`, virtual memory with
@@ -149,15 +160,16 @@ enum SpecAudit04Architecture {
             side of DeviceKit is not linked into the kernel, as the right
             column requires.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ The gap bullet above ("after the bootstrap only the page
-            allocator is started") is superseded. By its README
+        DocMarkdown(#"""
+        **The gap bullet above ("after the bootstrap only the page
+            allocator is started") is superseded.** By its README
             (`tessera/build/tarwin-kernel/README.md:58` to `:67`) the linked
             kernel reaches a scheduler stage on aarch64 and rv64: the boot
             processor's clock, local timer and a run queue, with the bootstrap
-            continuing on a kernel thread. Gap that stands (§4.1): the
+            continuing on a kernel thread. **Gap that stands (§4.1):** the
             same README (`:92` to `:95`) says the kernel heap, secondary
             processors and the launch of `tessera.init` are not wired and the
             run queue is the single-processor bootstrap queue, and `TarwinNet`
@@ -167,10 +179,11 @@ enum SpecAudit04Architecture {
             user-space box of the diagram runs on it. (Read from the README;
             the image was not rebuilt in this round.)
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §4.2, right column, "Every device driver: storage controllers,
+        DocMarkdown(#"""
+        §4.2, right column, "Every device driver: storage controllers,
             network interfaces, GPUs, NPUs, display, audio, input, USB, Wi-Fi,
             Bluetooth, cellular, sensors, cameras". `drivers/` holds 26
             packages at 5495: storage `nvme`, `ufs`, `usb-storage`, `virtio`;
@@ -180,17 +193,18 @@ enum SpecAudit04Architecture {
             `gpio`, `pinctrl`, `i2c-designware`, `scmi`, `rtc`, `acpi-ec`,
             `acpi-power`, `acpi-thermal`). Display and audio exist only as the
             hosted Mac drivers (`mac-display`, `mac-audio`) and the
-            paravirtual GPU's scanout. Gap: no driver source names Wi-Fi,
+            paravirtual GPU's scanout. **Gap:** no driver source names Wi-Fi,
             cellular, a camera or an NPU, and Bluetooth is named only by
             `drivers/input` (searched, ignoring letter case, in the sources of
             `drivers/`, tests excluded). The rule §4.2 states is where such
             code lives, and no kernel package holds any of it, so nothing is
             on the wrong side; the classes are simply unwritten.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §4.2 ("Every device driver" in user space) and §4.3 rule 1 ("A
+        DocMarkdown(#"""
+        §4.2 ("Every device driver" in user space) and §4.3 rule 1 ("A
             driver can only reach the device it was given, through handles"),
             the imports of every driver source read again. The gap recorded
             above for `drivers/adreno-gpu` stands unchanged
@@ -212,10 +226,11 @@ enum SpecAudit04Architecture {
             `Tools/BlockQTest` imports kernel modules as a host test harness,
             as before.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §4.2, right column, "DNS resolution, TLS, QUIC, VPN protocols,
+        DocMarkdown(#"""
+        §4.2, right column, "DNS resolution, TLS, QUIC, VPN protocols,
             Wi-Fi management": no source of `tarwin-net` names DNS, TLS or
             QUIC (searched as words), so the kernel's stack stops where the
             table says. "DeviceKit's manager (matching, power policy,
@@ -226,11 +241,12 @@ enum SpecAudit04Architecture {
             the top-level `init`, `presence` and `devicekitd` packages are the
             current system's (`package.kira`) and were not read here.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §4.2, the boot-critical row, the three gaps of 2557 searched for
-            again. All three stand. "CRB ... firmware TPMs": no source
+        DocMarkdown(#"""
+        §4.2, the boot-critical row, the three gaps of 2557 searched for
+            again. **All three stand.** "CRB ... firmware TPMs": no source
             under `tessera-packages/tarwin/` names CRB or a command-response
             buffer, and none reaches a firmware TPM by a secure-world call;
             the transports are `TPMFIFO` and, since 5338, the hosted window
@@ -261,10 +277,11 @@ enum SpecAudit04Architecture {
             (`tessera/build/tarwin-stage0/Kernel/Entry.swift:70`), not the
             linked kernel.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §4.3 rule 2 ("receive it as handles to privileged resources ...
+        DocMarkdown(#"""
+        §4.3 rule 2 ("receive it as handles to privileged resources ...
             never by identity"): the kernel packages' sources were searched
             for a decision taken on a service's name (a comparison with
             `tessera.init` or another `tessera.` name, an `isLauncher` or
@@ -275,28 +292,32 @@ enum SpecAudit04Architecture {
             which choose what is loaded and grant nothing. No authority by
             identity was found.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ §4.3 rule 3 states no rule of its own beyond sections 6.4 and
+        DocMarkdown(#"""
+        §4.3 rule 3 states no rule of its own beyond sections 6.4 and
             25.6; see those entries.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Status stays Mechanism.
+        DocMarkdown(#"""
+        Status stays Mechanism.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-        • Folded at 7347 (AH-059, the change of 7341; read, tests not run),
+        DocMarkdown(#"""
+        Folded at 7347 (AH-059, the change of 7341; read, tests not run),
           §4.2's firmware interfaces and §5.2 ("the UEFI system table (through
           which the kernel reaches the runtime services)").
         """#)
+            .docListItem(level: 1)
             .docAttribute("audit-list-level", "0")
 
-        DocText(#"""
-          ◦ The hosted machine has a model of the firmware's side:
+        DocMarkdown(#"""
+        The hosted machine has a model of the firmware's side:
             `HostedRuntimeServices`
             (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/RuntimeServices.swift:329`),
             installed with `installRuntimeServices` (`:985`) and reached
@@ -308,21 +329,24 @@ enum SpecAudit04Architecture {
             reset reaches it from `Reset.swift:169`.
             `RuntimeServicesTests.swift` has 16 tests.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ AH-059 records that authenticated variables are checked with
+        DocMarkdown(#"""
+        AH-059 records that authenticated variables are checked with
             HMAC-SHA256 under an enrolled key in place of PKCS#7 signatures;
             that is a property of the model, not of a kernel.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
 
-        DocText(#"""
-          ◦ Gaps that stand. This is the firmware the tests of a caller
+        DocMarkdown(#"""
+        **Gaps that stand.** This is the firmware the tests of a caller
             would run against, and there is no caller: no source outside
             `tarwin-arch-hosted` names `HostedRuntimeServices` or
             `installRuntimeServices`. Status stays Mechanism.
         """#)
+            .docListItem(level: 2)
             .docAttribute("audit-list-level", "1")
     }
 }
