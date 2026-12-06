@@ -29,13 +29,16 @@ private final class ShootdownFixture: @unchecked Sendable {
     let scratchStorage = UnsafeMutablePointer<Int>.allocate(capacity: cpuCount)
     for index in 0..<cpuCount { scratchStorage.advanced(by: index).initialize(to: 0) }
 
+    let referenceBuffer = UnsafeMutableBufferPointer(start: referenceStorage, count: cpuCount)
+    let scratchBuffer = UnsafeMutableBufferPointer(start: scratchStorage, count: cpuCount)
     self.states = states
     self.referenceStorage = referenceStorage
     self.scratchStorage = scratchStorage
-    self.references = UnsafeMutableBufferPointer(start: referenceStorage, count: cpuCount)
-    self.scratch = UnsafeMutableBufferPointer(start: scratchStorage, count: cpuCount)
+    self.references = referenceBuffer
+    self.scratch = scratchBuffer
     guard let coordinator = KernelTranslationShootdown(
-      cpus: UnsafeBufferPointer(references), targetScratch: scratch)
+      cpus: UnsafeBufferPointer(start: referenceStorage, count: cpuCount),
+      targetScratch: scratchBuffer)
     else {
       preconditionFailure("valid shootdown fixture was refused")
     }
@@ -70,12 +73,11 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
 
 @Test func translationShootdownRejectsMalformedTablesAndTargetLists() {
   let fixture = ShootdownFixture(cpuCount: 2)
-  #expect(
-    KernelTranslationShootdown(
-      cpus: UnsafeBufferPointer(fixture.references),
-      targetScratch: UnsafeMutableBufferPointer(start: fixture.scratchStorage, count: 1)
-    ) == nil
-  )
+  let tooSmallRefused = KernelTranslationShootdown(
+    cpus: UnsafeBufferPointer(start: fixture.referenceStorage, count: fixture.cpuCount),
+    targetScratch: UnsafeMutableBufferPointer(start: fixture.scratchStorage, count: 1)
+  ) == nil
+  #expect(tooSmallRefused)
 
   // Two CPU indexes naming the same mailbox would let one acknowledgment
   // stand for two different processors.
@@ -88,12 +90,10 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
     duplicateStorage.deinitialize(count: 2)
     duplicateStorage.deallocate()
   }
-  let duplicates = UnsafeMutableBufferPointer(start: duplicateStorage, count: 2)
-  #expect(
-    KernelTranslationShootdown(
-      cpus: UnsafeBufferPointer(duplicates), targetScratch: fixture.scratch)
-      == nil
-  )
+  let duplicatesRefused = KernelTranslationShootdown(
+    cpus: UnsafeBufferPointer(start: duplicateStorage, count: 2), targetScratch: fixture.scratch
+  ) == nil
+  #expect(duplicatesRefused)
 
   let invalidHigh = withTargetList([fixture.cpuCount]) { targets in
     fixture.coordinator.begin(
@@ -153,7 +153,10 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
   #expect(invalidations == [ticket])
   #expect(signals == 0)
-  #expect(fixture.coordinator.completion(pause: {}) == .idle)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownRemoteTargetCompletesOnlyAfterExactService() {
@@ -185,11 +188,20 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
   #expect(localInvalidations == 1)
   #expect(signalled.count == 1 && signalled[0].cpu == 2 && signalled[0].ticket == ticket)
-  #expect(fixture.coordinator.completion(pause: {}) == .pending(ticket))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(ticket)
+    #expect(observed)
+  }
 
   // A wrong CPU cannot invent the missing evidence.
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none)
-  #expect(fixture.coordinator.completion(pause: {}) == .pending(ticket))
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(ticket)
+    #expect(observed)
+  }
 
   let outcome = fixture.coordinator.serveTarget(on: 2) { served in
     remoteInvalidations.append(served)
@@ -197,9 +209,57 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
   #expect(outcome == .acknowledged(ticket: ticket))
   #expect(remoteInvalidations == [ticket])
-  #expect(fixture.coordinator.completion(pause: {}) == .complete(ticket))
-  #expect(fixture.coordinator.completion(pause: {}) == .idle)
-  #expect(fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
+}
+
+@Test func translationShootdownPredicateCapturesExactlySelectedTargets() {
+  let fixture = ShootdownFixture(cpuCount: 4)
+  var signals: [Int] = []
+  let start = fixture.coordinator.begin(
+    initiatingCpu: 0, broadcastAvailable: false,
+    isTarget: { $0 == 1 || $0 == 3 },
+    broadcastInvalidate: { _ in true }, localInvalidate: { _ in true },
+    sendIpi: { cpu, _ in
+      signals.append(cpu)
+      return true
+    },
+    pause: {})
+  guard let ticket = pendingTicket(start) else {
+    Issue.record("predicate shootdown was not pending: \(start)")
+    return
+  }
+  #expect(signals == [1, 3])
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 3, invalidate: { _ in true }) == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownBroadcastIsSynchronousEvidenceAndSendsNoIPI() {
@@ -230,8 +290,14 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
   #expect(broadcasts == [ticket])
   #expect(signals == 0)
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none)
-  #expect(fixture.coordinator.serveTarget(on: 3, invalidate: { _ in true }) == .none)
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 3, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownFailureIsNotEvidenceAndRetryUsesANewGeneration() {
@@ -244,10 +310,16 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
       sendIpi: { _, _ in acceptSignals }, pause: {})
   }
   #expect(failed == .failed)
-  #expect(fixture.coordinator.completion(pause: {}) == .idle)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
   // The never-published request is withdrawn exactly, so a late target
   // cannot service stale work for the failed generation.
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none)
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
 
   acceptSignals = true
   var retried = false
@@ -272,7 +344,10 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   // retry's ticket can satisfy the retry.
   let outcome = fixture.coordinator.serveTarget(on: 1) { $0 == retryTicket }
   #expect(outcome == .acknowledged(ticket: retryTicket))
-  #expect(fixture.coordinator.completion(pause: {}) == .complete(retryTicket))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(retryTicket)
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownEmptyTargetListCompletesWithoutArchitectureWork() {
@@ -303,7 +378,10 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
   #expect(ticket & 1 == 1)
   #expect(!broadcasted && !invalidated && !signalled)
-  #expect(fixture.coordinator.completion(pause: {}) == .idle)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownReservationAdmitsOneIncompleteGeneration() {
@@ -325,8 +403,14 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
       sendIpi: { _, _ in true }, pause: {})
   }
   #expect(second == .busy)
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket))
-  #expect(fixture.coordinator.completion(pause: {}) == .complete(ticket))
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
 
   // Once the first generation is complete the reservation admits the next.
   let third = withTargetList([1]) { targets in
@@ -356,8 +440,14 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   // The first delivery was accepted before the second failed. Both published
   // requests are still withdrawn exactly because the generation never became
   // active evidence.
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none)
-  #expect(fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none)
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownInvalidationRefusalRemainsOwedUntilServed() {
@@ -379,7 +469,10 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
     return false
   }
   #expect(refused == .invalidationFailed(ticket: ticket))
-  #expect(fixture.coordinator.completion(pause: {}) == .pending(ticket))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(ticket)
+    #expect(observed)
+  }
 
   let repaired = fixture.coordinator.serveTarget(on: 1) { _ in
     attempts += 1
@@ -387,7 +480,10 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
   #expect(repaired == .acknowledged(ticket: ticket))
   #expect(attempts == 2)
-  #expect(fixture.coordinator.completion(pause: {}) == .complete(ticket))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownDuplicateExplicitTargetsDoNotDuplicateEvidenceRequirements() {
@@ -410,8 +506,14 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   // Duplicates are signalled as listed, but both entries name one mailbox:
   // one exact service is the completion evidence for that CPU.
   #expect(signals == 2)
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket))
-  #expect(fixture.coordinator.completion(pause: {}) == .complete(ticket))
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownAbandonmentWithdrawsUncertainEvidence() {
@@ -426,15 +528,23 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
     Issue.record("shootdown was not pending: \(start)")
     return
   }
-  #expect(
-    fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
-      == .acknowledged(ticket: abandonedTicket))
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
+      == .acknowledged(ticket: abandonedTicket)
+    #expect(observed)
+  }
 
   let abandonment = fixture.coordinator.abandon(pause: {})
   #expect(abandonment == .abandoned(ticket: abandonedTicket, unacknowledged: 1))
-  #expect(fixture.coordinator.completion(pause: {}) == .idle)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
   // Cancellation is exact: the withdrawn ticket is no longer servable work.
-  #expect(fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none)
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true }) == .none
+    #expect(observed)
+  }
 
   // A repair generation cannot inherit the abandoned acknowledgment. Both
   // captured CPUs must serve its newer ticket exactly.
@@ -449,15 +559,28 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
     return
   }
   #expect(repairTicket != abandonedTicket)
-  #expect(fixture.coordinator.completion(pause: {}) == .pending(repairTicket))
-  #expect(
-    fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
-      == .acknowledged(ticket: repairTicket))
-  #expect(fixture.coordinator.completion(pause: {}) == .pending(repairTicket))
-  #expect(
-    fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true })
-      == .acknowledged(ticket: repairTicket))
-  #expect(fixture.coordinator.completion(pause: {}) == .complete(repairTicket))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(repairTicket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
+      == .acknowledged(ticket: repairTicket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(repairTicket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true })
+      == .acknowledged(ticket: repairTicket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(repairTicket)
+    #expect(observed)
+  }
 }
 
 @Test func translationShootdownAbandonmentAfterFinalAcknowledgmentCompletes() {
@@ -472,9 +595,18 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
     Issue.record("shootdown was not pending: \(start)")
     return
   }
-  #expect(fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket))
-  #expect(fixture.coordinator.abandon(pause: {}) == .complete(ticket))
-  #expect(fixture.coordinator.completion(pause: {}) == .idle)
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true }) == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.abandon(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
 }
 
 private final class ShootdownMask: KernelInterruptMask {
@@ -521,7 +653,10 @@ private final class ShootdownMask: KernelInterruptMask {
   #expect(served == .acknowledged(ticket: ticket))
   #expect(mask.depth == 0)
   #expect(mask.maskCount == mask.restoreCount)
-  #expect(fixture.coordinator.completionInterrupts(interruptMask: mask) == .complete(ticket))
+  do {
+    let observed = fixture.coordinator.completionInterrupts(interruptMask: mask) == .complete(ticket)
+    #expect(observed)
+  }
   #expect(mask.depth == 0)
   #expect(mask.maskCount == mask.restoreCount)
 }
@@ -566,7 +701,7 @@ private final class ConcurrentShootdownService: @unchecked Sendable {
     threads.append(thread)
   }
   for thread in threads {
-    while thread.isExecuting { sched_yield() }
+    while !thread.isFinished { sched_yield() }
   }
 
   #expect(shared.invalidations.loadSeqCst() == UInt64(targetValues.count))

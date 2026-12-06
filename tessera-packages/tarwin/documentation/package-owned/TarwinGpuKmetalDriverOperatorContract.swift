@@ -35,9 +35,12 @@ enum TarwinGpuKmetalDriverOperatorContract {
           presentation queues with work-interval deadlines and separate GPU
           completion and compositor release (sections 22.8 and 22.9), verified
           device-program admission (sections 22.5, 22.7 and 22.11), pipeline
-          admission over those programs (sections 22.5, 22.6 and 22.7), explicit
-          video session admission (sections 22.6 and 22.11), performance counters
-          as device resources, ordered logging control and frame capture
+          admission over those programs (sections 22.5, 22.6 and 22.7), unique
+          allocation memory-pressure accounting with alias-shared charging and
+          drain-gated retirement (section 22.7), explicit video session admission
+          (sections 22.6 and 22.11), accelerator firmware batching with exact
+          ownership isolation and power draining (section 22.11), performance
+          counters as device resources, ordered logging control and frame capture
           (section 22.10).
           API-visible state is validated before anything is encoded (section 22.5).
           The target has no dependencies, allocates nothing after setup and compiles
@@ -228,6 +231,40 @@ enum TarwinGpuKmetalDriverOperatorContract {
         `nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
         """#)
 
+        DocText("Memory pressure").docHeading(1).tocID("memory-pressure")
+
+        DocMarkdown(#"""
+        `KMetalMemoryAccountant` is the driver-side adapter memory ledger of
+        Tarwin.md section 22.7 rules 1 and 2. Admission requires a trusted proof
+        that the kernel process-footprint charge already succeeded; the proof names
+        the unique allocation payload, charged process, exact adapter and device
+        epoch, backing class, byte count and nonzero kernel charge evidence. The
+        same unique allocation cannot be published twice under another object name.
+        System, device-local and firmware-resident bytes are accounted separately,
+        while protected memory is an exact subset reported in addition to its
+        backing class. Trusted immutable adapter capacities may bound each backing;
+        nil means the adapter has no separate ceiling, never that memory is hidden
+        from the report.
+
+        Aliases are generation-ticketed object lifetimes and never charge the bytes
+        again, so export/import or several views of one payload keep exactly one
+        allocation in the pressure total. External references — CPU mappings, GPU
+        and DMA translations, scanout, execution, firmware and compositor use — are
+        also exact generation tickets. Capture, debugging, compression and swap uses of protected
+        memory are refused by form; CPU mappings, scanout and compositor sampling
+        of protected memory require positive protected-path evidence, and
+        unprotected memory cannot claim such a path. Retirement closes an
+        allocation to new references immediately, but its bytes remain in every
+        pressure snapshot until aliases and uses drain and the kernel charge release
+        positively succeeds. `snapshot()` is constant time because every total is
+        maintained incrementally, so pressure reporting does not scan live objects
+        or retired history. `KMetalMemoryPressureTests` covers unique charging,
+        capacity refusal, protected exposure, exact drain and generation reuse; its
+        scale benchmark repeats the full lifecycle beside 2,048 live allocations
+        over tens of thousands of retired generations. Run
+        `nice -n 10 swift test -j 2 --filter KMetalMemoryPressure`.
+        """#)
+
         DocText("Capture").docHeading(1).tocID("capture")
 
         DocMarkdown(#"""
@@ -305,6 +342,36 @@ enum TarwinGpuKmetalDriverOperatorContract {
         stale or reused generation cannot admit new work and program memory is not
         reused while the device may still fetch it. Tests: `KMetalPipelineTests`;
         scale evidence: `KMetalPipelineScaleBenchmarkTests`.
+        """#)
+
+        DocText("Accelerator firmware batching").docHeading(1).tocID("accelerator-firmware-batching")
+
+        DocMarkdown(#"""
+        `KMetalAcceleratorScheduler` is the family-driver batching boundary for GPU
+        compute, NPUs and other accelerators (Tarwin.md section 22.11 rule 2). It
+        pairs the execution engine's validated `KMetalExecutionPublication` with the
+        verified-program table's `KMetalProgramDescription`; neither a firmware
+        message nor shared-memory bytes create ownership. A work pair is admitted only
+        for one operation class, one engine, the scheduler's exact adapter and device
+        epoch, and the process's current entitlement answer. Firmware batching of
+        mixed process/context ownership requires positive concurrent-work isolation
+        evidence. Without that evidence a batch remains single-ownership even when
+        the hardware could physically run the lanes together.
+
+        Queue numbers remain local object identities. The scheduler keeps ordering by
+        the exact queue generation and context, permits at most one lane of a serial
+        queue in a batch, refuses queue-serial regression while earlier work is live,
+        and executes batches in formation order so firmware concurrency cannot
+        overtake one queue. Completion evidence names exact process, context, queue
+        and serial; unknown, duplicate or cross-owner evidence faults the batch rather
+        than being retried or coalesced. Terminal events carry the validated
+        publication and frozen program digest back exactly once. Reset draining,
+        managed suspend/resume and terminal power loss distinguish `.reset`,
+        `.faulted` and `.powerLost` while preserving positive completion evidence;
+        in-place retry is never invented. Admission, completion, ordering and
+        retirement use fixed caller-owned direct-index/open-addressed storage rather
+        than scans over retired history. Tests: `KMetalAcceleratorTests` and
+        `KMetalAcceleratorScaleBenchmarkTests`.
         """#)
 
         DocText("Video sessions").docHeading(1).tocID("video-sessions")
@@ -533,7 +600,7 @@ enum TarwinGpuKmetalDriverOperatorContract {
         DocText("Explicit-rights sharing").docHeading(1).tocID("explicit-rights-sharing")
 
         DocMarkdown(#"""
-        `tarwin-sharing/` is the `TarwinKMetalSharing` package. It composes `GpuShareRegistry` with `KMetalBufferTable` and `KMetalTextureTable` without making either core target depend on the other's layer. Export compares the open object, kernel resource proof, allocation, process, context, adapter and epoch before creating an export capability. Import uses the imported alias as the object binding and admits the object only after family installation: a buffer's exact GPU address, byte count and device access are installed atomically before publication, while a texture's copied dimensions, format, layout, compression, sample and mip shape are admitted before publication. Refusal rolls back the never-visible import alias and address/table state. Later command validation resolves the open table object and the sharing alias again under the recipient's live executable/job entitlement intersection. Retirement requires the object table to have released the memory plus positive drain evidence; closing a client reference is not memory retirement. Tests: `TarwinKMetalSharingTests`, including a flat-cost import/resolve/retire benchmark.
+        `tarwin-sharing/` is the `TarwinKMetalSharing` package. It composes `GpuShareRegistry` with `KMetalBufferTable`, `KMetalTextureTable` and `KMetalMemoryAccountant` without making either core target depend on the other's layer. Export compares the open object, kernel resource proof, charged allocation, memory-accountant ticket, process, context, adapter and epoch before creating an export capability and a no-extra-charge memory alias as one pair, with protectedness preserved exactly rather than narrowed or added. Import uses the imported alias as the object binding and admits the object only after family installation: a buffer's exact GPU address, byte count and device access are installed atomically before publication, while a texture's copied dimensions, format, layout, compression, sample and mip shape are admitted before publication. Every import also begins a memory-accountant alias for the same unique allocation, so export/import duplication never charges bytes twice but does keep the allocation visible in adapter pressure and blocks premature charge retirement. Refusal rolls back the never-visible sharing alias, memory alias and address/table state. Later command validation resolves the open table object and the sharing alias again under the recipient's live executable/job entitlement intersection. Retirement requires the object table to have released the memory plus positive drain evidence, then retires the sharing and memory aliases together; closing a client reference is not memory retirement. Tests: `TarwinKMetalSharingTests`, including exact pressure aliasing, rollback and a flat-cost import/resolve/retire benchmark.
         """#)
 
         DocText("Sparse resources").docHeading(1).tocID("sparse-resources")

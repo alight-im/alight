@@ -25,13 +25,18 @@ enum TarwinDriversI2cDesignwareOperatorContract {
           controller's interrupt in between, or polling when the controller has no
           interrupt. Every wait is bounded by the transaction's length on the wire.
         - Timing (`DesignWareI2CTiming`) comes from, in order: counts firmware gives
-          for a speed class (ACPI `SSCN`, `FMCN`, `FPCN`), the input clock's rate
-          (the counts are then computed to meet the I2C minimum high and low periods
-          and never exceed the nominal rate), or the counts firmware left in the
-          registers. With none of them the driver refuses to start. Each device is
-          clocked at the fastest class that neither it, the bus, nor the controller
-          exceeds: standard (100 kHz), fast (400 kHz) or fast-plus (1 MHz); a rate
-          below 100 kHz is met exactly when the clock is known.
+          for a speed class (ACPI `SSCN`, `FMCN`, `FPCN`, `HSCN`), the input clock's
+          rate (the counts are then computed to meet the I2C minimum high and low
+          periods and never exceed the nominal rate), or the counts firmware left in
+          the registers. With none of them the driver refuses to start. Each device
+          is clocked at the fastest class that neither it, the bus, nor the
+          controller exceeds: standard (100 kHz), fast (400 kHz), fast-plus (1 MHz)
+          or, on a controller whose parameter register proves the mode, high-speed
+          (3.4 MHz). A high-speed transaction carries its master-code prefix at the
+          exact fast-mode timing before the data phase switches to the high-speed
+          counts; without both timings the transaction is refused before the wire.
+          Firmware high-speed counts never widen a controller built without the
+          mode. A rate below 100 kHz is met exactly when the clock is known.
         - Errors follow the family's contract: an address nobody acknowledges, a
           bus that times out and a held data line are `deviceNotResponding`; a
           device that stops acknowledging, a bus lost to another master and a
@@ -56,17 +61,19 @@ enum TarwinDriversI2cDesignwareOperatorContract {
 
         Evidence: `tests/DesignWareI2CTests` runs the master and the driver against
         the model, including the `I2CHID` class driver bringing up and reading a
-        keyboard through the controller, random transactions and random faults, and
-        `testTransactionCostStaysFlat` (register accesses per transaction do not
-        grow with history, nor per byte with length). No emulator here models this
-        controller, so nothing has run against one, nor against hardware.
+        keyboard through the controller, random transactions and random faults,
+        high-speed mode's single fast-mode master-code prefix per transaction and
+        its capability/firmware-timing refusals, and `testTransactionCostStaysFlat`
+        (register accesses per transaction do not grow with history, nor per byte
+        with length). No emulator here models this controller, so nothing has run
+        against one, nor against hardware.
 
             nice -n 10 swift test -j 2 --filter DesignWareI2CTests
 
-        Not here: high-speed mode (3.4 MHz), the controller as a bus slave, SMBus
-        alert and block transfers with a length the device chooses, DMA, the AMD
-        and Baikal variants whose registers differ, and controllers that have no
-        stop bit in their command register (blocks older than version 1.20).
+        Not here: the controller as a bus slave, SMBus alert and block transfers
+        with a length the device chooses, DMA, the AMD and Baikal variants whose
+        registers differ, and controllers that have no stop bit in their command
+        register (blocks older than version 1.20).
         `DesignWareI2CEnvironment` has no conformer outside the tests, because the
         driver runtime that would supply it does not exist; the same holds for the
         manager's side that scopes an `I2CScopedDevice` to a device's address.

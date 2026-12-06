@@ -11,20 +11,17 @@ import DocKit
 enum TarwinNetWorkerCompositionSourceContract {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-
         Continuation of COMPOSITION.md. Lane ownership: same composition lane.
         Spec sources: Tarwin.md §21 (endpoints, policy, queueing), §10 (syscall
         conventions), LibTessera §15 (endpoint semantics). Harness precedent:
         drivers/virtio/Tools/BlockQTest AcceptInterop — endpoint objects are kernel
         objects, streams resolve through object identity, operations submit through
         port rings and complete asynchronously.
-
         """#)
 
         DocText("1. What the worker is").docHeading(1).tocID("1-what-the-worker-is")
 
         DocMarkdown(#"""
-
         One serialized network task per interface generation inside `tarwind`
         (HS-001: the network stack runs in the kernel process, not a daemon). The
         worker owns:
@@ -41,7 +38,6 @@ enum TarwinNetWorkerCompositionSourceContract {
         convention. Syscall handlers never block; they submit state into the
         worker's queues and the task loop completes operations asynchronously
         through port rings.
-
         """#)
 
         DocText("2. Object model").docHeading(1).tocID("2-object-model")
@@ -49,7 +45,6 @@ enum TarwinNetWorkerCompositionSourceContract {
         DocText("2.1 Endpoint objects").docHeading(2).tocID("2-1-endpoint-objects")
 
         DocMarkdown(#"""
-
         `TarwinKind.endpoint` objects come in three binding states:
 
         1. **unbound** — fresh from `endpointCreate`; options settable, nothing else
@@ -63,13 +58,11 @@ enum TarwinNetWorkerCompositionSourceContract {
         and the Many variants operate on those. The object header's koid is the
         identity key throughout — handle resolution gives the object pointer, the
         worker table maps object koid → binding.
-
         """#)
 
         DocText("2.2 Stream identity for accept").docHeading(2).tocID("2-2-stream-identity-for-accept")
 
         DocMarkdown(#"""
-
         `endpointAccept` completes by handing the caller a NEW endpoint object
         (AcceptInterop precedent: the completion carries a handle to a freshly
         minted child endpoint object). The worker creates the object at promotion
@@ -77,13 +70,11 @@ enum TarwinNetWorkerCompositionSourceContract {
         `resolve` closure maps object identity to the live `TcpAcceptedStream`.
         Object creation is worker business because only the worker knows when
         promotion happens.
-
         """#)
 
         DocText("3. Syscall surface").docHeading(1).tocID("3-syscall-surface")
 
         DocMarkdown(#"""
-
         Provider shape follows tarwin-device precedent: `TarwinNetCalls` implementing
         `CallProvider`, registered in the kernel dispatch table.
 
@@ -103,13 +94,11 @@ enum TarwinNetWorkerCompositionSourceContract {
         and complete exactly once — withdraw semantics already implemented in the
         Endpoint* operation types. The worker's task loop is what polls them:
         `poll(at:ports:…)` runs inside the loop, never in the syscall handler.
-
         """#)
 
         DocText("3.1 Entitlement checks (§21.3)").docHeading(2).tocID("3-1-entitlement-checks-21-3")
 
         DocMarkdown(#"""
-
         Entitlements live in the job tree (`JobLimits.entitlements` bitmap in the
         test harness). The provider reads the caller's entitlement bits at
         create/bind/listen/connect time and nowhere else — authority is object
@@ -119,25 +108,21 @@ enum TarwinNetWorkerCompositionSourceContract {
         connect because locality is a property of the tuple, not the object).
         Exact bit assignments come from the entitlement catalogue — if the
         catalogue has no network bits yet, this lane adds them.
-
         """#)
 
         DocText("3.2 Option map (COMPOSITION.md §2, mechanism side landed)").docHeading(2).tocID("3-2-option-map-composition-md-2-mechanism-side-landed")
 
         DocMarkdown(#"""
-
         endpointSetOption keys → mechanism calls: NoDelay → corkSmallWrites,
         KeepAlive×4 → keepalive, TcpUserTimeout → userTimeout, Ttl/HopLimit →
         egress hops, ReceiveTimestamps, BindToInterface → route constraint,
         Broadcast → UDP flag, DualStack/IpV6Only/ReuseAddress → binding policy.
         GetOption reflects current values. Unknown keys → Unsupported.
-
         """#)
 
         DocText("4. Task loop").docHeading(1).tocID("4-task-loop")
 
         DocMarkdown(#"""
-
         One pass of the serialized loop:
 
         1. **ingress**: drain driver RX rings (or tunnel injection staging) →
@@ -162,13 +147,11 @@ enum TarwinNetWorkerCompositionSourceContract {
         The loop runs on wake sources: RX ring notification, timer expiry, new
         syscall submission, loopback publication. Between wakes the task sleeps —
         no polling.
-
         """#)
 
         DocText("5. MPTCP in the worker").docHeading(1).tocID("5-mptcp-in-the-worker")
 
         DocMarkdown(#"""
-
         Sessions already live in the pump with automatic adoption. The worker's
         only additions: `endpointConnect` with multipath flags keys the connection
         with a caller-supplied or generated key; accepted capable streams adopt
@@ -177,24 +160,20 @@ enum TarwinNetWorkerCompositionSourceContract {
         session's endpoint. EndpointInfo (through `handleInfo` or the option
         surface) reports session state: subflow count, per-subflow tuples,
         data-level bytes.
-
         """#)
 
         DocText("6. EndpointInfo state mapping").docHeading(1).tocID("6-endpointinfo-state-mapping")
 
         DocMarkdown(#"""
-
         State enum: unbound / bound / listening / connecting / established /
         closing / closed + bytesSent/bytesReceived (already on TcpConnection) +
         session subflow summary when multipath. Surfaced through the info call
         the object system routes here.
-
         """#)
 
         DocText("7. Implementation order").docHeading(1).tocID("7-implementation-order")
 
         DocMarkdown(#"""
-
         1. **Design validation harness**: worker harness mirroring AcceptInterop
            but driving through a worker object — proves the loop shape before
            kernel wiring. `NetWorker` type in tarwin-net: pump + bridge +
@@ -213,13 +192,11 @@ enum TarwinNetWorkerCompositionSourceContract {
 
         Each step is one changeset with harness proof. Steps 1–6 are pure
         tarwin-net; step 7 touches tarwin-syscall registration.
-
         """#)
 
         DocText("8. Status at sequence 649").docHeading(1).tocID("8-status-at-sequence-649")
 
         DocMarkdown(#"""
-
         Steps 1–7 landed. The provider seam is real: EndpointSyncCalls decodes the
         §15.3 wire contract for create/bind/listen/setOption/getOption
         (synchronous) and connect/accept/send/receive (asynchronous, completion
@@ -339,13 +316,11 @@ enum TarwinNetWorkerCompositionSourceContract {
           what the stream still needs and resets when the memory cannot be read).
 
         The lane's remaining program is the kernel-profile conversion below.
-
         """#)
 
         DocText("Kernel registration survey (sequence 706)").docHeading(1).tocID("kernel-registration-survey-sequence-706")
 
         DocMarkdown(#"""
-
         Registration target located: `tessera-packages/tessera/build/tarwin-hosted`
         (TarwindKernel, macOS-hosted kernel composition). Findings:
 
@@ -373,26 +348,22 @@ enum TarwinNetWorkerCompositionSourceContract {
         works; writing kernel-side files requires a workspace that can fetch
         `tessera-packages/tessera/build` — needs host/orchestrator attention or a
         working mount.
-
         """#)
 
         DocText("Kernel-profile conversion program (sequence 15502)").docHeading(1).tocID("kernel-profile-conversion-program-sequence-15502")
 
         DocMarkdown(#"""
-
         The lane's remaining implementation work: `conformance/check-embedded.sh`
         compiles the whole module, so until every file converts, tarwin-net is not
         in the kernel image. Everything else — wire protocols, endpoint surface,
         zero-copy, policy, tunnels, filters, driver bridges — is implemented. The
         conversion is this program, in this order; each step is one changeset with
         `check-kernel-profile.sh` naming the converted file.
-
         """#)
 
         DocText("Step 1: TcpConnection (the keystone, already shape-clean)").docHeading(2).tocID("step-1-tcpconnection-the-keystone-already-shape-clean")
 
         DocMarkdown(#"""
-
         `TcpConnection.swift` passes the shape grep today; it is blocked only by
         its storage reaching the growing wrappers in LegacyArrayForms. Facts that
         make fixed-capacity conversion exact rather than a regression:
@@ -589,13 +560,11 @@ enum TarwinNetWorkerCompositionSourceContract {
         committed before the SYN/ACK so the peer is never answered into a
         half-established connection. The checker compiles `TcpListener`
         allocation-free for all three targets.
-
         """#)
 
         DocText("Step 2: the pump and worker object graph").docHeading(2).tocID("step-2-the-pump-and-worker-object-graph")
 
         DocMarkdown(#"""
-
         Connection object and slab placement LANDED (NET-115/NET-116):
         `TcpConnectionObjectTable` formats one aligned object slot per `FlowTable`
         slot in owner memory and lends every slot a uniform slab laid out by
@@ -929,17 +898,55 @@ enum TarwinNetWorkerCompositionSourceContract {
         a split payload across the send ring's wrap and proves a Fast Open suffix
         publishes with exact multipath data-length mapping.
 
-        What remains outside the kernel profile is the pump/worker owner graph:
-        connection/session dictionaries, endpoint tables, mailboxes, operation
-        queues and hosted compatibility adapters. Pipe memory geometry and pipe
-        protocol mechanics are no longer part of that remainder.
+        NET-132 begins the worker owner graph with active Fast Open cookie state.
+        `TcpFastOpenCookieTable` holds client cookies in owner-supplied words:
+        exact remote family/address/port keys in a half-full open-addressed index,
+        cookies inline, expiry removal in lookup, and an intrusive FIFO list for
+        update and eviction order. The table is in the kernel-profile compiled set;
+        the hosted worker's `TcpFastOpenCookieStore` is only the measured owner of
+        its words. This replaces the worker's dictionary plus array order without
+        changing wire behavior: cookies remain opaque, exact remote-port identity
+        isolates services, plausible implementation expiry prefixes act only as
+        hints, foreign cookies survive until FIFO eviction, and a full cache evicts
+        the oldest key as composition memory policy. Behavioral parity with the
+        former dictionary/FIFO oracle and scale coverage at fixed-table capacity
+        land with the mechanism.
 
+        NET-133 converts loopback reinjection ownership. `LoopbackQueue` is a
+        fixed-memory FIFO over the converted message-ring primitive: one packet
+        slot plus the frame's bytes, with the oldest frame removed only after
+        input has finished reading it so a same-pass answer cannot overwrite the
+        frame being parsed. NetPump sizes the ring once at creation, NetWorker
+        sizes it from the loopback fair queue's sixty-four packets and the largest
+        representable link frame, and publication beyond the memory is transmit
+        backpressure rather than silent loss or lazy growth. The hosted array
+        rendering exists only at the input adapter boundary; the benchmark now
+        sizes burst memory explicitly and continues to prove drain cost linear in
+        frames drained. The mechanism is in the kernel-profile compiled set.
+
+        NET-134 converts the worker's interface-address inventory. NetWorker no
+        longer copies registration inventory into a growing array: it owns one
+        `InterfaceAddressList` through `InterfaceAddressStore`, sized to the
+        registration's address limit when composed from a registration and to the
+        mechanism bound for a directly constructed worker. Replacement is atomic
+        at capacity: a list naming too many records is refused before the old
+        inventory changes, while duplicate assignment refreshes the same record.
+        IPv4/IPv6 source selection, RFC 4443 error-source selection, temporary
+        address preference and membership-report source selection traverse the
+        fixed list directly, preserving assignment order without per-pass array
+        filters.
+
+        What remains outside the kernel profile is the rest of the pump/worker
+        owner graph: connection/session dictionaries, endpoint tables, mailboxes,
+        operation queues and hosted compatibility adapters. Pipe memory geometry,
+        pipe protocol mechanics, the worker's active Fast Open cookie cache,
+        loopback reinjection memory and interface-address inventory are no longer
+        part of that remainder.
         """#)
 
         DocText("Step 3: retire LegacyArrayForms").docHeading(2).tocID("step-3-retire-legacyarrayforms")
 
         DocMarkdown(#"""
-
         When no converted consumer reaches it, the file shrinks to the hosted
         test bridge only. `conformance/check-embedded.sh` passing is the end.
         """#)

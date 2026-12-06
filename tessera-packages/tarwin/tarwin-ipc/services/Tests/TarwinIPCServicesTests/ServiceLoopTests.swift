@@ -140,6 +140,19 @@ private struct InvalidAnswerLoopHandler: ServiceLoopHandler {
   }
 }
 
+private struct UnpaddableAnswerLoopHandler: ServiceLoopHandler {
+  mutating func handle(
+    ordinal: UInt64,
+    version: UInt32,
+    requestBody: UnsafeRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<UInt64>,
+    responseBody: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceLoopAnswer {
+    .reply(bodyBytes: responseBody.count - 1, handles: 0)
+  }
+}
+
 private struct ErrorLoopHandler: ServiceLoopHandler {
   mutating func handle(
     ordinal: UInt64,
@@ -229,7 +242,8 @@ final class ServiceLoopTests: XCTestCase {
       XCTAssertEqual(littleEndian64(first, at: 8), 7)
       XCTAssertEqual(littleEndian32(first, at: 16), 1)
       XCTAssertEqual(littleEndian32(first, at: 20), 2)
-      XCTAssertEqual(Array(first[24...]), [10, 9, 8])
+      XCTAssertEqual(first.count, 32)
+      XCTAssertEqual(Array(first[24...]), [10, 9, 8, 0, 0, 0, 0, 0])
       XCTAssertEqual(channel.responseHandles[0], [99])
     }
   }

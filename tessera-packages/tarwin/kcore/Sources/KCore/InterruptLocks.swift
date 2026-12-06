@@ -5,7 +5,8 @@
 /// token leaves interrupts masked until the outermost token is restored.
 ///
 /// The architecture object is normally zero-sized and reads/writes the current
-/// CPU's privileged mask registers. Keeping it explicit prevents kcore from
+/// CPU's privileged mask registers. Keeping it
+/// explicit prevents kcore from
 /// hard-coding one ISA while still making the ordering contract visible in
 /// generic code.
 public protocol KernelInterruptMask {

@@ -32,24 +32,6 @@ public struct ServiceWireError: Equatable {
   }
 }
 
-@inline(__always)
-private func littleEndian16(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt16 {
-  unsafe UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
-}
-
-@inline(__always)
-private func littleEndian32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
-  unsafe UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
-    | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
-}
-
-@inline(__always)
-private func littleEndian64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
-  var value: UInt64 = 0
-  for index in 0..<8 { value |= unsafe UInt64(bytes[offset + index]) << UInt64(index * 8) }
-  return value
-}
-
 /// Decode the service error carried by a well-formed error reply. The kernel
 /// is deliberately strict only at the boundary where it copies the error into
 /// a completion: RESPONSE and ERROR must both be set, the body must be exactly
@@ -60,23 +42,16 @@ private func littleEndian64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> 
 /// wire validation.
 public func serviceResponseError(_ bytes: UnsafeRawBufferPointer) -> ServiceWireError? {
   // The strict shape is 24 bytes of MessageHeader plus exactly one 16-byte
-  // Error body. serviceResponseTransaction independently rejects a zero
-  // transaction and a missing RESPONSE bit.
-  guard bytes.count == 40, unsafe serviceResponseTransaction(bytes) != nil else { return nil }
-  let messageFlags = unsafe littleEndian32(bytes, at: 16)
-  guard messageFlags & 2 != 0 else { return nil }
-  let code = unsafe littleEndian32(bytes, at: 24)
-  guard code != 0 else { return nil }
-  let subsystem = unsafe littleEndian16(bytes, at: 28)
-  let flags = unsafe littleEndian16(bytes, at: 30)
-  let detail = unsafe littleEndian64(bytes, at: 32)
-  let packed = UInt64(code) | UInt64(subsystem) << 32 | UInt64(flags) << 48
-  guard errorWireExactnessIssue(packed: packed, detail: detail) == nil else { return nil }
-  return ServiceWireError(
-    code: code,
-    subsystem: subsystem,
-    flags: flags,
-    detail: detail)
+  // Error body. ServiceWireHeader independently rejects a zero transaction,
+  // a missing RESPONSE bit and EVENT contamination.
+  guard bytes.count == 40,
+    let header = unsafe ServiceWireHeader(parsing: bytes), header.kind == .errorResponse
+  else { return nil }
+  let body = unsafe UnsafeRawBufferPointer(
+    start: bytes.baseAddress?.advanced(by: ServiceWireFormat.headerBytes), count: 16)
+  var reader = unsafe ServiceWireReader(reading: body)
+  guard let error = reader.readError(), reader.atEnd else { return nil }
+  return error
 }
 
 /// Fill the error/result fields of a Channel.call completion for a response
