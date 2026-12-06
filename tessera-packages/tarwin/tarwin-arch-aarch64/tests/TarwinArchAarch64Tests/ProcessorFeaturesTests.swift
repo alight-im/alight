@@ -122,12 +122,23 @@ import Testing
   #expect(accessDecoded.optionalFeatures.contains(.hardwareAccessFlag))
   #expect(!accessDecoded.optionalFeatures.contains(.hardwareDirtyState))
 
-  var laterEncoding = v
-  laterEncoding[7] &= ~UInt64(15)
-  laterEncoding[7] |= 3
-  let laterDecoded = try #require(laterEncoding.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
-  #expect(laterDecoded.optionalFeatures.contains(.hardwareAccessFlag))
-  #expect(laterDecoded.optionalFeatures.contains(.hardwareDirtyState))
+  var tableAccessEncoding = v
+  tableAccessEncoding[7] &= ~UInt64(15)
+  tableAccessEncoding[7] |= 3
+  let tableAccessDecoded = try #require(
+    tableAccessEncoding.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(tableAccessDecoded.optionalFeatures.contains(.hardwareAccessFlag))
+  #expect(!tableAccessDecoded.optionalFeatures.contains(.hardwareDirtyState))
+  #expect(tableAccessDecoded.optionalFeatures.contains(.hardwareTableAccessFlag))
+
+  var dirtyBitmapEncoding = v
+  dirtyBitmapEncoding[7] &= ~UInt64(15)
+  dirtyBitmapEncoding[7] |= 4
+  let dirtyBitmapDecoded = try #require(
+    dirtyBitmapEncoding.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(dirtyBitmapDecoded.optionalFeatures.contains(.hardwareAccessFlag))
+  #expect(!dirtyBitmapDecoded.optionalFeatures.contains(.hardwareDirtyState))
+  #expect(dirtyBitmapDecoded.optionalFeatures.contains(.hardwareDirtyBitmap))
 
   var reservedOverlay = v
   reservedOverlay[15] &= ~(15 << 16)

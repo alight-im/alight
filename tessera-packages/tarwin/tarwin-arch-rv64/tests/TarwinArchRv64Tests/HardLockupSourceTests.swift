@@ -168,6 +168,17 @@ private func configuredSource(
   #expect(Rv64HardLockupSource.configure(nanoseconds: 1, countsPerSecond: 1, machine: &absent) == nil)
 }
 
+@Test func reservedCounterInfoBitsAreNotHpmEvidence() {
+  let width47 = UInt64(47) << 12
+  let hardware = Rv64PMUCounterInfo(rawValue: 0xc03 | width47)
+  #expect(hardware.isWellFormed)
+  #expect(hardware.hpmIndex == 3)
+  let malformed = Rv64PMUCounterInfo(rawValue: 0xc03 | width47 | (UInt64(1) << 18))
+  #expect(!malformed.isWellFormed)
+  #expect(malformed.hpmIndex == nil)
+  #expect(Rv64LockupCounter(logicalIndex: 4, info: malformed) == nil)
+}
+
 @Test func aPeriodIsTheIntervalAtTheCountersRate() {
   #expect(Rv64HardLockupSource.period(nanoseconds: 4_500_000_000, countsPerSecond: 3_000_000_000) == 13_500_000_000)
   #expect(Rv64HardLockupSource.period(nanoseconds: 1_500_000_001, countsPerSecond: 2_999_999_999) == 4_500_000_001)

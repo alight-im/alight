@@ -18,13 +18,13 @@ enum JobFreezeExecutionGuide {
         DocText("Precedence at user return").docHeading(1).tocID("precedence-at-user-return")
 
         DocText(#"""
-        The return-to-user boundary is shared by two policies. A thread already in the execution registry's `stopping` phase owes its kill or process-termination safe point there, so `returnToUserWithFreeze` completes that stop instead of putting the thread into the freeze controller's stopped set. Only a thread that remains runnable is evaluated against the job freeze: it either resumes or commits to `stoppedAtUserReturn` and the scheduler stop bit is installed before it can execute another user instruction.
+        The return-to-user boundary is shared by execution death, terminal job standing and freeze policy. A thread already in the execution registry's `stopping` phase owes its kill or process-termination safe point there, so `returnToUserWithFreeze` completes that stop instead of putting the thread into the freeze controller's stopped set. Only a thread that remains runnable is evaluated against job standing: terminal standing commits it to permanent `stoppedAtTerminalUserReturn`; otherwise a frozen job commits it to `stoppedAtUserReturn`. In either stopped location the scheduler stop bit is installed before the thread can execute another user instruction, and a terminal stop has no thaw release path.
         """#)
 
         DocText("Termination of an already stopped thread").docHeading(1).tocID("termination-of-an-already-stopped-thread")
 
         DocText(#"""
-        A thread committed to `stoppedAtUserReturn` is already at the architectural boundary process termination needs. `terminateWithFreeze` supplies that evidence to the execution registry's condemnation sweep, and `requestThreadStopWithFreeze` supplies the same evidence to direct `Thread.kill` authority. The member ends in the same serialized edge and its stopped freeze registration is erased there, so a later thaw cannot release an ended thread to the scheduler. Threads anywhere else keep the ordinary safe-point protocol.
+        A thread committed to `stoppedAtUserReturn` or `stoppedAtTerminalUserReturn` is already at the architectural boundary process termination needs. `terminateWithFreeze` supplies that evidence to the execution registry's condemnation sweep, and `requestThreadStopWithFreeze` supplies the same evidence to direct `Thread.kill` authority. The member ends in the same serialized edge and its stopped registration is erased there, so neither a later thaw nor the terminal gate can release an ended thread to the scheduler. Threads anywhere else keep the ordinary safe-point protocol.
         """#)
 
         DocText(#"""

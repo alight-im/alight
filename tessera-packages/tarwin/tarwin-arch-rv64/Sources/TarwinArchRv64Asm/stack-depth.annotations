@@ -38,6 +38,9 @@ jumps tarwin_rv64_secondary_entry
 # label inside itself and comes back either there or through its own
 # temporary trap vector; it stores nothing on any stack.
 jumps tarwin_rv64_supervisor_cfi_state
+# The hpmcounter reader's computed target is one constant-size entry inside
+# its own table; it neither loads a jump target nor stores on any stack.
+jumps tarwin_rv64_read_hpmcounter
 # A hart that firmware restarts after a non-retentive idle state has no stack
 # until its resume entry hands the suspended one to the translation
 # trampoline, whose continuation (tarwin_rv64_suspend_resume_upper) reloads

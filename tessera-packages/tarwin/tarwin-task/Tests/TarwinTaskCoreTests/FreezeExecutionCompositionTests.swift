@@ -292,6 +292,47 @@ private func startFreezeTestThread(
   }
 }
 
+@Test func terminalJobStopIsAProcessTerminationSafePointNeverReleasedByThaw() throws {
+  try withFreezeComposition(
+    threadCapacity: 1, freezeCapacity: 1, maximumThreads: 1
+  ) { lifecycle, jobs, freeze in
+    let registered = lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs)
+    let started = startFreezeTestThread(&lifecycle, lifecycle.mainThread)
+    let entered = freeze.enterKernel(1, in: jobs)
+    let killed = jobs.kill(2)
+
+    let outcome = lifecycle.returnToUserWithFreeze(
+      lifecycle.mainThread, resources: freezeTestResources(),
+      freeze: &freeze, jobs: &jobs, installStop: { _ in true })
+    let stoppedLocation = freeze.location(of: 1)
+    #expect(registered && started && entered && killed == .changed)
+    #expect(outcome == .stoppedByTermination && stoppedLocation == .stoppedAtTerminalUserReturn)
+
+    guard case .claimed(let effects, let sweep) = lifecycle.terminateWithFreeze(
+      .jobKilled, resources: freezeTestResources(), freeze: &freeze)
+    else {
+      Issue.record("job-kill termination was not claimed")
+      return
+    }
+    let activeCount = lifecycle.activeThreadCount
+    let stillRegistered = freeze.containsThread(1)
+    #expect(effects.reason == .jobKilled)
+    #expect(sweep.visited == 1 && sweep.stoppedAtSafePoint == 1 && sweep.processEmpty)
+    #expect(activeCount == 0 && !stillRegistered)
+
+    // The terminal stop has no thaw chain membership. A thaw attempt is
+    // terminally unreachable and cannot resurrect the ended execution slot.
+    let thaw = freeze.thaw(2, in: &jobs, releaseStop: { _ in true })
+    let phase = lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase
+    #expect(thaw == nil && phase == .ended)
+
+    let commit = lifecycle.commitTermination(
+      closeHandles: { _ in true }, releaseMemory: { _ in true },
+      notifyObservers: { _ in true }, updateJobAccounting: { _ in true })
+    #expect(commit == .complete)
+  }
+}
+
 @Test func frozenTerminationSweepScalesWithMemberThreadsOnly() throws {
   let threads = 1_024
   measureKernelOperations {
