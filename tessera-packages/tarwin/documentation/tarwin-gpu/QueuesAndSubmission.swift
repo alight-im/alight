@@ -33,6 +33,10 @@ enum GpuQueuesGuide {
         The decisive difference between a ring and a queue is acceptance. Copying a command out of the ring is acceptance into driver ownership, and every accepted command must receive success or failure exactly once. The device half therefore consumes a command only when a bounded ownership record exists for its terminal evidence; when every record is active or still retaining completion evidence, the next command stays ringed. It is never consumed speculatively, dropped or completed early to make room. The completion side is symmetric: evidence is retained in FIFO order inside its fixed record until it can be published, so a full completion ring cannot lose evidence and newer evidence cannot bypass older unfinished work.
         """#)
 
+        DocText(#"""
+        Accepted work keeps private ownership after the shared rings stop being evidence. `KMetalUserQueueDevice` links accepted commands as they are consumed, so reset or quarantine drain walks only outstanding work in consumption order and never scans the fixed completion table. `takeActiveCommandForDrain` moves one accepted command exactly once into a generation-tagged drain lease; the lane owner then makes the exact timeline failure or other terminal transition and drains every family reference before `finishDrain` recycles the record. `takeRetainedCompletionForDrain` copies the oldest retained receipt into caller memory before the same lease transfer. Neither operation publishes through a corrupted ring or raises an interrupt, neither is accepted while the lane is live, and an unfinished lease keeps `transportDrained` false. Positive drain of a quarantined lane is therefore exact private ownership evidence; corrupt shared positions are never reinterpreted as proof that memory is reusable.
+        """#)
+
         DocText("Mediated queues").docHeading(1).tocID("mediated-queues")
 
         DocText(#"""
@@ -56,7 +60,7 @@ enum GpuQueuesGuide {
         DocText("Teardown order").docHeading(1).tocID("teardown-order")
 
         DocText(#"""
-        Queue teardown is a fixed order of positive evidence, not a best-effort cleanup (section 22.8 rule 7): stop doorbells, stop interrupts, stop device consumption, drain GPU access, drain CPU access, invalidate mappings — and only then release or reuse memory. Each step is polled until it reports complete and never polled again, and later evidence is not consumed behind an incomplete earlier step. A malformed, corrupt or nonmatching completion is not retried forever: it quarantines the lane while the exact outstanding resources drain behind the same order. This is what makes teardown composable with reset — the memory rules, the fence rules and the queue rules all terminate in drain evidence rather than in hope.
+        Queue teardown is a fixed order of positive evidence, not a best-effort cleanup (section 22.8 rule 7): stop doorbells, stop interrupts, stop device consumption, drain GPU access, drain CPU access, invalidate mappings — and only then release or reuse memory. Each step is polled until it reports complete and never polled again, and later evidence is not consumed behind an incomplete earlier step. A malformed, corrupt or nonmatching completion is not retried forever: it quarantines the lane while the exact outstanding resources drain behind the same order. In that drain the lane owner transfers every accepted active command and every retained completion into exactly-once leases, makes or preserves each terminal transition, finishes the leases only after references drain, and treats transport memory as reusable only when those leases are empty together with the outer access and mapping steps. This is what makes teardown composable with reset — the memory rules, the fence rules and the queue rules all terminate in drain evidence rather than in hope.
         """#)
     }
 }

@@ -502,12 +502,15 @@ public struct KMetalQueueCommandToken: Equatable {
 public struct KMetalQueueCompletionRecord {
   internal var generation: UInt64 = 0
   internal var next: Int32 = -1
-  /// 0 free, 1 an active command, 2 a retained completion.
+  internal var previous: Int32 = -1
+  /// 0 free, 1 an active command, 2 a retained completion, 3 a drain lease.
   internal var state: UInt8 = 0
 
   public init() {}
 
-  internal var pristine: Bool { generation == 0 && next == -1 && state == 0 }
+  internal var pristine: Bool {
+    generation == 0 && next == -1 && previous == -1 && state == 0
+  }
 }
 
 /// The result of asking the device half for the oldest ringed command.
@@ -566,6 +569,25 @@ public enum KMetalQueueFlush: Equatable {
   case quarantined
 }
 
+/// The result of transferring one command or retained completion out of the
+/// transport for reset or quarantine drain. Transfer is ownership, never
+/// completion evidence by itself: the lane owner must produce the exact
+/// failure or preserve the exact completion evidence and then finish the
+/// drain lease before transport memory may be reused.
+public enum KMetalQueueDrainTransfer: Equatable {
+  /// One ownership record moved to the lane owner under this exactly-once
+  /// token. The token remains valid only for ``KMetalUserQueueDevice/finishDrain(_:)``.
+  case transferred(KMetalQueueCommandToken)
+  /// No ownership record of the requested kind remains.
+  case empty
+  /// Drain transfer is refused while the lane is live. Normal completion is
+  /// the only honest ownership transition of live work.
+  case live
+  /// The caller's output storage is malformed or overlaps transport or
+  /// retention memory. Nothing transferred.
+  case malformed
+}
+
 private let kmetalQueueMaximumCompletionRecords = 65_536
 private let kmetalQueueMaximumGeneration: UInt64 = (1 << 47) - 1
 
@@ -591,11 +613,20 @@ private func kmetalCompletionRecordFootprint(
 /// command is consumed its record becomes active; when the family reports
 /// completion or failure the exact slot bytes are copied into that record's
 /// private slice before the record enters the FIFO. If the completion ring
-/// is full the record remains retained. A record and its token generation
-/// recycle only after the complete slot is copied to the ring and its
-/// producer position is release-published. Newer completion evidence can
+/// is full the record remains retained. In a live lane a record and its token
+/// generation recycle only after the complete slot is copied to the ring and
+/// its producer position is release-published. Newer completion evidence can
 /// therefore never bypass older evidence, and internal retention never makes
 /// a frame or command visible before publication.
+///
+/// Retirement, reset and quarantine have a second exact path because the
+/// shared rings may no longer be evidence. Accepted commands are linked in
+/// consumption order as they arrive; `takeActiveCommandForDrain` transfers
+/// the oldest one exactly once, while `takeRetainedCompletionForDrain` copies
+/// the oldest retained receipt before transferring its record. Both become
+/// generation-tagged drain leases. The lane owner must make or preserve the
+/// exact terminal transition, drain every reference and call `finishDrain`
+/// before the fixed record can recycle or transport drain can be positive.
 ///
 /// The family remains responsible for validating the private command copy,
 /// executing or refusing it, and passing the token back exactly once. The
@@ -615,8 +646,14 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
   private var freeHead: Int32 = -1
   private var queueHead: Int32 = -1
   private var queueTail: Int32 = -1
+  private var activeHead: Int32 = -1
+  private var activeTail: Int32 = -1
   public private(set) var activeCommands = 0
   public private(set) var retainedCompletions = 0
+  /// Ownership records transferred to the lane owner for reset or quarantine
+  /// drain whose exact terminal transition and references have not yet been
+  /// proved finished through ``finishDrain(_:)``.
+  public private(set) var drainingLeases = 0
   public private(set) var state = KMetalUserQueueState.live
 
   /// Take ownership of the two device endpoints and the fixed completion
@@ -723,9 +760,7 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
     switch commands.read(into: bytes) {
     case .copied:
       freeHead = records[index].next
-      records[index].next = -1
-      records[index].state = 1
-      activeCommands += 1
+      appendActiveCommand(record: index)
       return .copied(token(at: index))
     case .empty: return .empty
     case .malformed: return .malformed
@@ -733,6 +768,42 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
       state = .quarantined
       return .violation
     }
+  }
+
+  /// Link a newly accepted command at the tail of the active ownership list.
+  /// The list is what makes reset/quarantine drain proportional to accepted
+  /// work rather than to the completion-storage capacity.
+  private mutating func appendActiveCommand(record index: Int) {
+    records[index].state = 1
+    records[index].next = -1
+    records[index].previous = activeTail
+    if activeTail >= 0 {
+      records[Int(activeTail)].next = Int32(index)
+    } else {
+      activeHead = Int32(index)
+    }
+    activeTail = Int32(index)
+    activeCommands += 1
+  }
+
+  /// Remove one active command wherever it sits in the ownership list.
+  /// Families may complete commands out of order; removal is still constant
+  /// work because active records are doubly linked.
+  private mutating func unlinkActiveCommand(record index: Int) {
+    let previous = records[index].previous
+    let next = records[index].next
+    if previous >= 0 {
+      records[Int(previous)].next = next
+    } else {
+      activeHead = next
+    }
+    if next >= 0 {
+      records[Int(next)].previous = previous
+    } else {
+      activeTail = previous
+    }
+    records[index].next = -1
+    records[index].previous = -1
   }
 
   private mutating func enqueueCompletion(record index: Int) {
@@ -747,12 +818,16 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
     retainedCompletions += 1
   }
 
-  private mutating func freePublishedCompletion(record index: Int) {
+  private mutating func recycleCompletionRecord(record index: Int) {
     let generation = records[index].generation
     records[index] = KMetalQueueCompletionRecord()
     records[index].generation = generation + 1
     records[index].next = freeHead
     freeHead = Int32(index)
+  }
+
+  private mutating func freePublishedCompletion(record index: Int) {
+    recycleCompletionRecord(record: index)
     retainedCompletions -= 1
   }
 
@@ -809,7 +884,7 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
       activeCommands != 0, let target = completionSlot(index)
     else { return .unowned }
     target.copyMemory(from: source, byteCount: completions.slotBytes)
-    records[index].state = 2
+    unlinkActiveCommand(record: index)
     activeCommands -= 1
     enqueueCompletion(record: index)
     switch serviceCompletions() {
@@ -819,6 +894,73 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
     case .empty, .full, .published(_):
       return records[index].state == 0 ? .published : .retained
     }
+  }
+
+  /// Transfer the oldest accepted command out of the transport for reset,
+  /// retirement or quarantine drain. The transfer is exactly once and in
+  /// command-consumption order. It is not failure evidence: the lane owner
+  /// receives the token, performs the exact timeline failure or other terminal
+  /// transition required by recovery, waits for every family reference to
+  /// drain, and only then calls ``finishDrain(_:)``. Until that finishing
+  /// call the fixed record remains leased, so a recycled token can never
+  /// alias the drained command and transport memory cannot honestly be released.
+  ///
+  /// The operation is refused while the lane is live because live work must
+  /// use normal exact completion evidence. In a quarantined lane the shared
+  /// rings are no longer usable as evidence, but the accepted-command list is
+  /// private driver memory and remains exact ownership evidence.
+  public mutating func takeActiveCommandForDrain() -> KMetalQueueDrainTransfer {
+    guard state != .live else { return .live }
+    guard activeHead >= 0 else { return .empty }
+    let index = Int(activeHead)
+    let answer = token(at: index)
+    unlinkActiveCommand(record: index)
+    records[index].state = 3
+    activeCommands -= 1
+    drainingLeases += 1
+    return .transferred(answer)
+  }
+
+  /// Transfer the oldest retained completion out of the transport for reset,
+  /// retirement or quarantine drain, copying its exact receipt bytes first.
+  /// FIFO order is preserved. The copied bytes are terminal evidence the lane
+  /// owner may use outside the untrusted completion ring; transferring them
+  /// does not publish them and raises no interrupt. The lease finishes only
+  /// through ``finishDrain(_:)`` after that evidence has reached its exact
+  /// owner and every family reference has drained.
+  public mutating func takeRetainedCompletionForDrain(
+    into bytes: UnsafeMutableRawBufferPointer
+  ) -> KMetalQueueDrainTransfer {
+    guard state != .live else { return .live }
+    guard bytes.count == completions.slotBytes, let target = bytes.baseAddress,
+      !overlapsTransport(UnsafeRawPointer(target), bytes: bytes.count)
+    else { return .malformed }
+    guard queueHead >= 0 else { return .empty }
+    let index = Int(queueHead)
+    guard records[index].state == 2, let source = completionSlot(index)
+    else { return .malformed }
+    target.copyMemory(from: source, byteCount: completions.slotBytes)
+    let answer = token(at: index)
+    queueHead = records[index].next
+    if queueHead < 0 { queueTail = -1 }
+    records[index].next = -1
+    records[index].state = 3
+    retainedCompletions -= 1
+    drainingLeases += 1
+    return .transferred(answer)
+  }
+
+  /// Finish one drain lease after its exact terminal transition and every
+  /// software, command-copy, timeline and diagnostic reference have drained.
+  /// This recycles the fixed record and advances its generation. A stale,
+  /// duplicated or foreign token finishes nothing.
+  public mutating func finishDrain(_ token: KMetalQueueCommandToken) -> Bool {
+    guard drainingLeases != 0, let index = tokenIndex(token),
+      records[index].state == 3
+    else { return false }
+    recycleCompletionRecord(record: index)
+    drainingLeases -= 1
+    return true
   }
 
   /// Stop treating the lane as part of the current device epoch. Already
@@ -833,14 +975,22 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
   /// the lane owner's recovery path, never through these untrusted rings.
   public mutating func quarantine() { state = .quarantined }
 
-  /// Positive drain evidence for transport memory: the lane is not
-  /// quarantined, no command it accepted still lacks visible terminal
-  /// evidence, no completion is retained, and the canonical command-ring
-  /// positions have no unpublished work. Memory lifetime, object drain,
-  /// scanout and client teardown remain the lane owner's additional steps.
+  /// Positive drain evidence for the transport's private ownership memory.
+  /// In a live-or-retiring lane whose positions remain trustworthy this also
+  /// requires the canonical command ring to have no unpublished work. In a
+  /// quarantined lane the positions are corruption evidence rather than drain
+  /// evidence; there the private accepted-command, retained-completion and
+  /// drain-lease lists are the exact ownership remainder. A true answer for a
+  /// quarantined lane therefore means every command the transport accepted was
+  /// either published or transferred and finished exactly once. It does not by
+  /// itself prove that the client stopped writing ring memory: doorbell
+  /// revocation, CPU unmapping, object drain, scanout drain and client
+  /// teardown remain the lane owner's additional steps before memory reuse.
   public mutating func transportDrained() -> Bool {
-    state != .quarantined && activeCommands == 0 && retainedCompletions == 0
-      && commands.validateIdle()
+    guard activeCommands == 0, retainedCompletions == 0, drainingLeases == 0
+    else { return false }
+    if state == .quarantined { return true }
+    return commands.validateIdle()
   }
 
   /// The interrupt hook, for a caller that owns platform state inside it.
