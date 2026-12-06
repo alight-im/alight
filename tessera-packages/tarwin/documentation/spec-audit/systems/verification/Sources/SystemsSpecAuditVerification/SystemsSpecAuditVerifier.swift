@@ -1,0 +1,1037 @@
+import Foundation
+
+/// Executable fidelity checker for the systems specification-audit conversion.
+///
+/// This is the reference implementation of the ledger check, node-boundary
+/// check, list-structure scan, provenance and source-digest scan, shard-index
+/// scan, list-level metadata census, typed-list census and flat-node census
+/// documented in `SystemsSpecAuditConversionVerification.swift`. It preserves
+/// the exact transformation contract of the original conversion checker while
+/// following the repository rule that tools are Swift packages.
+struct SystemsSpecAuditVerifier {
+  static let sectionFiles: [Int: String] = [
+    19: "Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift",
+    20: "Section20StorageAudit.swift",
+    21: "Section21NetworkingAudit.swift",
+    22: "Section22GPUAndAcceleratorSupportAudit.swift",
+    23: "Section23HypervisorAudit.swift",
+    24: "Section24ReferenceVirtualMachineMonitorAudit.swift",
+    25: "Section25SecurityAudit.swift",
+    26: "Section26PowerAndThermalManagementAudit.swift",
+    27: "Section27ProbesAudit.swift",
+    28: "Section28ObservabilityAndDebuggingAudit.swift",
+    29: "Section29UpdatesAndSoftRebootAudit.swift",
+    30: "Section30PanicsWatchdogsAndRecoveryAudit.swift",
+    31: "Section31LibTesseraOnTarwinAudit.swift",
+    32: "Section32LimitsAudit.swift",
+    33: "Section33VersioningAudit.swift",
+    34: "Section34ConformanceAndPerformanceAudit.swift",
+    35: "Section35DiagnosticsAudit.swift",
+  ]
+
+  static let bulletLevels: Set<Int> = [0, 1, 2]
+
+  struct Failure {
+    var check: String
+    var message: String
+  }
+
+  struct MarkdownNode {
+    /// Zero-based bullet level for a bullet node, nil for a parent
+    /// continuation node and -1 for structurally impossible unbulleted rows.
+    var level: Int?
+    /// Zero-based parent level resumed by an unlisted continuation node.
+    var continuationLevel: Int?
+    var lines: [String]
+    var bullet: Int?
+  }
+
+  struct PayloadNode {
+    var level: Int?
+    var typedListLevel: Int?
+    var continuationLevel: Int?
+    var lines: [String]
+  }
+
+  struct SectionCheckResult {
+    var markdownNodes: [MarkdownNode]
+    var title: String?
+    var docPath: String?
+    var status: String?
+  }
+
+  struct OpenBullet {
+    var id: Int
+    var level: Int
+    var continuationIndent: Int
+  }
+
+  var failures: [Failure] = []
+
+  mutating func fail(_ check: String, _ message: String) {
+    failures.append(Failure(check: check, message: message))
+    print("FAIL [\(check)] \(message)")
+  }
+
+  func continuationIndent(_ level: Int) -> Int {
+    level * 2 + 2
+  }
+
+  mutating func stripContinuation(_ line: String, level: Int) -> String {
+    let indent = continuationIndent(level)
+    let prefix = String(repeating: " ", count: indent)
+    guard line.hasPrefix(prefix) else {
+      fail("node-boundary", "continuation line under-indented for parent level \(level): \(debug(line))")
+      return line
+    }
+    return String(line.dropFirst(indent))
+  }
+
+  /// Transform markdown section body lines into payload nodes.
+  ///
+  /// Markdown list indentation and the dash marker are structural data.
+  /// Continuation lines of uninterrupted bullets remain exact. A parent bullet
+  /// that resumes after nested rows starts an unlisted continuation node whose
+  /// minimum indentation is structural metadata. Blank rows are layout and are
+  /// dropped only after node boundaries have been determined.
+  mutating func transformBody(_ bodyLines: [String]) -> [MarkdownNode] {
+    var nodes: [MarkdownNode] = []
+    var current: MarkdownNode?
+    var stack: [OpenBullet] = []
+    var nextBulletID = 0
+
+    func flush() {
+      if var node = current {
+        while let last = node.lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+          node.lines.removeLast()
+        }
+        if !node.lines.isEmpty {
+          nodes.append(node)
+        }
+      }
+      current = nil
+    }
+
+    func startNode(level: Int?, continuationLevel: Int?, lines: [String], bullet: Int?) {
+      flush()
+      current = MarkdownNode(
+        level: level,
+        continuationLevel: continuationLevel,
+        lines: lines,
+        bullet: bullet
+      )
+    }
+
+    for line in bodyLines {
+      if line.trimmingCharacters(in: .whitespaces).isEmpty {
+        if current != nil {
+          current?.lines.append("")
+        }
+        continue
+      }
+
+      if let bulletMatch = parseDashBullet(line) {
+        let indent = bulletMatch.indent
+        let level = indent / 2
+        if indent % 2 != 0 || !Self.bulletLevels.contains(level) {
+          fail("node-boundary", "unsupported systems ledger bullet nesting: \(debug(line))")
+          startNode(level: -1, continuationLevel: nil, lines: [line], bullet: nil)
+          continue
+        }
+        while let last = stack.last, last.level >= level {
+          stack.removeLast()
+        }
+        let bullet = OpenBullet(
+          id: nextBulletID,
+          level: level,
+          continuationIndent: indent + 2
+        )
+        nextBulletID += 1
+        stack.append(bullet)
+        startNode(level: level, continuationLevel: nil, lines: [bulletMatch.text], bullet: bullet.id)
+        continue
+      }
+
+      let indent = leadingSpaceCount(line)
+      var targetIndex: Int?
+      for index in stride(from: stack.count - 1, through: 0, by: -1) where !stack.isEmpty {
+        if stack[index].continuationIndent <= indent {
+          targetIndex = index
+          break
+        }
+      }
+
+      guard let targetIndex else {
+        // There are no unbulleted informative bodies in this shard. Mark the
+        // row with impossible level -1 so comparison fails even when a bad
+        // conversion made the same mistake.
+        if current == nil || current?.level != -1 {
+          fail("node-boundary", "unbulleted systems ledger line outside a bullet: \(debug(line))")
+          startNode(level: -1, continuationLevel: nil, lines: [line], bullet: nil)
+        } else {
+          current?.lines.append(line)
+        }
+        continue
+      }
+
+      let target = stack[targetIndex]
+      if targetIndex + 1 < stack.count {
+        stack.removeSubrange((targetIndex + 1)..<stack.count)
+      }
+      if let existing = current, existing.bullet == target.id {
+        if existing.level == nil {
+          current?.lines.append(stripContinuation(line, level: target.level))
+        } else {
+          current?.lines.append(line)
+        }
+      } else {
+        startNode(
+          level: nil,
+          continuationLevel: target.level,
+          lines: [stripContinuation(line, level: target.level)],
+          bullet: target.id
+        )
+      }
+    }
+
+    flush()
+
+    return nodes.compactMap { node in
+      let transformed = node.lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+      guard !transformed.isEmpty else { return nil }
+      return MarkdownNode(
+        level: node.level,
+        continuationLevel: node.continuationLevel,
+        lines: transformed,
+        bullet: node.bullet
+      )
+    }
+  }
+
+  func parseDashBullet(_ line: String) -> (indent: Int, text: String)? {
+    var index = line.startIndex
+    var indent = 0
+    while index < line.endIndex && line[index] == " " {
+      indent += 1
+      index = line.index(after: index)
+    }
+    guard index < line.endIndex, line[index] == "-" else { return nil }
+    let dashEnd = line.index(after: index)
+    guard dashEnd < line.endIndex, line[dashEnd] == " " else { return nil }
+    let textStart = line.index(after: dashEnd)
+    return (indent, String(line[textStart...]))
+  }
+
+  func leadingSpaceCount(_ line: String) -> Int {
+    var count = 0
+    for character in line {
+      guard character == " " else { break }
+      count += 1
+    }
+    return count
+  }
+
+  func readLines(_ path: String) throws -> [String] {
+    try String(contentsOfFile: path, encoding: .utf8).components(separatedBy: "\n")
+  }
+
+  func sourceSpanDigest(markdownLines: [String], start: Int, end: Int) -> String {
+    let canonical = markdownLines[(start - 1)..<end].map { "\($0)\n" }.joined()
+    return SHA256.hexDigest(bytes: Array(canonical.utf8))
+  }
+
+  /// Map section number to one-based inclusive source spans. A span starts at
+  /// its `### §N` heading and ends at the final nonblank row before the next
+  /// section heading.
+  func sectionSpans(_ markdownLines: [String]) -> [Int: (start: Int, end: Int)] {
+    var heads: [(number: Int, lineIndex: Int)] = []
+    for (index, line) in markdownLines.enumerated() {
+      if let match = firstMatch(pattern: ##"^### §([0-9]+) "##, in: line),
+         let number = Int(capture(match, 1, in: line)) {
+        heads.append((number, index))
+      }
+    }
+
+    var spans: [Int: (start: Int, end: Int)] = [:]
+    for (headIndex, head) in heads.enumerated() {
+      let end = headIndex + 1 < heads.count ? heads[headIndex + 1].lineIndex : markdownLines.count
+      var last = end - 1
+      while last > head.lineIndex && markdownLines[last].trimmingCharacters(in: .whitespaces).isEmpty {
+        last -= 1
+      }
+      spans[head.number] = (head.lineIndex + 1, last + 1)
+    }
+    return spans
+  }
+
+  /// Extract every `DocMarkdown` payload block and its list metadata.
+  func extractSwiftBlocks(_ text: String) -> [PayloadNode] {
+    let pattern = ##"DocMarkdown\(#"""\n(.*?)\n[ \t]*"""#\)((?:\n[ \t]*\.(?:docListItem\([^\n)]*\)|docAttribute\("[^"]+", "[^"]+"\)))*)"##
+    var blocks: [PayloadNode] = []
+    for match in allMatches(pattern: pattern, in: text, options: [.dotMatchesLineSeparators]) {
+      let content = capture(match, 1, in: text)
+      let modifiers = capture(match, 2, in: text)
+      let lines = content.components(separatedBy: "\n").map { line in
+        line.hasPrefix("        ") ? String(line.dropFirst(8)) : line
+      }
+
+      var level: Int?
+      if let levelMatch = firstMatch(pattern: ##"docAttribute\("audit-list-level", "([0-9])"\)"##, in: modifiers) {
+        level = Int(capture(levelMatch, 1, in: modifiers))
+      }
+      var typedLevel: Int?
+      if let typedMatch = firstMatch(pattern: ##"docListItem\(level: ([0-9]+)\)"##, in: modifiers) {
+        typedLevel = Int(capture(typedMatch, 1, in: modifiers))
+      }
+      var continuationLevel: Int?
+      if let continuationMatch = firstMatch(pattern: ##"docAttribute\("audit-continuation-level", "([0-9])"\)"##, in: modifiers) {
+        continuationLevel = Int(capture(continuationMatch, 1, in: modifiers))
+      }
+
+      blocks.append(PayloadNode(
+        level: level,
+        typedListLevel: typedLevel,
+        continuationLevel: continuationLevel,
+        lines: lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+      ))
+    }
+    return blocks
+  }
+
+  mutating func checkSection(
+    _ number: Int,
+    markdownLines: [String],
+    span: (start: Int, end: Int),
+    shardDirectory: String
+  ) -> SectionCheckResult? {
+    guard let fileName = Self.sectionFiles[number] else { return nil }
+    let path = (shardDirectory as NSString).appendingPathComponent(fileName)
+    guard FileManager.default.fileExists(atPath: path) else {
+      fail("presence", "§\(number): missing \(fileName)")
+      return nil
+    }
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+      fail("presence", "§\(number): could not read \(fileName)")
+      return nil
+    }
+
+    let (start, end) = span
+    let body = Array(markdownLines[start..<end])
+    let markdownNodes = transformBody(body)
+    let payload = extractSwiftBlocks(text)
+
+    // Ledger check, node-boundary check and typed-list check.
+    if payload.count != markdownNodes.count {
+      fail("ledger", "§\(number): payload node count \(payload.count) != markdown node count \(markdownNodes.count)")
+    } else {
+      for index in 0..<markdownNodes.count {
+        let markdownNode = markdownNodes[index]
+        let swiftNode = payload[index]
+        if markdownNode.level != swiftNode.level {
+          fail(
+            "node-boundary",
+            "§\(number) node \(index): markdown list level \(optionalDescription(markdownNode.level)) != swift audit list level \(optionalDescription(swiftNode.level))"
+          )
+        }
+        if markdownNode.continuationLevel != swiftNode.continuationLevel {
+          fail(
+            "node-boundary",
+            "§\(number) node \(index): markdown continuation level \(optionalDescription(markdownNode.continuationLevel)) != swift continuation level \(optionalDescription(swiftNode.continuationLevel))"
+          )
+        }
+        let wantedTypedLevel = markdownNode.level.map { $0 + 1 }
+        if swiftNode.typedListLevel != wantedTypedLevel {
+          fail(
+            "list-structure",
+            "§\(number) node \(index): DocKit list level \(optionalDescription(swiftNode.typedListLevel)) != expected \(optionalDescription(wantedTypedLevel))"
+          )
+        }
+        if markdownNode.lines != swiftNode.lines {
+          let count = max(markdownNode.lines.count, swiftNode.lines.count)
+          for lineIndex in 0..<count {
+            let expected = lineIndex < markdownNode.lines.count ? markdownNode.lines[lineIndex] : "<missing>"
+            let actual = lineIndex < swiftNode.lines.count ? swiftNode.lines[lineIndex] : "<missing>"
+            if expected != actual {
+              fail(
+                "ledger",
+                "§\(number) node \(index) line \(lineIndex):\n  markdown: \(debug(expected))\n  payload : \(debug(actual))"
+              )
+              break
+            }
+          }
+        }
+      }
+    }
+
+    // List-structure scan: no payload may carry visible substitution glyphs
+    // as list markers. Continuation nodes are unlisted by construction; the
+    // typed-level comparison above rejects list metadata on them.
+    for (index, node) in payload.enumerated() {
+      if let first = node.lines.first,
+         firstMatch(pattern: ##"^\s*[•◦▪] "##, in: first) != nil {
+        fail("list-structure", "§\(number) node \(index): visible substitute bullet residue: \(debug(first))")
+      }
+      if let level = node.level, !Self.bulletLevels.contains(level) {
+        fail("list-structure", "§\(number) node \(index): unsupported audit-list-level \(level)")
+      }
+      if node.level == nil && node.continuationLevel == nil {
+        fail("list-structure", "§\(number) node \(index): continuation node lacks audit-continuation-level metadata")
+      }
+      if node.level != nil && node.continuationLevel != nil {
+        fail("list-structure", "§\(number) node \(index): bullet node unexpectedly carries continuation metadata")
+      }
+    }
+
+    // Provenance scan: span metadata, source digest, page title, status node
+    // and documentation comment.
+    let visibleSpan = "\(start)–\(end)"
+    if !text.contains("lines \(visibleSpan)") {
+      fail("provenance", "§\(number): visible source span lines \(visibleSpan) missing")
+    }
+    if !text.contains("\"audit-source-lines\", \"\(start)-\(end)\"") {
+      fail("provenance", "§\(number): audit-source-lines metadata \(start)-\(end) missing")
+    }
+
+    let digest = sourceSpanDigest(markdownLines: markdownLines, start: start, end: end)
+    let digestMatches = allMatches(
+      pattern: ##"docAttribute\("audit-source-sha256", "([0-9a-f]{64})"\)"##,
+      in: text
+    ).map { capture($0, 1, in: text) }
+    if digestMatches != [digest] {
+      let found = digestMatches.first ?? "<missing>"
+      fail(
+        "source-digest",
+        "§\(number): audit-source-sha256 metadata \(found) != recomputed \(digest) (\(digestMatches.count) digest attributes)"
+      )
+    }
+
+    let heading = markdownLines[start - 1]
+    guard let headingMatch = firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading) else {
+      fail("provenance", "§\(number): unparseable markdown heading \(debug(heading))")
+      return SectionCheckResult(markdownNodes: markdownNodes, title: nil, docPath: nil, status: nil)
+    }
+    let titlePart = capture(headingMatch, 1, in: heading)
+    let status = capture(headingMatch, 2, in: heading)
+    let wantedTitle = "§\(number) \(titlePart) — \(status)"
+    let pageMatch = firstMatch(pattern: ##"@DocPage\(title: "([^"]+)", path: "([^"]+)"\)"##, in: text)
+    if pageMatch == nil {
+      fail("provenance", "§\(number): no @DocPage attribute found")
+    } else if let pageMatch, capture(pageMatch, 1, in: text) != wantedTitle {
+      fail("provenance", "§\(number): page title \(debug(capture(pageMatch, 1, in: text))) != \(debug(wantedTitle))")
+    }
+
+    let statusMatch = firstMatch(
+      pattern: ##"DocText\("Status: ([A-Za-z]+)"\)\s*\n\s*\.docAttribute\("audit-status", "([A-Za-z]+)"\)"##,
+      in: text
+    )
+    if statusMatch == nil {
+      fail("provenance", "§\(number): leading status node missing")
+    } else if let statusMatch {
+      let visible = capture(statusMatch, 1, in: text)
+      let attribute = capture(statusMatch, 2, in: text)
+      if visible.lowercased() != status.lowercased() || attribute != status.lowercased() {
+        fail(
+          "provenance",
+          "§\(number): status node \(debug(visible))/\(debug(attribute)) != heading status \(debug(status))"
+        )
+      }
+    }
+
+    let sourceLines = text.components(separatedBy: "\n")
+    if sourceLines.count < 4 || !sourceLines[2].contains("Status: \(status).") {
+      fail("provenance", "§\(number): documentation comment status mismatch")
+    }
+
+    return SectionCheckResult(
+      markdownNodes: markdownNodes,
+      title: pageMatch.map { capture($0, 1, in: text) },
+      docPath: pageMatch.map { capture($0, 2, in: text) },
+      status: status
+    )
+  }
+
+  /// Count top-level expressions in the flat `DocContentBuilder.build` block.
+  /// Strings, comments and nested brackets are skipped so payload punctuation
+  /// never affects the count. Chainable modifiers do not start a new item.
+  func countFlatBuilderItems(_ source: String) -> Int {
+    let bytes = Array(source.utf8)
+    guard let buildRange = source.range(of: "DocContentBuilder.build") else { return 0 }
+    var searchIndex = buildRange.upperBound
+    while searchIndex < source.endIndex {
+      let character = source[searchIndex]
+      if character == "{" { break }
+      if !character.isWhitespace { return 0 }
+      searchIndex = source.index(after: searchIndex)
+    }
+    guard searchIndex < source.endIndex, source[searchIndex] == "{" else { return 0 }
+    var byteIndex = source.utf8.distance(from: source.startIndex, to: searchIndex) + 1
+    let count = bytes.count
+    var depth = 1
+    var items = 0
+    var expectingItem = true
+
+    func hasLiteral(_ literal: String, at index: Int) -> Bool {
+      let literalBytes = Array(literal.utf8)
+      guard index + literalBytes.count <= bytes.count else { return false }
+      return Array(bytes[index..<(index + literalBytes.count)]) == literalBytes
+    }
+
+    func findLiteral(_ literal: String, from index: Int) -> Int? {
+      let literalBytes = Array(literal.utf8)
+      guard !literalBytes.isEmpty, index < bytes.count else { return nil }
+      var position = index
+      while position + literalBytes.count <= bytes.count {
+        if Array(bytes[position..<(position + literalBytes.count)]) == literalBytes {
+          return position
+        }
+        position += 1
+      }
+      return nil
+    }
+
+    while byteIndex < count && depth >= 1 {
+      if hasLiteral("#\"\"\"", at: byteIndex) {
+        if let end = findLiteral("\"\"\"#", from: byteIndex + 4) {
+          byteIndex = end + 4
+        } else {
+          byteIndex = count
+        }
+        continue
+      }
+      if hasLiteral("\"\"\"", at: byteIndex) {
+        if let end = findLiteral("\"\"\"", from: byteIndex + 3) {
+          byteIndex = end + 3
+        } else {
+          byteIndex = count
+        }
+        continue
+      }
+
+      let byte = bytes[byteIndex]
+      if byte == UInt8(ascii: "/"), byteIndex + 1 < count, bytes[byteIndex + 1] == UInt8(ascii: "/") {
+        if let end = findLiteral("\n", from: byteIndex) {
+          byteIndex = end + 1
+        } else {
+          byteIndex = count
+        }
+        continue
+      }
+      if byte == UInt8(ascii: "#"), hasLiteral("#\"", at: byteIndex) {
+        var position = byteIndex + 2
+        while position < count {
+          if bytes[position] == UInt8(ascii: "\""), position + 1 < count, bytes[position + 1] == UInt8(ascii: "#") {
+            break
+          }
+          position += 1
+        }
+        byteIndex = position + 2
+        continue
+      }
+      if byte == UInt8(ascii: "\"") {
+        var position = byteIndex + 1
+        while position < count {
+          if bytes[position] == UInt8(ascii: "\\") {
+            position += 2
+            continue
+          }
+          if bytes[position] == UInt8(ascii: "\"") {
+            break
+          }
+          position += 1
+        }
+        byteIndex = position + 1
+        continue
+      }
+      if byte == UInt8(ascii: "{") || byte == UInt8(ascii: "(") || byte == UInt8(ascii: "[") {
+        depth += 1
+        expectingItem = false
+        byteIndex += 1
+        continue
+      }
+      if byte == UInt8(ascii: "}") || byte == UInt8(ascii: ")") || byte == UInt8(ascii: "]") {
+        depth -= 1
+        byteIndex += 1
+        continue
+      }
+      if depth != 1 {
+        byteIndex += 1
+        continue
+      }
+      if byte == UInt8(ascii: "\n") {
+        expectingItem = true
+      } else if byte == UInt8(ascii: ".") {
+        expectingItem = false
+      } else if isASCIILetter(byte) || byte == UInt8(ascii: "_") {
+        if expectingItem {
+          items += 1
+          expectingItem = false
+        }
+        var position = byteIndex
+        while position < count && (isASCIIAlphanumeric(bytes[position]) || bytes[position] == UInt8(ascii: "_")) {
+          position += 1
+        }
+        byteIndex = position
+        continue
+      }
+      byteIndex += 1
+    }
+    return items
+  }
+
+  func isASCIILetter(_ byte: UInt8) -> Bool {
+    (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+      || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+  }
+
+  func isASCIIAlphanumeric(_ byte: UInt8) -> Bool {
+    isASCIILetter(byte) || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+  }
+
+  mutating func run(arguments: [String]) -> Int {
+    let parsed = parseArguments(arguments)
+    guard let repository = parsed.repository else {
+      if let error = parsed.error {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+      }
+      printUsage()
+      return parsed.error == nil ? 0 : 2
+    }
+
+    let markdownPath = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/docs/spec-audit.md")
+    let shardDirectory = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/documentation/spec-audit/systems")
+
+    do {
+      let markdownLines = try readLines(markdownPath)
+      let spans = sectionSpans(markdownLines)
+      for number in Self.sectionFiles.keys.sorted() where spans[number] == nil {
+        fail("provenance", "§\(number): no markdown heading found")
+      }
+
+      var levelCensus = [0: 0, 1: 0, 2: 0]
+      var totalNodes = 0
+      var totalLines = 0
+      var continuationCount = 0
+      var perSection: [Int: (topLevelEntries: Int, lines: Int, nodes: Int)] = [:]
+      var pageMetadata: [Int: (title: String?, docPath: String?, status: String?)] = [:]
+
+      for number in Self.sectionFiles.keys.sorted() {
+        guard let span = spans[number] else { continue }
+        guard let result = checkSection(
+          number,
+          markdownLines: markdownLines,
+          span: span,
+          shardDirectory: shardDirectory
+        ) else { continue }
+
+        pageMetadata[number] = (result.title, result.docPath, result.status)
+        let nodeCount = result.markdownNodes.count
+        let lineCount = result.markdownNodes.reduce(0) { $0 + $1.lines.count }
+        let topCount = result.markdownNodes.filter { $0.level == 0 }.count
+        perSection[number] = (topCount, lineCount, nodeCount)
+        totalNodes += nodeCount
+        totalLines += lineCount
+        continuationCount += result.markdownNodes.filter { $0.level == nil }.count
+        for node in result.markdownNodes {
+          if let level = node.level, Self.bulletLevels.contains(level) {
+            levelCensus[level, default: 0] += 1
+          }
+        }
+      }
+
+      checkShardIndex(
+        shardDirectory: shardDirectory,
+        pageMetadata: pageMetadata
+      )
+
+      let typedCensus = checkListCensuses(
+        shardDirectory: shardDirectory,
+        levelCensus: levelCensus,
+        continuationCount: continuationCount
+      )
+
+      checkVerificationCensus(
+        shardDirectory: shardDirectory,
+        levelCensus: levelCensus,
+        continuationCount: continuationCount,
+        totalNodes: totalNodes,
+        totalLines: totalLines,
+        perSection: perSection
+      )
+
+      let flatCensus = checkFlatNodeCensus(shardDirectory: shardDirectory)
+
+      if !failures.isEmpty {
+        print("\n\(failures.count) check failure(s)")
+        return 1
+      }
+      print(
+        "all checks pass: \(totalNodes) payload nodes, \(totalLines) nonblank payload lines, "
+          + "list-level census \(levelCensus[0] ?? 0)/\(levelCensus[1] ?? 0)/\(levelCensus[2] ?? 0), "
+          + "typed list census \(typedCensus[1] ?? 0)/\(typedCensus[2] ?? 0)/\(typedCensus[3] ?? 0), "
+          + "\(continuationCount) continuation blocks, source digests verified, "
+          + "flat-node census \(flatCensus.pages) pages/\(flatCensus.nodes) nodes"
+      )
+      return 0
+    } catch {
+      FileHandle.standardError.write(Data("error: could not read \(markdownPath): \(error.localizedDescription)\n".utf8))
+      return 2
+    }
+  }
+
+  mutating func checkShardIndex(
+    shardDirectory: String,
+    pageMetadata: [Int: (title: String?, docPath: String?, status: String?)]
+  ) {
+    let indexPath = (shardDirectory as NSString).appendingPathComponent("SystemsSpecAuditIndex.swift")
+    guard FileManager.default.fileExists(atPath: indexPath),
+          let indexText = try? String(contentsOfFile: indexPath, encoding: .utf8) else {
+      fail("shard-index", "SystemsSpecAuditIndex.swift missing")
+      return
+    }
+
+    for (number, metadata) in pageMetadata.sorted(by: { $0.key < $1.key }) {
+      guard let title = metadata.title, let docPath = metadata.docPath else { continue }
+      if indexText.occurrences(of: "destination: \"doc:\(docPath)\"") != 1 {
+        fail("shard-index", "§\(number): index destination doc:\(docPath) count != 1")
+      }
+      let wantedLinkText = "\(title). DocKit path `\(docPath)`."
+      if indexText.occurrences(of: wantedLinkText) != 1 {
+        fail("shard-index", "§\(number): index visible link text \(debug(wantedLinkText)) count != 1")
+      }
+    }
+  }
+
+  mutating func checkListCensuses(
+    shardDirectory: String,
+    levelCensus: [Int: Int],
+    continuationCount: Int
+  ) -> [Int: Int] {
+    var attributeCensus = [0: 0, 1: 0, 2: 0]
+    var typedCensus = [1: 0, 2: 0, 3: 0]
+    var continuationAttributeCount = 0
+
+    for number in Self.sectionFiles.keys.sorted() {
+      guard let fileName = Self.sectionFiles[number] else { continue }
+      let path = (shardDirectory as NSString).appendingPathComponent(fileName)
+      guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+      for match in allMatches(pattern: ##"docAttribute\("audit-list-level", "([0-9])"\)"##, in: text) {
+        if let level = Int(capture(match, 1, in: text)) {
+          attributeCensus[level, default: 0] += 1
+        }
+      }
+      for match in allMatches(pattern: ##"docListItem\(level: ([0-9]+)\)"##, in: text) {
+        if let level = Int(capture(match, 1, in: text)) {
+          typedCensus[level, default: 0] += 1
+        }
+      }
+      continuationAttributeCount += allMatches(
+        pattern: ##"docAttribute\("audit-continuation-level", "[0-9]"\)"##,
+        in: text
+      ).count
+    }
+
+    if continuationAttributeCount != continuationCount {
+      fail(
+        "list-level-census",
+        "continuation attributes \(continuationAttributeCount) != \(continuationCount) markdown continuation blocks"
+      )
+    }
+    for level in [0, 1, 2] {
+      if (attributeCensus[level] ?? 0) != (levelCensus[level] ?? 0) {
+        fail(
+          "list-level-census",
+          "level \(level): \(attributeCensus[level] ?? 0) attributes != \(levelCensus[level] ?? 0) markdown rows"
+        )
+      }
+      let typedLevel = level + 1
+      if (typedCensus[typedLevel] ?? 0) != (levelCensus[level] ?? 0) {
+        fail(
+          "list-level-census",
+          "DocKit list level \(typedLevel): \(typedCensus[typedLevel] ?? 0) items != \(levelCensus[level] ?? 0) markdown rows"
+        )
+      }
+    }
+    return typedCensus
+  }
+
+  mutating func checkVerificationCensus(
+    shardDirectory: String,
+    levelCensus: [Int: Int],
+    continuationCount: Int,
+    totalNodes: Int,
+    totalLines: Int,
+    perSection: [Int: (topLevelEntries: Int, lines: Int, nodes: Int)]
+  ) {
+    let verificationPath = (shardDirectory as NSString).appendingPathComponent("SystemsSpecAuditConversionVerification.swift")
+    guard FileManager.default.fileExists(atPath: verificationPath),
+          let verificationText = try? String(contentsOfFile: verificationPath, encoding: .utf8) else {
+      fail("verification-census", "SystemsSpecAuditConversionVerification.swift missing")
+      return
+    }
+
+    let censusPattern = ##"exactly ([0-9]+) `audit-list-level` attributes at level `0`, ([0-9]+) at level `1` and ([0-9]+) at level `2`[\s\S]*?exactly ([0-9]+) `audit-continuation-level` attributes on the ([0-9]+)(?: unlisted)? parent continuation blocks"##
+    if let censusMatch = firstMatch(pattern: censusPattern, in: verificationText) {
+      let documented = [
+        0: Int(capture(censusMatch, 1, in: verificationText)) ?? 0,
+        1: Int(capture(censusMatch, 2, in: verificationText)) ?? 0,
+        2: Int(capture(censusMatch, 3, in: verificationText)) ?? 0,
+      ]
+      for level in [0, 1, 2] where documented[level] != levelCensus[level] {
+        fail(
+          "verification-census",
+          "documented level \(level) census \(documented[level] ?? 0) != actual \(levelCensus[level] ?? 0)"
+        )
+      }
+      if (Int(capture(censusMatch, 4, in: verificationText)) ?? 0) != continuationCount {
+        fail(
+          "verification-census",
+          "documented continuation attributes \(capture(censusMatch, 4, in: verificationText)) != actual \(continuationCount)"
+        )
+      }
+      if (Int(capture(censusMatch, 5, in: verificationText)) ?? 0) != continuationCount {
+        fail(
+          "verification-census",
+          "documented continuation blocks \(capture(censusMatch, 5, in: verificationText)) != actual \(continuationCount)"
+        )
+      }
+    } else {
+      fail("verification-census", "list-level census sentence missing from verification page")
+    }
+
+    let entryPattern = ##"carries ([\d,]+) top-level audit ledger entries and ([\d,]+) nested audit list rows: ([\d,]+) first-level rows and ([\d,]+) second-level rows"##
+    if let entryMatch = firstMatch(pattern: entryPattern, in: verificationText) {
+      let expectations: [(String, Int, Int)] = [
+        ("top-level entries", parseIntegerWithCommas(capture(entryMatch, 1, in: verificationText)), levelCensus[0] ?? 0),
+        ("nested rows", parseIntegerWithCommas(capture(entryMatch, 2, in: verificationText)), (levelCensus[1] ?? 0) + (levelCensus[2] ?? 0)),
+        ("first-level rows", parseIntegerWithCommas(capture(entryMatch, 3, in: verificationText)), levelCensus[1] ?? 0),
+        ("second-level rows", parseIntegerWithCommas(capture(entryMatch, 4, in: verificationText)), levelCensus[2] ?? 0),
+      ]
+      for (label, documented, actual) in expectations where documented != actual {
+        fail("verification-census", "documented \(label) \(documented) != actual \(actual)")
+      }
+    } else {
+      fail("verification-census", "ledger-entry census sentence missing from verification page")
+    }
+
+    let bulletNodes = levelCensus.values.reduce(0, +)
+    if let bulletMatch = firstMatch(pattern: ##"Those bullets start ([\d,]+) payload nodes"##, in: verificationText) {
+      let documented = parseIntegerWithCommas(capture(bulletMatch, 1, in: verificationText))
+      if documented != bulletNodes {
+        fail("verification-census", "documented bullet payload nodes \(documented) != actual \(bulletNodes)")
+      }
+    } else {
+      fail("verification-census", "bullet payload-node sentence missing from verification page")
+    }
+
+    if let continuationMatch = firstMatch(pattern: ##"([0-9]+) parent continuation blocks that resume"##, in: verificationText) {
+      let documented = Int(capture(continuationMatch, 1, in: verificationText)) ?? 0
+      if documented != continuationCount {
+        fail("verification-census", "documented parent continuation blocks \(documented) != actual \(continuationCount)")
+      }
+    } else {
+      fail("verification-census", "continuation-block census sentence missing from verification page")
+    }
+
+    if let totalsMatch = firstMatch(pattern: ##"giving ([\d,]+) payload nodes and ([\d,]+) nonblank transformed payload lines"##, in: verificationText) {
+      let documentedNodes = parseIntegerWithCommas(capture(totalsMatch, 1, in: verificationText))
+      let documentedLines = parseIntegerWithCommas(capture(totalsMatch, 2, in: verificationText))
+      if documentedNodes != totalNodes {
+        fail("verification-census", "documented payload nodes \(documentedNodes) != actual \(totalNodes)")
+      }
+      if documentedLines != totalLines {
+        fail("verification-census", "documented payload lines \(documentedLines) != actual \(totalLines)")
+      }
+    } else {
+      fail("verification-census", "payload totals sentence missing from verification page")
+    }
+
+    for (number, census) in perSection.sorted(by: { $0.key < $1.key }) {
+      let rowPattern = "§\(number) [^\\n]*: \(census.topLevelEntries) entries, \(decimalWithCommas(census.lines)) payload lines, \(census.nodes) payload nodes"
+      if firstMatch(pattern: rowPattern, in: verificationText) == nil {
+        fail(
+          "verification-census",
+          "§\(number): documented census row missing or stale (expected \(census.topLevelEntries) entries, \(census.lines) payload lines, \(census.nodes) payload nodes)"
+        )
+      }
+    }
+  }
+
+  mutating func checkFlatNodeCensus(shardDirectory: String) -> (pages: Int, nodes: Int) {
+    var flatPages = 0
+    var flatNodes = 0
+    let verificationPath = (shardDirectory as NSString).appendingPathComponent("SystemsSpecAuditConversionVerification.swift")
+
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: shardDirectory) {
+      for name in names.sorted() where name.hasSuffix(".swift") {
+        let path = (shardDirectory as NSString).appendingPathComponent(name)
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+        let pages = allMatches(pattern: ##"(?m)^@DocPage\("##, in: text).count
+        let items = countFlatBuilderItems(text)
+        flatPages += pages
+        flatNodes += items
+        if pages != 1 {
+          fail("flat-node-census", "\(name): \(pages) @DocPage declarations != 1")
+        }
+        if items == 0 {
+          fail("flat-node-census", "\(name): no flat builder items found")
+        }
+      }
+    }
+
+    if let verificationText = try? String(contentsOfFile: verificationPath, encoding: .utf8) {
+      if let extractionMatch = firstMatch(pattern: ##"produces ([\d,]+) pages and ([\d,]+) flat nodes"##, in: verificationText) {
+        let documentedPages = parseIntegerWithCommas(capture(extractionMatch, 1, in: verificationText))
+        let documentedNodes = parseIntegerWithCommas(capture(extractionMatch, 2, in: verificationText))
+        if documentedPages != flatPages {
+          fail("flat-node-census", "documented extraction pages \(documentedPages) != structural census \(flatPages)")
+        }
+        if documentedNodes != flatNodes {
+          fail("flat-node-census", "documented flat nodes \(documentedNodes) != structural census \(flatNodes)")
+        }
+      } else {
+        fail("flat-node-census", "extraction census sentence missing from verification page")
+      }
+    }
+    return (flatPages, flatNodes)
+  }
+
+  func parseArguments(_ arguments: [String]) -> (repository: String?, error: String?) {
+    var repositoryOverride: String?
+    var index = 1
+    while index < arguments.count {
+      let argument = arguments[index]
+      if argument == "--help" || argument == "-h" {
+        return (nil, nil)
+      }
+      if argument == "--repo" {
+        guard index + 1 < arguments.count else {
+          return (nil, "--repo requires a path")
+        }
+        repositoryOverride = arguments[index + 1]
+        index += 2
+        continue
+      }
+      if argument.hasPrefix("--repo=") {
+        repositoryOverride = String(argument.dropFirst("--repo=".count))
+        index += 1
+        continue
+      }
+      return (nil, "unknown argument \(argument)")
+    }
+
+    if let repositoryOverride {
+      let expanded = (repositoryOverride as NSString).expandingTildeInPath
+      return (URL(fileURLWithPath: expanded).standardizedFileURL.path, nil)
+    }
+
+    let fileManager = FileManager.default
+    if let inferred = inferRepositoryRoot(from: fileManager.currentDirectoryPath) {
+      return (inferred, nil)
+    }
+
+    let executable = arguments.first ?? ""
+    if executable.contains("/") {
+      let executableURL: URL
+      if executable.hasPrefix("/") {
+        executableURL = URL(fileURLWithPath: executable)
+      } else {
+        executableURL = URL(fileURLWithPath: fileManager.currentDirectoryPath).appendingPathComponent(executable)
+      }
+      if let inferred = inferRepositoryRoot(from: executableURL.resolvingSymlinksInPath().deletingLastPathComponent().path) {
+        return (inferred, nil)
+      }
+    }
+    return (nil, "could not infer repository root; pass --repo")
+  }
+
+  func inferRepositoryRoot(from path: String) -> String? {
+    var url = URL(fileURLWithPath: path).standardizedFileURL
+    let marker = "tessera-packages/tarwin/docs/spec-audit.md"
+    while true {
+      if FileManager.default.fileExists(atPath: url.appendingPathComponent(marker).path) {
+        return url.path
+      }
+      let parent = url.deletingLastPathComponent()
+      if parent.path == url.path {
+        return nil
+      }
+      url = parent
+    }
+  }
+
+  func printUsage() {
+    print("usage: verify-systems-spec-audit [--repo <repository-root>]")
+    print("Verifies the §19–§35 systems specification-audit DocKit conversion.")
+  }
+
+  func parseIntegerWithCommas(_ text: String) -> Int {
+    Int(text.replacingOccurrences(of: ",", with: "")) ?? 0
+  }
+
+  func decimalWithCommas(_ value: Int) -> String {
+    let formatter = NumberFormatter()
+    formatter.numberStyle = .decimal
+    formatter.groupingSeparator = ","
+    formatter.usesGroupingSeparator = true
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    return formatter.string(from: NSNumber(value: value)) ?? String(value)
+  }
+
+  func optionalDescription(_ value: Int?) -> String {
+    value.map(String.init) ?? "nil"
+  }
+
+  func debug(_ value: String) -> String {
+    var result = "\""
+    for character in value {
+      switch character {
+      case "\\": result += "\\\\"
+      case "\"": result += "\\\""
+      case "\n": result += "\\n"
+      case "\r": result += "\\r"
+      case "\t": result += "\\t"
+      default: result.append(character)
+      }
+    }
+    result += "\""
+    return result
+  }
+
+  func firstMatch(
+    pattern: String,
+    in text: String,
+    options: NSRegularExpression.Options = []
+  ) -> NSTextCheckingResult? {
+    allMatches(pattern: pattern, in: text, options: options).first
+  }
+
+  func allMatches(
+    pattern: String,
+    in text: String,
+    options: NSRegularExpression.Options = []
+  ) -> [NSTextCheckingResult] {
+    do {
+      let expression = try NSRegularExpression(pattern: pattern, options: options)
+      return expression.matches(
+        in: text,
+        range: NSRange(location: 0, length: (text as NSString).length)
+      )
+    } catch {
+      fatalError("invalid verifier regular expression \(pattern): \(error.localizedDescription)")
+    }
+  }
+
+  func capture(_ match: NSTextCheckingResult, _ index: Int, in text: String) -> String {
+    guard index < match.numberOfRanges else { return "" }
+    let range = match.range(at: index)
+    guard range.location != NSNotFound else { return "" }
+    return (text as NSString).substring(with: range)
+  }
+}
+
+extension String {
+  func occurrences(of substring: String) -> Int {
+    guard !substring.isEmpty else { return 0 }
+    return components(separatedBy: substring).count - 1
+  }
+}
