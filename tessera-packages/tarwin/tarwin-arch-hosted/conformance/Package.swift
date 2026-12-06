@@ -56,6 +56,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinArchHostedBoot", package: "kernel-ports"),
+        .product(name: "TarwinArchHostedPanic", package: "kernel-ports"),
         .product(name: "TarwinArchHostedDevice", package: "kernel-ports"),
         .product(name: "TarwinArchHostedSched", package: "kernel-ports"),
         .product(name: "TarwinArchHostedSecurity", package: "kernel-ports"),

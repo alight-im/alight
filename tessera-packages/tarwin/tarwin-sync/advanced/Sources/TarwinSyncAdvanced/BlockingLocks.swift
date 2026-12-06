@@ -62,6 +62,22 @@ public enum BlockingCompletionEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Completion of a blocking countdown-latch wait.
+public enum BlockingLatchEnd: Equatable, Sendable {
+  /// The latch was already open or its permanent open edge won. This includes
+  /// the race in which timeout or cancellation resumed a waiter after the
+  /// final count-down had already released it.
+  case open
+  /// The deadline won before the open edge and removed the exact waiter.
+  case timeout
+  /// Cancellation won before the open edge and removed the exact waiter.
+  case cancelled
+  /// Fixed waiter storage had no slot; the wait was not committed.
+  case full
+  /// The thread identifier was not valid for admission.
+  case invalid
+}
+
 /// Completion of a blocking reusable-barrier arrival.
 public enum BlockingBarrierEnd: Equatable, Sendable {
   /// The caller's generation completed. This includes the final arrival,
@@ -74,8 +90,9 @@ public enum BlockingBarrierEnd: Equatable, Sendable {
   /// Cancellation won before generation completion and retracted the exact
   /// arrival, so it no longer counts toward the generation.
   case cancelled
-  /// The arrival did not complete the generation and fixed waiter storage
-  /// had no slot; it was not counted.
+  /// Defensive corruption evidence for storage exhaustion in a barrier whose
+  /// initialized capacity invariant made that state unreachable. The arrival
+  /// was not counted.
   case full
   /// The thread identifier was not valid for admission.
   case invalid
@@ -1335,5 +1352,118 @@ extension KernelBarrier {
     return finishBlockingAdmissionInterrupts(
       result, deadline: deadline, machine: &machine,
       mask: mask, restore: restore)
+  }
+}
+
+extension KernelLatch {
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
+    _ result: LatchWaitResult,
+    deadline: UInt64,
+    machine: inout M
+  ) -> BlockingLatchEnd {
+    switch result {
+    case .open:
+      return .open
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        // A correctly matched latch wake means the permanent open edge had
+        // already removed this exact ticket before the scheduler resumed it.
+        return .open
+      case .timeout:
+        return cancel(ticket) ? .timeout : .open
+      case .cancelled:
+        return cancel(ticket) ? .cancelled : .open
+      }
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishBlockingAdmissionInterrupts<M: WaitQueueBlockingMachine>(
+    _ result: LatchWaitResult,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingLatchEnd {
+    switch result {
+    case .open:
+      return .open
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    case .queued(let ticket):
+      switch machine.parkWait(ticket.wait, deadline: deadline) {
+      case .woken:
+        return .open
+      case .timeout:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .open
+      case .cancelled:
+        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .open
+      }
+    }
+  }
+
+  /// Wait for the latch and sleep until it opens, fixed waiter storage is
+  /// full, the monotonic deadline fires or the scheduler cancels the wait.
+  /// Timeout or cancellation retracts only this wait; it never changes the
+  /// producer-owned countdown. When the open edge wins first, the result is
+  /// `.open` even if the scheduler edge that resumed the caller was timeout.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M
+  ) -> BlockingLatchEnd {
+    let result = wait(thread: thread, context: context)
+    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+  }
+
+  /// Interrupt-safe form of `waitBlocking`. Admission and cancellation are
+  /// masked primitive edges; the scheduler park itself remains unmasked
+  /// thread-context work.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingLatchEnd {
+    let result = waitInterrupts(
+      thread: thread, context: context,
+      mask: mask, restore: restore)
+    return finishBlockingAdmissionInterrupts(
+      result, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+  }
+
+  /// Consume one count-down event and forward every exact waiter release to
+  /// the scheduler when this event opens the latch.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDownBlocking<M: WaitQueueBlockingMachine>(
+    machine: inout M
+  ) -> LatchCountDownResult {
+    return countDown { wake in machine.wakeWait(wake) }
+  }
+
+  /// Interrupt-safe count-down publication and scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDownBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> LatchCountDownResult {
+    return countDownInterrupts(
+      mask: mask, restore: restore,
+      release: { wake in machine.wakeWait(wake) })
   }
 }

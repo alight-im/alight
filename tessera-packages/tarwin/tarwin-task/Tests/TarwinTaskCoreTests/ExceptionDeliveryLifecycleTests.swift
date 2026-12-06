@@ -214,6 +214,7 @@ private func withExceptionMessage<T>(
       #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
 
       var reports = 0
+      var events: [String] = []
       var routed: [UInt64] = []
       let outcome = withExceptionMessage(kind: .tagCheck, faultingAddress: 0x4141) { message in
         lifecycle.deliverException(
@@ -222,6 +223,10 @@ private func withExceptionMessage<T>(
           jobs: jobs,
           systemCrashHandler: 50,
           resources: exceptionResources(),
+          sendCrashReport: { reported in
+            #expect(reported.runtimeCode == TIRRuntimeFault.tagCheck)
+            events.append("send")
+          },
           deliver: { channel, deliveredMessage in
             routed.append(channel)
             #expect(deliveredMessage.runtimeCode == TIRRuntimeFault.tagCheck)
@@ -231,8 +236,13 @@ private func withExceptionMessage<T>(
           recordCrashReport: { reported in
             #expect(reported.runtimeCode == TIRRuntimeFault.tagCheck)
             reports += 1
+            events.append("record")
             // Report persistence failure is diagnostic evidence, never a veto
             // that would leave the unhandled fault's process alive.
+            return false
+          },
+          alreadyAtSafePoint: { _ in
+            events.append("sweep")
             return false
           })
       }
@@ -242,6 +252,10 @@ private func withExceptionMessage<T>(
         return
       }
       #expect(reports == 1 && !reportRecorded)
+      // The process reporter and system record edges are both complete before
+      // death condemnation begins querying safe-point evidence for the
+      // independent running member, in the canonical unhandled finish order.
+      #expect(events == ["send", "record", "sweep"])
       // Zero-valued thread/job absence sentinels must not become object lane
       // zero; only the live process and system lanes are offered here.
       #expect(routed == [20, 50])
@@ -526,7 +540,7 @@ private func withExceptionMessage<T>(
     try withExceptionJobs { jobs in
       #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
       #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
-      var registers = [UInt64](repeating: 0, count: 31)
+      let registers = [UInt64](repeating: 0, count: 31)
       var backtraceStorage = [UInt64](repeating: 0, count: 4)
       var deliveredBacktrace: [UInt64] = []
       let result = registers.withUnsafeBufferPointer { registerBuffer in
@@ -568,7 +582,7 @@ private func withExceptionMessage<T>(
   try withExceptionLifecycle { lifecycle in
     try withExceptionJobs { jobs in
       #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
-      var registers = [UInt64](repeating: 0, count: 31)
+      let registers = [UInt64](repeating: 0, count: 31)
       var backtraceStorage = [UInt64](repeating: 0, count: 4)
       var deliveries = 0
       var reports = 0

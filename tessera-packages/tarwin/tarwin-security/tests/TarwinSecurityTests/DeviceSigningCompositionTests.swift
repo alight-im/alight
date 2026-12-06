@@ -209,4 +209,81 @@ final class DeviceSigningCompositionTests: XCTestCase {
       }
     }
   }
+
+  func testSealedCodeObjectConsumesCanonicalDeviceSignatureEvidence() {
+    let fixture = DeviceCompositionFixture()
+    let pair = generatedPair(fixture)
+    var transcript = [UInt8](repeating: 0, count: sealedCodeTranscriptByteCount)
+    var signature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
+    var publicKey = [UInt8](repeating: 0, count: devicePublicKeyByteCount)
+    var signingWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    var verifyWork = [Int32](repeating: 0, count: 2048)
+    let random = [UInt8](repeating: 0x31, count: 32)
+
+    publicKey.withUnsafeMutableBytes { publicKey in
+      signingWork.withUnsafeMutableBufferPointer {
+        XCTAssertTrue(
+          fixture.keyring.copyDevicePublicKey(
+            classical: pair.classical, postQuantum: pair.postQuantum,
+            into: publicKey, work: $0))
+      }
+    }
+    random.withUnsafeBytes { random in
+      transcript.withUnsafeMutableBytes { transcript in
+        signature.withUnsafeMutableBytes { signature in
+          signingWork.withUnsafeMutableBufferPointer { work in
+            XCTAssertTrue(
+              fixture.keyring.writeAndSignSealedCodeTranscript(
+                kind: .shippedTIR, architecture: .x64, train: compositionTrain,
+                pageBytes: 4096, pageCount: 8, digest: compositionDigest,
+                pair: pair, random: random, transcript: transcript,
+                signature: signature, work: work))
+          }
+        }
+      }
+    }
+
+    publicKey.withUnsafeBytes { publicKey in
+      signature.withUnsafeBytes { signature in
+        verifyWork.withUnsafeMutableBufferPointer { work in
+          var goodRole = CompileServiceRole()
+          XCTAssertEqual(
+            goodRole.assign(
+              process: 7, launchAuthority: true, signer: .release, systemProfile: true,
+              certifiedInstallation: true, signerRevoked: false), .assigned)
+          let goodProof = goodRole.proof(for: 7)!
+          var goodObject = SealedCodeObject(
+            id: 1, kind: .shippedTIR, architecture: .x64, pageCount: 8,
+            creator: goodProof, role: goodRole)!
+          XCTAssertEqual(goodObject.freeze(by: goodProof, role: goodRole), .frozen)
+          XCTAssertEqual(
+            goodObject.sealWithDeviceSignature(
+              by: goodProof, role: goodRole, train: compositionTrain,
+              digest: compositionDigest, publicKey: publicKey,
+              signature: signature, work: work), .sealed)
+
+          var brokenBytes = Array(signature)
+          brokenBytes[64 + 40] ^= 1
+          brokenBytes.withUnsafeBytes { broken in
+            var badRole = CompileServiceRole()
+            XCTAssertEqual(
+              badRole.assign(
+                process: 7, launchAuthority: true, signer: .release, systemProfile: true,
+                certifiedInstallation: true, signerRevoked: false), .assigned)
+            let badProof = badRole.proof(for: 7)!
+            var badObject = SealedCodeObject(
+              id: 1, kind: .shippedTIR, architecture: .x64, pageCount: 8,
+              creator: badProof, role: badRole)!
+            XCTAssertEqual(badObject.freeze(by: badProof, role: badRole), .frozen)
+            XCTAssertEqual(
+              badObject.sealWithDeviceSignature(
+                by: badProof, role: badRole, train: compositionTrain,
+                digest: compositionDigest, publicKey: publicKey,
+                signature: broken, work: work), .signatureInvalid)
+            XCTAssertNotEqual(badObject.state, .sealed)
+          }
+        }
+      }
+    }
+  }
 }

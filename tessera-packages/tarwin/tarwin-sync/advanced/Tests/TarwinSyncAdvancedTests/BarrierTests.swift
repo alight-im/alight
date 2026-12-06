@@ -163,16 +163,19 @@ final class BarrierTests: XCTestCase {
     guard case .queued(let second) = fixture.barrier.arrive(thread: 2, context: 102) else {
       return XCTFail("second arrival did not queue")
     }
+    guard case .queued = fixture.barrier.arrive(thread: 3, context: 103) else {
+      return XCTFail("third arrival did not queue after cancellation retraction")
+    }
     XCTAssertEqual(
-      fixture.barrier.arrive(thread: 3, context: 103),
-      .completed(generation: 0, releases: 1))
+      fixture.barrier.arrive(thread: 4, context: 104),
+      .completed(generation: 0, releases: 2))
     XCTAssertFalse(fixture.barrier.cancel(second))
     XCTAssertFalse(fixture.barrier.cancel(first))
     XCTAssertEqual(
       fixture.barrier.snapshot(),
       KernelBarrierSnapshot(generation: 1, parties: 3, arrived: 0, queued: 0))
 
-    guard case .queued = fixture.barrier.arrive(thread: 4, context: 104) else {
+    guard case .queued = fixture.barrier.arrive(thread: 5, context: 105) else {
       return XCTFail("fixed slot was not reusable in the next generation")
     }
     XCTAssertEqual(
@@ -180,23 +183,21 @@ final class BarrierTests: XCTestCase {
       KernelBarrierSnapshot(generation: 1, parties: 3, arrived: 1, queued: 1))
   }
 
-  func testFullStorageIsUncountedBackpressureAndRetryCanComplete() throws {
-    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 3))
-    guard case .queued(let first) = fixture.barrier.arrive(thread: 1, context: 101) else {
+  func testUndersizedStorageIsRejectedAndExactCapacityCompletes() throws {
+    XCTAssertNil(BarrierFixture(capacity: 1, parties: 3))
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 2, parties: 3))
+    guard case .queued = fixture.barrier.arrive(thread: 1, context: 101) else {
       return XCTFail("first arrival did not queue")
     }
-    XCTAssertEqual(fixture.barrier.arrive(thread: 2, context: 102), .full)
-    XCTAssertEqual(
-      fixture.barrier.snapshot(),
-      KernelBarrierSnapshot(generation: 0, parties: 3, arrived: 1, queued: 1))
-
-    XCTAssertTrue(fixture.barrier.cancel(first))
     guard case .queued = fixture.barrier.arrive(thread: 2, context: 102) else {
-      return XCTFail("retried arrival did not queue after cancellation")
+      return XCTFail("second arrival did not queue in exact fixed storage")
     }
     XCTAssertEqual(
+      fixture.barrier.snapshot(),
+      KernelBarrierSnapshot(generation: 0, parties: 3, arrived: 2, queued: 2))
+    XCTAssertEqual(
       fixture.barrier.arrive(thread: 3, context: 103),
-      .completed(generation: 0, releases: 1))
+      .completed(generation: 0, releases: 2))
     XCTAssertEqual(fixture.barrier.snapshot().generation, 1)
   }
 
@@ -277,8 +278,8 @@ final class BarrierTests: XCTestCase {
     ])
   }
 
-  func testBlockingTimeoutRetractsArrivalAndFullDoesNotPark() throws {
-    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 3))
+  func testBlockingTimeoutAndCancellationRetractArrivals() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 2))
     var machine = BarrierMachine()
     machine.waitEnds = [.timeout]
     XCTAssertEqual(
@@ -288,7 +289,7 @@ final class BarrierTests: XCTestCase {
     XCTAssertEqual(machine.waitParks.count, 1)
     XCTAssertEqual(
       fixture.barrier.snapshot(),
-      KernelBarrierSnapshot(generation: 0, parties: 3, arrived: 0, queued: 0))
+      KernelBarrierSnapshot(generation: 0, parties: 2, arrived: 0, queued: 0))
 
     machine.waitEnds = [.cancelled]
     XCTAssertEqual(
@@ -297,15 +298,7 @@ final class BarrierTests: XCTestCase {
     XCTAssertEqual(machine.waitParks.count, 2)
     XCTAssertEqual(
       fixture.barrier.snapshot(),
-      KernelBarrierSnapshot(generation: 0, parties: 3, arrived: 0, queued: 0))
-
-    guard case .queued = fixture.barrier.arrive(thread: 2, context: 102) else {
-      return XCTFail("second arrival did not queue")
-    }
-    machine.waitEnds = []
-    XCTAssertEqual(
-      fixture.barrier.arriveBlocking(thread: 3, context: 103, machine: &machine),
-      .full)
+      KernelBarrierSnapshot(generation: 0, parties: 2, arrived: 0, queued: 0))
     XCTAssertEqual(machine.waitParks.count, 2)
   }
 

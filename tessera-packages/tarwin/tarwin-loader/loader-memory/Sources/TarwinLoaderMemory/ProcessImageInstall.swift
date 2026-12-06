@@ -215,6 +215,10 @@ struct ProcessOpenImage<Machine: ImageDataMachine> {
   var bound: ImageBoundProcess? = nil
   var launched: ImageProcessLaunched? = nil
   var tls: ImageTLSReservation? = nil
+  /// The ELF machine of the binder that installed the image. Startup evidence
+  /// uses this exact machine rather than rereading a header field a caller
+  /// could interpret differently after the image was admitted.
+  var machine: UInt16? = nil
   /// The process's TLS layout before this image's block was reserved.
   var layoutBefore: StaticTLSLayout? = nil
   /// The images installed before and after this one.
@@ -248,10 +252,21 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   public private(set) var lastRefusal: ProcessImageInstallRefusal? = nil
   /// Images open: holds on the cache.
   public private(set) var openCount = 0
+  /// How many installed process images belonged to startup when the initial
+  /// load first published the static-TLS surplus. This is module-internal
+  /// composition evidence: later loads must not be retroactively treated as
+  /// initial images when the main-thread area is made.
+  var initialImageCount: Int?
 
-  private let slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>
-  private let objects: UnsafePointer<MemoryObjectSpace>
-  private let space: UnsafePointer<UserAddressSpace>
+  // Internal, never public: startup composition must read the exact open-image
+  // evidence the installer owns. Callers outside the module cannot substitute
+  // another file, plan, machine or process instance for the registered image.
+  let slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>
+  // Internal, never public: composition edges of this module must use the
+  // exact object and address spaces the installer loaded into, while callers
+  // outside the module cannot substitute a different memory domain.
+  let objects: UnsafePointer<MemoryObjectSpace>
+  let space: UnsafePointer<UserAddressSpace>
   // Internal, never public: composition edges of this module must read the
   // exact layout the installer reserved into, while callers outside the
   // module cannot substitute or mutate it behind the installer's back.
@@ -593,6 +608,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       lastRefusal = .noBinder
       return nil
     }
+    open.machine = binder.machine
 
     let target = target(open, base: placement.range.lowerBound)
     let bound: ImageBoundProcess
@@ -683,7 +699,16 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     // The surplus is process-lifetime state. Publishing it is idempotent:
     // the set of initial images is closed the first time an initial load
     // completes, and later initial-context completions change nothing.
-    return layout.pointee.hasSurplus || layout.pointee.reserveSurplus()
+    guard !layout.pointee.hasSurplus else { return true }
+    guard layout.pointee.reserveSurplus() else { return false }
+    var installed = 0
+    var cursor = newest
+    while cursor >= 0 {
+      installed += 1
+      cursor = slots[cursor].open?.older ?? -1
+    }
+    initialImageCount = installed
+    return true
   }
 
   /// The whole static-TLS layout before a composed closure batch, when the

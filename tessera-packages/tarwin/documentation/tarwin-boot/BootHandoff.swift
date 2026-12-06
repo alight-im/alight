@@ -27,6 +27,26 @@ enum BootHandoffDocumentation {
     handoff.
     """#)
 
+    DocText("Previous panic record").docHeading(1).tocID("panic-record")
+    DocText(#"""
+    Offset 208 carries only the base of the previous kernel's panic-record
+    region. Its capacity is not a second boot-block field: the one memory-map
+    descriptor of the panic-record kind whose base equals that address owns
+    the complete extent. `EarlyBootComposition.admitPanicRecord` joins those
+    immutable facts into `PanicRecordExtent`, including the descriptor's
+    firmware attributes, so diagnostic and recovery consumers never treat an
+    interior address as the base or read beyond memory the handoff owns.
+
+    A zero block address is positive negative evidence that the boot carries
+    no previous record. A positive admission rewalks the complete pinned map,
+    including descriptors after the match, because trailing mutation is still
+    mutation of immutable handoff evidence. Validation writes nothing and
+    consumes nothing; either the positive extent or the negative answer is
+    exact-once once admitted. The artifact is ownership evidence only: the
+    consumer must still validate the committed panic-record format before
+    believing any byte of the record.
+    """#)
+
     DocText("Composition boundary").docHeading(1).tocID("composition")
     DocText(#"""
     `EarlyBootComposition` is the kernel's one machine-reaching early-boot

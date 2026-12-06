@@ -34,12 +34,20 @@ extension ProcessImageMemoryInstaller {
   /// been published by `finishLoad(context: .processMainThread)`, closing
   /// the initial-image set before any initializer or entry code needs TLS.
   ///
-  /// `imageScratch` is caller-pinned parallel storage with capacity for at
-  /// least `process.count`. It is filled with evidence in process order and
+  /// `imageScratch` is caller-pinned parallel storage with capacity for the
+  /// TLS-bearing startup images frozen when the surplus was first published,
+  /// not simply the process's current count. That distinction keeps a
+  /// late-loaded image out of the initial area if this edge is retried after
+  /// one. Images without a static-TLS reservation have no block to copy and
+  /// are not evidence elements. The storage is filled in process order and
   /// passed directly to `ProcessMainThreadArea.make`; no copy or allocation
-  /// is made. Every image must still be open and bound in this installer. A
-  /// nil entry is not skipped, because skipping an initial image would build
-  /// a thread area for a different process than the registered one.
+  /// is made. The evidence scratch, output area record and copy scratch must
+  /// also be disjoint from the installer's pinned slots, TLS layout and frame:
+  /// they are write-capable inputs to this edge, so overlap could corrupt the
+  /// state that gathers or proves the evidence while it is being used. Every
+  /// image must still be open and bound in this installer. A nil entry is not
+  /// skipped, because skipping an initial image would build a thread area for
+  /// a different process than the registered one.
   ///
   /// The underlying constructor proves image order and block placement,
   /// template-page presence and non-executability, exact memory separation,
@@ -59,15 +67,36 @@ extension ProcessImageMemoryInstaller {
     scratch: UnsafeMutableRawBufferPointer
   ) -> ProcessMainThreadAreaPreparation {
     guard pinnedMemoryIsOwned else { return .installerMemoryInvalid }
-    guard imageScratch.count >= process.count else {
-      return .scratchTooSmall(required: process.count)
+    guard
+      separateFromPinnedMemory(loaderMemoryTypedExtent(imageScratch)),
+      separateFromPinnedMemory(
+        loaderMemoryExtent(
+          UnsafeRawPointer(area), MemoryLayout<ProcessThreadArea>.stride)),
+      separateFromPinnedMemory(loaderMemoryExtent(scratch.baseAddress, scratch.count))
+    else { return .refused(.layoutRefused) }
+    guard let initialCount = initialImageCount, initialCount <= process.count
+    else { return .refused(.layoutRefused) }
+    var required = 0
+    for index in 0..<initialCount {
+      guard let installed = process.image(at: index) else {
+        return .imageUnavailable(index: index)
+      }
+      if threadLocals(of: installed) != nil { required += 1 }
     }
-    for index in 0..<process.count {
-      guard let installed = process.image(at: index), let image = threadLocals(of: installed)
-      else { return .imageUnavailable(index: index) }
-      imageScratch[index] = image
+    guard imageScratch.count >= required else {
+      return .scratchTooSmall(required: required)
     }
-    let images = UnsafeBufferPointer(start: imageScratch.baseAddress, count: process.count)
+    var used = 0
+    for index in 0..<initialCount {
+      guard let installed = process.image(at: index) else {
+        return .imageUnavailable(index: index)
+      }
+      if let image = threadLocals(of: installed) {
+        imageScratch[used] = image
+        used += 1
+      }
+    }
+    let images = UnsafeBufferPointer(start: imageScratch.baseAddress, count: used)
     switch ProcessMainThreadArea.make(
       layout: layout.pointee, images: images, space: space, base: base,
       objects: objects, area: area, scratch: scratch)

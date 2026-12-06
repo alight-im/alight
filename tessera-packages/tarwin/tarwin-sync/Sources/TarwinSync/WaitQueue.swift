@@ -266,6 +266,14 @@ public struct KernelWaitQueue: ~Copyable {
     return woken
   }
 
+  /// Immutable number of fixed waiter slots supplied at initialization. The
+  /// count is exact storage shape, not a snapshot of occupancy, so reading it
+  /// needs no gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func capacity() -> Int {
+    sleepers.count
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func queuedCount() -> Int {
     gate.lock()

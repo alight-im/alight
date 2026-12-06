@@ -135,6 +135,7 @@ func reportFailure(_ failure: ProbeBuildFailure) -> Never {
     fail("the probe source or ProbeKit changed during compilation; no output is trustworthy")
   case .evidence: fail("cannot bind the verified evidence to the linked probe")
   case .signing(let result): fail("cannot sign the verified probe: \(result)")
+  case .signatureInvalid: fail("the device-key operations produced a signature that does not verify")
   }
 }
 

@@ -47,7 +47,7 @@ private struct ReplayArmProcessor: ArmProcessor {
     guard !traps.isEmpty else { return .failed }
     let trap = traps.removeFirst()
     for (index, value) in trap.registers where index >= 0 && index < 31 {
-      fixture.registers[index] = value
+      registers[index] = value
     }
     counter &+= trap.advanceCounter
     fields[ArmEL2Field.esr] = trap.esr

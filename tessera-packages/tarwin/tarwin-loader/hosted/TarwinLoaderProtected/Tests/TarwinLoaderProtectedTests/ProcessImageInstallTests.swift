@@ -123,10 +123,13 @@ final class InstallKernel {
   }
 
   func executable(
-    variant: UInt8 = 0, imports: [(module: String, symbol: String)] = [], tls: Bool = false
+    variant: UInt8 = 0, imports: [(module: String, symbol: String)] = [], tls: Bool = false,
+    initializers: Bool = false
   ) throws -> InstallImage {
     try InstallImage(
-      CodeImageFixture(variant: variant, data: true, records: true, tls: tls, imports: imports),
+      CodeImageFixture(
+        variant: variant, data: true, records: true, tls: tls, imports: imports,
+        initializers: initializers),
       name: "")
   }
 }
@@ -287,8 +290,9 @@ struct InstallProvider: ProcessImageProvider {
       let scratch = armImageBindingScratchByteCount(directory),
       let exception = imageExceptionFrameScratchByteCount(image.fixture.inspected, file: image.file)
     else { return nil }
+    let role: ImageLoadRole = image.name == "LibTessera" ? .libTessera : .ordinary
     return ArmImageBinder(
-      directory: directory, section: section, imageRole: .ordinary, importAddresses: imports,
+      directory: directory, section: section, imageRole: role, importAddresses: imports,
       runtimeBindings: UnsafeBufferPointer(start: nil, count: 0),
       trustedFeatures: UnsafeRawBufferPointer(pins.bytes(2)), tls: tls,
       initializerContext: context, scratch: pins.bytes(max(scratch, 1)),
@@ -610,6 +614,7 @@ final class ProcessImageInstallTests: XCTestCase {
   func testTheInstallerMakesTheMainThreadTLSAreaFromTheRegisteredInitialImages() throws {
     let kernel = try InstallKernel()
     try kernel.framework("Kit", variant: 1, tls: true)
+    try kernel.framework("Late", variant: 2)
     let executable = try kernel.executable(imports: [("Kit", "value")], tls: true)
     let protected = try protectedData(images: 8)
     try protected.machine.run(cpu: 0) {
@@ -633,12 +638,34 @@ final class ProcessImageInstallTests: XCTestCase {
         .scratchTooSmall(required: 2))
       XCTAssertFalse(area.pointee.isMade)
 
+      // Copy scratch aliasing the installer's pinned frame is not merely a
+      // bad input buffer: writes through it could corrupt the ownership state
+      // gathering the evidence, so the edge refuses before making anything.
+      let overlappingScratch = UnsafeMutableRawBufferPointer(
+        start: process.installer.frame.baseAddress, count: 1)
+      XCTAssertEqual(
+        process.installer.makeMainThreadArea(
+          process: process.images, imageScratch: evidence, space: process.state.space,
+          base: areaBase, objects: kernel.objects, area: area, scratch: overlappingScratch),
+        .refused(.layoutRefused))
+      XCTAssertFalse(area.pointee.isMade)
+
       let prepared = process.installer.makeMainThreadArea(
         process: process.images, imageScratch: evidence, space: process.state.space,
         base: areaBase, objects: kernel.objects, area: area, scratch: scratch)
       guard case .made(let pointer) = prepared else { return XCTFail("no main-thread area: \(prepared)") }
       XCTAssertEqual(pointer % process.layout.pointee.threadPointerAlignment, 0)
       XCTAssertEqual(try process.word(pointer), pointer)
+      XCTAssertEqual(
+        process.installer.makeMainThreadArea(
+          process: process.images, imageScratch: evidence, space: process.state.space,
+          base: areaBase, objects: kernel.objects, area: area, scratch: scratch),
+        .alreadyMade)
+
+      // A later image joins the process but is not retroactively part of the
+      // initial area. The same two-entry evidence scratch remains exact for
+      // the startup set even though the process now has three entries.
+      XCTAssertEqual(process.loadLater("Late").load, .loaded(first: 2, count: 1))
       XCTAssertEqual(
         process.installer.makeMainThreadArea(
           process: process.images, imageScratch: evidence, space: process.state.space,
@@ -657,6 +684,84 @@ final class ProcessImageInstallTests: XCTestCase {
         try process.word(imageBlock),
         try process.base(of: image) + CodeImageFixture.relativeTargetRVA)
       XCTAssertTrue(scratch.allSatisfy { $0 == 0 })
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+  }
+
+  func testStartupPreparationProducesTheExactInitialThreadFactsInOrder() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LibTessera", variant: 7, tls: true)
+    let executable = try kernel.executable(imports: [("LibTessera", "value")], initializers: true)
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
+
+      let firstImage = try XCTUnwrap(process.images.image(at: 0))
+      let firstEvidence = try XCTUnwrap(process.installer.threadLocals(of: firstImage))
+      let pins = InstallPins()
+      let evidence = pins.buffer(process.images.count, firstEvidence)
+      let area = pins.pointer(ProcessThreadArea())
+      let scratch = pins.bytes(32)
+      let areaBase: UInt64 = 1 << 41
+      var invoked: [ProcessImageInitializer] = []
+      let prepared = process.installer.prepareInitialThread(
+        process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
+        area: area, scratch: scratch, bootstrapChannel: 0x51
+      ) { initializer in
+        // If startup ordering regressed, user code could run before the
+        // main-thread control block exists. The invoke edge observes the
+        // already-made area for every initializer.
+        XCTAssertTrue(area.pointee.isMade)
+        invoked.append(initializer)
+        return true
+      }
+      guard case .prepared(let initial) = prepared else {
+        return XCTFail("startup was not prepared: \(prepared)")
+      }
+
+      let executableImage = try XCTUnwrap(process.images.image(at: 1))
+      let executableBase = try process.base(of: executableImage)
+      XCTAssertEqual(invoked.count, 2)
+      XCTAssertEqual(invoked.map(\.address), [executableBase + 0x4020, executableBase + 0x4030])
+      XCTAssertEqual(invoked.map(\.priority), [3, 4])
+      XCTAssertTrue(invoked.allSatisfy { $0.typeTag == 0xd441_5060 })
+      XCTAssertEqual(initial.threadPointer, area.pointee.threadPointer)
+      XCTAssertEqual(try process.word(initial.threadPointer), initial.threadPointer)
+
+      XCTAssertEqual(initial.entry.pc, executableBase + 0x4010)
+      XCTAssertEqual(initial.entry.argument, 0x51)
+      XCTAssertEqual(initial.entry.typeTag, TarwinProcessEntry.typeTag)
+      let libraryImage = try XCTUnwrap(process.images.image(at: 0))
+      let libraryBase = try process.base(of: libraryImage)
+      XCTAssertEqual(
+        initial.entry.systemCallRange,
+        (libraryBase + 0x4000)..<(libraryBase + 0x4100))
+
+      // Retry is idempotent rather than a second startup: the already-made
+      // area supplies the same thread pointer and the completed initializer
+      // cursor runs nothing again.
+      let retried = process.installer.prepareInitialThread(
+        process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
+        area: area, scratch: scratch, bootstrapChannel: 0x51
+      ) { initializer in
+        invoked.append(initializer)
+        return true
+      }
+      XCTAssertEqual(retried, .prepared(initial))
+      XCTAssertEqual(invoked.count, 2)
+
+      // A framework entry cannot be substituted for the launched executable:
+      // the handoff reads the process entry's own installer slot and finds no
+      // launched-process evidence there.
+      XCTAssertEqual(
+        process.installer.prepareInitialThread(
+          process: &process.images, executable: 0, imageScratch: evidence, base: areaBase,
+          area: area, scratch: scratch, bootstrapChannel: 0x51
+        ) { _ in true },
+        .executableNotLaunched)
+
       process.images.unloadAll(installer: &process.installer)
       XCTAssertTrue(process.isEmpty)
     }

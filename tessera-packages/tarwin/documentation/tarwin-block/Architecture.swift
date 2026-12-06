@@ -49,6 +49,10 @@ enum TarwinBlockArchitecture {
         """#)
 
         DocText(#"""
+        `BlockControlWriter` is the symmetric producer surface for one driver instance. It owns the request-direction producer endpoint, transfers the immutable registration before any health report and stores at most one unpublished health value. When the kernel is behind, newer health replaces older unpublished health rather than building driver-side history; when the ring is full, the same record remains pending unchanged for a bounded retry. A wrong endpoint or corrupted peer cursor is terminal for the writer, just as it is for the consumer. The producer still proves publication only: admission remains the authenticated kernel session's decision.
+        """#)
+
+        DocText(#"""
         Draining control records is deliberately bounded. The caller chooses the budget, receives the count, stop reason and producer-notification evidence, and pays cost only for records actually consumed. This keeps control ingestion proportional to control traffic rather than to the number of registered devices or the length of earlier health history. In the kernel composition, `BlockKernelControlRing` binds that authenticated session to the consumer endpoint constructed from the same control mapping, so registration and health evidence cannot be reattributed by passing a producer endpoint or another connection's endpoint at a later drain call.
         """#)
 

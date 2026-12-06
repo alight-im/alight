@@ -1109,7 +1109,17 @@ runs against the hosted model (decision AH-074):
   update transports against the hosted TPM, and `HostedSecureElementMailbox`
   as its `SecureElementRegisters`, so `SecureElementMailbox<HostedSecureElementMailbox>`
   runs DICE derivation, monotonic counters and sealed storage against the
-  hosted secure element (section 5.2).
+  hosted secure element (section 5.2). `HostedSerialPort` is tarwin-boot's
+  `UART16550Registers`, so the production early-console driver starts,
+  writes logical text and binary bytes and paces output against the hosted
+  UART's real FIFO and wire state (sections 4, 6 and 28.5).
+- `TarwinArchHostedPanic`: `HostedWatchdog` as tarwin-panic's
+  `PlatformWatchdog` and `HostedPanicPlatform` as its `PanicPlatform`
+  composition edge (section 30). Maskable and forced stops are real hosted
+  interrupt deliveries, watchdog expiry resets the machine on the machine
+  counter whether or not a CPU continues running, warm reset preserves the
+  reset domain's panic-record region, and capture/log/record/dump behavior
+  remains in kernel-owned hooks.
 - `TarwinArchHostedSched`: `HostedSchedulerMachine` as tarwin-sched's
   `SchedulerMachine` and `HostedCounterSource` as its `SchedulerCounterSource`
   (sections 11.3, 12.10 and 17.1), so the scheduler's own heart runs over the

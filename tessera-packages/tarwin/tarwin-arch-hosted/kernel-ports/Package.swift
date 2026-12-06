@@ -20,8 +20,12 @@ import PackageDescription
 // - `TarwinArchHostedSyscall`: hosted user memory as tarwin-syscall's
 //   fault-recoverable `UserCopyPrimitive` (section 10.3).
 // - `TarwinArchHostedBoot`: the hosted root of trust's register window as
-//   tarwin-boot's `TPMFIFORegisters`, and the machine entropy instruction as
-//   the boot information block's seeded hardware entropy (section 5.2).
+//   tarwin-boot's `TPMFIFORegisters`, the machine entropy instruction as
+//   the boot information block's seeded hardware entropy (section 5.2), and
+//   the hosted 16550A as tarwin-boot's early-console register transport
+//   (sections 4, 6 and 28.5).
+// - `TarwinArchHostedPanic`: the hosted watchdog and stop/reset hardware as
+//   tarwin-panic's `PlatformWatchdog` and `PanicPlatform` edges (section 30).
 // - `TarwinArchHostedDevice`: the hosted PCI Express hierarchy as
 //   tarwin-device's enumeration access, with the bus walk and function probe
 //   of section 19.1 running over it, and the hosted IOMMU as tarwin-device's
@@ -57,6 +61,7 @@ let package = Package(
     .library(name: "TarwinArchHostedSecurity", targets: ["TarwinArchHostedSecurity"]),
     .library(name: "TarwinArchHostedSyscall", targets: ["TarwinArchHostedSyscall"]),
     .library(name: "TarwinArchHostedBoot", targets: ["TarwinArchHostedBoot"]),
+    .library(name: "TarwinArchHostedPanic", targets: ["TarwinArchHostedPanic"]),
     .library(name: "TarwinArchHostedDevice", targets: ["TarwinArchHostedDevice"]),
     .library(name: "TarwinArchHostedSched", targets: ["TarwinArchHostedSched"]),
     .library(name: "TarwinArchHostedMM", targets: ["TarwinArchHostedMM"]),
@@ -69,6 +74,7 @@ let package = Package(
     .package(name: "TarwinSecurityKernel", path: "../../tarwin-security/security-kernel"),
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-boot"),
+    .package(path: "../../tarwin-panic"),
     .package(path: "../../tarwin-device"),
     .package(path: "../../tarwin-object"),
     .package(name: "TarwinDeviceKernel", path: "../../tarwin-device/kernel"),
@@ -119,6 +125,19 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
     .testTarget(name: "TarwinArchHostedBootTests", dependencies: ["TarwinArchHostedBoot"]),
+    .target(
+      name: "TarwinArchHostedPanic",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinPanic", package: "tarwin-panic"),
+      ]),
+    .testTarget(
+      name: "TarwinArchHostedPanicTests",
+      dependencies: [
+        "TarwinArchHostedPanic",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinPanic", package: "tarwin-panic"),
+      ]),
     .target(
       name: "TarwinArchHostedDevice",
       dependencies: [

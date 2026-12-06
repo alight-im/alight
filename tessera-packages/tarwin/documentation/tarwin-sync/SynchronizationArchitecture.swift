@@ -51,7 +51,7 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion and edge wait queue. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion and permanent completion cannot be revoked by a losing cancellation edge.
+        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion, edge wait queue, condition, once, semaphore, barrier and latch. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion and permanent completion cannot be revoked by a losing cancellation edge.
         """#)
 
         DocText(#"""
@@ -67,7 +67,11 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
-        `KernelBarrier` is the reusable fixed-party rendezvous. A generation commits exactly the configured number of arrivals; the final arrival resets the count, advances the generation and releases the already queued batch in FIFO order inside one gate edge. Cancellation of a still queued arrival retracts its contribution, while failure to cancel a live ticket means generation completion had already won. Ticket serials keep that answer exact even when a fast participant reuses the same fixed slot in a successor generation before the released thread resumes. Like a semaphore, a barrier has no single dependency owner and therefore no priority-inheritance edge.
+        `KernelBarrier` is the reusable fixed-party rendezvous. Its fixed waiter storage is validated at initialization for `parties - 1` queued arrivals, so an undersized composition is refused rather than becoming a rendezvous that can never complete. A generation commits exactly the configured number of arrivals; the final arrival resets the count, advances the generation and releases the already queued batch in FIFO order inside one gate edge. Cancellation of a still queued arrival retracts its contribution, while failure to cancel a live ticket means generation completion had already won. Ticket serials keep that answer exact even when a fast participant reuses the same fixed slot in a successor generation before the released thread resumes. Like a semaphore, a barrier has no single dependency owner and therefore no priority-inheritance edge.
+        """#)
+
+        DocText(#"""
+        `KernelLatch` is the one-use countdown fan-in. Count-down events are producer evidence rather than thread ownership; the final event permanently opens the latch and releases the committed FIFO batch in the same gate edge, while later waits complete immediately. Cancellation of a waiter never restores producer count. Like semaphores and barriers, latches have no single dependency owner and no priority-inheritance edge.
         """#)
 
         DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")

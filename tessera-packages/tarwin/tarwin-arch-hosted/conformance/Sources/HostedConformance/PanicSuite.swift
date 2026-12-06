@@ -1,5 +1,6 @@
 import Foundation
 import TarwinArchHostedMachine
+import TarwinArchHostedPanic
 import TarwinArchHostedTrace
 import TarwinPanic
 import TarwinPanicRecord
@@ -30,7 +31,7 @@ private enum HostedPanicWork: Equatable {
 /// writer over the reset domain's reserved region, mirrored into the
 /// firmware's persistent error store. The counter is manual: the case moves
 /// time and the CPUs follow it, so the stop budget's intervals are exact.
-private final class HostedPanicKernel: @unchecked Sendable {
+private final class HostedPanicKernel: HostedPanicPlatformHooks, @unchecked Sendable {
   static let registerBytes: UInt32 = 24
   static let frameLimit: UInt32 = 16
   static let ringRecords: UInt64 = 64
@@ -177,7 +178,7 @@ private final class HostedPanicKernel: @unchecked Sendable {
   /// The kernel's panic entry: the production orchestration. It returns so
   /// that the caller halts.
   private func panic(_ cause: PanicCause, on cpu: UInt32) {
-    var platform = HostedPanicPlatform(kernel: self, hardware: HostedPanicHardware(machine: machine))
+    var platform = HostedPanicPlatform(machine: machine, hooks: self)
     let outcome = state.pointee.run(
       cause, cpu: cpu, image: .release, area: area.pointee, platform: &platform)
     lock.withLock {
@@ -189,78 +190,62 @@ private final class HostedPanicKernel: @unchecked Sendable {
   private func interrupt(_ interrupt: HostedInterrupt) {
     let cpu = UInt32(interrupt.cpu)
     guard interrupt.source == .stop else { return }
-    var platform = HostedPanicPlatform(kernel: self, hardware: HostedPanicHardware(machine: machine))
+    var platform = HostedPanicPlatform(machine: machine, hooks: self)
     let park = state.pointee.handleStop(
       cpu: cpu, source: interrupt.nonMaskable ? .nonMaskable : .interrupt, area: area.pointee,
       platform: &platform)
     if park { lock.withLock { halted[Int(cpu)] = true } }
   }
 
-  // MARK: PanicPlatform
+  // MARK: HostedPanicPlatformHooks
 
-  struct HostedPanicPlatform: PanicPlatform {
-    let kernel: HostedPanicKernel
-    var hardware: HostedPanicHardware
-
-    mutating func maskInterrupts() { hardware.maskInterrupts() }
-    mutating func monotonicNow() -> UInt64 { hardware.monotonicNow() }
-    mutating func relax() { hardware.relax() }
-    func isOnline(_ cpu: UInt32) -> Bool { hardware.isOnline(cpu) }
-    mutating func extendWatchdog() { hardware.extendWatchdog() }
-    mutating func requestStop(excluding cpu: UInt32) { hardware.requestStop(excluding: cpu) }
-    mutating func forceStop(_ cpu: UInt32) { hardware.forceStop(cpu) }
-    mutating func reset() { hardware.reset() }
-    mutating func writeKernelDump() -> Bool { false }
-
-    /// The hosted CPU's state: its number, what its loop was doing and the
-    /// time of its last pass, then a bounded return-address ladder standing
-    /// in for the host thread's backtrace. The values are the machine's own,
-    /// so the record diffs exactly between boots of the same input.
-    mutating func capture(cpu: UInt32, into area: borrowing PanicCaptureArea) {
-      let (doing, pass) = kernel.lock.withLock {
-        (kernel.work[Int(cpu)], kernel.seen[Int(cpu)])
-      }
-      let code: UInt64
-      switch doing {
-      case .schedule: code = 0
-      case .stallMasked: code = 1
-      case .fail: code = 2
-      }
-      for (index, word) in [UInt64(cpu), code, pass].enumerated() {
-        for byte in 0..<8 {
-          _ = area.putRegisterByte(
-            cpu: cpu, offset: UInt32(index * 8 + byte),
-            UInt8(truncatingIfNeeded: word >> UInt64(byte * 8)))
-        }
-      }
-      var frame: UInt32 = 0
-      while frame < HostedPanicKernel.frameLimit {
-        let pc = 0xffff_8000_0010_0000 &+ (UInt64(cpu) &<< 20) &+ (UInt64(frame) &<< 4)
-        if !area.appendFrame(cpu: cpu, pc) { break }
-        frame += 1
+  /// The hosted CPU's state: its number, what its loop was doing and the
+  /// time of its last pass, then a bounded return-address ladder standing
+  /// in for the host thread's backtrace. The values are the machine's own,
+  /// so the record diffs exactly between boots of the same input.
+  func capturePanic(cpu: UInt32, into area: borrowing PanicCaptureArea) {
+    let (doing, pass) = lock.withLock { (work[Int(cpu)], seen[Int(cpu)]) }
+    let code: UInt64
+    switch doing {
+    case .schedule: code = 0
+    case .stallMasked: code = 1
+    case .fail: code = 2
+    }
+    for (index, word) in [UInt64(cpu), code, pass].enumerated() {
+      for byte in 0..<8 {
+        _ = area.putRegisterByte(
+          cpu: cpu, offset: UInt32(index * 8 + byte),
+          UInt8(truncatingIfNeeded: word >> UInt64(byte * 8)))
       }
     }
-
-    mutating func publish(_ cause: PanicCause, time: UInt64) {
-      kernel.lock.withLock { kernel.panicTime = time }
-      reportPanicCause(
-        cause, time: time, cpu: UInt32(kernel.machine.currentCPU ?? 0), to: kernel.log.pointee)
-    }
-
-    mutating func writeRecord(
-      _ cause: PanicCause, from area: borrowing PanicCaptureArea
-    ) -> PanicRecordOutcome {
-      let region = kernel.machine.resetDomain.reservedRegion
-      return writePanicRecord(
-        cause, time: kernel.lock.withLock { kernel.panicTime }, area: area,
-        log: kernel.log.pointee, trace: kernel.trace.pointee, capacity: UInt64(region.count),
-        put: { region[Int($0)] = $1 }, persist: {},
-        // §28.4 rule 2: the committed record, read back from the region.
-        mirrorCommitted: { length in
-          kernel.firmwareStore?.mirrorPanic(length: length) { region[Int($0)] } ?? false
-        })
+    var frame: UInt32 = 0
+    while frame < HostedPanicKernel.frameLimit {
+      let pc = 0xffff_8000_0010_0000 &+ (UInt64(cpu) &<< 20) &+ (UInt64(frame) &<< 4)
+      if !area.appendFrame(cpu: cpu, pc) { break }
+      frame += 1
     }
   }
+
+  func publishPanic(_ cause: PanicCause, time: UInt64) {
+    lock.withLock { panicTime = time }
+    reportPanicCause(cause, time: time, cpu: UInt32(machine.currentCPU ?? 0), to: log.pointee)
+  }
+
+  func writePanicRecord(
+    _ cause: PanicCause, from area: borrowing PanicCaptureArea
+  ) -> PanicRecordOutcome {
+    let region = machine.resetDomain.reservedRegion
+    return writePanicRecord(
+      cause, time: lock.withLock { panicTime }, area: area,
+      log: log.pointee, trace: trace.pointee, capacity: UInt64(region.count),
+      put: { region[Int($0)] = $1 }, persist: {},
+      // §28.4 rule 2: the committed record, read back from the region.
+      mirrorCommitted: { length in
+        firmwareStore?.mirrorPanic(length: length) { region[Int($0)] } ?? false
+      })
+  }
+
+  func writePanicKernelDump() -> Bool { false }
 
   /// tarwin-trace's store over the hosted firmware's persistent error store,
   /// nil on a platform without one.

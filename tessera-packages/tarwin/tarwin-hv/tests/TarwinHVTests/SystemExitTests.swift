@@ -55,11 +55,19 @@ import Testing
   func decode(_ inst: UInt64, _ status: UInt64 = 0x180, _ pending: Bool = false) -> ExitRecord? {
     rvSystemExit(
       cause: 22, hstatus: status, pc: 0x8002, stval: inst, interruptPending: pending,
-      fetch: { $0 == 0x8002 ? 0x2873 : 0x1800 }, allowRead: { $0 == 0x180 })
+      fetch: { $0 == 0x8002 ? 0x2873 : 0x1800 },
+      allow: { csr, _ in csr == 0x180 }, readGPR: { $0 + 1 })
   }
   #expect(decode(0)?.registerIndex == 16)
   #expect(decode(0x1800_3873)?.address == 0x180)
   #expect(decode(0x1800_9873) == nil && decode(0x1800_1873) == nil)
   #expect(decode(0x1800_2873, 0x80) == nil && decode(0x1810_2873) == nil)
   #expect(decode(0x1050_0073)?.reason == .wait && decode(0x1050_0073, 0x180, true) == nil)
+
+  // csrw 0x180, x9 is one pure write when rd is x0; with a nonzero rd it
+  // remains an inexpressible read-modify-write pair and is refused.
+  let write = (UInt64(0x180) << 20) | (UInt64(9) << 15) | (UInt64(1) << 12) | UInt64(0x73)
+  #expect(decode(write)?.write == true)
+  #expect(decode(write)?.data == 10 && decode(write)?.registerIndex == 9)
+  #expect(decode(write | (7 << 7)) == nil)
 }

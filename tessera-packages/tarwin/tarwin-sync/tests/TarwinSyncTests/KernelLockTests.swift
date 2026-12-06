@@ -842,6 +842,7 @@ final class KernelLockTests: XCTestCase {
 
   func testWaitQueueIsFIFOAndTicketsAreNotReused() {
     withWaitQueue { queue in
+      XCTAssertEqual(queue.capacity(), 3)
       guard let first = queue.prepare(thread: 1, context: 101),
         let second = queue.prepare(thread: 2, context: 202)
       else { return XCTFail("waiters did not queue") }

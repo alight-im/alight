@@ -27,7 +27,7 @@ enum SystemsSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        Top-level markdown dash bullets become `•`, first-level nested dash bullets become `◦` and second-level nested dash bullets become `▪`. Each source bullet starts its own payload node in source scan order. When a parent bullet resumes after a nested list, that resumed continuation block is also a separate payload node so continuation lines remain with the bullet that owns them. Numbered rows inside a bullet remain numbered rows verbatim: their numbers carry the source ordering and are not rewritten as bullets.
+        Top-level markdown dash bullets become `•`, first-level nested dash bullets become `◦` and second-level nested dash bullets become `▪`. List nesting increments by exactly two spaces of indentation per level, the bullet marker is replaced in place and all indentation is preserved, so a top-level bullet starts with `•` at column zero, a first-level nested bullet carries two spaces before `◦` and a second-level nested bullet carries four spaces before `▪`. Each source bullet starts its own payload node in source scan order. When a parent bullet resumes after a nested list, that resumed continuation block is also a separate payload node so continuation lines remain with the bullet that owns them. Numbered rows inside a bullet remain numbered rows verbatim: their numbers carry the source ordering and are not rewritten as bullets.
         """#)
 
         DocText(#"""
@@ -35,7 +35,7 @@ enum SystemsSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        Markdown strong-emphasis delimiters are removed. Plain single-asterisk emphasis is removed only when it is paired prose emphasis; asterisks used in arithmetic, wildcard text or identifiers remain source text. Markdown links are flattened so the visible label is followed by its target in prose. No other citation, identifier, punctuation or line-break evidence is normalised.
+        Markdown strong-emphasis delimiters are removed. Plain single-asterisk emphasis is removed only when it is paired prose emphasis outside backtick code spans: a pair of asterisks wrapping prose letters, not adjacent to a word character or another asterisk. Asterisks inside backtick code spans and asterisks used in arithmetic, wildcard text or identifiers remain source text. Markdown links are flattened so `[label](target)` becomes the label alone when label and target are identical, and otherwise becomes the label, one space and the target in parentheses. No other citation, identifier, punctuation or line-break evidence is normalised; backtick code-span delimiters themselves are source text and are preserved.
         """#)
 
         DocText("Verification procedure").docHeading(1).tocID("verification-procedure")
@@ -45,7 +45,11 @@ enum SystemsSpecAuditConversionVerification {
         """#)
 
         DocText(#"""
-        The scan check then looks for conversion residue in the seventeen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, whether or not a blank separator line follows that final line, and the page title, leading status node and documentation comment carry the section title and status exactly. The leading status node must carry a lower-case `audit-status` attribute and the fidelity note must carry `audit-source-path` and `audit-source-lines` attributes matching the visible provenance. It also requires the shard index to name every section page exactly once with that same title, status and canonical path. The metadata census requires exactly 628 `audit-list-level` attributes at level `0`, 491 at level `1` and 32 at level `2`, with no list-level attribute on the twelve continuation blocks.
+        The scan check then looks for conversion residue in the seventeen section pages: markdown strong-emphasis delimiters, markdown inline-link syntax, markdown dash bullet markers and paired prose emphasis delimiters. The scan is expected to find none. Arithmetic asterisks, wildcard asterisks and underscores inside identifiers are source content and are not residue. The same pass checks provenance: each source range starts at its markdown section heading and ends at the final nonblank line before the next section, whether or not a blank separator line follows that final line, and the page title, leading status node and documentation comment carry the section title and status exactly. The leading status node must carry a lower-case `audit-status` attribute and the fidelity note must carry `audit-source-path` and `audit-source-lines` attributes matching the visible provenance. It also requires the shard index to name every section page exactly once with that same title, status and canonical path. The metadata census requires exactly 628 `audit-list-level` attributes at level `0`, 491 at level `1` and 32 at level `2`, with no list-level attribute on the 12 continuation blocks.
+        """#)
+
+        DocText(#"""
+        The ledger check, node-boundary check, residue scan, provenance scan, shard-index scan, list-level metadata census and verification-page census scan have a reference implementation in `spec-audit/systems/verify-systems-spec-audit.py`. The checker infers the repository root from its own location, accepts an overriding `--repo` argument and is run from the repository root as `python3 tessera-packages/tarwin/documentation/spec-audit/systems/verify-systems-spec-audit.py`. It exits nonzero and prints the first differing line or offending scan row when any of those scans fail, so a ledger fold is checked mechanically rather than by rereading prose. It also checks the documented strict-extraction page and flat-node census against the shard's source census; the extraction itself remains a compiler gate. The parse gate, typecheck gate and strict structural extraction remain separate compiler and `dockit` invocations because they need the Swift toolchain.
         """#)
 
         DocText(#"""
@@ -59,7 +63,7 @@ enum SystemsSpecAuditConversionVerification {
         DocText("Checkpoint census").docHeading(1).tocID("checkpoint-census")
 
         DocText(#"""
-        The verified systems conversion carries 628 top-level audit ledger entries and 523 nested audit list rows: 491 first-level rows and 32 second-level rows. Those bullets start 1,151 payload nodes, each carrying the matching `audit-list-level` attribute; twelve parent continuation blocks that resume after nested lists are separate payload nodes without list-level attributes, giving 1,163 payload nodes and 12,942 nonblank transformed payload lines across the seventeen section pages. There are no unbulleted informative section bodies in this shard.
+        The verified systems conversion carries 628 top-level audit ledger entries and 523 nested audit list rows: 491 first-level rows and 32 second-level rows. Those bullets start 1,151 payload nodes, each carrying the matching `audit-list-level` attribute; 12 parent continuation blocks that resume after nested lists are separate payload nodes without list-level attributes, giving 1,163 payload nodes and 12,942 nonblank transformed payload lines across the seventeen section pages. There are no unbulleted informative section bodies in this shard.
         """#)
 
         DocText(#"""
@@ -91,11 +95,11 @@ enum SystemsSpecAuditConversionVerification {
         DocText("Checkpoint result").docHeading(1).tocID("checkpoint-result")
 
         DocText(#"""
-        At this conversion checkpoint all seventeen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, provenance-metadata, shard-index and list-level metadata scans are clean, every Swift file in the systems shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces nineteen pages and 1,263 flat nodes with zero warnings or other diagnostics.
+        At this conversion checkpoint all seventeen section pages compare exactly: zero missing lines, zero added payload lines, zero reordered lines and zero content differences. The residual-markdown, source-range, status, provenance-metadata, shard-index and list-level metadata scans are clean, every Swift file in the systems shard passes the parse gate, the attribute-stripped page bodies typecheck against the DocKit core, and strict `dockit` extraction produces 19 pages and 1,264 flat nodes with zero warnings or other diagnostics.
         """#)
 
         DocText(#"""
-        A later fold of the rolling audit invalidates this census when it changes the systems ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and rerun the exact line comparison, node-boundary, residue, provenance, metadata, shard-index and list-level metadata scans, parse gate, typecheck gate and strict structural extraction in the same request.
+        A later fold of the rolling audit invalidates this census when it changes the systems ledger. The correct response is not to drop the check or preserve a stale count: update the affected section pages, update this census and run `spec-audit/systems/verify-systems-spec-audit.py`, the parse gate, typecheck gate and strict structural extraction in the same request.
         """#)
     }
 }
