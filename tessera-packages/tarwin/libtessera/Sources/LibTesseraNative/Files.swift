@@ -133,6 +133,7 @@ extension LibTessera {
   public mutating func fileClone(_ file: Handle, source: Handle, port: Handle, key: UInt64)
     throws(TesseraError)
   {
+    guard file != source else { throw TesseraError(.invalidArgument) }
     _ = try call(TarwinCall.fileClone, file.raw, source.raw, port.raw, key)
   }
 

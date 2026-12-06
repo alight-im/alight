@@ -53,6 +53,20 @@ enum TarwinArchRv64Translation {
         Zicbom cache maintenance is range-exact. The package computes which 64-byte architectural blocks a byte span touches, refuses overflowing spans and emits clean, flush or invalidate operations only for touched blocks. Whole-block zeroing through Zicboz has a separate validity rule because zeroing a partial block would destroy bytes outside the caller's ownership. QEMU probes execute both forms so host span arithmetic is tied to real instruction behavior.
         """#)
 
+        DocText("Accessed and dirty evidence").docHeading(1).tocID("access-dirty")
+
+        DocText(#"""
+        Svade and Svadu are one architectural state machine with two implementations. When accessed state is missing, or dirty state is missing on a write, Svade raises the access's page fault and software makes the exact A/D transition; when Svadu is implemented and firmware has enabled ADUE, the walker performs the same transition atomically and the access completes. Tarwin therefore models the leaf transition once and keeps the feature evidence separate from the firmware enable bit. A writable Svadu bit never proves hardware updating is active, and a nonzero ADUE bit without Svadu is malformed evidence rather than a newly invented feature.
+        """#)
+
+        DocText(#"""
+        Dirty tracking is publication policy layered on those bits. A dirty-tracked writable user leaf starts with A set, D clear and Tarwin's low RSW ownership marker set. That marker is essential: after an ordinary untracked writable leaf has been read, it is architecturally indistinguishable from a tracked writable-clean leaf (both are W=1/A=1/D=0). The architecture reserves RSW for supervisor software and requires the walker to ignore it, so the bit distinguishes memory-manager ownership without changing translation behavior. Reads complete without accounting work; the first write is observed exactly once, by fault under Svade or by walker update under enabled Svadu. After the memory manager consumes write evidence it clears only D and invalidates through the ordinary live-edit sequence. Clearing A is separately aging evidence, and dirty state is never extrapolated across a large-leaf split or retroactively erased by re-publication. Because a large leaf can have the same architectural bits as a validly aligned base leaf, the memory manager must retain the level at which it published the translation; depth is ownership metadata, not something the leaf encoding can recover.
+        """#)
+
+        DocText(#"""
+        Permission is checked before accounting. A write to a read-only leaf, a read of non-readable memory and a fetch of non-executable memory remain permission faults even if A or D is clear. The access-dirty transition helper refuses them, so fault repair cannot widen rights. Device memory, executable memory, global leaves and Zicfiss shadow-stack pages are outside dirty data ownership even though their entries architecturally carry A/D bits. Sealing a writable page read-only clears W but preserves D, because revoking writes must not erase evidence that writeback is still owed. Once a sealed leaf is clean, a separate release transition removes the RSW ownership marker without touching the translation.
+        """#)
+
         DocText("Invalidation").docHeading(1).tocID("invalidation")
 
         DocText(#"""
@@ -76,7 +90,7 @@ enum TarwinArchRv64Translation {
         DocText("Test and probe contract").docHeading(1).tocID("test-probe-contract")
 
         DocText(#"""
-        Portable tests cover index extraction, canonical-address boundaries, leaf encodings, PBMT matching, missing-table preflight arithmetic, insertion refusal, replicated NAPOT behavior, direct-map splitting and SATP encoding. Live probes cover translation activation, written-instruction republishing, cache maintenance, cache zeroing and invalidation. When adding a translation feature, land both sides together whenever real walker or cache behavior is involved; a correct integer encoding alone is not sufficient evidence of memory behavior.
+        Portable tests cover index extraction, canonical-address boundaries, leaf encodings, PBMT matching, accessed/dirty publication and transitions, missing-table preflight arithmetic, insertion refusal, replicated NAPOT behavior, direct-map splitting and SATP encoding. Live probes cover translation activation, written-instruction republishing, cache maintenance, cache zeroing and invalidation. When adding a translation feature, land both sides together whenever real walker or cache behavior is involved; a correct integer encoding alone is not sufficient evidence of memory behavior.
         """#)
     }
 }

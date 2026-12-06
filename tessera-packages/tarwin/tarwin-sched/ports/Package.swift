@@ -18,6 +18,7 @@ let package = Package(
   dependencies: [
     .package(path: ".."),
     .package(path: "../../tarwin-arch-aarch64"),
+    .package(path: "../../tarwin-arch-rv64"),
     .package(path: "../../tarwin-arch-x64"),
   ],
   targets: [
@@ -30,6 +31,7 @@ let package = Package(
         "TarwinSchedPortsAsm",
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
         .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
       ],
       swiftSettings: [.strictMemorySafety()]),

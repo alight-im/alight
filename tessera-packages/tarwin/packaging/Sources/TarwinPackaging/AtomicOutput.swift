@@ -153,6 +153,12 @@ struct AtomicFileOutput {
   private var closed = false
   private var moved = false
 
+  init(finalURL: URL, stagingURL: URL, handle: FileHandle) {
+    self.finalURL = finalURL
+    self.stagingURL = stagingURL
+    self.handle = handle
+  }
+
   mutating func finish() throws {
     do {
       try handle.close()

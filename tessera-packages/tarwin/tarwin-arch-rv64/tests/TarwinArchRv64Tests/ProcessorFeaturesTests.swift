@@ -143,12 +143,14 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
     snapshot[1 + Int(bit / 64)] |= UInt64(1) << (bit % 64)
   }
   snapshot[1 + Int(RvExtensionBit.svvptc / 64)] |= UInt64(1) << (RvExtensionBit.svvptc % 64)
+  snapshot[1 + Int(RvExtensionBit.svadu / 64)] |= UInt64(1) << (RvExtensionBit.svadu % 64)
   snapshot[1 + Int(RvExtensionBit.smmtt / 64)] |= UInt64(1) << (RvExtensionBit.smmtt % 64)
   snapshot[5] |= 2  // sv57
   let features = read(snapshot)
   #expect(features?.hardwareEntropy == true)
   #expect(features?.vectorCrypto == true)
   #expect(features?.svvptc == true)
+  #expect(features?.svadu == true)
   #expect(features?.smmtt == true)
   #expect(features?.sv57 == true)
   #expect(features?.mandatoryComplete(interrupts: completeInterrupts) == true)
@@ -207,8 +209,9 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   }
 
   let zkr = RvExtensionBit.zkr
-  let first = features(optionalBits: [zkr], vectorLength: 16)
-  let second = features(optionalBits: [], vectorLength: 16)
+  let svadu = RvExtensionBit.svadu
+  let first = features(optionalBits: [zkr, svadu], vectorLength: 16)
+  let second = features(optionalBits: [svadu], vectorLength: 16)
   var machine = RvProcessorSetFeatures()
   machine.insert(first, interrupts: completeInterrupts)
   #expect(machine.featureIsMachineWide(.hardwareEntropy))
@@ -217,18 +220,19 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   #expect(machine.hartCount == 2)
   #expect(machine.supportsTarwin)
   #expect(!machine.featureIsMachineWide(.hardwareEntropy))
+  #expect(machine.featureIsMachineWide(.hardwareAccessDirtyUpdate))
   #expect(machine.uniformVectorLengthBytes == 16)
 
   var heterogeneous = RvProcessorSetFeatures()
   heterogeneous.insert(first, interrupts: completeInterrupts)
-  heterogeneous.insert(features(optionalBits: [zkr], vectorLength: 32), interrupts: completeInterrupts)
+  heterogeneous.insert(features(optionalBits: [zkr, svadu], vectorLength: 32), interrupts: completeInterrupts)
   #expect(!heterogeneous.supportsTarwin)
   #expect(heterogeneous.uniformVectorLengthBytes == nil)
 
   var missingMandatory = RvProcessorSetFeatures()
   missingMandatory.insert(first, interrupts: completeInterrupts)
   missingMandatory.insert(
-    features(optionalBits: [zkr], vectorLength: 16, dropMandatory: RvExtensionBit.h),
+    features(optionalBits: [zkr, svadu], vectorLength: 16, dropMandatory: RvExtensionBit.h),
     interrupts: completeInterrupts)
   #expect(!missingMandatory.supportsTarwin)
   #expect(RvProcessorSetFeatures().supportsTarwin == false)

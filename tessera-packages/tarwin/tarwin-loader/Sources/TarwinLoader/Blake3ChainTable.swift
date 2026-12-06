@@ -200,41 +200,59 @@ private func chainTableLeaf(
   return at == end ? (chain, root) : nil
 }
 
-/// Measure the logical byte stream presented by `view` once and fill its
-/// complete chaining-value table. This is the internal form used when the
-/// canonical stream is not physically contiguous because signature bytes are
-/// omitted; the backing geometry and memory ownership rules are the same as
-/// the public contiguous form.
-func blake3FillChainTable(
-  view: DigestView,
-  backing: UnsafeMutableBufferPointer<BlakeCv>
-) -> Blake3ChainTable? {
-  guard view.zeros.lowerBound >= 0, view.zeros.upperBound <= view.bytes.count,
-    view.omit.lowerBound >= 0, view.omit.upperBound <= view.bytes.count,
-    !view.omit.overlaps(view.zeros), view.bytes.count >= view.omit.count
-  else { return nil }
-  let logicalBytes = view.bytes.count - view.omit.count
-  guard logicalBytes != 0, let byteCount = UInt64(exactly: logicalBytes),
-    let needed = Blake3ChainTable.capacity(byteCount: byteCount), backing.count == needed,
-    let chunks = Blake3ChainTable.chunks(for: byteCount),
-    backing.count <= Int.max / MemoryLayout<BlakeCv>.stride,
-    let byteRange = relocationExtent(UnsafeRawPointer(view.bytes.baseAddress), view.bytes.count),
-    let backingRange = relocationExtent(
-      UnsafeRawPointer(backing.baseAddress), backing.count * MemoryLayout<BlakeCv>.stride),
-    !byteRange.overlaps(backingRange)
-  else { return nil }
-
-  var root: BlakeCv? = nil
-  for index in 0..<Int(chunks) {
-    let start = index * 1024
-    let length = min(1024, logicalBytes - start)
-    guard let leaf = chainTableLeaf(
-      view, start: start, length: length, chunk: UInt64(index), single: chunks == 1)
-    else { return nil }
-    backing[index * 2] = leaf.chain
-    if chunks == 1 { root = leaf.root }
+/// Hash one already materialized nonzero logical chunk with no root flag in
+/// its chaining value. This is the streaming counterpart of
+/// `chainTableLeaf`: the caller proves the chunk bytes exact, while this
+/// function owns the BLAKE3 block, counter and flag shape.
+private func chainTableWord(_ bytes: UnsafeRawBufferPointer, _ at: Int, _ end: Int) -> UInt32 {
+  var value: UInt32 = 0
+  for byte in 0..<4 {
+    let position = at + byte
+    if position < end { value |= UInt32(bytes[position]) << UInt32(byte * 8) }
   }
+  return value
+}
 
+private func chainTableCv(_ bytes: UnsafeRawBufferPointer, _ at: Int, _ end: Int) -> BlakeCv {
+  BlakeCv(
+    w0: chainTableWord(bytes, at + 0, end), w1: chainTableWord(bytes, at + 4, end),
+    w2: chainTableWord(bytes, at + 8, end), w3: chainTableWord(bytes, at + 12, end),
+    w4: chainTableWord(bytes, at + 16, end), w5: chainTableWord(bytes, at + 20, end),
+    w6: chainTableWord(bytes, at + 24, end), w7: chainTableWord(bytes, at + 28, end))
+}
+
+private func chainTableLeafBytes(
+  _ bytes: UnsafeRawBufferPointer, chunk: UInt64, single: Bool
+) -> (chain: BlakeCv, root: BlakeCv?)? {
+  guard !bytes.isEmpty, bytes.count <= 1024 else { return nil }
+  var chain = initialCv()
+  var root: BlakeCv? = nil
+  var at = 0
+  while at < bytes.count {
+    let end = min(at + 64, bytes.count)
+    let length32 = UInt32(end - at)
+    let block = BlakeBlock(
+      low: chainTableCv(bytes, at, end), high: chainTableCv(bytes, at + 32, end))
+    var flags: UInt32 = 0
+    if at == 0 { flags |= 1 }
+    if end == bytes.count { flags |= 2 }
+    if single && end == bytes.count {
+      root = blakeCompress(chain, block, chunk, length32, flags | 8)
+    }
+    chain = blakeCompress(chain, block, chunk, length32, flags)
+    at = end
+  }
+  return at == bytes.count ? (chain, root) : nil
+}
+
+/// Pair every materialized child subtree root into the complete inorder
+/// table and return the root-flag compression of the tree root. Unpaired
+/// rightmost children need no copy because their inorder positions already
+/// name the same subtree at the next level.
+private func chainTableFinish(
+  chunks: UInt64, backing: UnsafeMutableBufferPointer<BlakeCv>
+) -> BlakeCv? {
+  var root: BlakeCv? = nil
   var width = chunks
   var span: UInt64 = 1
   while width > 1 {
@@ -261,8 +279,46 @@ func blake3FillChainTable(
     width = (width + 1) / 2
     span *= 2
   }
+  return root
+}
 
-  guard let root else { return nil }
+/// Measure the logical byte stream presented by `view` once and fill its
+/// complete chaining-value table. This is the internal form used when the
+/// canonical stream is not physically contiguous because signature bytes are
+/// omitted; the backing geometry and memory ownership rules are the same as
+/// the public contiguous form.
+func blake3FillChainTable(
+  view: DigestView,
+  backing: UnsafeMutableBufferPointer<BlakeCv>
+) -> Blake3ChainTable? {
+  guard view.zeros.lowerBound >= 0, view.zeros.upperBound <= view.bytes.count,
+    view.omit.lowerBound >= 0, view.omit.upperBound <= view.bytes.count,
+    !view.omit.overlaps(view.zeros), view.bytes.count >= view.omit.count
+  else { return nil }
+  let logicalBytes = view.bytes.count - view.omit.count
+  guard logicalBytes != 0, let byteCount = UInt64(exactly: logicalBytes),
+    let needed = Blake3ChainTable.capacity(byteCount: byteCount), backing.count == needed,
+    let chunks = Blake3ChainTable.chunks(for: byteCount),
+    backing.count <= Int.max / MemoryLayout<BlakeCv>.stride,
+    let byteRange = relocationExtent(UnsafeRawPointer(view.bytes.baseAddress), view.bytes.count),
+    let backingRange = relocationExtent(
+      UnsafeRawPointer(backing.baseAddress), backing.count * MemoryLayout<BlakeCv>.stride),
+    !byteRange.overlaps(backingRange)
+  else { return nil }
+
+  var singleRoot: BlakeCv? = nil
+  for index in 0..<Int(chunks) {
+    let start = index * 1024
+    let length = min(1024, logicalBytes - start)
+    guard let leaf = chainTableLeaf(
+      view, start: start, length: length, chunk: UInt64(index), single: chunks == 1)
+    else { return nil }
+    backing[index * 2] = leaf.chain
+    if chunks == 1 { singleRoot = leaf.root }
+  }
+
+  guard let root = chunks == 1 ? singleRoot : chainTableFinish(chunks: chunks, backing: backing)
+  else { return nil }
   return Blake3ChainTable(
     byteCount: byteCount, root: root,
     backing: UnsafeBufferPointer(start: backing.baseAddress, count: backing.count))
@@ -286,4 +342,55 @@ public func blake3FillChainTable(
 ) -> Blake3ChainTable? {
   blake3FillChainTable(
     view: DigestView(bytes: bytes, zeros: 0..<0, omit: 0..<0), backing: backing)
+}
+
+/// Measure a nonzero byte stream whose chunks are materialized on demand and
+/// fill the same complete inorder chaining-value table as the contiguous
+/// form. This is the compile-service and pager form: the measured bytes may
+/// live behind a memory object rather than in one contiguous immutable file.
+///
+/// `backing` must have exactly `Blake3ChainTable.capacity(byteCount:)` slots
+/// and be disjoint from `scratch`; `scratch` must hold at least one 1 KiB
+/// chunk. For each chunk the function passes a slice of that scratch whose
+/// count is the chunk's exact length (1 KiB except for a shorter final
+/// chunk) to `readChunk`, which must fill every byte and answer true. A read
+/// failure, malformed geometry or overlapping storage produces no table.
+/// Ownership is proved before the first backing write. The callback is
+/// trusted memory-manager code: it may read the frozen object but must not
+/// write the table, alter the scratch slice's bounds or have any other
+/// externally visible effect.
+public func blake3FillChainTable(
+  byteCount: UInt64,
+  backing: UnsafeMutableBufferPointer<BlakeCv>,
+  scratch: UnsafeMutableRawBufferPointer,
+  readChunk: (UInt64, UnsafeMutableRawBufferPointer) -> Bool
+) -> Blake3ChainTable? {
+  guard let needed = Blake3ChainTable.capacity(byteCount: byteCount), backing.count == needed,
+    let chunks = Blake3ChainTable.chunks(for: byteCount), scratch.count >= 1024,
+    backing.count <= Int.max / MemoryLayout<BlakeCv>.stride,
+    let backingRange = relocationExtent(
+      UnsafeRawPointer(backing.baseAddress), backing.count * MemoryLayout<BlakeCv>.stride),
+    let scratchRange = relocationExtent(UnsafeRawPointer(scratch.baseAddress), scratch.count),
+    !backingRange.overlaps(scratchRange)
+  else { return nil }
+
+  var singleRoot: BlakeCv? = nil
+  for index in 0..<Int(chunks) {
+    let start = UInt64(index) * 1024
+    let length = Int(min(UInt64(1024), byteCount - start))
+    guard length > 0, let scratchBase = scratch.baseAddress else { return nil }
+    let chunkScratch = UnsafeMutableRawBufferPointer(start: scratchBase, count: length)
+    guard readChunk(UInt64(index), chunkScratch) else { return nil }
+    guard let leaf = chainTableLeafBytes(
+      UnsafeRawBufferPointer(chunkScratch), chunk: UInt64(index), single: chunks == 1)
+    else { return nil }
+    backing[index * 2] = leaf.chain
+    if chunks == 1 { singleRoot = leaf.root }
+  }
+
+  guard let root = chunks == 1 ? singleRoot : chainTableFinish(chunks: chunks, backing: backing)
+  else { return nil }
+  return Blake3ChainTable(
+    byteCount: byteCount, root: root,
+    backing: UnsafeBufferPointer(start: backing.baseAddress, count: backing.count))
 }

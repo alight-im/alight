@@ -334,6 +334,85 @@ public struct RvUserTranslation: ~Copyable {
       virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack)
   }
 
+  /// Insert one dirty-tracked writable 4 KiB user leaf. This is a distinct
+  /// publication operation rather than a write/execute flag combination
+  /// because the A/D publication state is memory-management ownership
+  /// evidence, not a permission the ordinary encoder should synthesize by
+  /// accident.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedCached(
+    virtual: UInt64, physical: UInt64, cachePolicy: MemoryCachePolicy
+  ) -> Bool {
+    guard userVirtualValid(virtual) else { return false }
+    let leaf = rvUserDirtyTrackedPageCached(physical, cachePolicy: cachePolicy, sv57: sv57)
+    guard leaf != 0 else { return false }
+    return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// Default physical-memory-attribute form of `insertDirtyTrackedCached`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTracked(virtual: UInt64, physical: UInt64) -> Bool {
+    insertDirtyTrackedCached(virtual: virtual, physical: physical, cachePolicy: .writeBack)
+  }
+
+  /// Insert one dirty-tracked writable large user leaf. The composition must
+  /// retain `level` beside the published mapping: RISC-V leaf bits do not
+  /// encode their depth, so dirty evidence cannot be rediscovered correctly
+  /// from the entry after a split or merge.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedLargeCached(
+    virtual: UInt64, physical: UInt64, cachePolicy: MemoryCachePolicy,
+    level: RvLargePageLevel
+  ) -> Bool {
+    let size = level.bytes
+    guard userVirtualRangeValid(virtual, bytes: size), virtual & (size - 1) == 0,
+      physical & (size - 1) == 0
+    else { return false }
+    let leaf = rvUserDirtyTrackedLargePageCached(
+      physical, cachePolicy: cachePolicy, level: level, sv57: sv57)
+    guard leaf != 0 else { return false }
+    return root.insert(
+      virtual: virtual, physical: physical, leaf: leaf, targetLevel: level.rawValue)
+  }
+
+  /// Default physical-memory-attribute form of
+  /// `insertDirtyTrackedLargeCached`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedLarge(
+    virtual: UInt64, physical: UInt64, level: RvLargePageLevel
+  ) -> Bool {
+    insertDirtyTrackedLargeCached(
+      virtual: virtual, physical: physical, cachePolicy: .writeBack, level: level)
+  }
+
+  /// Insert one dirty-tracked writable Svnapot 64 KiB translation, replicated
+  /// across all sixteen architectural PTE slots. The replication rule is
+  /// unchanged from ordinary NAPOT publication; every copy carries the same
+  /// initial A/D evidence because hardware may choose any copy for the first
+  /// write.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedNapot64KiBCached(
+    virtual: UInt64, physical: UInt64, cachePolicy: MemoryCachePolicy
+  ) -> Bool {
+    guard userVirtualRangeValid(virtual, bytes: 65536), virtual & 65535 == 0,
+      physical & 65535 == 0
+    else { return false }
+    let leaf = rvUserDirtyTrackedNapot64KiBPageCached(
+      physical, cachePolicy: cachePolicy, sv57: sv57)
+    guard leaf != 0 else { return false }
+    return root.insertNapot64KiB(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// Default physical-memory-attribute form of
+  /// `insertDirtyTrackedNapot64KiBCached`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedNapot64KiB(
+    virtual: UInt64, physical: UInt64
+  ) -> Bool {
+    insertDirtyTrackedNapot64KiBCached(
+      virtual: virtual, physical: physical, cachePolicy: .writeBack)
+  }
+
   /// Insert one transparent 2 MiB or 1 GiB user leaf.  The target slot must
   /// be empty; the builder never silently replaces either base-page tables or
   /// an existing large leaf during memory-object split/merge policy.

@@ -625,6 +625,36 @@ A catalog is discovery evidence, not installation trust. Its metadata
 digests bind TRM1 bytes and TRM1 binds package bytes; authenticating the
 train signer against enrolled roots remains the package validation gate.
 
+## Catalog-driven release selection
+
+TRC1 also has a consuming half. `mirrorselect` fetches only the two bounded
+discovery documents: the canonical catalog at the document root, then the
+metadata of the newest entry for the requested kernel architecture that
+satisfies the security floor. The metadata is accepted only when its size
+and SHA-256 are the entry's exact binding and its decoded train, security
+version, architecture, system root and package identity match the entry.
+Releases of other architectures, absent entries, unmet security floors,
+malformed catalogs and unbound metadata all fail before one image byte is
+requested.
+
+```
+tarwin-package-pack mirrorselect \
+  --host <host> [--port <port>] [--root <path>] \
+  --architecture <aarch64|x64|rv64> [--security-floor <version>]
+tarwin-package-pack mirrorfetchselected \
+  --host <host> [--port <port>] [--root <path>] \
+  --architecture <aarch64|x64|rv64> --output <archive> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+`mirrorfetchselected` performs those small discovery fetches once and then
+reconstructs the selected train exactly as `mirrorfetch` does. Discovery
+selection never becomes installation trust; the signed train objects still
+authenticate under the caller's installation policy before output appears.
+
 ## Local mirror staging
 
 Before a mirror can serve a train, release automation has to produce the
@@ -855,10 +885,13 @@ tarwin-package-pack mirrorfetch \
 it defaults to `/`, the server root. `release-prefix` is the catalog layout
 prefix the release is published under inside that root, also starting and
 ending with `/`. The metadata document is fetched whole from the release
-prefix below the document root at `train.trm`, then every object of both
-slots and every edition the metadata names is fetched through the device's
-own HTTP/1.1 range transport from the release prefix's `objects/` tree,
-exactly as a device fetches it. The assembled
+prefix below the document root at `train.trm`, and the canonical catalog at
+the document root must carry an entry for that exact prefix whose train facts
+match the metadata and whose size and SHA-256 bind the metadata bytes. A
+broken discovery chain therefore fails before an image transfer. Only then is
+every object of both slots and every edition the metadata names fetched
+through the device's own HTTP/1.1 range transport from the release prefix's
+`objects/` tree, exactly as a device fetches it. The assembled
 publication authenticates under installation trust exactly as
 `tarwin-package-check` validates a served directory before one output byte is
 written; a mirror serving bytes that are no authentic train fails there. The
@@ -912,6 +945,9 @@ served-mirror distribution gate,
 release prefix, metadata document and object payload,
 `fetchTrainMirrorPackage` for reconstructing the canonical train package
 archive from a served mirror under installation trust,
+`selectTrainRelease` and `resolveTrainMirrorRelease` for exact catalog-driven
+release discovery and `fetchSelectedTrainMirrorPackage` for reconstruction of
+the catalog-selected train,
 `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
 mirror document tree carrying `catalog.trc`, per-release metadata and object
 payloads,

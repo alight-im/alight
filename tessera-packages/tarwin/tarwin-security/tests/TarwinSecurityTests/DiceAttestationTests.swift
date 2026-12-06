@@ -87,6 +87,36 @@ private func accepted(
   }
 }
 
+/// A keyring over backing owned for exactly the fixture's life.
+private final class DiceKeyringFixture {
+  let storage: UnsafeMutableBufferPointer<KeyringSlot>
+  var keyring: KernelKeyring
+
+  init(capacity: Int = 8) {
+    storage = .allocate(capacity: capacity + 1)
+    keyring = KernelKeyring(storage: storage)!
+  }
+
+  deinit { storage.deallocate() }
+
+  func installDiceKey(_ secret: [UInt8]) -> UInt64? {
+    var copy = secret
+    return copy.withUnsafeMutableBytes { keyring.installDiceLayerKey(cdi: $0) }
+  }
+
+  func publicKey(of key: UInt64) -> [UInt8]? {
+    var output = [UInt8](repeating: 0, count: 32)
+    let written = output.withUnsafeMutableBytes { keyring.copyPublicKey(of: key, into: $0) }
+    return written ? output : nil
+  }
+
+  func backingBytes() -> UnsafeMutableRawBufferPointer {
+    UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(storage.baseAddress!),
+      count: storage.count * MemoryLayout<KeyringSlot>.stride)
+  }
+}
+
 final class DiceAttestationTests: XCTestCase {
   private let transcript = Array("canonical attestation transcript".utf8)
 
@@ -235,6 +265,7 @@ final class DiceAttestationTests: XCTestCase {
     XCTAssertFalse(issue(layer: -1))
     XCTAssertFalse(issue(layer: diceMaximumLayers))
     XCTAssertFalse(issue(first: -1))
+    XCTAssertFalse(issue(first: Int.max))
     XCTAssertFalse(issue(count: 0))
     XCTAssertFalse(issue(first: 4, count: 2))
     XCTAssertFalse(issue(subjectBytes: 31))
@@ -440,6 +471,127 @@ final class DiceAttestationTests: XCTestCase {
       identityCertificate: statement.identityCertificate, quote: statement.quote,
       mode: InstallationMode(kind: .standard, developerMode: false, debugImage: true))
     XCTAssertFalse(verified(otherMode, nonce: nonce))
+  }
+
+  func testInstallingDiceLayerKeyDerivesIntoKeyringAndErasesCallerCDI() throws {
+    let fixture = DiceKeyringFixture()
+    var secret = cdi(60)
+    let expectedPublicKey = publicKey(secret)
+    let key = try XCTUnwrap(
+      secret.withUnsafeMutableBytes { fixture.keyring.installDiceLayerKey(cdi: $0) })
+    XCTAssertEqual(secret, [UInt8](repeating: 0, count: 32))
+    XCTAssertEqual(fixture.publicKey(of: key), expectedPublicKey)
+    XCTAssertEqual(fixture.keyring.keyClass(of: key), .signing)
+    XCTAssertTrue(fixture.keyring.destroy(key))
+
+    var wrongLength = [UInt8](repeating: 7, count: 31)
+    XCTAssertNil(
+      wrongLength.withUnsafeMutableBytes { fixture.keyring.installDiceLayerKey(cdi: $0) })
+    XCTAssertEqual(wrongLength, [UInt8](repeating: 0, count: 31))
+  }
+
+  func testKeyringCustodiedCertificatesAndEvidenceMatchRawCDIReferenceByteForByte() throws {
+    let device = standardDevice()
+    let fixture = DiceKeyringFixture()
+    var keys: [UInt64] = []
+    for secret in device.cdis {
+      keys.append(try XCTUnwrap(fixture.installDiceKey(secret)))
+    }
+
+    var keyringCertificates: [UInt8] = []
+    var first = 0
+    for layer in 0..<device.spans.count {
+      let subject = try XCTUnwrap(fixture.publicKey(of: keys[layer + 1]))
+      var certificate = [UInt8](repeating: 0, count: diceLayerCertificateBytes)
+      let issued = subject.withUnsafeBytes { subject in
+        certificate.withUnsafeMutableBytes {
+          fixture.keyring.issueDiceLayerCertificate(
+            issuerKey: keys[layer], layer: layer, first: first, count: device.spans[layer],
+            measurements: device.measurements, subjectPublicKey: subject, into: $0)
+        }
+      }
+      XCTAssertTrue(issued)
+      keyringCertificates += certificate
+      first += device.spans[layer]
+    }
+    XCTAssertEqual(keyringCertificates, device.certificates())
+
+    let evidenceBytes = try XCTUnwrap(diceEvidenceByteCount(layers: 2))
+    var keyringEvidence = [UInt8](repeating: 0, count: evidenceBytes)
+    let written = keyringCertificates.withUnsafeBytes { certificates in
+      transcript.withUnsafeBytes { transcript in
+        keyringEvidence.withUnsafeMutableBytes {
+          fixture.keyring.writeDiceEvidence(
+            key: keys[2], certificates: certificates, transcript: transcript, into: $0)
+        }
+      }
+    }
+    XCTAssertEqual(written, evidenceBytes)
+    XCTAssertEqual(keyringEvidence, try XCTUnwrap(device.evidence(transcript: transcript)))
+    XCTAssertTrue(
+      accepted(
+        keyringEvidence, transcript: transcript, measurements: device.measurements,
+        root: device.rootKey))
+  }
+
+  func testKeyringIssuanceFailureWritesNoCertificateOrEvidenceBytes() throws {
+    let device = standardDevice()
+    let fixture = DiceKeyringFixture()
+    let issuer = try XCTUnwrap(fixture.installDiceKey(device.cdis[0]))
+    let leaf = try XCTUnwrap(fixture.installDiceKey(device.cdis[2]))
+    let subjectBeforeDestroy = publicKey(device.cdis[1])
+    var hugeFirstCertificate = [UInt8](repeating: 0xA5, count: diceLayerCertificateBytes)
+    XCTAssertFalse(
+      subjectBeforeDestroy.withUnsafeBytes { subject in
+        hugeFirstCertificate.withUnsafeMutableBytes {
+          fixture.keyring.issueDiceLayerCertificate(
+            issuerKey: issuer, layer: 0, first: Int.max, count: 1,
+            measurements: device.measurements, subjectPublicKey: subject, into: $0)
+        }
+      })
+    XCTAssertEqual(hugeFirstCertificate, [UInt8](repeating: 0xA5, count: diceLayerCertificateBytes))
+    XCTAssertTrue(fixture.keyring.destroy(issuer))
+    XCTAssertTrue(fixture.keyring.destroy(leaf))
+
+    let subject = publicKey(device.cdis[1])
+    var certificate = [UInt8](repeating: 0xA5, count: diceLayerCertificateBytes)
+    let certificateBefore = certificate
+    let issued = subject.withUnsafeBytes { subject in
+      certificate.withUnsafeMutableBytes {
+        fixture.keyring.issueDiceLayerCertificate(
+          issuerKey: issuer, layer: 0, first: 0, count: 2,
+          measurements: device.measurements, subjectPublicKey: subject, into: $0)
+      }
+    }
+    XCTAssertFalse(issued)
+    XCTAssertEqual(certificate, certificateBefore)
+
+    let chain = device.certificates()
+    let evidenceBytes = try XCTUnwrap(diceEvidenceByteCount(layers: 2))
+    var evidence = [UInt8](repeating: 0xA5, count: evidenceBytes)
+    let evidenceBefore = evidence
+    let written = chain.withUnsafeBytes { chain in
+      transcript.withUnsafeBytes { transcript in
+        evidence.withUnsafeMutableBytes {
+          fixture.keyring.writeDiceEvidence(
+            key: leaf, certificates: chain, transcript: transcript, into: $0)
+        }
+      }
+    }
+    XCTAssertNil(written)
+    XCTAssertEqual(evidence, evidenceBefore)
+
+    let backingLeaf = try XCTUnwrap(fixture.installDiceKey(device.cdis[2]))
+    let backing = fixture.backingBytes()
+    let backingBefore = Array(backing)
+    let backingWrite = chain.withUnsafeBytes { chain in
+      transcript.withUnsafeBytes { transcript in
+        fixture.keyring.writeDiceEvidence(
+          key: backingLeaf, certificates: chain, transcript: transcript, into: backing)
+      }
+    }
+    XCTAssertNil(backingWrite)
+    XCTAssertEqual(Array(backing), backingBefore)
   }
 
   func testVerificationCostIsBoundedByTheLayerLimitNotByHistory() throws {

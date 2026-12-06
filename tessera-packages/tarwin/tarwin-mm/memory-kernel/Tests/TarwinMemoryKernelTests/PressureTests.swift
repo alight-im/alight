@@ -30,7 +30,7 @@ final class Pressure: @unchecked Sendable {
     _ host: Host, processes: Int = 8, events eventCount: Int = 8, warning: UInt64 = 2,
     critical: UInt64 = 1, relief: UInt64 = 1, device: SwapDeviceClass = .phone,
     compressionColdness: UInt8 = .max, recompressionColdness: UInt8 = .max,
-    swapColdness: UInt8 = .max
+    swapColdness: UInt8 = .max, agingWatermarks: ReclaimWatermarks? = nil
   ) {
     self.host = host
     records = .allocate(capacity: processes)
@@ -50,7 +50,8 @@ final class Pressure: @unchecked Sendable {
       to: KernelMemoryPressure(
         memory: host.memory, state: state, records: records, device: device,
         compressionColdThreshold: compressionColdness, recompressionColdThreshold: recompressionColdness,
-        swapColdThreshold: swapColdness, backend: HostLock(sleepers: host.sleepers))!)
+        swapColdThreshold: swapColdness, backend: HostLock(sleepers: host.sleepers),
+        agingWatermarks: agingWatermarks)!)
   }
 
   deinit {
@@ -372,6 +373,64 @@ final class PressureTests: XCTestCase {
   }
 
   // MARK: Compressed-memory aging and background compaction (section 13.6)
+
+  func testPressurePassAgingClockOpensTheFirstEpochAndUsesTheRelaxedCadence() {
+    let host = Host()
+    let watermarks = ReclaimWatermarks(critical: 1, warning: 2, target: 4)!
+    let pressure = Pressure(host, agingWatermarks: watermarks)
+
+    XCTAssertTrue(pressure.step().aged)
+    for _ in 0..<3 {
+      XCTAssertFalse(pressure.step().aged)
+    }
+    XCTAssertTrue(pressure.step().aged)
+  }
+
+  func testTheFirstAutomaticAgingEpochCoolsAReclaimCandidateBeforeCompression() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let watermarks = ReclaimWatermarks(critical: 1, warning: 2, target: 4)!
+    // 128 admits age 127 but not the initial hot age 255. If aging ran only
+    // after reclamation this page would still be hot to the compression rung;
+    // the measured pass must cool it before the availability snapshot.
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, offset: 0, [0x5150]), 0)
+
+    let step = pressure.step()
+    XCTAssertTrue(step.aged)
+    XCTAssertEqual(step.pressure.work, .reclaimed(.compress))
+  }
+
+  func testPressurePassAgingClockAcceleratesAtCriticalWithoutNoticeStarvation() {
+    let host = Host()
+    // The aging watermarks are deliberately independent of the byte pressure
+    // thresholds in this fixture: every pass is critical to the clock, while
+    // reclamation policy stays in its ordinary test configuration.
+    let watermarks = ReclaimWatermarks(critical: 1 << 20, warning: 1 << 21, target: 1 << 22)!
+    let pressure = Pressure(host, agingWatermarks: watermarks)
+
+    XCTAssertTrue(pressure.step().aged)
+    XCTAssertTrue(pressure.step().aged)
+
+    pressure.value.kickAgingEpoch()
+    let automatic = pressure.step()
+    XCTAssertTrue(automatic.aged)
+    XCTAssertFalse(automatic.maintenancePending)
+    XCTAssertTrue(pressure.step().aged)
+  }
+
+  func testCompatibilityPressureCompositionKeepsTheManualAgingClock() {
+    let host = Host()
+    let pressure = Pressure(host)
+
+    XCTAssertFalse(pressure.step().aged)
+    pressure.value.kickAgingEpoch()
+    XCTAssertTrue(pressure.step().aged)
+  }
 
   func testAnAgingEpochRecompressesAColdReclaimPathBlock() {
     let host = Host(objects: 8, pages: 8, pagesPerObject: 8)

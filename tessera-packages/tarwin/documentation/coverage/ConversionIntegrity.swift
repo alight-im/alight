@@ -38,6 +38,10 @@ enum CoverageConversionIntegrity {
         Markdown lines that were hard-wrapped for the source file are joined with single spaces. Words, punctuation, ordering, caveats and evidence classes are otherwise unchanged. Markdown links intentionally remain in their inline `[label](target)` form because the flat DocKit core surface does not yet carry inline links; dropping the target or rewriting it into vague prose would lose part of the evidence reference. Inline code and emphasis markers likewise remain explicit until the core has an inline-markup surface.
         """#)
 
+        DocText(#"""
+        Evidence-class index: `tarwin/coverage/evidence-classes` is additive navigation rather than conversion. It quotes the terminal classification sentences of supplement bullets verbatim, each followed by its source supplement range, and groups them by the first open gate the sentence itself names. It carries no evidence of its own, indexes no requirement-table, paragraph or closing-section classification statements and defers to the canonical pages wherever the two could differ. Its sentence count is an audit fact maintained in the same request as any supplement change.
+        """#)
+
         DocText("Exactness invariants").docHeading(1).tocID("exactness-invariants")
 
         DocText(#"""

@@ -10,6 +10,10 @@ enum TarwinSchedulerPortsValidation {
         """#)
 
         DocText(#"""
+        The same port package wires the kernel floating-point bracket to the architecture lanes. `KernelFloatingPointMachine` leaves thread-frame ownership, CPU accounting, idle, tracing and measurement in the composition's machine while forwarding the scheduler-selected nesting depth to `ArmKernelFloatingPointLane`, `X64KernelFloatingPointLane` or `Rv64KernelFloatingPointLane`. Construction requires at least the scheduler's fixed eight frames per CPU. A later lane refusal is sticky composition-corruption evidence, because the void scheduler hook cannot pretend that user floating-point state was saved or restored. rv64 has no lazy vector unit in Tarwin's contract, but it does have this eager floating-point/vector bracket boundary.
+        """#)
+
+        DocText(#"""
         aarch64 keeps user FP/SIMD state eager and SVE or SME state lazy. Access control is changed only when a thread is enabled or released, save areas are pinned before use and restore order preserves the architectural exception and streaming-mode invariants. x64 owns the XSAVE component mask and AMX tile state. A unit that expands architectural state is enabled only after the matching pinned area exists, and a released unit is removed from the active mask before its storage can be reused.
         """#)
 
@@ -21,6 +25,10 @@ enum TarwinSchedulerPortsValidation {
 
         DocText(#"""
         The energy gate instantiates the same coordinator operations a cluster pass uses: frequency selection, capacity-weighted frequency selection, thermal pressure, capacity-weighted thermal pressure, placement-environment publication, normalized performance-state construction, exact state-content class construction and board member selection. It therefore covers the generic machine and frequency-hardware boundaries as well as the allocation-sensitive table and class algorithms. It is compile-only by design and must not be weakened into a hosted-only mock test.
+        """#)
+
+        DocText(#"""
+        The ports gate instantiates the kernel floating-point machine twice on each target: once over a fixed model bracket so every forwarded operation is specialized, and once over that target's production lane so the architecture conformance and adapter generic are compiled together. On rv64 this gate is also what prevents the port package from degenerating into an empty target: the rv64 architecture dependency, production lane conformance and adapter instantiation are all required before the target can compile.
         """#)
 
         DocText("Behavioral evidence").docHeading(1).tocID("behavioral-evidence")

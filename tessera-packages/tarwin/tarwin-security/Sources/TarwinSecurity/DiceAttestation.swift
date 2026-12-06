@@ -160,6 +160,111 @@ public func diceLayerPublicKey(
   return withLayerKey(cdi: cdi) { $0.copyPublicKey(into: publicKey) } ?? false
 }
 
+extension KernelKeyring {
+  /// Move one DICE layer's signing seed into the keyring from its compound
+  /// device identifier.
+  ///
+  /// The CDI is the boot chain's secret input to the fixed `Tarwin DICE key
+  /// 1` derivation; the keyring receives only the derived Ed25519 seed as a
+  /// `.signing` key. `cdi` is erased whether or not installation succeeds,
+  /// exactly like keyring installation of caller-held key material, so after
+  /// this call no CDI or seed copy remains in caller storage. Storage
+  /// overlapping the keyring's pinned backing is refused before the erasing
+  /// boundary is entered, because such storage is keyring state rather than a
+  /// caller copy. Nil means no key was installed.
+  public mutating func installDiceLayerKey(cdi: UnsafeMutableRawBufferPointer) -> UInt64? {
+    guard storageIsDisjoint(from: UnsafeRawBufferPointer(cdi)) else { return nil }
+    defer { eraseSecretBytes(cdi) }
+    guard cdi.count == 32 else { return nil }
+    var seed = InlineArray<32, UInt8>(repeating: 0)
+    layerSeed(cdi: UnsafeRawBufferPointer(cdi), into: &seed)
+    return withUnsafeMutableBytes(of: &seed) { install(material: $0, as: .signing) }
+  }
+
+  /// As the layer whose Ed25519 seed is `issuerKey`, certify the next layer.
+  ///
+  /// This is the keyring-custodied form of
+  /// `issueDiceLayerCertificate(issuerCDI:...)`: the signing seed never leaves
+  /// the keyring and the operation produces exactly the same canonical
+  /// certificate bytes for the same key. `subjectPublicKey` and `certificate`
+  /// must each be disjoint from the keyring's pinned backing, and the subject
+  /// input must be disjoint from the whole output. The signature is produced
+  /// in its canonical trailing position before the infallible subject/count
+  /// copies, so a wrong-class, locked, destroyed or otherwise unusable key
+  /// writes nothing.
+  public func issueDiceLayerCertificate(
+    issuerKey: UInt64, layer: Int, first: Int, count: Int,
+    measurements: BootMeasurements, subjectPublicKey: UnsafeRawBufferPointer,
+    into certificate: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard layer >= 0, layer < diceMaximumLayers, first >= 0, first <= 5, count >= 1, count <= 5
+    else { return false }
+    guard count <= 5 - first,
+      subjectPublicKey.count == 32, certificate.count == diceLayerCertificateBytes,
+      diceInputDisjoint(subjectPublicKey, into: certificate),
+      storageIsDisjoint(from: subjectPublicKey),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(certificate))
+    else { return false }
+    var message = InlineArray<256, UInt8>(repeating: 0)
+    let messageBytes = layerMessage(
+      layer: layer, first: first, count: count, measurements: measurements,
+      subjectKey: subjectPublicKey, into: &message)
+    let signature = UnsafeMutableRawBufferPointer(rebasing: certificate[33..<97])
+    let signed = withUnsafeBytes(of: &message) { bytes in
+      sign(
+        UnsafeRawBufferPointer(rebasing: bytes[0..<messageBytes]), with: issuerKey,
+        into: signature)
+    }
+    guard signed else { return false }
+    for index in 0..<32 { certificate[index] = subjectPublicKey[index] }
+    certificate[32] = UInt8(truncatingIfNeeded: count)
+    return true
+  }
+
+  /// As the running layer whose Ed25519 seed is `key`, assemble complete
+  /// canonical DICE evidence over `transcript`.
+  ///
+  /// This is the keyring-custodied form of
+  /// `writeDiceEvidence(cdi:...)`: certificate-chain bytes and transcript
+  /// bytes enter the operation, the signing seed stays in the keyring and the
+  /// resulting evidence is byte-identical to the reference CDI construction
+  /// for the same derived key. Every variable input and the output is proved
+  /// disjoint from the keyring's pinned backing, and each input is proved
+  /// disjoint from the whole output, before the first cryptographic or copy
+  /// operation. The quote signature is the fallible operation and occupies
+  /// its canonical trailing position first; a keyring refusal therefore
+  /// leaves every output byte unchanged.
+  public func writeDiceEvidence(
+    key: UInt64, certificates: UnsafeRawBufferPointer,
+    transcript: UnsafeRawBufferPointer, into evidence: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    guard certificates.count % diceLayerCertificateBytes == 0,
+      let total = diceEvidenceByteCount(layers: certificates.count / diceLayerCertificateBytes),
+      evidence.count >= total,
+      diceInputDisjoint(certificates, into: evidence),
+      diceInputDisjoint(transcript, into: evidence),
+      storageIsDisjoint(from: certificates), storageIsDisjoint(from: transcript),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(evidence))
+    else { return nil }
+    var message = InlineArray<256, UInt8>(repeating: 0)
+    let messageBytes = quoteMessage(transcript: transcript, into: &message)
+    let signature = UnsafeMutableRawBufferPointer(rebasing: evidence[(total - 64)..<total])
+    let signed = withUnsafeBytes(of: &message) { bytes in
+      sign(
+        UnsafeRawBufferPointer(rebasing: bytes[0..<messageBytes]), with: key,
+        into: signature)
+    }
+    guard signed else { return nil }
+    evidence[0] = 0x54
+    evidence[1] = 0x44
+    evidence[2] = 0x43
+    evidence[3] = 0x31
+    evidence[4] = UInt8(truncatingIfNeeded: certificates.count / diceLayerCertificateBytes)
+    for index in 0..<certificates.count { evidence[5 + index] = certificates[index] }
+    return total
+  }
+}
+
 /// As the layer holding `issuerCDI`, certify the next layer: bind
 /// `subjectPublicKey` to the `count` measurements starting at canonical index
 /// `first` (boot set 0, boot configuration 1, early processes 2, system
@@ -175,7 +280,9 @@ public func issueDiceLayerCertificate(
   measurements: BootMeasurements, subjectPublicKey: UnsafeRawBufferPointer,
   into certificate: UnsafeMutableRawBufferPointer
 ) -> Bool {
-  guard layer >= 0, layer < diceMaximumLayers, first >= 0, count >= 1, count <= 5 - first,
+  guard layer >= 0, layer < diceMaximumLayers, first >= 0, first <= 5, count >= 1, count <= 5
+  else { return false }
+  guard count <= 5 - first,
     subjectPublicKey.count == 32, certificate.count == diceLayerCertificateBytes,
     diceInputDisjoint(issuerCDI, into: certificate),
     diceInputDisjoint(subjectPublicKey, into: certificate)

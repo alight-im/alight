@@ -53,6 +53,16 @@ enum TarwinLoaderIntegrityGuide {
         On a proof mismatch the page is discarded and the owning code object is terminated as `CodeSignatureInvalid`; later pages are not published through the same invalidated object. This is deliberate fail-closed behavior. A transient storage or memory error is indistinguishable from substitution of code bytes, and continuing after either would let execution depend on unauthenticated text.
         """#)
 
+        DocText("Sealed compile-service objects").docHeading(1).tocID("sealed-code")
+
+        DocText(#"""
+        Compile-service sealed code uses the same canonical measurement tree and the same inorder evidence table, but its input is not necessarily one contiguous file image. `SealedCodeIndex` measures a frozen memory object through a trusted chunk reader, using one caller-pinned scratch chunk and exact final-chunk lengths. Its backing has the exact `2n - 1` slot chain-table geometry rather than a level-padded tournament array. Once sealed, its root is authority in exactly the same way as a native image identifier: cached chaining values are rebuildable evidence and cannot authorize execution.
+        """#)
+
+        DocText(#"""
+        At fault-in the object's pager extracts the canonical sibling sequence for the chunks of exactly one frame, hashes the frame and verifies it against the sealed root. A corrupt, substituted or wrongly positioned frame invalidates the object rather than leaving a partially trusted executable mapping. The detailed object-lifecycle and streaming-construction contract is in `tarwin/loader/sealed-code-integrity`.
+        """#)
+
         DocText("Relationship to image identity and signatures").docHeading(1).tocID("identity-and-signatures")
 
         DocText(#"""

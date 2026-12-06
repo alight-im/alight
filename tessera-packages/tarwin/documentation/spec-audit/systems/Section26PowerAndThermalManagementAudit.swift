@@ -7,8 +7,10 @@ import DocKit
 @DocPage(title: "§26 Power and thermal management — Mechanism", path: "tarwin/spec-audit/systems/26-power-and-thermal-management")
 enum Section26PowerAndThermalManagementAudit {
     static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Status: Mechanism")
+
         DocText(#"""
-        Status: Mechanism. This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
         """#)
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
@@ -777,7 +779,7 @@ enum Section26PowerAndThermalManagementAudit {
             (`EnergyAccountingMachine.swift:35`) wraps a CPU's
             `SchedulerMachine` and makes the scheduler's accounting hooks the
             boundaries (`endCPUAccounting` `:84`, `beginCPUAccounting` `:93`),
-            charging the process of the *charging* thread, which is §12.5's
+            charging the process of the charging thread, which is §12.5's
             donated service billed to the caller (PW-104); its inputs are an
             `EnergyDispatchBinding` (`:4`: the clock, a thread's account, the
             CPU's frequency).
