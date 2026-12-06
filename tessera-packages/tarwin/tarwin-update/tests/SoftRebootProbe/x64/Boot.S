@@ -262,6 +262,52 @@ address_of probe_train, probe_train_table
  * helper uses memory or returns, so poisoning rsp cannot corrupt the kernel
  * that made the jump. */
 function probe_enter_trampoline
+    /* Preserve the four helper inputs while CPUID uses rcx and rdx.  The
+     * shuffles use only registers: this transition may access no memory. */
+    mov %rdi, %r8
+    mov %rsi, %r9
+    mov %rdx, %r10
+    mov %rcx, %r11
+    /* Give the jump positive virtualization-enable residue where the machine
+     * exposes either mechanism.  VMXE is enabled without entering VMX
+     * operation: the architectural feature-control gate is opened only when
+     * it is unlocked or already permits VMXON outside SMX.  That is enough
+     * for the entered-side proof because the trampoline never executes
+     * VMXOFF; production hypervisor quiesce owns operation teardown, while
+     * the copied trampoline owns the enable bits.  SVME is likewise only an
+     * enable bit here.  Neither primitive uses memory. */
+    mov $1, %eax
+    cpuid
+    test $0x20, %ecx              /* CPUID.1:ECX bit 5: VMX */
+    jz 2f
+    mov $0x3a, %ecx               /* IA32_FEATURE_CONTROL */
+    rdmsr
+    test $1, %eax                 /* lock */
+    jnz 1f
+    or $5, %eax                   /* lock, VMXON outside SMX */
+    wrmsr
+    rdmsr
+1:  test $4, %eax                 /* VMXON outside SMX */
+    jz 2f
+    mov %cr4, %rax
+    or $0x2000, %rax              /* CR4.VMXE */
+    mov %rax, %cr4
+2:  mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb 3f
+    mov $0x80000001, %eax
+    cpuid
+    test $4, %ecx                 /* CPUID.80000001:ECX bit 2: SVM */
+    jz 3f
+    mov $0xc0000080, %ecx         /* IA32_EFER */
+    rdmsr
+    or $0x1000, %eax              /* EFER.SVME */
+    wrmsr
+3:  mov %r8, %rdi
+    mov %r9, %rsi
+    mov %r10, %rdx
+    mov %r11, %rcx
     stac
     movabs $0x5151515151515151, %rax
     mov %rax, %rbx

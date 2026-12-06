@@ -119,20 +119,13 @@ struct MpPipeScheduler {
     core.write(data, memory.storage)
   }
 
-  /// Append connection-level data, all of it or none. The endpoint copy
-  /// into kernel memory remains hosted here; the fixed ring is the state
-  /// that no longer grows behind the admission budget. Already contiguous
-  /// input is copied straight into that ring rather than through an array.
+  /// Append connection-level data already lying in at most two adjacent
+  /// pieces, all of it or none. A wrapped source ring therefore crosses
+  /// into the send ring directly; no array-shaped staging exists in the
+  /// kernel composition path.
   @discardableResult
-  mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
-    if let written = data.withContiguousStorageIfAvailable({
-      (bytes: UnsafeBufferPointer<UInt8>) -> Bool in
-      core.write(PacketBytes(UnsafeRawBufferPointer(bytes)), memory.storage)
-    }) {
-      return written
-    }
-    let bytes = Array(data)
-    return bytes.withUnsafeBytes { core.write(PacketBytes($0), memory.storage) }
+  mutating func write(_ payload: TcpPayload) -> Bool {
+    core.write(payload.first, payload.second, memory.storage)
   }
 
   @discardableResult

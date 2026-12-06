@@ -67,6 +67,20 @@ enum DecisionsConversionIntegrity {
 
         DocText("Verification").docHeading(1).tocID("verification")
 
+        DocText("Independent exact-cover audit").docHeading(2).tocID("independent-exact-cover-audit")
+
+        DocText(#"""
+        The exact-cover audit is independent of the conversion generator. For each decision page it reads the source path, physical line and ledger section from the page's provenance, extracts the content blocks under the source-derived headings Decision, Decision and rationale, Reason, Specification references, Evidence references, Rejected alternatives, Ledger status and Additional implementation rationale, and excludes the conversion-authored provenance block. Provenance is read from that block's explicit `Converted from` sentence, never by searching the whole page for a line number: decision prose can itself cite a line number. In the forward direction it decodes a markdown table escape `\|` in the named source row and requires every extracted block to occur exactly and in page order. In the reverse direction it removes the row marker and identifier, removes each extracted block once in that same order, and requires the residue to contain only table delimiters and separating whitespace. A dropped decision clause, evidence reference or test reference therefore cannot hide: it remains as non-table residue.
+        """#)
+
+        DocText(#"""
+        This audit deliberately does not infer cells by naively splitting on every unescaped vertical bar. The markdown ledger uses vertical bars as operators as well as table delimiters: NET-039 writes a bitwise-or in `first offset << 32 | end offset`, EX-161 writes the output-stream rights `Read|Write`, AR-027 writes the feature pair `LPE|SSE`, MM-058 and MM-065 write `Write|Execute`, and LT-069 writes `W|X`. Those operators are decision or reason text, remain inside their owning sections and are removed with those sections during reverse coverage. Treating them as delimiters would manufacture empty or fragmentary cells that the headed markdown columns do not contain.
+        """#)
+
+        DocText(#"""
+        The irregular rows receive separate exact checks rather than being forced through the regular whole-line digest rule. The OB-091 filename digest covers the line-2896 prefix through its documented mid-word ending; the PD-133 filename digest covers the embedded row from its explicit row marker through its closing pipe. On the OB-093 page only the explanatory paragraph that introduces the stray duplicate suffix is conversion metadata; the quoted suffix after that paragraph must equal the whole of physical line 2897 exactly, excluding only the line terminator, in addition to being an exact suffix of the OB-093 row.
+        """#)
+
         DocText("Repeatable render gate").docHeading(2).tocID("repeatable-render-gate")
 
         DocText(#"""
@@ -117,6 +131,10 @@ enum DecisionsConversionIntegrity {
 
         DocText(#"""
         Freshness audit at main sequence 20748: both markdown source digests were unchanged from the values above, all 3,098 whole-line filename digests matched their source rows and the two irregular line-2896 digests remained the necessary split-row exceptions. The compiled catalog had 3,152 unique page identifiers, titles and paths, and all 3,160 explicit `doc:` links resolved. Re-running the strict gate on the final tree produced 3,152 documentation units, 22,192 flat nodes and 9,506 projected sections with zero diagnostics, zero warnings and all four compiler artifacts written.
+        """#)
+
+        DocText(#"""
+        Exact-cover audit at main sequence 20779: both markdown source digests remained the values above, all 6,242 sections under the regular source-derived headings across the 3,100 decision pages occurred exactly and in page order in their provenance-named rows, and reverse coverage left no non-table residue in any whole-line row. All 3,098 whole-line filename digests matched, the OB-091 and PD-133 split-row digests matched their documented inputs, and the quoted stray suffix equalled physical line 2897 exactly. All 49 shard-navigation pages linked their row pages exactly once in markdown-ledger source order; the tree had 3,152 unique Swift enum names, page titles and page paths, and all 3,160 explicit `doc:` links resolved. Re-running the strict gate on the final tree produced 3,152 documentation units, 22,197 flat nodes and 9,507 projected sections with zero diagnostics, zero warnings and all four compiler artifacts written.
         """#)
     }
 }

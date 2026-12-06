@@ -48,6 +48,10 @@ enum RecoveryOperations {
         When the pinned log memory fills, the oldest complete entries are overwritten and the export remains chronological. This is the correct bounded-evidence policy for recovery: append cost does not grow with session length, the newest operations survive a failed recovery and monotonically increasing sequence numbers expose that earlier entries were dropped. Host consumers must validate the artifact as a whole before interpreting any entry.
         """#)
 
+        DocText(#"""
+        `TarwinRecoveryInspect` is the host boundary for that interpretation. `tarwin-recovery-inspect` renders the operation log, slot-state artifact and measurement log only after the complete artifact validates. Its reports keep raw binary facts visible — audit kind, outcome, sequence, subject and detail; event PCR, type, SHA-256 and hexadecimal payload — and add decoded operation meaning beside them. A corrupt artifact yields no partial report, because a persuasive fragment of maintenance evidence is worse than no diagnosis.
+        """#)
+
         DocText("Panic-record evidence in recovery").docHeading(1).tocID("panic-evidence")
 
         DocText(#"""

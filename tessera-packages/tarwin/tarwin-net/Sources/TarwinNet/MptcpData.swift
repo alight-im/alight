@@ -217,35 +217,61 @@ public struct MpSendStream {
   /// the unscheduled bytes in one piece.
   var linearRoom: Int { head + buffered < capacity ? capacity - head - buffered : 0 }
 
+  /// Copy one piece into the ring at `offset` beyond the currently
+  /// buffered bytes. The caller has already proven the whole logical write
+  /// fits; empty pieces carry no base-address requirement.
+  private func storePiece(
+    _ piece: PacketBytes, at offset: Int, ring: UnsafeMutableRawBufferPointer
+  ) {
+    guard piece.count > 0 else { return }
+    let at = (head + buffered + offset) % capacity
+    let first = min(piece.count, capacity - at)
+    // Invariant: `at < capacity <= ring.count`, `first` bytes fit before
+    // the ring's end and the rest, fewer than `at`, fit at its start;
+    // `piece` is alive for the call and is not the ring.
+    ring.baseAddress!.advanced(by: at).copyMemory(from: piece.base.baseAddress!, byteCount: first)
+    if first < piece.count {
+      ring.baseAddress!.copyMemory(
+        from: piece.base.baseAddress!.advanced(by: first), byteCount: piece.count - first)
+    }
+  }
+
   /// Append connection-level data, all of it or none. False after the fin,
   /// for no data, and when the ring lacks room for it.
   public mutating func write(
     _ data: PacketBytes, ring: UnsafeMutableRawBufferPointer,
     words: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
+    write(
+      data, PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)),
+      ring: ring, words: words)
+  }
+
+  /// Append connection-level data lying in two adjacent pieces, all of it
+  /// or none. This is the fixed-memory form of a payload whose source ring
+  /// wrapped: admission, sequence-range accounting and failure atomicity
+  /// treat it as one write while the copy never materializes a temporary
+  /// contiguous array.
+  public mutating func write(
+    _ firstPiece: PacketBytes, _ secondPiece: PacketBytes,
+    ring: UnsafeMutableRawBufferPointer, words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
     check(ring.count, words.count)
-    guard !finWritten, data.count > 0, data.count <= capacity - buffered else { return false }
+    let count = firstPiece.count + secondPiece.count
+    guard !finWritten, count > 0, count <= capacity - buffered else { return false }
     let position = base &+ UInt64(buffered)
     if rangeCount > 0, case let last = range(rangeCount - 1, words),
       last.start &+ UInt64(last.length) == position
     {
-      setRange(rangeCount - 1, (last.start, last.length + data.count), words)
+      setRange(rangeCount - 1, (last.start, last.length + count), words)
     } else {
       guard rangeCount < rangeSlots else { return false }
-      setRange(rangeCount, (position, data.count), words)
+      setRange(rangeCount, (position, count), words)
       rangeCount += 1
     }
-    let at = (head + buffered) % capacity
-    let first = min(data.count, capacity - at)
-    // Invariant: `at < capacity <= ring.count`, `first` bytes fit before
-    // the ring's end and the rest, fewer than `at`, fit at its start;
-    // `data` is alive for the call and is not the ring.
-    ring.baseAddress!.advanced(by: at).copyMemory(from: data.base.baseAddress!, byteCount: first)
-    if first < data.count {
-      ring.baseAddress!.copyMemory(
-        from: data.base.baseAddress!.advanced(by: first), byteCount: data.count - first)
-    }
-    buffered += data.count
+    storePiece(firstPiece, at: 0, ring: ring)
+    storePiece(secondPiece, at: firstPiece.count, ring: ring)
+    buffered += count
     return true
   }
 

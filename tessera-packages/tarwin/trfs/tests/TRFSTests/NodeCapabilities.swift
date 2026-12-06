@@ -8,6 +8,8 @@ private final class NamespaceDisk: TrfsMedia {
   let blocks: UInt64
   var data: [Data]
   var failWrites = false
+  var failFlush = false
+  var flushCount = 0
   init(blocks: Int = 64) {
     self.blocks = UInt64(blocks)
     self.data = Array(repeating: blank4096, count: blocks)
@@ -22,7 +24,10 @@ private final class NamespaceDisk: TrfsMedia {
     data[Int(block)] = Data(src)
     return true
   }
-  func flush() -> Bool { true }
+  func flush() -> Bool {
+    flushCount += 1
+    return !failFlush
+  }
 }
 
 final class NodeCapabilityTests: XCTestCase {
@@ -254,7 +259,28 @@ final class NodeCapabilityTests: XCTestCase {
     XCTAssertEqual(read, payload.count)
     XCTAssertEqual(Array(output), payload)
     XCTAssertEqual(try namespace.fileInfo(in: volume, file: file).get().size, UInt64(payload.count))
+    // TRFS acknowledged the write only after the transaction's flush and
+    // durable anchor write. Sync therefore has no second media operation to
+    // perform: its cost stays constant and a later flush failure cannot
+    // invalidate data whose publication already succeeded.
+    // Add publication history after unlink; even then sync scans none of it
+    // and issues no catch-up media barrier.
+    for iteration in 0..<32 {
+      let byte = [UInt8(iteration)]
+      byte.withUnsafeBytes {
+        XCTAssertEqual(
+          try! namespace.writeFile(
+            in: &volume, file: file, offset: UInt64(6 + iteration), bytes: $0,
+            mergePage: merge, limit: .max).get(), 1)
+      }
+    }
+    let flushesBeforeSync = disk.flushCount
     XCTAssertNil(namespace.syncFile(in: volume, file: file))
+    XCTAssertEqual(disk.flushCount, flushesBeforeSync)
+    disk.failFlush = true
+    XCTAssertNil(namespace.syncFile(in: volume, file: file))
+    XCTAssertEqual(disk.flushCount, flushesBeforeSync)
+    disk.failFlush = false
 
     let appendOnly = TrfsFileCapability(
       volume: file.volume, mount: file.mount, object: file.object,

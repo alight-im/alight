@@ -97,8 +97,27 @@ _start:
     cbz x10, 2f
     mrs x10, tco
     str x10, [x9, #152]
-2:  msr daifset, #0xf
+2:  /* The exact host and vector trap regime the trampoline left. */
+    mrs x10, hcr_el2
+    str x10, [x9, #400]
+    mrs x10, cptr_el2
+    str x10, [x9, #408]
+    mrs x10, cpacr_el1
+    str x10, [x9, #416]
+    msr daifset, #0xf
 #ifdef PROBE_OLD
+    /* Compose the same host regime a Tarwin kernel owns before translation is
+     * enabled.  Later positive poisoning changes optional bits only; it never
+     * switches the translation regime beneath live mappings. */
+    mov x10, #(1 << 27)           /* TGE */
+    orr x10, x10, #(1 << 31)      /* RW */
+    orr x10, x10, #(1 << 34)      /* E2H */
+    msr hcr_el2, x10
+    isb
+    mov x10, #(3 << 20)           /* FPEN: ordinary FP/vector only */
+    msr cptr_el2, x10
+    msr cpacr_el1, x10
+    isb
     /* Give the old kernel the section 6.7 state it owns so the probe proves
      * the reserved trampoline clears it before entry. */
     msr pan, #1
@@ -236,6 +255,24 @@ address_of probe_train, probe_train_table
  * address and every clearable non-input register is poisoned. The wrapper uses no memory and never returns, so poisoning sp
  * cannot corrupt the kernel that made the jump. */
 function probe_enter_trampoline
+    /* Poison the host and vector trap regime with valid non-baseline state.
+     * The hypervisor-control optional bits below route or virtualize only
+     * lower-exception-level activity, none of which runs in the few
+     * instructions before the trampoline rewrites the exact baseline.  FPEN
+     * zero is the architecturally valid all-traps encoding but is not the
+     * kernel's baseline, so entered evidence is positive proof of
+     * restoration. */
+    mrs x15, hcr_el2              /* keep the live E2H/RW/TGE regime */
+    orr x15, x15, #1              /* VM */
+    orr x15, x15, #(1 << 3)       /* FMO */
+    orr x15, x15, #(1 << 4)       /* IMO */
+    orr x15, x15, #(1 << 5)       /* AMO */
+    msr hcr_el2, x15
+    isb
+    mov x15, xzr                  /* FPEN zero: trap all vector access */
+    msr cptr_el2, x15
+    msr cpacr_el1, x15
+    isb
     mov x15, #0x5151
     mov x5, x15
     mov x6, x15
@@ -310,7 +347,7 @@ probe_secondary:
 
 .section .data,"aw"
 .balign 8
-probe_evidence_words: .zero 400
+probe_evidence_words: .zero 424
 probe_exit_block:
     .quad 0x20026                 /* ADP_Stopped_ApplicationExit */
     .quad 0

@@ -96,6 +96,25 @@ tarwin_soft_reboot_trampoline:
     bic x4, x4, #(1 << 57)        /* EPAN */
     msr sctlr_el2, x4
     isb
+    /* Hypervisor and vector trap controls are likewise the replaced kernel's
+     * composition state.  Tarwin's architectural mode is not neutral zero:
+     * it is the fixed EL2&0 host regime, HCR_EL2.E2H/RW/TGE with every
+     * optional trap, routing and guest control clear.  Once E2H is written,
+     * CPTR_EL2 has its CPACR-form host layout.  FPEN 0b11 is the baseline
+     * needed by kernel exception-frame machinery; SVE, SME and every other
+     * trap control start closed until the entered kernel republishes them
+     * from machine-wide evidence.  CPACR_EL1 receives the same baseline for
+     * lower exception levels.  Translation is already off, so rewriting the
+     * regime cannot reinterpret live host mappings. */
+    mov x4, #(1 << 27)            /* TGE */
+    orr x4, x4, #(1 << 31)        /* RW */
+    orr x4, x4, #(1 << 34)        /* E2H */
+    msr hcr_el2, x4
+    isb
+    mov x4, #(3 << 20)            /* FPEN: ordinary FP/vector only */
+    msr cptr_el2, x4
+    msr cpacr_el1, x4
+    isb
     ic iallu
     tlbi alle2
     dsb sy

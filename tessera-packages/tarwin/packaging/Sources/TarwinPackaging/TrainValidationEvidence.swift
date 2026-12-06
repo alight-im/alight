@@ -339,7 +339,7 @@ private func layoutOutcomeDigest(
 }
 
 private func diskImageOutcomeDigest(
-  report: MacOSReleaseDiskImageReport
+  report: MacOSReleaseDiskImageValidationReport
 ) throws -> Digest256 {
   var writer = EvidenceOutcomeWriter()
   writer.word(TrainValidationEvidenceOperation.macOSDiskImage.rawValue)
@@ -447,29 +447,34 @@ public func makeTrainReleaseLayoutValidationEvidence(
 }
 
 /// Construct evidence for successful canonical ZIP64 transport validation.
-/// The transport artifact's whole bytes are the subject; its contained
-/// release layout is part of the outcome digest.
+/// The subject is the artifact size and whole-object SHA-256 established by
+/// validation's own structural and extraction pass, never a later reopen of
+/// the mutable input path; the contained release layout is part of the
+/// outcome digest.
 public func makeMacOSArchiveValidationEvidence(
-  path: String, report: TrainReleaseLayoutReport,
+  report: MacOSReleaseArchiveValidationReport,
   options: TrainPublicationValidationOptions
 ) throws -> TrainValidationEvidence {
   try makeEvidence(
-    operation: .macOSArchive, report: report.train,
-    subject: fileSubjectEvidence(path),
-    outcomeDigest: layoutOutcomeDigest(operation: .macOSArchive, report: report),
+    operation: .macOSArchive, report: report.release.train,
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.archiveBytes, digest: report.archiveDigest),
+    outcomeDigest: layoutOutcomeDigest(operation: .macOSArchive, report: report.release),
     options: options)
 }
 
 /// Construct evidence for successful canonical UDIF transport validation.
-/// The disk-image artifact's whole bytes are the subject; the report's image
-/// byte count and contained layout are part of the outcome digest.
+/// The subject is the artifact size and whole-object SHA-256 established by
+/// validation's ordered media/XML/trailer pass; the report's image byte count
+/// and contained layout are part of the outcome digest.
 public func makeMacOSDiskImageValidationEvidence(
-  path: String, report: MacOSReleaseDiskImageReport,
+  report: MacOSReleaseDiskImageValidationReport,
   options: TrainPublicationValidationOptions
 ) throws -> TrainValidationEvidence {
   try makeEvidence(
     operation: .macOSDiskImage, report: report.release.train,
-    subject: fileSubjectEvidence(path),
+    subject: TrainValidationSubjectEvidence(
+      bytes: report.imageBytes, digest: report.imageDigest),
     outcomeDigest: diskImageOutcomeDigest(report: report),
     options: options)
 }

@@ -1,9 +1,9 @@
 /// Hosted allocation of one multipath pipe's owner memory image
 /// (decision NET-130). Kernel composition formats or reuses owner memory
 /// itself and calls the layout-taking `MpPipe` initializer directly; this
-/// class exists only so the long-standing hosted constructor can keep its
-/// simple creation surface while the pipe's data memory remains one
-/// measured layout rather than per-mechanism allocations.
+/// class exists for hosted owner graphs such as `NetPump.SessionBox` and
+/// for the long-standing hosted constructor; the pipe's data memory
+/// remains one measured layout rather than per-mechanism allocations.
 final class MpPipeMemoryOwner {
   let layout: MpPipeLayout
   let words: UnsafeMutableBufferPointer<UInt64>
@@ -29,24 +29,29 @@ final class MpPipeMemoryOwner {
 }
 
 extension MpPipe {
-  /// Hosted pipe creation with memory made exactly to the default layout.
-  /// The behavioral contract is the layout-taking initializer's; this
-  /// convenience only owns the memory for callers that have no owner graph
-  /// yet. Session records that cannot freeze into the fixed capacity are
-  /// owner-geometry corruption because pipe adoption happens at birth.
-  public init(session: MpSession, receiveBufferLimit: Int = 1 << 20) {
-    precondition((1...1_048_576).contains(receiveBufferLimit))
-    // The receive-memory bound is the same validated range, so layout and
-    // owner construction cannot fail for reasons input can cause.
-    let layout = MpPipeLayout(receiveBytes: receiveBufferLimit)!
-    let owner = MpPipeMemoryOwner(layout: layout)
-    guard var pipe = MpPipe(
-      session: session, receiveBufferLimit: receiveBufferLimit, layout: layout,
-      words: owner.words, bytes: owner.bytes, paths: owner.paths)
-    else { preconditionFailure() }
-    pipe.memoryOwner = owner
-    self = pipe
-  }
+  #if !hasFeature(Embedded)
+    /// Hosted pipe creation with memory made exactly to the default layout.
+    /// The behavioral contract is the layout-taking initializer's; this
+    /// convenience only owns the memory for callers that have no owner graph
+    /// yet. Session records that cannot freeze into the fixed capacity are
+    /// owner-geometry corruption because pipe adoption happens at birth.
+    /// Embedded composition uses the layout-taking initializer directly:
+    /// hiding this owner-allocating constructor there is what lets the pipe
+    /// value itself carry no hosted lifetime reference.
+    public init(session: MpSession, receiveBufferLimit: Int = 1 << 20) {
+      precondition((1...1_048_576).contains(receiveBufferLimit))
+      // The receive-memory bound is the same validated range, so layout and
+      // owner construction cannot fail for reasons input can cause.
+      let layout = MpPipeLayout(receiveBytes: receiveBufferLimit)!
+      let owner = MpPipeMemoryOwner(layout: layout)
+      guard var pipe = MpPipe(
+        session: session, receiveBufferLimit: receiveBufferLimit, layout: layout,
+        words: owner.words, bytes: owner.bytes, paths: owner.paths)
+      else { preconditionFailure() }
+      pipe.memoryOwner = owner
+      self = pipe
+    }
+  #endif
 
   /// Typed control events in the hosted endpoint surface's array form.
   /// The fixed `MpControlEvent` values remain the ordering and ownership
@@ -198,6 +203,25 @@ extension MpPipe {
     let copied = out.withUnsafeMutableBytes { peek(upTo: n, into: $0) }
     precondition(copied == n)
     return out
+  }
+}
+
+extension MpPipeScheduler {
+  /// Hosted collection write adapter. Already contiguous input still
+  /// crosses straight into the fixed send ring; other collection shapes are
+  /// materialized once here, outside the kernel composition surface, before
+  /// the same atomic fixed-memory write. This preserves the legacy hosted
+  /// API without making the scheduler mechanism depend on collections.
+  @discardableResult
+  mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
+    if let written = data.withContiguousStorageIfAvailable({
+      (bytes: UnsafeBufferPointer<UInt8>) -> Bool in
+      write(PacketBytes(UnsafeRawBufferPointer(bytes)))
+    }) {
+      return written
+    }
+    let bytes = Array(data)
+    return bytes.withUnsafeBytes { write(PacketBytes($0)) }
   }
 }
 

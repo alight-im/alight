@@ -3,6 +3,7 @@ import TRFS
 import TarwinBoot
 import TarwinPanic
 import TarwinPanicRecovery
+import TarwinRecoveryInspect
 import TarwinTrace
 import TarwinUpdate
 
@@ -636,6 +637,89 @@ func runDiagnosticSource() {
   }
 }
 
+
+/// A recovery log artifact whose ring is exactly full.
+func inspectionLogArtifact(entries: Int) -> [UInt8] {
+  var backing = [UInt8](
+    repeating: 0, count: recoveryLogHeaderBytes + entries * recoveryLogEntryBytes)
+  var artifact: [UInt8] = []
+  backing.withUnsafeMutableBytes { memory in
+    guard var log = MemoryRecoveryLog(memory: memory) else { fail("inspection log memory") }
+    for index in 0..<entries {
+      log.note(
+        RecoveryAuditEvent(
+          kind: .status, outcome: .answered, subject: UInt64(index), detail: 0x5a))
+    }
+    guard let count = log.byteCount() else { fail("inspection log header") }
+    artifact = [UInt8](repeating: 0, count: Int(count))
+    artifact.withUnsafeMutableBytes { output in
+      guard log.read(at: 0, into: output) else { fail("inspection log read") }
+    }
+  }
+  return artifact
+}
+
+func inspectionLE32(_ value: UInt32) -> [UInt8] {
+  (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+/// A complete SHA-256-only crypto-agile measurement log of `entries` small
+/// events. Event bytes differ so validation cannot skip them.
+func inspectionMeasurementArtifact(entries: Int) -> [UInt8] {
+  let banks: [UInt8] = [11, 0, 32, 0]
+  let spec = Array("Spec ID Event03".utf8) + [0] + inspectionLE32(0) + [0, 2, 0, 2]
+    + inspectionLE32(1) + banks + [0]
+  var log = inspectionLE32(0) + inspectionLE32(3) + Array(repeating: UInt8(0), count: 20)
+    + inspectionLE32(UInt32(spec.count)) + spec
+  log.reserveCapacity(log.count + entries * 66)
+  for index in 0..<entries {
+    let seed = UInt8(truncatingIfNeeded: index)
+    log += inspectionLE32(UInt32(8 + index % 2)) + inspectionLE32(13) + inspectionLE32(1)
+      + [11, 0] + (0..<32).map { seed &+ UInt8($0) }
+      + inspectionLE32(8) + (0..<8).map { seed &+ UInt8($0 * 3) }
+  }
+  return log
+}
+
+/// Rendering diagnostics is a host operation over artifacts whose size grows
+/// with retained evidence. Validation may inspect every byte once and the
+/// renderer may inspect entries once more, but nothing may scan history per
+/// entry. Measure both growing canonical artifact formats at a sixteen-fold
+/// size step; quadratic behavior would dwarf the noise of the shared host.
+func runInspect() {
+  print("")
+  print("artifact          entries   artifact bytes   output bytes   output/input   ms/byte")
+  let clock = ContinuousClock()
+  var ratios: [Double] = []
+  let rows: [(String, [Int], (Int) -> [UInt8], ([UInt8]) -> String?)] = [
+    (
+      "recovery-log", [4096, 65536], { inspectionLogArtifact(entries: $0) },
+      { bytes in bytes.withUnsafeBytes { renderRecoveryLogArtifact($0) } }
+    ),
+    (
+      "measurement-log", [4096, 65536], { inspectionMeasurementArtifact(entries: $0) },
+      { bytes in bytes.withUnsafeBytes { renderMeasurementLogArtifact($0) } }
+    ),
+  ]
+  for (name, entries, make, render) in rows {
+    var perByte: [Double] = []
+    for count in entries {
+      let artifact = make(count)
+      var rendered: String?
+      let took = clock.measure { rendered = render(artifact) }
+      guard let rendered else { fail("\(name) did not validate at \(count) entries") }
+      let millisecondsPerByte = milliseconds(took) / Double(artifact.count)
+      perByte.append(millisecondsPerByte)
+      print(
+        "\(name)   \(count)\t   \(artifact.count)\t    \(rendered.utf8.count)\t   \((Double(rendered.utf8.count) / Double(artifact.count) * 100).rounded() / 100)\t\(millisecondsPerByte)")
+    }
+    ratios.append(perByte[1] / perByte[0])
+  }
+  guard ratios.allSatisfy({ $0 <= 2.5 }) else {
+    fail("inspection cost per byte grew with evidence size: \(ratios)")
+  }
+}
+
 // `probe-media <directory> <RAM base>` and `probe-check <directory>
 // <kept|erased>` serve `LiveRecoveryProbe/run.sh`; without arguments the
 // benchmarks run.
@@ -651,6 +735,7 @@ if arguments.count == 4, arguments[1] == "probe-media",
   runRestore()
   runRecoverBoth()
   runDiagnosticSource()
+  runInspect()
   runLink()
   runSerial()
   runHost()

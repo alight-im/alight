@@ -41,6 +41,26 @@ public enum SoftRebootTrampolineEntryControl {
     return sctlrEL2 & controls == 0 && pan == 0 && tco == 0 && gcscrEL2 == 0 && gcscre0EL1 == 0
   }
 
+  /// aarch64: whether the inherited host-regime and vector trap controls are
+  /// exactly the architectural baseline.
+  ///
+  /// The soft-reboot handoff is not neutral if HCR_EL2 is zero: Tarwin runs
+  /// at EL2 in the fixed virtualized-host-extension regime. The neutral value
+  /// is therefore E2H (bit 34), RW (bit 31) and TGE (bit 27), with every
+  /// optional trap, routing, second-stage and guest control clear. Once E2H
+  /// is written CPTR_EL2 has its CPACR-form host layout. Both it and
+  /// CPACR_EL1 must carry exactly FPEN 0b11 (bits 21 and 20), the ordinary
+  /// floating-point/vector access kernel exception-frame machinery requires,
+  /// with SVE, SME and every other trap control closed until the entered
+  /// kernel republishes them from machine-wide evidence.
+  public static func aarch64HostControlNeutral(
+    hcrEL2: UInt64, cptrEL2: UInt64, cpacrEL1: UInt64
+  ) -> Bool {
+    let hostControl = (UInt64(1) << 34) | (UInt64(1) << 31) | (UInt64(1) << 27)
+    let vectorBaseline = UInt64(3) << 20
+    return hcrEL2 == hostControl && cptrEL2 == vectorBaseline && cpacrEL1 == vectorBaseline
+  }
+
   /// aarch64: whether every pointer-authentication key register is neutral.
   ///
   /// The parameters are the five architectural banks in storage order:
@@ -78,14 +98,18 @@ public enum SoftRebootTrampolineEntryControl {
   /// CR0.WP (bit 16) enforces read-only kernel memory and RFLAGS.AC (bit
   /// 18) is the aperture user-copy primitives open through SMAP and LASS.
   /// Both are therefore the replaced kernel's access policy even though they
-  /// are not CR4 controls. The trampoline closes AC before clearing SMAP,
+  /// are not CR4 controls. CR4.SMXE (bit 14) and CR4.VMXE (bit 13), and
+  /// EFER.SVME (bit 12), are the replaced kernel's hardware-virtualization
+  /// enables; VMX/SMX operation itself must already have ended during the
+  /// kernel quiesce, because the memory-free trampoline cannot perform that
+  /// subsystem teardown. The trampoline closes AC before clearing SMAP,
   /// clears CET with the other CR4 controls, then clears WP before writing
-  /// CR3; other architectural CR4 and CR0 bits, such as PAE, PE and PG, are
-  /// part of long mode rather than old-kernel state.
-  public static func x64Neutral(cr0: UInt64, cr4: UInt64, rflags: UInt64) -> Bool {
-    cr0 & (1 << 16) == 0 && rflags & (1 << 18) == 0
+  /// CR3; other architectural CR4, CR0 and EFER bits, such as PAE, PE, PG,
+  /// LME, LMA and NXE, are part of long mode rather than old-kernel state.
+  public static func x64Neutral(cr0: UInt64, cr4: UInt64, efer: UInt64, rflags: UInt64) -> Bool {
+    cr0 & (1 << 16) == 0 && efer & (1 << 12) == 0 && rflags & (1 << 18) == 0
       && cr4 & ((1 << 27) | (1 << 24) | (1 << 23) | (1 << 22) | (1 << 21) | (1 << 20)
-        | (1 << 17) | (1 << 11) | (1 << 7)) == 0
+        | (1 << 17) | (1 << 14) | (1 << 13) | (1 << 11) | (1 << 7)) == 0
   }
 
   /// rv64: whether the inherited control state is neutral.

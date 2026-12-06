@@ -9,6 +9,7 @@ public enum X64VtdRegister {
   public static let extendedCapability: UInt64 = 0x10
   public static let globalCommand: UInt64 = 0x18
   public static let globalStatus: UInt64 = 0x1c
+  public static let rootTableAddress: UInt64 = 0x20
   public static let invalidationQueueHead: UInt64 = 0x80
   public static let invalidationQueueTail: UInt64 = 0x88
   public static let invalidationQueueAddress: UInt64 = 0x90
@@ -272,6 +273,8 @@ public func x64VtdGlobalCommand(
         x64MMIOAccessValid(base + X64VtdRegister.capability, width: 8, la57: la57),
         x64MMIOAccessValid(base + X64VtdRegister.extendedCapability, width: 8, la57: la57),
         x64MMIOAccessValid(base + X64VtdRegister.globalCommand, width: 4, la57: la57),
+        x64MMIOAccessValid(base + X64VtdRegister.globalStatus, width: 4, la57: la57),
+        x64MMIOAccessValid(base + X64VtdRegister.rootTableAddress, width: 8, la57: la57),
         x64MMIOAccessValid(base + X64VtdRegister.invalidationQueueHead, width: 8, la57: la57),
         x64MMIOAccessValid(base + X64VtdRegister.invalidationQueueTail, width: 8, la57: la57),
         x64MMIOAccessValid(base + X64VtdRegister.invalidationQueueAddress, width: 8, la57: la57),
@@ -387,6 +390,47 @@ public func x64VtdGlobalCommand(
     public func interruptRemappingEnabled() -> Bool? {
       guard let status = globalStatus() else { return nil }
       return status & X64VtdGlobalControl.interruptRemappingEnable != 0
+    }
+
+
+    /// Read the legacy root-table pointer. The value is write/readback
+    /// evidence only; `x64VtdRootTablePointer` must already have validated
+    /// the table extent before publication.
+    @_semantics("tarwin.context.any")
+    public func rootTablePointer() -> UInt64? {
+      read64(at: X64VtdRegister.rootTableAddress)
+    }
+
+    /// Publish a validated legacy root-table pointer and prove it by
+    /// readback before composition issues the set-root-table command.
+    @_semantics("tarwin.context.any")
+    public func writeRootTablePointer(_ pointer: UInt64) -> Bool {
+      guard write64(at: X64VtdRegister.rootTableAddress, pointer),
+        let readback = rootTablePointer()
+      else { return false }
+      return readback == pointer
+    }
+
+    /// Issue one cold DMA-translation global command. Completion is the
+    /// matching GSTS bit, never the MMIO store itself.
+    @_semantics("tarwin.context.any")
+    public func request(_ request: X64VtdTranslationRequest) -> Bool {
+      guard let status = globalStatus() else { return false }
+      return write32(
+        at: X64VtdRegister.globalCommand,
+        x64VtdTranslationCommand(status: status, request: request))
+    }
+
+    @_semantics("tarwin.context.any")
+    public func rootTablePointerActive() -> Bool? {
+      guard let status = globalStatus() else { return nil }
+      return status & X64VtdGlobalControl.setRootTablePointer != 0
+    }
+
+    @_semantics("tarwin.context.any")
+    public func translationEnabled() -> Bool? {
+      guard let status = globalStatus() else { return nil }
+      return status & X64VtdGlobalControl.translationEnable != 0
     }
   }
 #endif

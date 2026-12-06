@@ -52,6 +52,25 @@ private func sha256(_ bytes: [UInt8]) -> Digest256 {
   bytes.withUnsafeBytes { SHA256.hash($0) }
 }
 
+private func fileSHA256(_ url: URL) throws -> Digest256 {
+  let handle = try XCTUnwrap(FileHandle(forReadingAtPath: url.path))
+  defer { try? handle.close() }
+  var hash = SHA256()
+  while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty {
+    bytes.withUnsafeBytes { hash.update($0) }
+  }
+  return hash.finish()
+}
+
+private func validationEvidencePolicy() -> TrainPublicationValidationOptions {
+  TrainPublicationValidationOptions(
+    trustedRoots: [
+      TrustedSigningRoot(der: [1, 2, 3, 4], signerClass: .tesseraRelease)
+    ],
+    trust: .certified, bootDrivers: ["drivers/nvme"], revocations: nil,
+    now: 1_800_000_000, securityFloor: 0)
+}
+
 private func digestBytes(_ digest: Digest256) -> [UInt8] {
   (0..<32).map { digest.byte($0) }
 }
@@ -1123,7 +1142,7 @@ final class RecoveryMediaTests: XCTestCase {
     fixture: RecoveryPackageFixture,
     input: (directory: URL, archive: String, signature: String, kernel: Digest256),
     archive: URL
-  ) throws -> TrainReleaseLayoutReport {
+  ) throws -> MacOSReleaseArchiveValidationReport {
     try validateMacOSTrainReleaseArchive(
       path: archive.path, authority: fixture.authority,
       authenticateRecovery: recoveryAuthentication(
@@ -1145,7 +1164,7 @@ final class RecoveryMediaTests: XCTestCase {
     fixture: RecoveryPackageFixture,
     input: (directory: URL, archive: String, signature: String, kernel: Digest256),
     image: URL
-  ) throws -> MacOSReleaseDiskImageReport {
+  ) throws -> MacOSReleaseDiskImageValidationReport {
     try validateMacOSTrainReleaseDiskImage(
       path: image.path, authority: fixture.authority,
       authenticateRecovery: recoveryAuthentication(
@@ -1473,8 +1492,28 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(staged.archiveBytes, size.uint64Value)
 
     let validated = try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
-    XCTAssertEqual(validated.inventory, staged.release.inventory)
-    XCTAssertEqual(validated.train.systemRoot, fixture.targetRoot)
+    XCTAssertEqual(validated.release.inventory, staged.release.inventory)
+    XCTAssertEqual(validated.release.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testMacOSArchiveEvidenceKeepsTheDigestValidationProved() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let archive = parent.appendingPathComponent("release.zip")
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+    let originalDigest = try fileSHA256(archive)
+    let validated = try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
+
+    try mutateReleaseObject(parent, "release.zip")
+    let evidence = try makeMacOSArchiveValidationEvidence(
+      report: validated, options: validationEvidencePolicy())
+    XCTAssertEqual(evidence.subject.digest, originalDigest)
   }
 
   func testMacOSArchiveMaterializesItsAuthenticatedReleaseLayout() throws {
@@ -1670,6 +1709,26 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(validated.release.inventory, staged.release.inventory)
     XCTAssertEqual(validated.imageBytes, staged.imageBytes)
     XCTAssertEqual(validated.release.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testMacOSDiskImageEvidenceKeepsTheDigestValidationProved() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let image = parent.appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+    let originalDigest = try fileSHA256(image)
+    let validated = try validateMacOSDiskImageFixture(fixture: fixture, input: input, image: image)
+
+    try mutateReleaseObject(parent, "release.dmg")
+    let evidence = try makeMacOSDiskImageValidationEvidence(
+      report: validated, options: validationEvidencePolicy())
+    XCTAssertEqual(evidence.subject.digest, originalDigest)
   }
 
   func testMacOSDiskImageMaterializesItsAuthenticatedReleaseLayout() throws {

@@ -34,11 +34,11 @@ enum LaunchDiagnosticsGuide {
         """#)
 
         DocText(#"""
-        `Log.write` validates severity, message length and source identity, serializes kernel ring writes, preserves user-cursor read positions and wakes the log service when one is registered. A full ring is not an error hidden from user mode: the completed write result reports the bytes that could not be retained. The logger service is deliberately outside the ring layer so the syscall path remains bounded and does not inherit service backpressure.
+        `Log.write` validates severity, bounded lengths and the UTF-8 encoding of the subsystem, category and message after copying them into kernel memory. Post-copy validation is essential: LibTessera also checks its input before trapping, but another user thread can mutate those pages during entry, so only the kernel snapshot is trustworthy wire content. The kernel then serializes ring writes, preserves user-cursor read positions and wakes the log service when one is registered. A full ring drops the oldest record rather than the newest. The logger service is deliberately outside the ring layer so the syscall path remains bounded and does not inherit service backpressure.
         """#)
 
         DocText(#"""
-        `Trace.enter` and `Trace.leave` are gated by the per-CPU enable bitmap. An enabled event validates its kind, name and argument shape, writes the fixed 272-byte TUTR slot when the CPU slab has room and otherwise increments that slab's loss counter. Instant events may carry a name without a duration; begin/end pairing is validated at write time. User trace-ring Memory object creation, mapping and thread association remain composition responsibilities above this kernel ring implementation.
+        `Trace.begin`, `Trace.end`, `Trace.instant`, `Trace.counter` and `Trace.flow` are gated by the shared enable bitmap and the caller's `tessera.trace` entitlement. Their category and name strings are validated after the same kernel-copy step as log fields, so a disabled category is a cheap drop but can never become a cover for malformed ring content. An enabled event validates its kind, name and argument shape, writes the fixed 272-byte TUTR slot when the CPU slab has room and otherwise increments that slab's loss counter. Instant events may carry a name without a duration; begin/end pairing is validated at write time. User trace-ring Memory object creation, mapping and thread association remain composition responsibilities above this kernel ring implementation.
         """#)
 
         DocText("Panic, debugger and release composition").docHeading(1).tocID("remaining-composition")

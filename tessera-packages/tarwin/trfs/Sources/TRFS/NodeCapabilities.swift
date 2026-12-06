@@ -834,11 +834,21 @@ public struct TrfsNamespace {
     return volumeIO.cloneFile(destination.object, from: source.object) ? nil : mutationError(volumeIO)
   }
 
+  /// Commit nothing further for `File.sync` on TRFS. Every namespace mutation
+  /// is itself one ordered publication: appended bytes were flushed before the
+  /// durable anchor write whose success acknowledged the mutation. There is no
+  /// transaction-scoped writeback left in this volume object afterwards, so an
+  /// additional device flush here would measure the media rather than make the
+  /// file any more durable. Kernel writeback settles mappings into published
+  /// transactions before invoking this operation; failure there is the write's
+  /// error, not a later sync error. Reserved extents are outside file metadata
+  /// and are not made durable by file synchronization.
   public func syncFile<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability
   ) -> TrfsNamespaceError? {
     if let error = valid(file: file) { return error }
-    return volumeIO.flush() ? nil : .operationFailed
+    guard volumeIO.snapshot != nil else { return .damaged }
+    return nil
   }
 
   public func fileInfo<M: TrfsMedia>(

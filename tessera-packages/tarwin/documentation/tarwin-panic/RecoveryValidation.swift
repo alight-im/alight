@@ -20,7 +20,7 @@ enum RecoveryValidation {
         """#)
 
         DocText(#"""
-        `tarwin-panic-inspect` validation belongs with exported-evidence changes. The important behavior is exactness: malformed evidence yields no partial diagnosis, canonical evidence renders through the format owners' parsers and unknown payloads remain raw hexadecimal evidence rather than being guessed.
+        `tarwin-panic-inspect` and `tarwin-recovery-inspect` validation belongs with exported-evidence changes. The important behavior is exactness: malformed evidence yields no partial diagnosis, canonical evidence renders through the format owners' parsers and validators, and unknown payloads remain raw hexadecimal evidence rather than being guessed. Recovery inspection covers the operation log, slot state and measurement log; panic records and kernel dumps keep their own format-owner tools.
         """#)
 
         DocText("Bare recovery probe").docHeading(1).tocID("bare-probe")
@@ -60,7 +60,7 @@ enum RecoveryValidation {
         DocText("Minimum validation for a change").docHeading(1).tocID("minimum")
 
         DocText(#"""
-        For recovery protocol or media changes, run the focused host tests and the relevant benchmark rows. For serial framing changes, include serial-link model tests and at least one live probe when equipment exists. For recovery-kernel entry, memory-map or machine discovery changes, include the architecture's boot-set harness; for x64 that means `run-uefi.sh`, not the bare q35 probe. For panic-evidence format or validation changes, include exact export/inspection behavior and a boot harness that exercises boot-chain provenance where available.
+        For recovery protocol or media changes, run the focused host tests and the relevant benchmark rows. Diagnostic rendering changes require `RecoveryInspectTests` and the inspection rows of `tarwin-recovery-bench`, which grow recovery and measurement logs sixteen-fold and reject superlinear cost growth. For serial framing changes, include serial-link model tests and at least one live probe when equipment exists. For recovery-kernel entry, memory-map or machine discovery changes, include the architecture's boot-set harness; for x64 that means `run-uefi.sh`, not the bare q35 probe. For panic-evidence format or validation changes, include exact export/inspection behavior and a boot harness that exercises boot-chain provenance where available.
         """#)
 
         DocText(#"""

@@ -209,6 +209,18 @@ public struct MpSendSchedule {
   public mutating func write(_ data: PacketBytes, _ storage: MpScheduleStorage) -> Bool {
     stream.write(data, ring: storage.ring, words: storage.words)
   }
+
+  /// Append connection-level data already lying in two adjacent pieces.
+  /// This is the atomic fixed-memory write used when the source flight or
+  /// receive ring wraps; no contiguous temporary is needed to preserve the
+  /// stream's all-or-none admission contract.
+  @discardableResult
+  public mutating func write(_ first: PacketBytes, _ second: PacketBytes, _ storage: MpScheduleStorage)
+    -> Bool
+  {
+    stream.write(first, second, ring: storage.ring, words: storage.words)
+  }
+
   @discardableResult
   public mutating func writeFin() -> Bool { stream.writeFin() }
 

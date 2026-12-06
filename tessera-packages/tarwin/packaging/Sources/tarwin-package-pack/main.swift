@@ -406,6 +406,15 @@ if evidencePath != nil,
 {
   stop(2, "--evidence is valid only for offline artifact validation commands")
 }
+if mode == "evidencecheck" {
+  let subjects = [
+    package != nil, releasePath != nil, releaseArchivePath != nil,
+    releaseDiskImagePath != nil, releaseBundlePath != nil,
+  ]
+  guard subjects.filter({ $0 }).count == 1 else {
+    stop(2, "evidencecheck needs exactly one validation subject")
+  }
+}
 
 func catalogSourceArguments(
   _ input: [(prefix: String, metadataPath: String)]
@@ -596,6 +605,12 @@ func printMacOSDiskImageReport(_ report: MacOSReleaseDiskImageReport) {
   print("macos disk image \(report.imageBytes) bytes")
 }
 
+func printMacOSDiskImageReport(_ report: MacOSReleaseDiskImageValidationReport) {
+  printReleaseReport(report.release)
+  print("macos disk image \(report.imageBytes) bytes")
+  print("macos disk image digest \(hex(report.imageDigest))")
+}
+
 func printReleaseBundleReport(_ report: TrainReleaseBundleReport) {
   printReleaseReport(report.release)
   print("macos archive \(report.archiveBytes) bytes")
@@ -739,11 +754,10 @@ do {
     guard let releaseArchivePath else { usage() }
     let options = validationOptions()
     let report = try validateMacOSTrainReleaseArchive(path: releaseArchivePath, options: options)
-    printReleaseReport(report)
+    printReleaseReport(report.release)
     if evidencePath != nil {
       try emitRequestedEvidence(
-        makeMacOSArchiveValidationEvidence(
-          path: releaseArchivePath, report: report, options: options))
+        makeMacOSArchiveValidationEvidence(report: report, options: options))
     }
   case "macosarchivematerialize":
     guard let releaseArchivePath, let output else { usage() }
@@ -763,8 +777,7 @@ do {
     printMacOSDiskImageReport(report)
     if evidencePath != nil {
       try emitRequestedEvidence(
-        makeMacOSDiskImageValidationEvidence(
-          path: releaseDiskImagePath, report: report, options: options))
+        makeMacOSDiskImageValidationEvidence(report: report, options: options))
     }
   case "macosimagematerialize":
     guard let releaseDiskImagePath, let output else { usage() }
@@ -807,13 +820,11 @@ do {
     case .macOSArchive:
       guard let releaseArchivePath else { usage() }
       let report = try validateMacOSTrainReleaseArchive(path: releaseArchivePath, options: options)
-      expected = try makeMacOSArchiveValidationEvidence(
-        path: releaseArchivePath, report: report, options: options)
+      expected = try makeMacOSArchiveValidationEvidence(report: report, options: options)
     case .macOSDiskImage:
       guard let releaseDiskImagePath else { usage() }
       let report = try validateMacOSTrainReleaseDiskImage(path: releaseDiskImagePath, options: options)
-      expected = try makeMacOSDiskImageValidationEvidence(
-        path: releaseDiskImagePath, report: report, options: options)
+      expected = try makeMacOSDiskImageValidationEvidence(report: report, options: options)
     case .releaseBundle:
       guard let releaseBundlePath else { usage() }
       let report = try validateTrainReleaseBundle(bundle: releaseBundlePath, options: options)

@@ -832,12 +832,35 @@ fixed tuples. Inbound mappings feed `MpPipeReceivePlane` as `PacketBytes`
 pieces directly from the subflow receive ring; a ring wrap becomes adjacent
 sequence positions instead of an array copy, and ordered output appends
 straight into the fixed endpoint ring. The receive-plane wrapper is in the
-kernel-profile compiled set. This still does not make `MpPipe` itself kernel
-profile: the pipe value currently carries the hosted `MpPipeMemoryOwner`
-lifetime reference for its convenience initializer, while the pump/worker
-owner graph remains dictionary/array composition. Separating that lifetime
-owner from the pipe object is the next conversion before the pump can
-consume a pipe without reaching hosted forms.
+kernel-profile compiled set.
+
+NET-131 closes the pipe object/lifetime separation. `MpPipe` and the
+pipe-facing fixed scheduler are now in the kernel-profile compiled set.
+Their Embedded shape carries no `MpPipeMemoryOwner` reference and has no
+owner-allocating constructor: composition formats memory with
+`MpPipeLayout` and calls the layout-taking initializer directly. The
+compatibility constructor remains only in non-Embedded hosted compilation
+for tests and legacy direct callers; `NetPump` no longer uses it. Its
+`SessionBox` allocates the measured image and retains that owner beside
+the pipe, which is exactly the split a kernel owner graph follows even
+though the pump itself is still hosted dictionary/array composition.
+
+The last array copy in pipe adoption is gone as well. `MpSendStream` and
+`MpSendSchedule` accept a logical payload in two adjacent `PacketBytes`
+pieces with the same all-or-none admission and sequence-range accounting
+as one contiguous write. Fast Open adoption therefore moves an
+unacknowledged SYN suffix straight from the TCP flight's possibly wrapped
+fixed storage into the pipe send ring, and accepted prefix bytes move
+straight into the fixed readable ring; neither pass renders an array.
+The scheduler's collection-shaped write is now only a hosted adapter in
+`MpPipeHosted.swift` over the fixed primitives. Regression coverage drives
+a split payload across the send ring's wrap and proves a Fast Open suffix
+publishes with exact multipath data-length mapping.
+
+What remains outside the kernel profile is the pump/worker owner graph:
+connection/session dictionaries, endpoint tables, mailboxes, operation
+queues and hosted compatibility adapters. Pipe memory geometry and pipe
+protocol mechanics are no longer part of that remainder.
 
 ### Step 3: retire LegacyArrayForms
 

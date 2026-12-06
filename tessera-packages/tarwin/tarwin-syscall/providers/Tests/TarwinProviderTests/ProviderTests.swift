@@ -1248,6 +1248,24 @@ final class ProviderTests: XCTestCase {
     calls.context.enabled = true
     XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x1000, 2]).first, 1)
 
+    // The kernel validates the copied string snapshots themselves: malformed
+    // UTF-8 cannot enter an enabled or disabled trace ring even if the user
+    // bytes raced LibTessera's earlier validation.
+    calls.context.memory[0] = 0xed
+    calls.context.memory[1] = 0xa0
+    XCTAssertEqual(invoke(TarwinCall.traceEnabled, [0x1000, 2]).code, 1)
+    calls.context.enabled = false
+    XCTAssertEqual(invoke(TarwinCall.traceEnd, [0x1000, 2]).code, 1)
+    calls.context.memory[0] = 99
+    calls.context.memory[1] = 97
+    calls.context.memory[0x100] = 0xc0
+    calls.context.memory[0x101] = 0x80
+    XCTAssertEqual(invoke(TarwinCall.traceCounter, [0x1000, 2, 0x1100, 2, 1]).code, 1)
+    calls.context.memory[0x100] = 110
+    calls.context.memory[0x101] = 109
+    calls.context.enabled = true
+    XCTAssertTrue(calls.context.events.isEmpty)
+
     // Enabled events pass through verbatim.
     XCTAssertEqual(invoke(TarwinCall.traceBegin, [0x1000, 2, 0x1100, 2, 0x1200, 3]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.traceEnd, [0x1000, 2]).status, 0)

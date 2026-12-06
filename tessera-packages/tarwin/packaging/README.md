@@ -966,11 +966,18 @@ a signature.
 For a single artifact the validation subject is that artifact's whole byte
 object. Train-package evidence uses the size and digest the archive validation
 pass itself proved rather than reopening the mutable artifact path afterward.
-For a release layout it is the canonical TRL1 inventory whose object
-digests bind the tree, and for a release bundle it is the canonical TRB1
-family inventory. This keeps evidence small while still tying it to the
-artifact boundary validation actually checked. Evidence output uses the same
-atomic no-overwrite durability contract as every other packaging artifact.
+The macOS transports have the same binding: ZIP64 validation hashes the exact
+local-record, object, central-directory and end-record byte sequence it
+structurally checks and extracts, and UDIF validation hashes the ordered
+media, XML and trailer bytes whose checksums and structure it checks. Their
+evidence constructors therefore consume validation reports carrying the
+artifact digest; no evidence path reopens a mutable transport after
+validation. For a release layout the subject is the canonical TRL1 inventory
+whose object digests bind the tree, and for a release bundle it is the
+canonical TRB1 family inventory. This keeps evidence small while still tying
+it to the artifact boundary validation actually checked. Evidence output uses
+the same atomic no-overwrite durability contract as every other packaging
+artifact.
 
 `tarwin-package-pack evidencecheck --evidence <tvv>` takes the artifact input
 matching the operation stored in the record (`--package`, `--release`,
@@ -1005,9 +1012,11 @@ release history.
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
 `TrainPublicationValidationError` cases a caller can present, with the report
 carrying the kernel architecture established by boot-set artifact validation,
-plus `validateTrainPackage` for the end-to-end artifact gate and
+plus `validateTrainPackage` for the end-to-end artifact gate,
 `validateTrainPackageArtifact` for the same gate together with the verified
-package size and whole-object digest evidence needs,
+package size and whole-object digest evidence needs, and the macOS transport
+validation report types carrying their complete artifact digests from the
+passes that validated them,
 `stageTrainMirrorLayout` and `validateTrainMirrorLayout` for the exact
 pre-upload mirror document tree,
 `validateTrainMirror` and the host-side `TrainMirrorConnection` for the

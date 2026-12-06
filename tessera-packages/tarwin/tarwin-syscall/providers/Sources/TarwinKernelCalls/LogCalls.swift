@@ -76,11 +76,16 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
         unsafe copyPart(words[3], words[4], into: categoryStorage),
         unsafe copyPart(words[5], words[6], into: messageStorage)
       else { return Self.error(1) }
+      let subsystem = unsafe UnsafeRawBufferPointer(rebasing: raw[0..<Int(words[2])])
+      let category = unsafe UnsafeRawBufferPointer(rebasing: raw[64..<64 + Int(words[4])])
+      let message = unsafe UnsafeRawBufferPointer(rebasing: raw[128..<128 + Int(words[6])])
+      // Validate the copied bytes, not the mutable user pages LibTessera may
+      // have looked at before trapping. A racing second thread cannot alter
+      // these snapshots, so malformed encodings cannot enter the shared log.
+      guard validCopiedUTF8(subsystem), validCopiedUTF8(category), validCopiedUTF8(message)
+      else { return Self.error(1) }
       unsafe context.appendRecord(
-        level: level,
-        subsystem: UnsafeRawBufferPointer(rebasing: raw[0..<Int(words[2])]),
-        category: UnsafeRawBufferPointer(rebasing: raw[64..<64 + Int(words[4])]),
-        message: UnsafeRawBufferPointer(rebasing: raw[128..<128 + Int(words[6])]))
+        level: level, subsystem: subsystem, category: category, message: message)
       return CallResult()
     }
   }

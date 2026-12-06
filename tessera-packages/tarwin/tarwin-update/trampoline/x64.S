@@ -37,12 +37,27 @@ tarwin_soft_reboot_trampoline:
      * kernel, so CLAC is defined here; close the aperture before SMAP itself
      * is dropped below, while the instruction's control is still active. */
     clac
+    /* EFER.SVME (bit 12) is the AMD hardware-virtualization enable of the
+     * kernel being replaced.  Long mode requires EFER to exist, the bit is
+     * low on every machine that implements it and is necessarily zero where
+     * the feature does not, so preserving every other bit while clearing it
+     * is architecture-neutral.  The entered kernel re-enables SVM only when
+     * its own hypervisor composition admits the machine. */
+    mov $0xc0000080, %ecx           /* IA32_EFER */
+    rdmsr
+    btr $12, %eax                   /* SVME */
+    wrmsr
     mov %cr4, %rax
     /* LASS (27), PKS (24), CET (23), PKE (22), SMAP (21), SMEP (20),
-     * PCIDE (17), UMIP (11) and PGE (7) off. The protection and control-flow
-     * controls are what section 6.7 and the protected-data composition have
-     * the entered kernel install and prove itself; dropping PGE also flushes
-     * global translations, which the root switch below would keep.  LASS is
+     * PCIDE (17), SMXE (14), VMXE (13), UMIP (11) and PGE (7) off. The
+     * protection and control-flow controls are what section 6.7 and the
+     * protected-data composition have the entered kernel install and prove
+     * itself; dropping PGE also flushes global translations, which the root
+     * switch below would keep. VMXE and SMXE are virtualization-mode enables
+     * of the replaced kernel. The hypervisor quiesce that precedes this jump
+     * must already have left VMX/SMX operation: architecture provides no
+     * memory-free way for this copied page to do so, and the control-register
+     * write is the fail-closed boundary if that contract is broken.  LASS is
      * already clear when the helper below is used: it would fault the first
      * low-half fetch of this trampoline, so the helper clears it in the old
      * kernel's upper half.  Clearing it here keeps the state machine exact
@@ -57,6 +72,8 @@ tarwin_soft_reboot_trampoline:
     btr $21, %rax
     btr $20, %rax
     btr $17, %rax
+    btr $14, %rax
+    btr $13, %rax
     btr $11, %rax
     btr $7, %rax
     mov %rax, %cr4
