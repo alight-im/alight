@@ -23,7 +23,7 @@ enum TarwinBlockQosKernelPorts {
         DocText("Port-backed completion").docHeading(1).tocID("ports")
 
         DocText(#"""
-        `BlockPortQueue` preserves the scheduler's ordering and restart semantics while delivering completions through Tarwin IPC ports. Completion-port reservation is exact: a scheduler operation cannot be accepted merely because a port appears to exist, and a terminal operation cannot be released while a stale ring copy could still resurrect it. Cancellation drains the reserved completion slot rather than fabricating a successful device completion.
+        `PortBlockQueue` preserves the scheduler's ordering and restart semantics while delivering completions through Tarwin IPC ports. Completion-port reservation is exact: a scheduler operation cannot be accepted merely because a port appears to exist, and a terminal operation cannot be released while a stale ring copy could still resurrect it. Cancellation drains the reserved completion slot rather than fabricating a successful device completion.
         """#)
 
         DocText(#"""

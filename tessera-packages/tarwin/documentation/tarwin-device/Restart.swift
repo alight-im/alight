@@ -31,6 +31,10 @@ enum TarwinDeviceRestartGuide {
         `TarwinDeviceRestart` is the manager-side decision package. `KernelDeviceRestarts` is the kernel-side table. `TarwinDeviceRestartPaths` connects both meanings to real data paths: block commands are replayed in order, network transmission and reception resume once, and display, audio or input streams receive exactly one overrun after state restoration. The split prevents a passing toy queue from being mistaken for production restart evidence.
         """#)
 
+        DocText(#"""
+        The manager shell does not interpret raw restart effects piecemeal. `DriverRestartShellExecutor` is the canonical invocation adapter: an event enters the serialized runtime first, only the resulting batch reaches concrete process, kernel, memory, launcher and timer capabilities, and every asynchronous answer re-enters the same serialized edge. Invocation is therefore never confused with completion. Tokened containment and tokened restart-state erasure are invoked exactly once per live attempt, uncertain attempts retry under fresh tokens, replacement timers are armed or disarmed by exact generation, and removal makes late answers inert before they can launch hardware authority.
+        """#)
+
         DocText("Restart state").docHeading(1).tocID("restart-state")
 
         DocText(#"""

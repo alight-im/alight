@@ -1,0 +1,75 @@
+import DocKit
+
+/// Conceptual architecture of the Tarwin section 15 synchronization package:
+/// what the primitives themselves guarantee, where the scheduler boundary is
+/// and why fixed pinned storage is part of the synchronization contract.
+@DocPage(title: "Tarwin synchronization architecture", path: "tarwin/sync/architecture")
+enum SynchronizationArchitecture {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Tarwin synchronization is split at a deliberate boundary. The synchronization primitives own the exactly-once state transitions: ticket issue, waiter insertion, donation publication, ownership handoff, sequence publication, cancellation and wake removal. The scheduler owns only the operations that require scheduler authority: donating or inheriting scheduling precedence, parking the current thread and readying a thread whose primitive edge has already won. A primitive never blocks a thread by itself and a scheduler never edits a primitive's waiter list by itself.
+        """#)
+
+        DocText(#"""
+        This separation is what makes the implementation testable and allocation-free. Every primitive is initialized over storage pinned and initialized by its caller. Waiter slots, reader slots, hash buckets, epoch records and lock-order entries are fixed at initialization. The primitives contain no allocation, no dependent unsafe pointer arithmetic beyond the pinned-storage boundary, and no hidden object lifetime. A full result is explicit evidence that the machine has no capacity for the operation; it is not an allocation failure discovered after the state was already mutated.
+        """#)
+
+        DocText("Kernel locks").docHeading(1).tocID("kernel-locks")
+
+        DocText(#"""
+        `KernelSpinLock` is the short-critical-section primitive. Its fast path is one atomic exchange and its waiting path is a FIFO ticket. Waiting threads read only the owner word after claiming a ticket, so the lock does not collapse into an unrelated memory-location retry loop. Architectures compose their interrupt mask and restore operations around exactly one lock critical section; the lock does not invent a second meaning for the architecture token.
+        """#)
+
+        DocText(#"""
+        `KernelMutex` is the sleeping mutual-exclusion primitive. It performs a bounded adaptive spin while owner evidence says spinning is useful, then either acquires or inserts an intrusive FIFO waiter. Waiter precedence forms a maximum-ordered inheritance view without disturbing FIFO ownership handoff. The first queued waiter carries no donation because the owner had no waiter when it acquired; later waiters publish donation evidence for the current owner. Handoff transfers ownership inside the mutex gate before scheduler wake publication, so no later acquisition can overtake the transferred owner.
+        """#)
+
+        DocText(#"""
+        `KernelRwLock` is the sleeping reader-writer primitive. Active readers occupy fixed reader slots rather than a detached count, so the implementation can validate duplicate release and exact ownership in debug surfaces. Writer preference means a queued writer blocks later readers. A writer grant is one exact ownership transfer; a reader grant is an atomic batch of all currently eligible readers. Inheritance evidence is frozen at the state-gate edge that creates it, because later scheduler activity must not rewrite evidence already delivered with a wake.
+        """#)
+
+        DocText(#"""
+        `KernelSeqLock` is the publication primitive for read-mostly data. Writers hold the write side exclusively and bracket publication with odd/even sequence values. Readers copy payload between two sequence samples and retry if the sequence changed or was odd. `KernelBoundedSeqLock` in the advanced package adds the caller-selected retry bound and locked fallback so a reader cannot starve indefinitely behind a stream of writers.
+        """#)
+
+        DocText(#"""
+        Epoch reclamation lets readers enter an epoch without locking a central word. Writers defer reclamation until every CPU or participant has left every epoch that could have observed the old object. The package separates epoch state from reclamation evidence so reclamation reports can name the exact participant lag or invalid edge instead of treating all deferred work alike.
+        """#)
+
+        DocText("Wait queues and completion").docHeading(1).tocID("wait-queues")
+
+        DocText(#"""
+        `KernelWaitQueue` is an intrusive FIFO sleeping queue. Its important operation is two-sided admission: a caller can insert and re-sample its condition while the queue gate is still held. If the condition is already true the insertion is retracted and no block/ready pair is synthesized. If insertion is committed, the queue owns the exactly-once race among wake, timeout and cancellation. `KernelCompletion` is the permanent-completion composition over the same queue: completion stores release-visible done state first, then drains all waiters.
+        """#)
+
+        DocText(#"""
+        The advanced package exposes scheduler-boundary blocking adapters for mutex, reader-writer lock, wait queue, completion and edge wait queue. These adapters keep the primitive's cancellation inside the primitive after the machine resumes. If cancellation removes the ticket, timeout or cancellation won. If it does not, the primitive's handoff or wake already won and the caller reports acquisition, wake or completion even though its scheduler edge was timeout. Ownership, edge-wake completion and permanent completion cannot be revoked by a losing cancellation edge.
+        """#)
+
+        DocText("Wait on address and requeue").docHeading(1).tocID("wait-on-address")
+
+        DocText(#"""
+        Wait-on-address queues are keyed by physical page and offset rather than by a user virtual address, allowing shared-memory waiters in different processes to meet in one queue. Thirty-two-bit owner words can carry an owner thread identifier and a waiters flag. When the owner is known, a waiter donates its scheduling context to that owner. Requeue moves waiters without waking them. The source donation is removed exactly once, and a moved 32-bit waiter donates to the target owner sampled once at move time; it does not keep re-reading a changing target word and ambush an unrelated later owner.
+        """#)
+
+        DocText("Lock-order validation").docHeading(1).tocID("lock-order")
+
+        DocText(#"""
+        Debug lock-order validation records directed class edges in a dense fixed matrix and maintains a bounded held-lock stack per context. Entering an edge already present is a no-op. Entering an edge that reaches an already held class is a cycle and names the held and acquiring classes. The validator also has explicit depth and invalid evidence rather than silently dropping validation when fixed storage fills. The package's advanced depth/witness surface explains a cycle as a walk over the recorded class graph for diagnostics and tests.
+        """#)
+
+        DocText(#"""
+        Validation is opt-in composition. The synchronization package provides the validator and the debug installation hooks; a kernel composition chooses the current-context callback and the cycle-report function. Therefore a passing package test proves the mechanism, not that a particular linked kernel enabled it.
+        """#)
+
+        DocText("Interrupt and paravirtual forms").docHeading(1).tocID("interrupt-paravirtual")
+
+        DocText(#"""
+        Interrupt-safe forms wrap one primitive state-gate critical section in caller-supplied architecture mask/restore operations. They are not a promise that parking or readying a thread is valid in interrupt context. In the blocking adapters the mask surrounds admission, release, cancellation and publication, while the actual scheduler park remains a thread-context operation outside the masked section.
+        """#)
+
+        DocText(#"""
+        Paravirtual mutex forms consume exact owner-running steal-time evidence and may perform one bounded directed yield before sleeping. They do not create a second queue or bypass FIFO handoff. Their purpose is to avoid wasting a virtual CPU when the lock owner is descheduled; after admission the same donation, cancellation and handoff rules apply.
+        """#)
+    }
+}

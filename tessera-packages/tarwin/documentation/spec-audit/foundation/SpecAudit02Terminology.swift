@@ -7,8 +7,10 @@ import DocKit
 @DocPage(title: "§2 Terminology — Informative", path: "tarwin/spec-audit/foundation/02-terminology")
 enum SpecAudit02Terminology {
     static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Status: Informative")
+
         DocText(#"""
-        Status: Informative. This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
         """#)
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")

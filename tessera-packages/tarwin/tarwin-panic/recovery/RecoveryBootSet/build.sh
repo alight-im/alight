@@ -12,7 +12,12 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tarwin=$(CDPATH= cd -- "$here/../../.." && pwd)
 compiler=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
-tools=$(dirname -- "$compiler")
+clang=${CLANG:-}
+ld_lld=${LD_LLD:-}
+[ -n "$clang" ] || clang=$(command -v clang || true)
+[ -n "$ld_lld" ] || ld_lld=$(command -v ld.lld || true)
+[ -n "$clang" ] || { echo "build.sh: clang not on PATH (set CLANG)" >&2; exit 2; }
+[ -n "$ld_lld" ] || { echo "build.sh: ld.lld not on PATH (set LD_LLD)" >&2; exit 2; }
 arch=${1:-}
 out=${2:-}
 
@@ -43,7 +48,7 @@ dir=$out
 compile_recovery_modules
 
 # shellcheck disable=SC2086
-"$tools/clang" --target="$asmtarget" $asmflags -c "$here/$arch/Entry.S" -o "$out/Entry.o"
+"$clang" --target="$asmtarget" $asmflags -c "$here/$arch/Entry.S" -o "$out/Entry.o"
 # shellcheck disable=SC2086
 nice -n 10 "$compiler" \
     -target "$target" -wmo -Osize -no-allocations -parse-as-library \
@@ -57,6 +62,6 @@ nice -n 10 "$compiler" \
 # Every symbol is resolved: nothing the kernel needs is left to something
 # that is not there.
 # shellcheck disable=SC2086
-"$tools/ld.lld" -pie -z norelro -z max-page-size=$page --no-dynamic-linker --gc-sections \
+"$ld_lld" -pie -z norelro -z max-page-size=$page --no-dynamic-linker --gc-sections \
     --defsym PAGE=$page -T "$here/kernel.ld" \
     "$out/Entry.o" "$out/RecoveryKernel.o" $objects -o "$out/recovery-kernel.pie"

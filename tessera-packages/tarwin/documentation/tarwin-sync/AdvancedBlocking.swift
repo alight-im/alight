@@ -1,0 +1,73 @@
+import DocKit
+
+/// Conceptual contract for the advanced synchronization package: race-exact
+/// parking, two-phase edge waits, bounded sequence-lock reads and the
+/// scheduler-boundary blocking adapters.
+@DocPage(title: "Advanced Tarwin synchronization edges", path: "tarwin/sync/advanced")
+enum AdvancedBlocking {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        The advanced synchronization package does not replace the base primitives. It supplies the edge semantics needed when those primitives meet a scheduler or when the simple form of a primitive is not enough: exact park/unpark token behavior, two-phase condition admission, timed waits, frozen wake snapshots, bounded sequence-lock fallback, lock-order witness analysis and blocking compositions for the sleeping primitives.
+        """#)
+
+        DocText("Parking is evidence, not a hint").docHeading(1).tocID("parking-evidence")
+
+        DocText(#"""
+        `ThreadParker` implements the small but dangerous part of thread blocking. At most one unpark token exists for a parked object. Multiple unparks before one park coalesce, an unpark that precedes park is consumed without sleeping, and an unpark racing admission cannot be lost. Timeout or cancellation is not simply a scheduler return value: it is resolved against the exact wake ticket. If wake won first the waiter observes notification; if timeout won first any concurrently published token remains available for the next park rather than being consumed retroactively.
+        """#)
+
+        DocText(#"""
+        Sleeping locks need an additional discipline on top of a generic park token. A stale coalesced token may mean “this thread was once ready”; it does not mean “this mutex handoff belongs to this thread.” The blocking machine protocols therefore require `.woken` to be matched to the exact ticket being parked. Implementations may use `ThreadParker` internally, but they must correlate primitive wake evidence with that ticket before reporting `.woken` for a sleeping-lock acquisition.
+        """#)
+
+        DocText("Blocking acquisition race").docHeading(1).tocID("blocking-acquisition")
+
+        DocText(#"""
+        A blocking mutex or reader-writer acquisition has three separate edges. First the primitive either acquires immediately or commits a ticket. Then the machine parks the thread. Finally the machine reports wake, timeout or cancellation. Only the primitive can resolve timeout against grant, because only its state gate knows whether the ticket was already removed by a handoff or wake. The machine therefore never cancels the primitive ticket itself. It resumes, and the adapter calls the primitive cancellation operation.
+        """#)
+
+        DocText(#"""
+        If cancellation removes the ticket, timeout or cancellation won. If cancellation returns false, grant already won. For a mutex the result is `.acquired`; for a reader-writer lock it is likewise `.acquired`; for a wait queue it is `.woken`; for permanent completion it is `.complete`. This is not a race being hidden. It is the correct linearization: ownership or wake removal happened before the cancellation edge and cannot be revoked because the scheduler happened to resume the thread for a timeout.
+        """#)
+
+        DocText(#"""
+        Donation and inheritance publication retain their primitive positions. Mutex donation evidence is returned with queued admission and is applied before the machine parks. Mutex cancellation inheritance publication and reader-writer inheritance publication can run inside the primitive gate; scheduler implementations must treat those callbacks as bounded, non-sleeping, non-faulting and non-allocating fixed work. They may record or publish already-owned scheduler state, but they must not re-enter the primitive or perform an operation that can sleep.
+        """#)
+
+        DocText("Two-phase wait admission").docHeading(1).tocID("two-phase-admission")
+
+        DocText(#"""
+        `EdgeWaitQueue` and `KernelWaitQueue.prepareUnless` implement the same necessary condition race shape. The condition is sampled before insertion, the waiter is inserted privately, and the condition is sampled again while the queue edge is still atomic. A satisfying second sample retracts the insertion locally and synthesizes no block/ready pair. Once insertion is committed, wake, timeout and cancellation are exactly-once outcomes for that ticket.
+        """#)
+
+        DocText(#"""
+        The blocking wait adapters preserve this shape. The scheduler park happens only after admission returns a committed ticket. An exclusion answer means no park happened at all. A timeout answer invokes primitive cancellation, and failure to cancel is reported as `.woken`, not timeout. This prevents the classic missed wake where a producer stores the condition and wakes before a consumer has atomically committed its waiter.
+        """#)
+
+        DocText(#"""
+        Edge queues add one more owner-side edge: consumption. Wake removal readies the owner, but the fixed slot is not reusable until the owner consumes that completion and receives the frozen snapshot. The edge blocking adapter therefore consumes a winning wake before returning `.satisfied`. A timeout that resumes first is still not authoritative: `finish` may report that wake had already won, in which case the adapter consumes that completion and returns the publication snapshot rather than timeout. This is the same grant-before-cancellation linearization as a sleeping lock, with the additional fixed-storage reclamation rule made explicit.
+        """#)
+
+        DocText("Frozen wake snapshots").docHeading(1).tocID("frozen-wake-snapshots")
+
+        DocText(#"""
+        Wake evidence is frozen at the edge that creates it. A mutex handoff carries the waiter thread, its original context and the inherited context/precedence computed at handoff. Reader-writer wake evidence carries the grant kind and the same inherited scheduling state. A wait wake carries the exact waiting thread and context. The scheduler must consume this frozen evidence rather than re-querying primitive state after the gate has been released; re-querying can attach the wake to a later owner or to no owner at all.
+        """#)
+
+        DocText("Interrupt-safe composition").docHeading(1).tocID("interrupt-safe-composition")
+
+        DocText(#"""
+        Interrupt-safe blocking forms mask precisely the primitive critical sections: admission, cancellation and release/publication. The actual park is not inside the architecture mask. This distinction matters both for correctness and for review. A machine implementation that tries to sleep while interrupts are masked has violated the scheduler contract even if a test happens to pass on one host.
+        """#)
+
+        DocText("Validation evidence").docHeading(1).tocID("validation-evidence")
+
+        DocText(#"""
+        The package tests are behavioral and race-oriented. They cover FIFO handoff, donation retreat, cancellation inside the gate, exact interrupt-token masking, bounded seqlock fallback, torn-pair exclusion, park-token coalescing and the ownership race in which handoff wins before a machine timeout answer. Scale tests measure fixed-storage behavior and concurrent payload consistency where concurrency is meaningful; they do not assert tunable constants as requirements.
+        """#)
+
+        DocText(#"""
+        Compile evidence is separate. The advanced package's freestanding gate compiles the production target for the kernel architectures under Embedded Swift, strict memory safety and the no-allocation restriction, including lock-order-enabled variants. Host XCTest evidence proves behavior of the portable implementation but does not by itself prove a linked kernel boots or that a kernel composition enabled lock-order validation.
+        """#)
+    }
+}

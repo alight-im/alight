@@ -1,6 +1,6 @@
 import DocKit
 
-/// Release packaging validation contract for Tarwin trains, archives, recovery media, release layouts, mirrors and macOS transports.
+/// Release packaging validation for Tarwin trains.
 ///
 /// Converted from `tessera-packages/tarwin/packaging/README.md`. The markdown original remains
 /// canonical until the DocKit pipeline renders this tree end-to-end;
@@ -504,7 +504,7 @@ enum ReleasePackaging {
         """#, language: "sh")
 
         DocText(#"""
-        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix exactly as it appears in the catalog. The package authenticates end to end under installation trust first; discovery validation can never describe bytes the artifact did not authenticate. The canonical TRM1 metadata is derived from the authenticated extraction, then both documents are fetched as whole documents over the same plain HTTP/1.1 transport: the served `train.trm` must reproduce the canonical bytes exactly, and the served `catalog.trc` must decode as a canonical TRC1 record carrying an entry for this release prefix whose train, security version, kernel architecture, system root, package size and digest match the authenticated train and whose metadata size and SHA-256 bind the exact metadata bytes the mirror served. A tampered, truncated, overlong, coded or missing document, a catalog without an entry for the prefix, an entry whose train facts diverge and an entry that does not bind the served metadata all fail closed. Discovery documents are small bounded records - a catalog caps at 1024 fixed-size entries - so each fetch is one bounded pass with a hard size ceiling a hostile mirror cannot stream past.
+        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix exactly as it appears in the catalog. The package authenticates end to end under installation trust first; discovery validation can never describe bytes the artifact did not authenticate. The canonical TRM1 metadata is derived from the authenticated extraction, then both documents are fetched as whole documents over the same plain HTTP/1.1 transport: the served `train.trm` must reproduce the canonical bytes exactly, and the served `catalog.trc` must decode as a canonical TRC1 record carrying an entry for this release prefix whose train, security version, kernel architecture, system root, package size and digest match the authenticated train and whose metadata size and SHA-256 bind the exact metadata bytes the mirror served. A tampered, truncated, overlong, coded or missing document, ambiguous framing such as a duplicate or non-decimal content-length field, a catalog without an entry for the prefix, an entry whose train facts diverge and an entry that does not bind the served metadata all fail closed. Discovery documents are small bounded records - a catalog caps at 1024 fixed-size entries - so each fetch is one bounded pass with a hard size ceiling a hostile mirror cannot stream past.
         """#)
 
         DocText("Complete served-mirror validation").docHeading(1).tocID("complete-served-mirror-validation")
@@ -540,7 +540,7 @@ enum ReleasePackaging {
 
         DocCode(#"""
         tarwin-package-pack mirrorfetch \
-          --host <host> [--port <port>] --release-prefix <path> --output <archive> \
+          --host <host> [--port <port>] [--root <path>] --release-prefix <path> --output <archive> \
           (--release-root <root certificate DER> | --platform-root <der>)...
           --boot-driver <archive member path>...
           [--trust certified|standard] [--revocations <revocation member>]
@@ -548,7 +548,7 @@ enum ReleasePackaging {
         """#, language: "sh")
 
         DocText(#"""
-        `release-prefix` is the catalog layout prefix the release is published under, starting and ending with `/`. The metadata document is fetched whole from `<prefix>train.trm`, then every object of both slots and every edition the metadata names is fetched through the device's own HTTP/1.1 range transport from `<prefix>objects/`, exactly as a device fetches it. The assembled publication authenticates under installation trust exactly as `tarwin-package-check` validates a served directory before one output byte is written; a mirror serving bytes that are no authentic train fails there. The canonical archive is then reproduced from the authenticated tree and must be exactly the package the served metadata binds by size and SHA-256: a mirror whose objects authenticate as one train but whose metadata describes another, or whose objects do not reconstruct the bound package, never produces output. Archives published before shared object extents reproduce in canonical format version 1, because both spellings remain implementable; everything newer reproduces in format version 2. The output must not already exist and is published atomically by the pack contract; a failed reconstruction leaves no output behind.
+        `root` is the mirror document root's URL path, starting and ending with `/`; it defaults to `/`, the server root. `release-prefix` is the catalog layout prefix the release is published under inside that root, also starting and ending with `/`. The metadata document is fetched whole from the release prefix below the document root at `train.trm`, then every object of both slots and every edition the metadata names is fetched through the device's own HTTP/1.1 range transport from the release prefix's `objects/` tree, exactly as a device fetches it. The assembled publication authenticates under installation trust exactly as `tarwin-package-check` validates a served directory before one output byte is written; a mirror serving bytes that are no authentic train fails there. The canonical archive is then reproduced from the authenticated tree and must be exactly the package the served metadata binds by size and SHA-256: a mirror whose objects authenticate as one train but whose metadata describes another, or whose objects do not reconstruct the bound package, never produces output. Archives published before shared object extents reproduce in canonical format version 1, because both spellings remain implementable; everything newer reproduces in format version 2. The output must not already exist and is published atomically by the pack contract; a failed reconstruction leaves no output behind.
         """#)
 
         DocText(#"""

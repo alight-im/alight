@@ -100,4 +100,32 @@ final class BlockDeviceControlTests: XCTestCase {
     }
     XCTAssertTrue(outcome.0 == .capacity && outcome.1)
   }
+
+  func testControlRecordBoundaryAdmitsOnlyTheOperationKind() {
+    let shape = registration()
+    let healthRecord = health(1).record()
+    let registrationRecord = shape.record()
+    let outcome = withControl { control in
+      let wrongRegistration = control.register(device: 10, driver: 20, record: healthRecord)
+      let registered = control.register(device: 10, driver: 20, record: registrationRecord)
+      let wrongHealth = control.reportHealth(device: 10, driver: 20, record: registrationRecord)
+      let reported = control.reportHealth(device: 10, driver: 20, record: healthRecord)
+      return (wrongRegistration, registered, wrongHealth, reported, control.health(for: 10))
+    }
+    XCTAssertTrue(
+      outcome.0 == .malformedRecord && outcome.1 == nil && outcome.2 == .malformedRecord
+        && outcome.3 == nil && outcome.4 == health(1))
+  }
+
+  func testControlRegistrationConstructsSchedulerWithoutTranscribingShape() {
+    let shape = registration(queues: 2, depth: 5)
+    let outcome = withControl { control in
+      _ = control.register(device: 10, driver: 20, registration: shape)
+      let slab = BlockTestSlotSlab(count: 4)
+      guard let queue = control.makeQueue(for: 10, pendingLimit: 4, slots: slab.slots)
+      else { return (false, false, false) }
+      return (queue.limits == shape.limits, queue.queueCount == 2, queue.depth == 5)
+    }
+    XCTAssertTrue(outcome.0 && outcome.1 && outcome.2)
+  }
 }

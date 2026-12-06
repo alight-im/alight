@@ -58,6 +58,19 @@ The package contains these pieces:
   Independent replacements in a shared-process
   fan-out remain independent, and malformed zero/start pairing is rejected
   fail-closed instead of being paired by guesswork (DV-148).
+- `RestartShellCapabilities` and `DriverRestartShellExecutor`, the concrete
+  invocation adapter a DeviceKit manager shell implements. The executor keeps
+  the runtime pure: every process, watchdog, IOMMU, containment, zeroing,
+  timer, launch, start and removal answer first enters the serialized
+  decision machine, and only the resulting batch reaches capabilities. The
+  adapter distinguishes invocation from completion, forwards kernel-failure,
+  termination, withdrawal, containment, erasure, replacement, failure,
+  removal and restoration effects in causal order, arms or disarms exact
+  replacement timer tokens, and feeds asynchronous answers back through the
+  same serialized edge. Raw declarative containment and zeroing effects are
+  never invoked twice: only their exact tokened shell steps reach the
+  capability. Batch timer fan-out is indexed by node so execution remains
+  linear rather than rescanning scheduled timers for every step.
 - `RestartStateStore`, the crash-safe typed binary format inside the driver
   restart-state Memory object of DeviceKit §8.5.2, together with
   `RestartStateHandoffController`, the manager-side decision of whether the

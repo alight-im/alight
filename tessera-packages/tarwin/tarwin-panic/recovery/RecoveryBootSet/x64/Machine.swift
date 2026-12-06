@@ -10,16 +10,19 @@ import TarwinPanicRecovery
 // x64 has no device tree in which the harness can reserve the recovery
 // device's memory. The run gives q35 an NVDIMM instead: firmware keeps it
 // out of the ordinary memory tarboot allocates from, and the handoff memory
-// map names it reserved write-back memory. Configuration finds that memory
+// map names it persistent memory (kind 6; some firmware instead describes a
+// write-back reserved device extent, kind 1). Configuration finds that memory
 // here, rather than guessing an address that could collide with the loader
 // or kernel.
 
 /// The byte range the recovery layout needs: the work area ends just above
 /// 513 MiB from the device memory's base; the harness gives it more.
 var requiredRecoveryMemoryBytes: UInt64 { 0x2040_0000 }
-var lowPhysicalMemoryBytes: UInt64 { 0x4_0000_0000 }
-var writeBackMemoryAttribute: UInt32 { 0x8 }
-
+/// The physical span Entry.S maps. Keep this in sync with the default
+/// `RECOVERY_PHYSICAL_GIGS` there: q35 places a memory device above the
+/// ordinary-memory hole when ordinary memory is large, and the recovery
+/// device must still be found and read.
+var mappedPhysicalMemoryBytes: UInt64 { 0x8_0000_0000 }
 @_extern(c, "recovery_set_device_base")
 func recoverySetDeviceBase(_ base: UInt)
 @_extern(c, "recovery_device_base")
@@ -28,10 +31,13 @@ func recoveryDeviceBase() -> UInt
 /// Where the device's parts are laid out, discovered from the memory map.
 var machineRAMBase: UInt { recoveryDeviceBase() }
 
-/// The RAM the composition may read as physical memory. The q35 recovery
-/// machine is given 2 GiB, contiguous below the device memory.
+/// The physical memory the composition may read. Entry.S identity-maps the
+/// whole span before moving to the upper half. Reads are still confined to
+/// extents tarboot's memory map names by `BootDiagnosticSource`; the width
+/// only makes ordinary RAM, the panic-record pages and the NVDIMM one direct
+/// map rather than three special cases.
 var machineMemoryBase: UInt { 0 }
-var machineMemoryBytes: UInt { 0x8000_0000 }
+var machineMemoryBytes: UInt { UInt(mappedPhysicalMemoryBytes) }
 
 @_extern(c, "recovery_read8")
 func recoveryRead8(_ address: UInt) -> UInt8
@@ -52,10 +58,12 @@ func memoryWord(_ address: UInt) -> UInt64 {
   return value
 }
 
-/// Find the recovery memory in the Appendix A memory map. Kind 1 is
-/// reserved memory; write-back caching distinguishes the machine's memory
-/// device from MMIO and ordinary firmware reservations. The map is the one tarboot
-/// serialized, so its entries are sorted, valid and already admitted.
+/// Find the recovery memory in the Appendix A memory map. Kind 6 is
+/// persistent memory, the map form tarboot gives a UEFI NVDIMM; kind 1 is a
+/// reserved device extent some firmware exposes instead. Write-back caching
+/// distinguishes the machine's memory device from MMIO and ordinary firmware
+/// reservations. The map is the one tarboot serialized, so its entries are
+/// sorted, valid and already admitted.
 func configureMachine(info: BootInfo) -> Bool {
   guard info.mapCount < 4096 else { return false }
   var index: UInt64 = 0
@@ -66,10 +74,10 @@ func configureMachine(info: BootInfo) -> Bool {
     let typeAndAttributes = memoryWord(entry + 16)
     let kind = UInt32(truncatingIfNeeded: typeAndAttributes)
     let attributes = UInt32(truncatingIfNeeded: typeAndAttributes >> 32)
-    if kind == 1, attributes & writeBackMemoryAttribute != 0,
-      length >= requiredRecoveryMemoryBytes, length <= lowPhysicalMemoryBytes,
-      base <= lowPhysicalMemoryBytes - length
-    {
+    if recoveryMemoryExtentIsDevice(
+      kind: kind, attributes: attributes, base: base, length: length,
+      requiredBytes: requiredRecoveryMemoryBytes, mappedBytes: mappedPhysicalMemoryBytes
+    ) {
       recoverySetDeviceBase(UInt(base))
       return true
     }
