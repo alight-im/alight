@@ -39,6 +39,19 @@ private func assemblyLayout() throws -> [String: Int] {
       "TARWIN_PERCPU_USER_PAC_BANK", \.activeUserPACKeyBank,
       ArmPerCPUExceptionLayout.activeUserPACKeyBank
     ),
+    ("TARWIN_PERCPU_PROCESSOR", \.processor, ArmPerCPUExceptionLayout.processor),
+    (
+      "TARWIN_PERCPU_PROBE_FRAME_TABLE", \.probeFrameTable,
+      ArmPerCPUExceptionLayout.probeFrameTable
+    ),
+    (
+      "TARWIN_PERCPU_PROBE_FRAME_SLOTS", \.probeFrameSlots,
+      ArmPerCPUExceptionLayout.probeFrameSlots
+    ),
+    (
+      "TARWIN_PERCPU_PROBE_FRAME_SLOT", \.probeFrameSlot,
+      ArmPerCPUExceptionLayout.probeFrameSlot
+    ),
   ]
   for (name, field, swiftOffset) in fields {
     let stored = MemoryLayout<ArmPerCPUControl>.offset(of: field)
@@ -81,7 +94,8 @@ private struct Accounting: Equatable {
       section.initializeBlock(
         base: base,
         control: ArmPerCPUControl(
-          exceptionStackTop: top, speculation: mitigation, threadStackTop: top + 0x8000)))
+          exceptionStackTop: top, speculation: mitigation, threadStackTop: top + 0x8000,
+          processor: UInt64(cpu))))
   }
   // What the entry assembly will load, at its own offsets, and zeroed
   // variables behind it.
@@ -103,6 +117,11 @@ private struct Accounting: Equatable {
       block.load(fromByteOffset: ArmPerCPUExceptionLayout.threadStackTop, as: UInt64.self)
         == top + 0x8000)
     #expect(block.load(fromByteOffset: ArmPerCPUExceptionLayout.activeUserPACKeyBank, as: UInt64.self) == 0)
+    #expect(
+      block.load(fromByteOffset: ArmPerCPUExceptionLayout.processor, as: UInt64.self) == UInt64(cpu))
+    #expect(block.load(fromByteOffset: ArmPerCPUExceptionLayout.probeFrameTable, as: UInt64.self) == 0)
+    #expect(block.load(fromByteOffset: ArmPerCPUExceptionLayout.probeFrameSlots, as: UInt64.self) == 0)
+    #expect(block.load(fromByteOffset: ArmPerCPUExceptionLayout.probeFrameSlot, as: UInt64.self) == 0)
     #expect(block[ArmPerCPUExceptionLayout.minimumSize...].allSatisfy { $0 == 0 })
   }
 
@@ -135,7 +154,8 @@ private struct Accounting: Equatable {
   defer { arena.deallocate() }
   let first = UInt64(UInt(bitPattern: try #require(arena.baseAddress)))
   let mitigation = ArmEntrySpeculationControl.clearInstruction
-  let good = ArmPerCPUControl(exceptionStackTop: 0xffff_8000_0010_0000, speculation: mitigation)
+  let good = ArmPerCPUControl(
+    exceptionStackTop: 0xffff_8000_0010_0000, speculation: mitigation, processor: 0)
 
   // A block base the assembly's alignment rule excludes.
   #expect(!section.initializeBlock(base: first + 8, control: good))
@@ -146,16 +166,19 @@ private struct Accounting: Equatable {
   // An exception stack top that is absent or not a stack alignment.
   #expect(
     !section.initializeBlock(
-      base: first, control: ArmPerCPUControl(exceptionStackTop: 0, speculation: mitigation)))
-  #expect(
-    !section.initializeBlock(
       base: first,
-      control: ArmPerCPUControl(exceptionStackTop: 0xffff_8000_0010_0008, speculation: mitigation)))
+      control: ArmPerCPUControl(exceptionStackTop: 0, speculation: mitigation, processor: 0)))
   #expect(
     !section.initializeBlock(
       base: first,
       control: ArmPerCPUControl(
-        exceptionStackTop: 0xffff_8000_0010_0000, speculation: mitigation, threadStackTop: 4)))
+        exceptionStackTop: 0xffff_8000_0010_0008, speculation: mitigation, processor: 0)))
+  #expect(
+    !section.initializeBlock(
+      base: first,
+      control: ArmPerCPUControl(
+        exceptionStackTop: 0xffff_8000_0010_0000, speculation: mitigation, threadStackTop: 4,
+        processor: 0)))
   #expect(section.initializeBlock(base: first, control: good))
 
   // A variable declared in another section does not resolve in this one

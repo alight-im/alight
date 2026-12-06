@@ -21,17 +21,20 @@ public enum ArmExtendedVectorTrap: UInt8, Equatable, Sendable {
   case sme = 1
 }
 
-/// The architecture half of exception dispatch. `copyFixup` is the only
-/// recoverable kernel-fault outcome: the exact access-label match proves the
-/// fault came from a §10.3 unprivileged user-copy instruction. Every other
-/// kernel synchronous fault is a panic candidate. Interrupt routing, RAS
-/// analysis, syscall decoding and user exception-channel delivery remain
-/// composition responsibilities above this classification.
+/// The architecture half of exception dispatch. The only recoverable
+/// kernel-fault outcomes are native-probe recovery and copy fixup: a
+/// dispatcher-proved native-probe trap resumes the hit's fixed recovery pad,
+/// and the exact access-label match proves the fault came from a §10.3
+/// unprivileged user-copy instruction. Every other kernel synchronous fault
+/// is a panic candidate. Interrupt routing, RAS analysis, syscall decoding
+/// and user exception-channel delivery remain composition responsibilities
+/// above this classification.
 public enum ArmExceptionDisposition: Equatable, Sendable {
   case systemCall
   case interrupt
   case machineCheck
   case copyFixup(UInt64)
+  case nativeProbeTrap(ArmProbeTrapRecovery)
   case enableExtendedVector(ArmExtendedVectorTrap)
   case userFault(ArmUserExceptionKind)
   case kernelPanic
@@ -87,6 +90,7 @@ public func armExceptionDisposition(
   slot: ArmExceptionVectorSlot,
   syndrome: ArmExceptionSyndrome,
   exceptionLink: UInt64,
+  probeRecovery: ArmProbeTrapRecovery? = nil,
   copyFaults: ArmExpectedUserCopyFaults
 ) -> ArmExceptionDisposition {
   if slot.isInterrupt { return .interrupt }
@@ -103,6 +107,11 @@ public func armExceptionDisposition(
     // process execution-state failure, never a kernel fault.
     return .userFault(.unsupportedAArch32)
   case .currentSP0Sync, .currentSPxSync:
+    // Probe-trap ownership is established by the dispatcher before exception
+    // classification. It precedes every other kernel-fault outcome, including
+    // copy fixup, because a program counter in the current probe image is a
+    // failed hit by PR-042/PR-045 rather than kernel text.
+    if let probeRecovery { return .nativeProbeTrap(probeRecovery) }
     if syndrome.exceptionClass == .dataAbortCurrent,
       let fixup = copyFaults.fixup(for: exceptionLink)
     {

@@ -58,6 +58,9 @@ public enum ThreadStopRequestOutcome: Equatable, Sendable {
   /// The thread was still suspended, so kill authority ended it without any
   /// user instruction executing.
   case stoppedBeforeStart(processEmpty: Bool)
+  /// The running thread was already committed to an architecture-approved
+  /// user-return safe point, so kill authority could end it immediately.
+  case stoppedAtSafePoint(processEmpty: Bool)
   case alreadyStopping
   case alreadyEnded
   case invalidToken
@@ -102,6 +105,10 @@ public struct ThreadStopSweep: Equatable, Sendable {
   public var visited = 0
   public var stopRequests = 0
   public var stoppedBeforeStart = 0
+  /// Running members that were already at an architecture-approved user-return
+  /// safe point when the process was condemned. They end in the same sweep
+  /// rather than owing a second trip through the scheduler.
+  public var stoppedAtSafePoint = 0
   public var alreadyStopping = 0
   public var processEmpty = false
 
@@ -480,14 +487,21 @@ public struct ProcessThreadRegistry: ~Copyable {
   }
 
   /// Accept kill authority for one thread. Running threads finish at their
-  /// next safe point; a still-suspended thread can end immediately because no
-  /// user instruction or kernel boundary is in flight.
-  public mutating func requestStop(_ token: ThreadExecutionToken) -> ThreadStopRequestOutcome {
+  /// next safe point unless the architecture or freeze owner proves they are
+  /// already committed to one; a still-suspended thread can end immediately
+  /// because no user instruction or kernel boundary is in flight.
+  public mutating func requestStop(
+    _ token: ThreadExecutionToken,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool
+  ) -> ThreadStopRequestOutcome {
     guard let slot = exactIndex(of: token) else { return .invalidToken }
     switch slots[slot].phase {
     case .suspended:
       return .stoppedBeforeStart(processEmpty: end(slot, cause: .killedBeforeStart))
     case .running:
+      if alreadyAtSafePoint(token) {
+        return .stoppedAtSafePoint(processEmpty: end(slot, cause: .killed))
+      }
       slots[slot].phase = .stopping
       return .stopRequested
     case .stopping:
@@ -495,6 +509,11 @@ public struct ProcessThreadRegistry: ~Copyable {
     case .ended:
       return .alreadyEnded
     }
+  }
+
+  /// Accept kill authority with no additional safe-point evidence.
+  public mutating func requestStop(_ token: ThreadExecutionToken) -> ThreadStopRequestOutcome {
+    requestStop(token, alreadyAtSafePoint: { _ in false })
   }
 
   /// Complete the architecture/scheduler safe point owed by `requestStop`.
@@ -520,10 +539,14 @@ public struct ProcessThreadRegistry: ~Copyable {
   }
 
   /// Condemn every active thread of the process. Suspended members end
-  /// immediately, running members enter stopping, and members already stopping
-  /// keep their first claimant. The process is empty when this sweep ended or
-  /// found no remaining active threads.
-  public mutating func requestStopAll() -> ThreadStopSweep {
+  /// immediately, running members enter stopping unless the architecture or
+  /// freeze owner proves they are already at a user-return safe point, and
+  /// members already stopping keep their first claimant. A thread ended by
+  /// the safe-point predicate still uses the process-termination end cause:
+  /// the predicate proves location, never a new death claimant.
+  public mutating func requestStopAll(
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool
+  ) -> ThreadStopSweep {
     var result = ThreadStopSweep()
     var current = activeHead
     while current != -1 {
@@ -534,8 +557,14 @@ public struct ProcessThreadRegistry: ~Copyable {
         if end(current, cause: .processTerminationRequested) { result.processEmpty = true }
         result.stoppedBeforeStart += 1
       case .running:
-        slots[current].phase = .stopping
-        result.stopRequests += 1
+        let token = ThreadExecutionToken(id: slots[current].id, generation: slots[current].generation)
+        if let token, alreadyAtSafePoint(token) {
+          if end(current, cause: .processTerminationRequested) { result.processEmpty = true }
+          result.stoppedAtSafePoint += 1
+        } else {
+          slots[current].phase = .stopping
+          result.stopRequests += 1
+        }
       case .stopping:
         result.alreadyStopping += 1
       case .ended:
@@ -545,6 +574,11 @@ public struct ProcessThreadRegistry: ~Copyable {
     }
     if activeCount == 0 { result.processEmpty = true }
     return result
+  }
+
+  /// Condemn every active thread with no additional safe-point evidence.
+  public mutating func requestStopAll() -> ThreadStopSweep {
+    requestStopAll(alreadyAtSafePoint: { _ in false })
   }
 
   /// Visit active threads in admission order. The chain is intrusive and

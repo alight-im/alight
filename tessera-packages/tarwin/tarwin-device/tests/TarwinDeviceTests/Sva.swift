@@ -141,6 +141,10 @@ final class SvaTests: XCTestCase {
     XCTAssertNil(SvaPageRequest(pasid: 1, address: 0x1234, access: .both, last: true, page: 4096))
     XCTAssertNil(SvaPageRequest(pasid: 0, address: 0x1000, access: .both, last: true, page: 4096))
     XCTAssertNil(SvaPageRequest(pasid: 1, address: 0x1000, access: .both, last: true, page: 4097))
+    XCTAssertNil(SvaPageRequest(pasid: 1, address: 0x1000, access: [], last: true, page: 4096))
+    XCTAssertNil(
+      SvaPageRequest(
+        pasid: 1, address: 0x1000, access: SvaPagePermissions(rawValue: 8), last: true, page: 4096))
     guard let request = SvaPageRequest(
       pasid: 1, address: 0x4000, access: .deviceRead, last: true, page: 4096)
     else { return XCTFail("valid request refused") }
@@ -151,6 +155,13 @@ final class SvaTests: XCTestCase {
     XCTAssertEqual(
       domain.verdict(for: request),
       .service(process: 100, address: 0x4000, access: .deviceRead))
+    guard let executable = SvaPageRequest(
+      pasid: 1, address: 0x5000, access: [.read, .execute], last: true, page: 4096)
+    else { return XCTFail("execute-capable request refused") }
+    XCTAssertEqual(
+      domain.verdict(for: executable),
+      .service(process: 100, address: 0x5000, access: [.read, .execute]),
+      "execute permission is exact rather than widened into device-write access")
     // A request of a PASID under retirement is never serviced.
     let uncertain: (UInt64, UInt32) -> SvaCompletion = { _, _ in .uncertain }
     XCTAssertFalse(

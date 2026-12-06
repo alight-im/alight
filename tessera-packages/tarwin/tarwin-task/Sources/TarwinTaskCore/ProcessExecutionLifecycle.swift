@@ -42,10 +42,13 @@ public enum ProcessExecutionThreadEndOutcome: Equatable, Sendable {
 
 /// Result of accepting kill authority for one thread of the process. As in
 /// the underlying execution registry, a running thread owes a safe-point
-/// completion; only a still-suspended thread can end inside the request.
+/// completion unless architecture or freeze evidence proves it is already
+/// committed to that boundary; a still-suspended thread can end inside the
+/// request because it never executed a user instruction.
 public enum ProcessExecutionStopRequestOutcome: Equatable, Sendable {
   case stopRequested
   case stoppedBeforeStart(processEmpty: Bool, termination: ProcessTerminationEffects?)
+  case stoppedAtSafePoint(processEmpty: Bool, termination: ProcessTerminationEffects?)
   case alreadyStopping
   case alreadyEnded
   case invalidToken
@@ -273,10 +276,12 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// A suspended member ends immediately and is debited here because no user
   /// instruction or kernel boundary can still be in flight.
   public mutating func requestThreadStop(
-    _ token: ThreadExecutionToken, resources: ProcessResourceSummary
+    _ token: ThreadExecutionToken,
+    resources: ProcessResourceSummary,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExecutionStopRequestOutcome {
     let alreadyTerminated = termination.isTerminated
-    switch threads.requestStop(token) {
+    switch threads.requestStop(token, alreadyAtSafePoint: alreadyAtSafePoint) {
     case .stopRequested:
       return .stopRequested
     case .stoppedBeforeStart(let processEmpty):
@@ -287,6 +292,19 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       {
       case .ended(let empty, let termination):
         return .stoppedBeforeStart(processEmpty: empty, termination: termination)
+      case .inconsistentThreadAccounting:
+        return .inconsistentThreadAccounting
+      case .invalidToken, .badState, .alreadyStopping, .alreadyEnded:
+        return .inconsistentThreadAccounting
+      }
+    case .stoppedAtSafePoint(let processEmpty):
+      switch accountForEndedThread(
+        processEmpty: processEmpty,
+        processAlreadyTerminated: alreadyTerminated,
+        resources: resources)
+      {
+      case .ended(let empty, let termination):
+        return .stoppedAtSafePoint(processEmpty: empty, termination: termination)
       case .inconsistentThreadAccounting:
         return .inconsistentThreadAccounting
       case .invalidToken, .badState, .alreadyStopping, .alreadyEnded:
@@ -346,10 +364,14 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// member in the same serialized mutation. `.lastThreadExited` is not a
   /// valid external claim because it is derived by the thread-end accounting
   /// edge itself. Manage-less kill is refused before any thread is condemned.
+  /// `alreadyAtSafePoint` is architecture or freeze evidence only: it can end
+  /// a running member in the sweep when that member cannot execute another
+  /// user instruction, but it never changes the process death claimant.
   public mutating func terminate(
     _ cause: ProcessTerminationReason,
     authorizedWithManage: Bool = true,
-    resources: ProcessResourceSummary
+    resources: ProcessResourceSummary,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExecutionTerminationClaim {
     guard !termination.isTerminated else { return .alreadyTerminated }
     let effects: ProcessTerminationEffects?
@@ -369,7 +391,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return .invalidCause
     }
     guard let effects else { return .invalidCause }
-    let sweep = threads.requestStopAll()
+    let sweep = threads.requestStopAll(alreadyAtSafePoint: alreadyAtSafePoint)
     return .claimed(effects: effects, sweep: sweep)
   }
 

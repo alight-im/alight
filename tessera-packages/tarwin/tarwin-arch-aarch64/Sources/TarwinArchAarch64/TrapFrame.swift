@@ -187,6 +187,49 @@ public struct ArmTrapFrame: ~Copyable {
   @_semantics("tarwin.context.any")
   public var savedInterruptMask: UInt8 { UInt8((savedProgramState >> 6) & 0xf) }
 
+  /// Redirect this kernel trap frame to dispatcher-proved native-probe
+  /// recovery. The recovery value already proved its landing pad aligned and
+  /// inside the machine's kernel range; this operation still proves the
+  /// frame's kernel origin and then performs exactly the PR-045 mutation:
+  /// ELR receives the recovery pad, x0 receives the trampoline state and the
+  /// saved pending branch-type expectation is cleared because the recovery pad
+  /// is not the interrupted indirect branch's dynamic destination. All other
+  /// interrupted integer, stack, syndrome, vector and control-flow state
+  /// remains as delivery recorded it.
+  ///
+  /// Whether the landing pad is the probe package's fixed pad and carries
+  /// the BTI instruction required when indirect-branch tracking is active is
+  /// composition evidence outside this frame. Clearing BTYPE here is only the
+  /// architecture analogue of retiring a stale dynamic expectation; it is not
+  /// proof that the fixed pad itself is correctly guarded.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func resumeKernelTrap(_ recovery: ArmProbeTrapRecovery) -> Bool {
+    guard isKernelException else { return false }
+    storeWord(ArmTrapLayout.elr, recovery.programCounter)
+    storeWord(0, recovery.argument)
+    // The exception may have arrived after an indirect branch set PSTATE.BTYPE
+    // but before its destination retired that expectation. The recovery pad is
+    // not that dynamic destination, so the eret must not resurrect the stale
+    // branch-type state against it. SPSR BTYPE is bits 11...10; all other
+    // interrupted control-flow state, including endianness and DAIF, remains.
+    storeWord(ArmTrapLayout.spsr, savedProgramState & ~UInt64(0xc00))
+    return true
+  }
+
+  /// Validate and apply native-probe recovery in one operation. Nil-shaped
+  /// evidence and user-origin frames both fail without mutating the frame.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func resumeKernelTrap(
+    programCounter: UInt64, argument: UInt64, format: ArmDescriptorFormat
+  ) -> Bool {
+    guard let recovery = ArmProbeTrapRecovery(
+      programCounter: programCounter, argument: argument, format: format)
+    else { return false }
+    return resumeKernelTrap(recovery)
+  }
+
   /// Validate the fixed architectural invariants a user trap frame must have
   /// before a dispatch result may resume it. This is intentionally narrow: it
   /// proves only the frame encoding, not process memory or authority.

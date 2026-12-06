@@ -67,7 +67,16 @@ public enum ArmPerCPUExceptionLayout {
   /// it into each new frame before restoring kernel keys; lower-EL return
   /// republishes the frame's validated binding.
   public static let activeUserPACKeyBank = 64
-  public static let minimumSize = 72
+  /// Dense logical processor number assigned once by boot composition. It is
+  /// composition identity for fixed per-CPU tables, never MPIDR evidence.
+  public static let processor = 72
+  /// Native-probe helper-frame table publication. The table base and count
+  /// describe pinned dispatcher storage; the precomputed slot address is the
+  /// only word hot helper lookup consumes.
+  public static let probeFrameTable = 80
+  public static let probeFrameSlots = 88
+  public static let probeFrameSlot = 96
+  public static let minimumSize = 104
   public static let userGCSActive: UInt64 = 1
   public static let kernelGCSActive: UInt64 = 2
   public static let userPermissionOverlayActive: UInt64 = 4

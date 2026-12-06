@@ -101,9 +101,11 @@ public struct ArmPerCPUExceptionStack: Sendable {
   @_semantics("tarwin.context.any")
   @unsafe public func initializeControlWords(
     _ words: UnsafeMutableBufferPointer<UInt64>,
-    speculation: ArmEntrySpeculationControl
+    speculation: ArmEntrySpeculationControl,
+    processor: UInt64
   ) -> Bool {
     guard words.count >= ArmPerCPUExceptionLayout.minimumSize / 8,
+      ArmLogicalProcessor.valid(processor),
       let base = words.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { return false }
@@ -116,6 +118,10 @@ public struct ArmPerCPUExceptionStack: Sendable {
     unsafe words[ArmPerCPUExceptionLayout.threadStackTop / 8] = 0
     unsafe words[ArmPerCPUExceptionLayout.exceptionShadowStack / 8] = 0
     unsafe words[ArmPerCPUExceptionLayout.activeUserPACKeyBank / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.processor / 8] = processor
+    unsafe words[ArmPerCPUExceptionLayout.probeFrameTable / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.probeFrameSlots / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.probeFrameSlot / 8] = 0
     return true
   }
 

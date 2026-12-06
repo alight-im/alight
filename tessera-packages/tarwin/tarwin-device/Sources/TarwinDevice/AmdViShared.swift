@@ -201,7 +201,8 @@ public struct AmdViSharedDomain: ~Copyable {
   public func bind<M: AmdViMemory & ~Copyable>(
     device: UInt16, ats: Bool, unit: AmdViUnit, memory: inout M
   ) -> AmdViBinding? {
-    guard unit.pasidBits != 0, !ats || unit.ats, let entry = unit.entry(device),
+    guard unit.pasidBits != 0, unit.servicesPageRequests, !ats || unit.ats,
+      let entry = unit.entry(device),
       memory.word(entry) == AmdViUnit.blocked, memory.word(entry + 8) == 0
     else { return nil }
     // The PASID table pointer is split over both words.
@@ -209,10 +210,13 @@ public struct AmdViSharedDomain: ~Copyable {
       UInt64(id) | (ats ? 1 << 32 : 0) | ((contexts >> 15) & 0xffff) << 16
       | ((contexts >> 31) & 0x1f_ffff) << 43
     // No host table: the entry's own permissions admit what the PASID
-    // tables translate. Requests without a PASID use PASID 0.
+    // tables translate. Requests without a PASID use PASID 0. Bit 52 is
+    // the architectural page-request enable: binding a shared domain on a
+    // unit that cannot log and answer requests would leave faulting devices
+    // waiting forever, so the guard above fails closed instead.
     let translation =
-      AmdViUnit.blocked | 1 << 61 | 1 << 62 | 1 << 55 | 1 << 54 | (twoLevel ? 1 << 56 : 0)
-      | ((contexts >> 12) & 7) << 58
+      AmdViUnit.blocked | 1 << 61 | 1 << 62 | 1 << 55 | 1 << 54 | 1 << 52
+      | (twoLevel ? 1 << 56 : 0) | ((contexts >> 12) & 7) << 58
     guard memory.publish(entry + 8, control), memory.publish(entry, translation) else {
       return nil
     }

@@ -186,7 +186,7 @@ func bringUpThisCPU(_ cpu: UInt64, threadStackTop: UInt64, step: inout UInt64)
       base: block,
       control: ArmPerCPUControl(
         exceptionStackTop: exceptionStacksAddress() + (cpu + 1) * stackBytes,
-        speculation: .none, threadStackTop: threadStackTop)),
+        speculation: .none, threadStackTop: threadStackTop, processor: cpu)),
     armInstallPerCPUBase(block),
     let owner = unsafe armPerCPUVariable(perCPU.owner, in: perCPU.section),
     unsafe installArmExceptionVectors(table: vectorsAddress())

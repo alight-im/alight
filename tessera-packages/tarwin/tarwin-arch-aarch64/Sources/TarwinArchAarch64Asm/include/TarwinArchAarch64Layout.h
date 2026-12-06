@@ -55,7 +55,14 @@
  * lower-EL frame before restoring kernel keys; return republishes the frame's
  * validated binding so migration and thread work preserve the process bank. */
 .equ TARWIN_PERCPU_USER_PAC_BANK, 64
-.equ TARWIN_PERCPU_CONTROL_SIZE, 72
+/* Dense logical processor number and native-probe helper-frame publication.
+ * Entry assembly does not interpret these words; they are fixed here because
+ * probe helper entry and architecture publication share the control block. */
+.equ TARWIN_PERCPU_PROCESSOR, 72
+.equ TARWIN_PERCPU_PROBE_FRAME_TABLE, 80
+.equ TARWIN_PERCPU_PROBE_FRAME_SLOTS, 88
+.equ TARWIN_PERCPU_PROBE_FRAME_SLOT, 96
+.equ TARWIN_PERCPU_CONTROL_SIZE, 104
 /* Bits of the word at TARWIN_PERCPU_USER_GCS. */
 .equ TARWIN_PERCPU_GCS_USER, 0        /* user GCS execution is on */
 .equ TARWIN_PERCPU_GCS_KERNEL, 1      /* this CPU's kernel runs on a guarded control stack */

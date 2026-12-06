@@ -29,7 +29,7 @@ enum TarwinAarch64ArchitectureGuide {
         """#)
 
         DocText(#"""
-        Execution state covers machine contexts, trap frames, exception syndromes, first-entry state, kernel thread stacks, exception stacks and per-CPU control. The layouts are architecture contracts shared with entry assembly and tested for parity. They are not convenience structures that may be reordered by a compiler or a caller.
+        Execution state covers machine contexts, trap frames, exception syndromes, first-entry state, kernel thread stacks, exception stacks and per-CPU control. Per-CPU control also carries the dense logical-processor identity and native-probe helper-frame publication used by the probe architecture boundary; trap dispatch can redirect a dispatcher-proved kernel hit to recovery without reclassifying it as ordinary kernel text. The layouts are architecture contracts shared with entry assembly and tested for parity. They are not convenience structures that may be reordered by a compiler or a caller.
         """#)
 
         DocText(#"""

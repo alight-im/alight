@@ -258,7 +258,7 @@ private final class Machine {
   }
   /// Translation by PASID with user/supervisor protection, two-level PASID
   /// tables and 16-bit PASIDs.
-  func shareAddressSpaces() { features |= 1 << 4 | 1 << 37 | 1 << 48 | 1 << 14 | 15 << 32 }
+  func shareAddressSpaces() { features |= 1 << 1 | 1 << 4 | 1 << 37 | 1 << 48 | 1 << 14 | 15 << 32 }
 }
 private struct Memory: AmdViMemory {
   let m: Machine
@@ -292,9 +292,9 @@ private struct Registers: AmdViRegisters {
     switch o {
     case 0x18:
       m.control = v
-      m.status = m.status & ~(8 | 16) | (v & 4 != 0 && m.status & 1 == 0 ? 8 : 0)
-        | (v & (1 << 12) != 0 ? 16 : 0)
-    case 0x2020: m.status &= ~(v & 7)
+      m.status = m.status & ~(8 | 16 | 128) | (v & 4 != 0 && m.status & 1 == 0 ? 8 : 0)
+        | (v & (1 << 12) != 0 ? 16 : 0) | (v & (1 << 13) != 0 && m.status & 32 == 0 ? 128 : 0)
+    case 0x2020: m.status &= ~(v & 0x67)
     case 0x2008:
       m.order.append("tail")
       m.reg[o] = v

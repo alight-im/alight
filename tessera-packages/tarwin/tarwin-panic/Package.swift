@@ -12,6 +12,9 @@ let package = Package(
     // The linked kernel's watchdog and lockup entries. It needs the
     // composition's `tarwin_watchdog_platform_*` symbols to link.
     .library(name: "TarwinWatchdogEntry", targets: ["TarwinWatchdogEntry"]),
+    // The linked kernel's system-critical service entries. It needs the
+    // composition's `tarwin_critical_platform_*` symbols to link.
+    .library(name: "TarwinCriticalEntry", targets: ["TarwinCriticalEntry"]),
   ],
   dependencies: [.package(path: "../kcore")],
   targets: [
@@ -22,6 +25,10 @@ let package = Package(
       swiftSettings: [.enableExperimentalFeature("Extern")]),
     .target(
       name: "TarwinWatchdogEntry",
+      dependencies: ["TarwinPanic", "TarwinPanicEntry", .product(name: "KCore", package: "kcore")],
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
+    .target(
+      name: "TarwinCriticalEntry",
       dependencies: ["TarwinPanic", "TarwinPanicEntry", .product(name: "KCore", package: "kcore")],
       swiftSettings: [.enableExperimentalFeature("Extern")]),
     .testTarget(
@@ -40,6 +47,14 @@ let package = Package(
         .product(name: "KCore", package: "kcore"),
       ],
       path: "tests/TarwinWatchdogEntryTests",
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
+    .testTarget(
+      name: "TarwinCriticalEntryTests",
+      dependencies: [
+        "TarwinCriticalEntry", "TarwinPanicEntry", "TarwinPanic",
+        .product(name: "KCore", package: "kcore"),
+      ],
+      path: "tests/TarwinCriticalEntryTests",
       swiftSettings: [.enableExperimentalFeature("Extern")]),
   ]
 )

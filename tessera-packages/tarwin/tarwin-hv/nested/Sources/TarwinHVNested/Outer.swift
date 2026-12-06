@@ -78,6 +78,18 @@ struct NestedCounterComposingHardware<H: TVISAHardware>: TVISAHardware {
   mutating func consumeCancelRequest() -> Bool { base.consumeCancelRequest() }
   mutating func hasFileInterrupt() -> Bool { base.hasFileInterrupt() }
   mutating func claimFileInterrupt() -> UInt32? { base.claimFileInterrupt() }
+
+  /// Confidential evidence is machine evidence of the underlying port, not
+  /// counter state. The composition must forward both admission and report
+  /// generation, or nesting would silently strip the confidential capability.
+  mutating func supportsConfidentialAttestation(guest: UInt64) -> Bool {
+    base.supportsConfidentialAttestation(guest: guest)
+  }
+  mutating func attestationReport(
+    guest: UInt64, challenge: TVISAAttestationChallenge
+  ) -> TVISAAttestationReport? {
+    base.attestationReport(guest: guest, challenge: challenge)
+  }
 }
 
 /// Publish one exit from a nested outer run under the same cancellation

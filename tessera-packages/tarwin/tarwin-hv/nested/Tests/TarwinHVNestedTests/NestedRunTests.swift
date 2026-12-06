@@ -238,6 +238,40 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(state.pc, 0)
   }
 
+  func testNestedAttestationKeepsMachineEvidenceAndUsesInnerPrincipal() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .move(register: 1, value: 0x5000))
+    memory.writeInstruction(0x4010, .move(register: 2, value: 0x6000))
+    memory.writeInstruction(0x4020, .attest(challenge: 1, report: 2))
+    memory.writeInstruction(0x4030, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+    for index in 0..<32 { memory.bytes[0x5000 + index] = UInt8(0x30 + index) }
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.attestationAvailable = true
+    hardware.attestationUnsupportedGuest = 77
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: stage2, memory: memory, hardware: &hardware,
+      guestIdentity: 77)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(hardware.attestedGuests.count, 1)
+    XCTAssertNotEqual(hardware.attestedGuests[0], 77,
+      "the report is for the nested principal, never its outer hypervisor")
+    XCTAssertEqual(Array(memory.bytes[0x6000..<0x6008]), Array("TWHCGRPT".utf8))
+    for index in 0..<32 {
+      XCTAssertEqual(memory.bytes[0x6028 + index], UInt8(0x30 + index))
+    }
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4040)
+  }
+
   func testMalformedControlFailsBeforeInnerExecution() {
     var (memory, stage2) = makeIdentityMachine()
     memory.writeInstruction(0, .enterGuest)

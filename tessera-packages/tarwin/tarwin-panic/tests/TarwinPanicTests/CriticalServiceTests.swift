@@ -178,15 +178,23 @@ final class CriticalServiceTests: XCTestCase {
       }
       var generation: UInt64 = 1_256
       var now: UInt64 = 0
-      measure {
-        for _ in 0..<2_000 {
-          now += table.policy.windowNanoseconds
-          XCTAssertEqual(table.poll(now: now, cpu: 0), .none)
-          guard case .restart = table.processLost(process: generation, reason: 0, now: now, cpu: 0)
-          else { return XCTFail() }
-          generation += 1
-          XCTAssertEqual(
-            table.register(service: 256, process: generation, caller: initProcess), .restarted)
+      // `measure` runs its body synchronously here, so the table pointer does
+      // not escape the table's lifetime. Passing the pointer also keeps the
+      // noncopyable table itself out of the measurement closure, which the
+      // compiler cannot yet verify.
+      withUnsafeMutablePointer(to: &table) { tablePointer in
+        measure {
+          for _ in 0..<2_000 {
+            now += tablePointer.pointee.policy.windowNanoseconds
+            XCTAssertEqual(tablePointer.pointee.poll(now: now, cpu: 0), .none)
+            guard case .restart = tablePointer.pointee.processLost(
+              process: generation, reason: 0, now: now, cpu: 0)
+            else { return XCTFail() }
+            generation += 1
+            XCTAssertEqual(
+              tablePointer.pointee.register(
+                service: 256, process: generation, caller: initProcess), .restarted)
+          }
         }
       }
     }
