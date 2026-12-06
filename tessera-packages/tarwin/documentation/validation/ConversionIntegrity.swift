@@ -13,7 +13,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Purpose").docHeading(1).tocID("purpose")
 
         DocText(#"""
-        Tarwin's validation and operator documents are operational contracts: they name exact harness behavior, evidence boundaries, machine-readable formats, trust decisions and failure semantics. Their DocKit conversion is therefore auditable rather than editorial. A reader must be able to tell which page carries each markdown source, what representation the markdown structure received and which invariants a later edit must preserve. This page records that contract for the central validation shard, the end-to-end boot-validation contract, the package-owned boot, platform, image, update and panic-recovery operator contracts, the release-packaging contract, the package-owned validation probes, hosted harnesses, disposable QEMU signing fixture and networking adversarial audit, and the remaining package-owned operator README contracts across the driver, LibTessera, hosted layer-zero, block, device, GPU, IPC, loader, networking, power, security, task and TRFS packages.
+        Tarwin's validation and operator documents are operational contracts: they name exact harness behavior, evidence boundaries, machine-readable formats, trust decisions and failure semantics. Their DocKit conversion is therefore auditable rather than editorial. A reader must be able to tell which page carries each markdown source, what representation the markdown structure received and which invariants a later edit must preserve. This page records that contract for the central validation shard, the end-to-end boot-validation contract, the package-owned boot, platform, image, update and panic-recovery operator contracts, the release-packaging contract, the package-owned validation probes, hosted harnesses, disposable QEMU signing fixture and networking adversarial audit, the remaining package-owned operator README contracts across the driver, LibTessera, hosted layer-zero, block, device, GPU, IPC, loader, networking, power, security, task and TRFS packages, and the package-owned architecture, wire-format, change-history and decision-source markdown contracts converted into the package-owned documentation shard.
         """#)
 
         DocText(#"""
@@ -37,7 +37,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains ninety-nine source/page pairs carrying 16,724 ordered nonheading content lines, ninety-nine first headings represented exactly as page titles and 308 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-2 contract, including positional rows, execution identity uniqueness, reference-ISA logical-CPU population evidence and the `unique-execution-required` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 19,320 ordered nonheading content lines, 119 first headings represented exactly as page titles and 347 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
@@ -47,7 +47,7 @@ enum OperatorGuideConversionIntegrity {
         DocText("End-to-end render gate").docHeading(1).tocID("end-to-end-render-gate")
 
         DocText(#"""
-        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,488 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
+        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,510 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
         """#)
 
         DocText("Source-pair map").docHeading(1).tocID("source-pair-map")
@@ -93,7 +93,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — 933 carried lines, 24 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
+        `packaging/README.md` — 942 carried lines, 24 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
         """#)
 
         DocText(#"""
@@ -117,7 +117,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-panic/README.md` — 531 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
+        `tarwin-panic/README.md` — 547 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -181,7 +181,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-net/AUDIT.md` — 708 carried lines, 9 typed headings, page `tarwin/validation/net-adversarial-audit`, `package-owned/TarwinNetAuditValidation.swift`.
+        `tarwin-net/AUDIT.md` — 723 carried lines, 9 typed headings, page `tarwin/validation/net-adversarial-audit`, `package-owned/TarwinNetAuditValidation.swift`.
         """#)
 
         DocText(#"""
@@ -385,7 +385,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-device/README.md` — 494 carried lines, 24 typed headings, page `tarwin/device/operator-contract`, `package-owned/TarwinDeviceOperatorContract.swift`.
+        `tarwin-device/README.md` — 495 carried lines, 24 typed headings, page `tarwin/device/operator-contract`, `package-owned/TarwinDeviceOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -425,7 +425,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-power/README.md` — 1047 carried lines, 18 typed headings, page `tarwin/power/operator-contract`, `package-owned/TarwinPowerOperatorContract.swift`.
+        `tarwin-power/README.md` — 1064 carried lines, 18 typed headings, page `tarwin/power/operator-contract`, `package-owned/TarwinPowerOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -446,6 +446,88 @@ enum OperatorGuideConversionIntegrity {
 
         DocText(#"""
         `trfs/journal/README.md` — 52 carried lines, page `tarwin/trfs/journal/operator-contract`, `package-owned/TarwinTrfsJournalOperatorContract.swift`.
+        """#)
+
+        DocText("Architecture, wire-format and decision-source pairs").docHeading(2).tocID("architecture-wire-decision-source-pairs")
+
+        DocText(#"""
+        `TARWIN-CHANGES.md` — 375 carried lines, 1 typed heading, page `tarwin/changes`, `package-owned/TarwinChangeHistory.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-boot/decisions.md` — 60 carried lines, page `tarwin/boot/package-decision-proposals`, `package-owned/TarwinBootPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-gpu/MosaicDisplay.md` — 254 carried lines, 9 typed headings, page `tarwin/gpu/mosaic-display-paravirtual-presentation`, `package-owned/MosaicDisplayParavirtualPresentation.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-loader/IMAGE-WIRE.md` — 60 carried lines, 7 typed headings, page `tarwin/loader/native-image-wire-source-contract`, `package-owned/NativeImageWireSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-loader/INTEGRITY.md` — 17 carried lines, page `tarwin/loader/executable-page-integrity-source-contract`, `package-owned/ExecutablePageIntegritySourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-net/COMPOSITION.md` — 96 carried lines, 5 typed headings, page `tarwin/net/composition-layer-source-contract`, `package-owned/TarwinNetCompositionLayerSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-net/WORKER.md` — 768 carried lines, 17 typed headings, page `tarwin/net/worker-composition-source-contract`, `package-owned/TarwinNetWorkerCompositionSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-object/decisions.md` — 54 carried lines, page `tarwin/object/package-decision-proposals`, `package-owned/TarwinObjectPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-panic/decisions.md` — 85 carried lines, page `tarwin/panic/package-decision-proposals`, `package-owned/TarwinPanicPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-power/decisions.md` — 174 carried lines, page `tarwin/power/package-decision-proposals`, `package-owned/TarwinPowerPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-probe/decisions.md` — 69 carried lines, page `tarwin/probe/package-decision-proposals`, `package-owned/TarwinProbePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-security/decisions.md` — 46 carried lines, page `tarwin/security/package-decision-proposals`, `package-owned/TarwinSecurityPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-sync/decisions.md` — 51 carried lines, page `tarwin/sync/package-decision-proposals`, `package-owned/TarwinSyncPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-syscall/decisions.md` — 112 carried lines, page `tarwin/syscall/package-decision-proposals`, `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-task/decisions.md` — 41 carried lines, page `tarwin/task/package-decision-proposals`, `package-owned/TarwinTaskPackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-time/decisions.md` — 42 carried lines, page `tarwin/time/package-decision-proposals`, `package-owned/TarwinTimePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-trace/decisions.md` — 135 carried lines, page `tarwin/trace/package-decision-proposals`, `package-owned/TarwinTracePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `tarwin-update/decisions.md` — 94 carried lines, page `tarwin/update/package-decision-proposals`, `package-owned/TarwinUpdatePackageDecisionProposals.swift`.
+        """#)
+
+        DocText(#"""
+        `trfs/TRFS.md` — 1 carried line, page `tarwin/trfs/specification-source-contract`, `package-owned/TrfsSpecificationSourceContract.swift`.
+        """#)
+
+        DocText(#"""
+        `tvmm/ANDROID.md` — 4 carried lines, page `tarwin/tvmm/android-window-bridge`, `package-owned/TvmmAndroidWindowBridge.swift`.
         """#)
 
         DocText("Maintenance rule").docHeading(1).tocID("maintenance-rule")
