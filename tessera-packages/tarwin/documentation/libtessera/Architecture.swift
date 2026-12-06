@@ -60,6 +60,24 @@ enum LibTesseraArchitectureGuide {
         Startup is another composition. The bootstrap channel message is read through the ordinary channel call and validated as the exact TSRT record. Launch memory and entitlement memory are discovered through generic object information, copied into caller storage and exposed only through strict borrowing views. The library does not turn these records into allocating strings or arrays; the caller keeps both backing storage and lifetime explicit.
         """#)
 
+        DocText("Memory objects and address space").docHeading(1).tocID("memory-address-space")
+
+        DocText(#"""
+        A Memory object and a mapping are separate capability objects in the contract even though the second is not handle-shaped. Object creation, resizing, slicing and byte copies act through the Memory handle; mapping, unmapping, protection, commit and decommit act on page-aligned extents of the caller's address space. A slice either aliases its parent or snapshots it copy-on-write. A mapping carries the authority checked when it was made, so changing protection later cannot widen rights the original handle did not carry.
+        """#)
+
+        DocText(#"""
+        Memory wire-shape validation is deliberately narrow. Tarwin's smallest target page is 4 KiB and aarch64 uses 16 KiB, so only extents that cannot be whole pages on any target are invalid before the gate. A 4 KiB extent on a 16 KiB machine still enters the kernel, as do object bounds, handle validity, placement, occupancy, quota, backing, entitlement and resource pressure. Unknown MemoryOptions or MapOptions bits, zero-length extents, overflowing ranges and write-only or execute-only protection shapes can never succeed and do not trap. Combinations containing write and execute are the LT-069 exception: they enter the kernel because only the kernel can apply the JIT entitlement policy and mint the audit reference of the refusal.
+        """#)
+
+        DocText(#"""
+        Reservations are the only placement composition. `memoryReserve` takes explicit nonzero power-of-two alignment, and a nonzero dynamic hint is the lowest byte the caller accepts rather than an exact address. With Fixed the hint is exact, must be page aligned and must already lie inside a reservation. LibTessera passes hints unchanged apart from refusing shapes that cannot fit; it never chooses an address itself, preserving the kernel's randomized placement and collision diagnosis.
+        """#)
+
+        DocText(#"""
+        Device memory follows the same authority split. Write-combining is a cache policy ordinary memory may use, while uncached and device translation attributes require device-backed objects. The `.device` case is part of the Tarwin memory surface even though only drivers can use it successfully. LibTessera transmits it exactly and leaves entitlement, object kind, first-mapping state and translation-attribute revocation to the kernel; it does not pre-refuse a driver operation merely because ordinary applications normally lack the entitlement.
+        """#)
+
         DocText("Evidence rule").docHeading(1).tocID("evidence-rule")
 
         DocText(#"""

@@ -3,6 +3,26 @@ import TarwinNetFS
 import TarwinReadOnlyFS
 import XCTest
 
+/// A byte-exact scripted peer for client framing tests. Unlike the fake
+/// server it does not implement operations; it only returns wire bytes the
+/// test deliberately controls, including malformed replies.
+private final class ScriptedNinePTransport: NinePByteTransport {
+  var incoming: [UInt8] = []
+  var written: [[UInt8]] = []
+
+  func writeAll(_ bytes: [UInt8]) -> Bool {
+    written.append(bytes)
+    return true
+  }
+
+  func readAll(_ count: Int) -> [UInt8]? {
+    guard incoming.count >= count else { return nil }
+    let result = Array(incoming.prefix(count))
+    incoming.removeFirst(count)
+    return result
+  }
+}
+
 final class NinePWireTests: XCTestCase {
   func testFrameAndStatRoundTrip() throws {
     let payload = [UInt8](1...9)
@@ -39,6 +59,29 @@ final class NinePWireTests: XCTestCase {
   func testRejectsMalformedFrameAndStat() throws {
     XCTAssertThrowsError(try NinePWire.frameTypeTagPayload([1, 2, 3]))
     XCTAssertThrowsError(try NinePWire.statFromDirectory([1, 0, 1, 2, 3]))
+  }
+
+  /// Rerror is exactly one string. A trailing byte is wire damage, not an
+  /// extension the client may ignore, while the exact shape remains a
+  /// remote error carrying its message bytes.
+  func testErrorStringMustBeExact() throws {
+    let message = Array("bad".utf8)
+    let malformed = ScriptedNinePTransport()
+    malformed.incoming = try NinePWire.frame(
+      .rError, tag: NineP.noTag, payload: (try NinePWire.string(message)) + [0])
+    XCTAssertThrowsError(try NinePClient(transport: malformed).version(maximumBytes: 8192)) {
+      XCTAssertEqual($0 as? NinePClientError, .malformed)
+    }
+
+    let exact = ScriptedNinePTransport()
+    exact.incoming = try NinePWire.frame(
+      .rError, tag: NineP.noTag, payload: try NinePWire.string(message))
+    XCTAssertThrowsError(try NinePClient(transport: exact).version(maximumBytes: 8192)) {
+      guard case .remote(let bytes)? = $0 as? NinePClientError else {
+        return XCTFail("expected remote error")
+      }
+      XCTAssertEqual(bytes, message)
+    }
   }
 }
 
@@ -81,7 +124,42 @@ final class NinePVolumeTests: XCTestCase {
     XCTAssertEqual(try volume.read(file, offset: 5, count: 3), [0, 0, 0])
 
     try volume.remove(parent: directory, name: Array("renamed".utf8))
-    XCTAssertThrowsError(try volume.attributes(file))
+    // Removing a name does not invalidate a node the volume already gave
+    // out: the surviving fid is the open-object evidence, exactly as an
+    // open File survives unlink in the A.5 namespace contract.
+    XCTAssertEqual(try volume.attributes(file).size, 8)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 8), Array("hello".utf8) + [0, 0, 0])
+    XCTAssertThrowsError(try volume.lookup(parent: directory, name: Array("renamed".utf8)))
+  }
+
+  /// Base `Tremove` is both removal and clunk, even when the server refuses
+  /// removal. The volume must not send a second clunk for the exact path fid;
+  /// only the duplicate fid produced by its initial lookup is clunked, while
+  /// the canonical object fid survives the failed operation.
+  func testBaseFailedRemoveConsumesExactPathFidWithoutExtraClunk() throws {
+    let transport = FakeNinePServerTransport()
+    let directoryNode = FakeNinePServerTransport.Node(
+      path: 42, name: Array("full".utf8), directory: true, parent: transport.rootNode)
+    let childNode = FakeNinePServerTransport.Node(
+      path: 43, name: Array("child".utf8), directory: false, parent: directoryNode)
+    directoryNode.children[childNode.name] = childNode
+    directoryNode.order.append(childNode.name)
+    transport.rootNode.children[directoryNode.name] = directoryNode
+    transport.rootNode.order.append(directoryNode.name)
+    let volume = try NinePVolume(
+      client: NinePClient(transport: transport), user: Array("tarwin".utf8))
+
+    let directory = try volume.lookup(parent: volume.root, name: Array("full".utf8))
+    XCTAssertEqual(transport.fidCount, 2)
+    XCTAssertThrowsError(try volume.remove(parent: volume.root, name: Array("full".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notEmpty)
+    }
+    XCTAssertEqual(transport.clunksSeen, 1)
+    XCTAssertEqual(transport.fidCount, 2)
+    XCTAssertEqual(try volume.attributes(directory).type, .directory)
+    let child = try volume.lookup(parent: directory, name: Array("child".utf8))
+    XCTAssertNotEqual(child, directory)
+    XCTAssertEqual(try volume.attributes(child).type, .file)
   }
 
   func testRejectsDuplicateAndCrossDirectoryRename() throws {
@@ -192,6 +270,18 @@ final class NinePVolumeTests: XCTestCase {
     // the same readable target; the link object is what is acted on.
     XCTAssertEqual(try volume.lookup(parent: directory, name: Array("link".utf8)), link)
 
+    // Link contents are metadata for readLink, not file bytes open to the
+    // positional I/O or resize surface.
+    XCTAssertThrowsError(try volume.read(link, offset: 0, count: 8)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
+    }
+    XCTAssertThrowsError(try volume.write(link, offset: 0, bytes: [1])) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
+    }
+    XCTAssertThrowsError(try volume.resize(link, to: 1)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
+    }
+
     XCTAssertThrowsError(try volume.symbolicLink(parent: directory, name: Array("bad".utf8), target: [])) {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
     }
@@ -208,7 +298,10 @@ final class NinePVolumeTests: XCTestCase {
       mode: .replace)
     XCTAssertEqual(try volume.readLink(link), target)
     try volume.remove(parent: directory, name: Array("renamed".utf8))
-    XCTAssertThrowsError(try volume.readLink(link))
+    // The name is gone, but the already known symlink node remains a valid
+    // open object until the mount drops it.
+    XCTAssertEqual(try volume.readLink(link), target)
+    XCTAssertThrowsError(try volume.lookup(parent: directory, name: Array("renamed".utf8)))
   }
 
   /// A 9P2000.L hard link is one server metadata transaction. Because qid
@@ -234,6 +327,97 @@ final class NinePVolumeTests: XCTestCase {
     XCTAssertThrowsError(try volume.link(a, into: b, name: Array("dirlink".utf8))) {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
     }
+  }
+
+  /// Hard links share one object but remain distinct directory entries.
+  /// Removal and rename must name the exact link requested. Using the fid
+  /// through which the object was first discovered would rename or unlink
+  /// another name of the same file, a catastrophic namespace confusion.
+  func testLinuxHardLinkMutationsActOnExactDirectoryEntry() throws {
+    let (volume, _) = try volume(linux: true)
+    let a = try volume.create(parent: volume.root, name: Array("a".utf8), directory: true)
+    let b = try volume.create(parent: volume.root, name: Array("b".utf8), directory: true)
+    let file = try volume.create(parent: a, name: Array("original".utf8), directory: false)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("payload".utf8)), 7)
+    try volume.link(file, into: b, name: Array("second".utf8))
+    XCTAssertEqual(try volume.lookup(parent: b, name: Array("second".utf8)), file)
+
+    // Unlink the second name: the first name and the already known object
+    // both survive byte-for-byte.
+    try volume.remove(parent: b, name: Array("second".utf8))
+    XCTAssertThrowsError(try volume.lookup(parent: b, name: Array("second".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
+    XCTAssertEqual(try volume.lookup(parent: a, name: Array("original".utf8)), file)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 16), Array("payload".utf8))
+
+    // Rename the second name: the original hard-link name must not move.
+    try volume.link(file, into: b, name: Array("second".utf8))
+    try volume.rename(
+      parent: b, name: Array("second".utf8), to: b, newName: Array("renamed".utf8),
+      mode: .replace)
+    XCTAssertThrowsError(try volume.lookup(parent: b, name: Array("second".utf8)))
+    XCTAssertEqual(try volume.lookup(parent: b, name: Array("renamed".utf8)), file)
+    XCTAssertEqual(try volume.lookup(parent: a, name: Array("original".utf8)), file)
+
+    // Once every name is removed the object id already handed out remains
+    // usable. This is the server-volume form of unlink removing a name, not
+    // an already open inode.
+    try volume.remove(parent: a, name: Array("original".utf8))
+    try volume.remove(parent: b, name: Array("renamed".utf8))
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 16), Array("payload".utf8))
+    XCTAssertEqual(try volume.write(file, offset: 7, bytes: Array("!".utf8)), 1)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 16), Array("payload!".utf8))
+  }
+
+  /// A base-9P directory record contains a qid but no fid. Enumeration must
+  /// acquire the child representation before publishing its A.5 id; otherwise
+  /// the id is dangling and works only if an earlier lookup happened to cache
+  /// the same object.
+  func testBaseEnumeratedEntriesAreUsableNodes() throws {
+    let transport = FakeNinePServerTransport()
+    let child = FakeNinePServerTransport.Node(
+      path: 42, name: Array("preexisting".utf8), directory: false,
+      parent: transport.rootNode)
+    child.data = Array("inside".utf8)
+    transport.rootNode.children[child.name] = child
+    transport.rootNode.order.append(child.name)
+    let volume = try NinePVolume(
+      client: NinePClient(transport: transport), user: Array("tarwin".utf8))
+
+    let entry = try XCTUnwrap(try volume.entry(parent: volume.root, index: 0))
+    XCTAssertEqual(entry.name, Array("preexisting".utf8))
+    XCTAssertEqual(try volume.attributes(entry.id).size, 6)
+    XCTAssertEqual(try volume.read(entry.id, offset: 0, count: 16), Array("inside".utf8))
+  }
+
+  /// Qid paths are opaque server identity keys, not A.5 node numbers. Zero
+  /// is a valid qid path and high-bit server values must not collide with
+  /// any synthetic local numbering scheme. The volume allocates its own
+  /// small node ids and deduplicates through the qid-keyed map only.
+  func testOpaqueQidPathsNeverCollideWithVolumeNodeIds() throws {
+    let transport = FakeNinePServerTransport()
+    let zero = FakeNinePServerTransport.Node(
+      path: 0, name: Array("zero".utf8), directory: false, parent: transport.rootNode)
+    zero.data = Array("z".utf8)
+    let high = FakeNinePServerTransport.Node(
+      path: 0x8000_0000_0000_0000, name: Array("high".utf8), directory: false,
+      parent: transport.rootNode)
+    high.data = Array("h".utf8)
+    for child in [zero, high] {
+      transport.rootNode.children[child.name] = child
+      transport.rootNode.order.append(child.name)
+    }
+    let volume = try NinePVolume(
+      client: NinePClient(transport: transport), user: Array("tarwin".utf8))
+
+    let first = try XCTUnwrap(try volume.entry(parent: volume.root, index: 0))
+    let second = try XCTUnwrap(try volume.entry(parent: volume.root, index: 1))
+    XCTAssertNotEqual(first.id, second.id)
+    XCTAssertEqual(try volume.read(first.id, offset: 0, count: 1), Array("z".utf8))
+    XCTAssertEqual(try volume.read(second.id, offset: 0, count: 1), Array("h".utf8))
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("zero".utf8)), first.id)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("high".utf8)), second.id)
   }
 
   /// Extended attributes cross the wire as xattrwalk reads and staged

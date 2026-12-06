@@ -413,13 +413,14 @@ class Server:
         if type_byte == T_REMOVE:
             fid = u32(payload, 0)
             node = self.fid(payload)
+            # Tremove is also a clunk even when removal itself fails.
+            self.fids.pop(fid, None)
+            self.open_fids.discard(fid)
             if node.kind == "dir" and node.children:
                 raise NinePError(ENOTEMPTY, b"not empty")
             if node.parent is not None and node.parent.children.get(node.name) is node:
                 del node.parent.children[node.name]
                 node.parent.order.remove(node.name)
-            self.fids.pop(fid, None)
-            self.open_fids.discard(fid)
             return R_REMOVE, b""
 
         if type_byte == T_STAT:

@@ -302,4 +302,28 @@ final class KMetalCommandQueueScaleBenchmarkTests: XCTestCase {
       }
     }
   }
+
+  func testPluralOperationUseCoversOnlyTheAdmittedMask() {
+    commandQueueTable { table, context in
+      guard
+        let queue = table.create(
+          context: context, engine: 3,
+          operations: KMetalOperation.render | KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false)
+      else { return XCTFail() }
+      XCTAssertTrue(table.beginUse(
+        queue, context: context,
+        operations: KMetalOperation.render | KMetalOperation.compute,
+        realtimeAuthority: false))
+      XCTAssertTrue(table.inUse(queue))
+      table.endUse(queue)
+      XCTAssertFalse(table.inUse(queue))
+      XCTAssertFalse(table.beginUse(
+        queue, context: context,
+        operations: KMetalOperation.render | KMetalOperation.lowLatencyPresent,
+        realtimeAuthority: false))
+      XCTAssertFalse(table.beginUse(
+        queue, context: context, operations: 0, realtimeAuthority: false))
+    }
+  }
 }

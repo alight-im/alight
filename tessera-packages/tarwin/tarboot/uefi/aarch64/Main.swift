@@ -82,6 +82,9 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
   // the counter is the index its own password writes (decision BO-067).
   let floor = firmware.securityVersionFloor(
     index: socSecurityFloorNVIndex, name: floorNameBytes, writer: .indexUntilLocked)
+  let protectedRoot = firmware.protectedRootOfTrustEvidence()
+  let sealedStorage = firmware.protectedSlotStorageEvidence(
+    index: socProtectedSlotNVIndex, name: slotNameBytes, authorization: none)
   let opened = firmware.protectedSlotStore(
     index: socProtectedSlotNVIndex, name: slotNameBytes, authorization: none)
   let entropy = firmware.readBootSeed(into: seedProbe, scratch: map)
@@ -94,8 +97,8 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
     firmwareMinor: UInt16((mode.revision & 0xffff) / 10),
     tableMajor: UInt16(acpi.major), tableMinor: UInt16(acpi.minor),
     iommuCoversAll: firmwareIOMMUCoversAllDevices(tables, in: snapshot),
-    protectedRoot: opened != nil, monotonicCounter: floor != nil,
-    sealedStorage: opened != nil, entropySource: entropy,
+    protectedRoot: protectedRoot, monotonicCounter: floor != nil,
+    sealedStorage: sealedStorage, entropySource: entropy,
     memoryBytes: firmwareInstalledMemoryBytes(tables, in: snapshot),
     storageBytes: storage?.bytes ?? 0, nvme: storage?.nvme ?? true,
     storageMajor: storage?.major ?? 0, storageMinor: storage?.minor ?? 0)

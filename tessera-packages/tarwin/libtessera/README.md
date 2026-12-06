@@ -359,7 +359,12 @@ manager, reads and writes it across pages, resizes it, takes shared and
 copy-on-write slices, locks and unlocks it, narrows a duplicate's rights,
 reads exact `MemoryInfo` records for the parent and slice through generic
 `Object.info`, and sees contiguous memory and cache-policy changes refused
-without the driver entitlement. It then maps the objects into its own
+without the driver entitlement. With that entitlement the kernel accepts
+write-combining ordinary memory, keeps uncached and device policies behind
+its object-kind judgment, and moves a device-backed object through uncached
+and device translation attributes. Locally impossible memory wire shapes
+are refused before the gate while writable-executable policy still enters
+the kernel. It then maps the objects into its own
 address space (Tarwin section 13): a fixed mapping lands exactly at its
 address, `Memory.query` answers the mapping's base, length, protection,
 object identity, offset and committed count (the same count the object's
@@ -433,5 +438,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-062 in
+Choices made where the specification is silent are LT-001 to LT-069 in
 `../docs/decisions.md`.

@@ -35,7 +35,7 @@ enum CoverageConversionIntegrity {
         """#)
 
         DocMarkdown(#"""
-        Markdown lines that were hard-wrapped for the source file are joined with single spaces. Words, punctuation, ordering, caveats and evidence classes are otherwise unchanged. Markdown links intentionally remain in their inline `[label](target)` form, and converted content uses `DocMarkdown` so inline links, code and emphasis keep their source semantics instead of being demoted to plain prose. Most targets are repository file paths rather than DocKit pages; DocKit's file-link policy treats those bare inline-markdown targets as repository evidence references rather than unresolved symbol links. Dropping a target, rewriting it into vague prose or flattening inline code and emphasis away would lose part of the evidence reference, so the markdown source text stays exact.
+        Markdown lines that were hard-wrapped for the source file are joined with single spaces. Words, punctuation, ordering, caveats and evidence classes are otherwise unchanged. Markdown links intentionally remain in their inline `[label](target)` form, and converted content uses `DocMarkdown` so inline links, code and emphasis keep their source semantics instead of being demoted to plain prose. Most targets are repository file paths rather than DocKit pages; DocKit's file-link policy treats those bare inline-markdown targets as repository evidence references rather than unresolved symbol links. Relative target spellings remain source text and resolve against the source document's directory, `tessera-packages/tarwin/docs`, not against the DocKit page path. Every source-attributed node containing an inline link also carries `tarwin.coverage.link-base` with that directory as its value, so the resolution base is machine-readable rather than implicit page knowledge. Dropping a target, rewriting it into vague prose, resolving it against the wrong base or flattening inline code and emphasis away would lose part of the evidence reference, so the markdown source text stays exact.
         """#)
 
         DocMarkdown(#"""
@@ -521,13 +521,17 @@ enum CoverageConversionIntegrity {
         """#).docListItem()
 
         DocMarkdown(#"""
+        Audit inline-link semantics as well as prose: count the source's inline-link instances and unique destinations, preserve every target spelling exactly, verify that each source-attributed node containing an inline link carries `tarwin.coverage.link-base` and resolve repository-relative spellings against that attribute's `tessera-packages/tarwin/docs` base rather than the DocKit page path. `tarwin/coverage/source-fidelity-audit` carries the audited source digest, replay dimensions and destination inventory for this check.
+        """#).docListItem()
+
+        DocMarkdown(#"""
         Confirm that the release state is still the source ledger's state, no requirement has been marked implemented by conversion, and no caveat has been weakened by folding hosted, emulator, compile-only, package-test, firmware-interop, physical-hardware or reference-ISA evidence classes together.
         """#).docListItem()
 
         DocMarkdown("Maintenance rule").docHeading(1).tocID("maintenance-rule")
 
         DocMarkdown(#"""
-        The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end and must not be deleted by the conversion lane. When the source moves, update the evidence page, this provenance map and any conversion note that describes the affected structure in the same request. Never resolve a divergence by silently dropping a caveat, weakening an evidence class or marking a requirement implemented outside the source ledger.
+        The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end and must not be deleted by the conversion lane. When the source moves, update the evidence page, this provenance map, the source-fidelity audit and any conversion note that describes the affected structure in the same request. Never resolve a divergence by silently dropping a caveat, weakening an evidence class, rewriting only the DocKit side of a link target or marking a requirement implemented outside the source ledger.
         """#)
     }
 }

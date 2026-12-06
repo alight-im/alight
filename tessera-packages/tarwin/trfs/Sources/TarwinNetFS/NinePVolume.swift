@@ -19,6 +19,14 @@ import TarwinReadOnlyFS
 /// it. `create` consumes a cloned directory fid because 9P creates in-place;
 /// the volume then reacquires an unopened fid for the new node.
 ///
+/// Server qid paths are object identities but are not safe volume-local node
+/// numbers: zero is valid and every value is the server's opaque choice. The
+/// volume therefore allocates A.5 ids itself and uses qid paths only to
+/// deduplicate hard-linked objects. Directory-entry mutations still name the
+/// exact link requested (`Tunlinkat`/`Trenameat` under 9P2000.L or an exact
+/// temporary path fid under base 9P); removing the last name never invalidates
+/// an object id this volume already published while its object fid survives.
+///
 /// When the server negotiates 9P2000.L the volume uses its native getattr,
 /// readdir, setattr, mkdir/lcreate, rename/renameat, fsync, statfs, link,
 /// symlink/readlink and xattr operations. Hard links therefore share one
@@ -43,18 +51,33 @@ public final class NinePVolume: WritableVolume {
   /// a server uses zero as its root qid path.
   public let root: UInt64 = 1
 
-  private struct Node {
-    var fid: UInt32
+  /// One directory/name pair through which the volume has seen an object.
+  /// Hard links make this many-to-one: the object identity is the qid path,
+  /// while removal and rename must still name the exact link the caller
+  /// asked about.
+  private struct NodePath: Equatable, Hashable {
     var parent: UInt64
     var name: [UInt8]
+  }
+
+  private struct Node {
+    var fid: UInt32
+    var paths: [NodePath]
     var qid: NinePQid
+
+    var parent: UInt64 { paths.first?.parent ?? 0 }
+    var name: [UInt8] { paths.first?.name ?? [] }
   }
 
   private let client: NinePClient
   private var nodes: [UInt64: Node] = [:]
+  /// Server qid path to volume-local node identity. Qid paths are opaque
+  /// server values, never reused directly as A.5 ids: zero is a valid qid
+  /// path, one server may choose a value colliding with this volume's fixed
+  /// root id, and synthetic high-bit ids could collide with later qids.
   private var idsByPath: [UInt64: UInt64] = [:]
   private var nextFid: UInt32 = 2
-  private var nextSyntheticId: UInt64 = 0x8000_0000_0000_0000
+  private var nextNodeId: UInt64 = 2
   private var directoryCache: [UInt64: [FsEntry]] = [:]
   private var activeFids: Set<UInt32> = []
   private var dirtyFiles: Set<UInt64> = []
@@ -68,8 +91,8 @@ public final class NinePVolume: WritableVolume {
     self.client = client
     try client.version(maximumBytes: maximumMessageBytes, preferLinux: true)
     let qid = try client.attach(fid: 1, user: user, tree: tree)
-    nodes[root] = Node(fid: 1, parent: 0, name: [], qid: qid)
-    if qid.path != 0 { idsByPath[qid.path] = root }
+    nodes[root] = Node(fid: 1, paths: [], qid: qid)
+    idsByPath[qid.path] = root
   }
 
   public func fail() { broken = true }
@@ -144,31 +167,63 @@ public final class NinePVolume: WritableVolume {
   }
 
   /// Answers the A.5 identity for a server qid. Qid paths are stable object
-  /// identities in 9P; a zero path cannot be an A.5 node id, so a synthetic
-  /// high-bit identity is allocated for such a server object.
+  /// identities in 9P, but they are opaque server numbers rather than safe
+  /// volume-local ids. Allocate the public id independently and use the qid
+  /// path only as the deduplication key.
   private func identity(for qid: NinePQid) -> UInt64 {
-    if qid.path != 0, let existing = idsByPath[qid.path] { return existing }
-    let id: UInt64
-    if qid.path != 0 && idsByPath[qid.path] == nil {
-      id = qid.path
-      idsByPath[qid.path] = id
-    } else {
-      id = nextSyntheticId
-      nextSyntheticId += 1
+    if let existing = idsByPath[qid.path] { return existing }
+    while nextNodeId == root || nodes[nextNodeId] != nil {
+      nextNodeId &+= 1
+      if nextNodeId == 0 { nextNodeId = 2 }
     }
+    let id = nextNodeId
+    nextNodeId &+= 1
+    if nextNodeId == 0 { nextNodeId = 2 }
+    idsByPath[qid.path] = id
     return id
   }
 
   private func remember(qid: NinePQid, fid: UInt32, parent: UInt64, name: [UInt8]) -> UInt64 {
     let id = identity(for: qid)
-    if let old = nodes[id] {
+    let path = NodePath(parent: parent, name: name)
+    if nodes[id] != nil {
       // Another fid can already name this object through a hard link in the
-      // exported tree. Keep one live fid and discard the duplicate.
-      if old.fid != fid { try? client.clunk(fid) }
+      // exported tree. Keep one live object fid and discard the duplicate,
+      // but retain the exact alias: unlinkat/renameat operate on a link,
+      // never on whichever name happened to be discovered first.
+      if nodes[id]?.paths.contains(path) == false { nodes[id]?.paths.append(path) }
+      if nodes[id]?.fid != fid { try? client.clunk(fid) }
       return id
     }
-    nodes[id] = Node(fid: fid, parent: parent, name: name, qid: qid)
+    nodes[id] = Node(fid: fid, paths: [path], qid: qid)
     return id
+  }
+
+  /// Acquires the fid of exactly `parent/name`. Operations that remove or
+  /// rename a link must use this path fid rather than whichever fid first
+  /// discovered the object: hard links share object identity but not names.
+  private func pathFid(parent: UInt64, name: [UInt8]) throws -> UInt32 {
+    let base = try node(parent)
+    let fid = try allocateFid()
+    do {
+      _ = try client.walk(fid: base.fid, newfid: fid, components: [name])
+      return fid
+    } catch {
+      try? client.clunk(fid)
+      throw error
+    }
+  }
+
+  private func forgetPath(id: UInt64, parent: UInt64, name: [UInt8]) {
+    nodes[id]?.paths.removeAll { $0.parent == parent && $0.name == name }
+  }
+
+  private func replacePath(
+    id: UInt64, parent: UInt64, name: [UInt8], destination: UInt64, newName: [UInt8]
+  ) {
+    forgetPath(id: id, parent: parent, name: name)
+    let replacement = NodePath(parent: destination, name: newName)
+    if nodes[id]?.paths.contains(replacement) == false { nodes[id]?.paths.append(replacement) }
   }
 
   private func cloneForOpen(_ id: UInt64, mode: UInt8) throws -> (UInt32, NinePOpened) {
@@ -206,15 +261,17 @@ public final class NinePVolume: WritableVolume {
     return FsEntry(id: id, size: stat.size, type: type, name: name)
   }
 
-  private func directoryTarget(_ id: UInt64, name: [UInt8]) throws -> (UInt64, Bool, UInt64) {
+  private func directoryTarget(_ id: UInt64, name: [UInt8]) throws -> (
+    size: UInt64, type: FsNodeType, qidPath: UInt64
+  ) {
     if client.dialect == .linux {
       let stat = try client.getattr(node(id).fid)
       guard let entry = entry(for: stat, id: id, name: name) else { throw FsFailure(.invalid) }
-      return (stat.size, entry.directory, stat.qid.path)
+      return (stat.size, entry.type, stat.qid.path)
     }
     let stat = try client.stat(node(id).fid)
     guard let entry = entry(for: stat, id: id, name: name) else { throw FsFailure(.invalid) }
-    return (stat.length, entry.directory, stat.qid.path)
+    return (stat.length, entry.type, stat.qid.path)
   }
 
   public func lookup(parent: UInt64, name: [UInt8]) throws -> UInt64 {
@@ -324,9 +381,20 @@ public final class NinePVolume: WritableVolume {
           // not A.5 names, so they are omitted rather than surfacing as
           // malformed entries.
           if item.name != [46], item.name != [46, 46] {
-            let nodeId = identity(for: item.qid)
-            if let entry = entry(for: item, id: nodeId, name: item.name) {
-              entries.append(entry)
+            // Directory stat records carry no fid. Acquire the child's
+            // unopened fid now so the id enumerated here is a real A.5 node
+            // the caller can use without a second lookup; publishing an
+            // otherwise unknowable qid number would be a dangling node id.
+            let childFid = try allocateFid()
+            do {
+              _ = try client.walk(fid: directory.fid, newfid: childFid, components: [item.name])
+              let nodeId = remember(qid: item.qid, fid: childFid, parent: id, name: item.name)
+              if let entry = entry(for: item, id: nodeId, name: item.name) {
+                entries.append(entry)
+              }
+            } catch {
+              try? client.clunk(childFid)
+              throw error
             }
           }
         }
@@ -348,8 +416,11 @@ public final class NinePVolume: WritableVolume {
   public func read(_ id: UInt64, offset: UInt64, count: Int) throws -> [UInt8] {
     try convert {
       guard count >= 0 else { throw FsFailure(.invalid) }
-      let (length, directory, _) = try directoryTarget(id, name: node(id).name)
-      guard !directory else { throw FsFailure(.invalid) }
+      let (length, type, _) = try directoryTarget(id, name: node(id).name)
+      // A symlink's bytes are link metadata, not file contents; they are
+      // available only through readLink so opening one cannot follow or
+      // corrupt whatever the target bytes happen to name.
+      guard type == .file else { throw FsFailure(.invalid) }
       if offset >= length { return [] }
       let wanted = min(UInt64(count), length - offset)
       let (fid, opened) = try cloneForOpen(id, mode: NineP.oRead)
@@ -378,8 +449,8 @@ public final class NinePVolume: WritableVolume {
 
   public func write(_ id: UInt64, offset writeOffset: UInt64, bytes: [UInt8]) throws -> Int {
     try convert {
-      let (length, directory, _) = try directoryTarget(id, name: node(id).name)
-      guard !directory else { throw FsFailure(.invalid) }
+      let (length, type, _) = try directoryTarget(id, name: node(id).name)
+      guard type == .file else { throw FsFailure(.invalid) }
       guard writeOffset == .max || bytes.isEmpty || UInt64(bytes.count - 1) <= .max - writeOffset
       else { throw FsFailure(.invalid) }
       let at = writeOffset == .max ? length : writeOffset
@@ -417,11 +488,13 @@ public final class NinePVolume: WritableVolume {
     try convert {
       if client.dialect == .linux {
         let stat = try client.getattr(node(id).fid)
-        guard stat.mode & NinePL.typeMask != NinePL.typeDirectory else { throw FsFailure(.invalid) }
+        guard stat.mode & NinePL.typeMask == NinePL.typeRegular else { throw FsFailure(.invalid) }
         try client.setattrSize(node(id).fid, size: size)
       } else {
         let stat = try client.stat(node(id).fid)
-        guard stat.mode & NineP.dmDir == 0 else { throw FsFailure(.invalid) }
+        guard stat.mode & NineP.dmDir == 0, stat.mode & NineP.dmSymlink == 0 else {
+          throw FsFailure(.invalid)
+        }
         try client.wstat(node(id).fid, stat: .resizeOnly(to: size))
       }
       wrote = true
@@ -436,8 +509,8 @@ public final class NinePVolume: WritableVolume {
         !name.contains(0x2f), name != [46], name != [46, 46]
       else { throw FsFailure(.invalid) }
       let base = try node(parent)
-      let (_, baseDirectory, _) = try directoryTarget(parent, name: base.name)
-      guard baseDirectory else { throw FsFailure(.notDirectory) }
+      let (_, baseType, _) = try directoryTarget(parent, name: base.name)
+      guard baseType == .directory else { throw FsFailure(.notDirectory) }
       do {
         _ = try lookup(parent: parent, name: name)
         throw FsFailure(.exists)
@@ -491,10 +564,26 @@ public final class NinePVolume: WritableVolume {
   public func remove(parent: UInt64, name: [UInt8]) throws {
     try convert {
       let id = try lookup(parent: parent, name: name)
-      let target = try node(id)
-      try client.remove(target.fid)
-      nodes.removeValue(forKey: id)
-      if target.qid.path != 0 { idsByPath.removeValue(forKey: target.qid.path) }
+      if client.dialect == .linux {
+        // Tunlinkat names the exact directory entry. Tremove would instead
+        // remove whichever path the object's canonical fid was first walked
+        // through, which is observable and wrong for a hard-linked file.
+        // The canonical object fid survives unlinkat, so an already known
+        // A.5 node remains usable after its last name disappears.
+        let (_, type, _) = try directoryTarget(id, name: node(id).name)
+        try client.unlinkat(from: node(parent).fid, name: name, directoryTarget: type == .directory)
+      } else {
+        // Base 9P has only Tremove, which acts on a fid's path. Reacquire
+        // the fid of the exact requested link and remove that fid; the
+        // canonical object fid remains open, preserving access to an
+        // already named node even when this was its last link.
+        let exact = try pathFid(parent: parent, name: name)
+        // Tremove is also a clunk: the server consumes the exact path fid
+        // whether removal succeeds or answers an error. Sending a second
+        // clunk would misuse the fid namespace.
+        try client.remove(exact)
+      }
+      forgetPath(id: id, parent: parent, name: name)
       directoryCache[parent] = nil
       wrote = true
       dirtyDirectories.insert(parent)
@@ -516,6 +605,7 @@ public final class NinePVolume: WritableVolume {
         throw FsFailure(.unsupported)
       }
       let id = try lookup(parent: parent, name: name)
+      var displaced: UInt64?
       if let existing = try? lookup(parent: destination, name: newName) {
         if existing == id { return }
         if mode == .noReplace { throw FsFailure(.exists) }
@@ -525,23 +615,33 @@ public final class NinePVolume: WritableVolume {
           // to the destination, so replace cannot be emulated atomically.
           throw FsFailure(.unsupported)
         }
+        displaced = existing
       } else if client.dialect != .linux, mode == .replace {
         throw FsFailure(.unsupported)
       }
       if client.dialect == .linux {
-        if parent == destination {
-          try client.rename(fid: node(id).fid, into: node(destination).fid, name: newName)
-        } else {
-          try client.renameat(
-            from: node(parent).fid, name: name, to: node(destination).fid, newName: newName)
-        }
+        // Renameat names the exact source link in both the same-directory
+        // and cross-directory cases. Trename starts from the object fid,
+        // which for a hard-linked file may have been walked through another
+        // name and would rename the wrong directory entry.
+        try client.renameat(
+          from: node(parent).fid, name: name, to: node(destination).fid, newName: newName)
       } else {
-        // Base 9P expresses rename as wstat of the final component. The
-        // operation is executed by the file server as one metadata operation;
-        // there is no client-side copy/remove partial-change window.
-        try client.wstat(node(id).fid, stat: .renameOnly(to: newName))
+        // Base 9P expresses rename as wstat of the final component. Use the
+        // exact source path fid for the same hard-link reason, then close
+        // that temporary fid; the operation itself is one server metadata
+        // transaction, never a client-side copy/remove window.
+        let exact = try pathFid(parent: parent, name: name)
+        do {
+          try client.wstat(exact, stat: .renameOnly(to: newName))
+          try client.clunk(exact)
+        } catch {
+          try? client.clunk(exact)
+          throw error
+        }
       }
-      nodes[id]?.name = newName
+      if let displaced { forgetPath(id: displaced, parent: destination, name: newName) }
+      replacePath(id: id, parent: parent, name: name, destination: destination, newName: newName)
       directoryCache[parent] = nil
       directoryCache[destination] = nil
       wrote = true
@@ -589,6 +689,8 @@ public final class NinePVolume: WritableVolume {
         guard failure.status == .notFound else { throw failure }
       }
       try client.link(source.fid, into: destination.fid, name: name)
+      let alias = NodePath(parent: directory, name: name)
+      if nodes[id]?.paths.contains(alias) == false { nodes[id]?.paths.append(alias) }
       directoryCache[directory] = nil
       wrote = true
       dirtyDirectories.insert(directory)

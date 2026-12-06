@@ -262,6 +262,42 @@ public enum FirmwareExit {
         writer: writer)
     }
 
+    /// Prove that this machine's protected TCG transport and TPM-capability
+    /// evidence answer before platform admission.
+    ///
+    /// This is the UEFI root-of-trust row of section 5.2, deliberately separate
+    /// from the rollback counter and protected-slot objects that the same root
+    /// must also provide. A machine with a working TPM but missing or wrongly
+    /// provisioned slot storage must therefore refuse as missing sealed storage,
+    /// not as though it had no protected root at all.
+    @available(macOS 26, *)
+    @unsafe public func protectedRootOfTrustEvidence() -> Bool {
+      guard let locate else { return false }
+      return FirmwareTCG.open(locate) != nil
+    }
+
+    /// Prove that the exact pinned protected-slot object answers a complete
+    /// authorized read before platform admission.
+    ///
+    /// Section 5.2's sealed-storage row is evidence about the object tarboot
+    /// will use, not merely about a TPM transport that started. The read is
+    /// non-mutating and happens while boot services and the protected TPM
+    /// transport are live. It intentionally does not require the bytes to be a
+    /// valid selection state: malformed state is the later protected-slot
+    /// refusal, while this admission row establishes that sealed storage itself
+    /// exists and answers under the provisioned authorization.
+    @available(macOS 26, *)
+    @unsafe public func protectedSlotStorageEvidence(
+      index: UInt32, name: UnsafeRawBufferPointer, authorization: UnsafeRawBufferPointer
+    ) -> Bool {
+      guard let locate, let tcg = FirmwareTCG.open(locate),
+        var backend = FirmwareProtectedSlotStore(
+          tcg: tcg, index: index, name: name, authorization: authorization)
+      else { return false }
+      var sample = InlineArray<16, UInt8>(repeating: 0)
+      return backend.read(into: &sample)
+    }
+
     /// Open the provisioned TPM protected-slot variable as canonical typed
     /// slot state. `index`, its public-area `name` and authorization are
     /// installation policy, never boot-set input. Use the returned store only

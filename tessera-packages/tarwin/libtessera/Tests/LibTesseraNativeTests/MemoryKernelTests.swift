@@ -56,10 +56,17 @@ final class MemoryKernel: MemoryCallContext {
     let addressIndex = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
     addressIndex.initialize(to: UserAddressSpaceIndex())
     held.append(UnsafeMutableRawPointer(addressIndex))
+    // Page frame 5 is the harness's device MMIO frame. The bitmap is real
+    // object-space state: only frames marked physical can back a physical
+    // Memory object.
+    let physicalWord = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    physicalWord.initialize(to: 1 << 5)
+    held.append(UnsafeMutableRawPointer(physicalWord))
+    let physicalMemory = UnsafeBufferPointer(start: physicalWord, count: 1)
     let objects = MemoryObjectSpace(
       objects: slab(MemoryObjectRecord.self, 8), entries: slab(MemoryObjectPage.self, 8 * pages),
       pages: slab(MemoryPageSlot.self, pages), bytes: bytes, index: memoryIndex,
-      pageCapacity: pages, pageSize: Int(pageSize))!
+      pageCapacity: pages, pageSize: Int(pageSize), physicalMemory: physicalMemory)!
     let address = UserAddressSpace(
       mappings: slab(MappingRecord.self, 16), reservations: slab(ReservationRecord.self, 4),
       index: addressIndex, architecture: .x64, userBits: 47)!
@@ -102,6 +109,20 @@ final class MemoryKernel: MemoryCallContext {
     }
     names[name] = header.pointee.koid
     return Handle(raw: name)
+  }
+
+  /// A device-backed Memory object and its object-space identity. Drivers do
+  /// not create MMIO through `memoryCreate`; the device service hands them an
+  /// object the kernel has already bound to physical memory. The harness
+  /// installs that same kernel state directly so the public cache-policy call
+  /// can be exercised through the production decoder.
+  func makeDeviceMemory() -> (handle: Handle, object: MemoryObjectHandle)? {
+    guard let object = memory.objects.create(
+      kind: .physical, pages: 1, physicalBase: 5 * pageSize, physicalUse: .mmioRange),
+      let minted = mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
+      memory.bind(koid: minted.koid, object: object, options: 0)
+    else { return nil }
+    return (Handle(raw: minted.handle), object)
   }
 
   /// The kernel's own `Object.info` record for a memory object.
@@ -299,8 +320,109 @@ private final class StartupFixture {
       pattern.withUnsafeBytes { raw in
         failure { try tessera.memoryWrite(memory, offset: 2 * pageSize - 8, in: raw) }
       } != nil)
-    // A size that is not whole pages is not a memory object.
+    // A size that is not whole pages is not a memory object. It cannot be
+    // one on any Tarwin target, so the refusal is local.
+    let entries = kernel.entries
     #expect(failure { try tessera.memoryCreate(size: pageSize + 1) }?.code == .invalidArgument)
+    #expect(kernel.entries == entries)
+  }
+}
+
+@Test func impossibleMemoryShapesAreRefusedBeforeEnteringTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let entries = kernel.entries
+    let invalid = Handle.invalid
+
+    #expect(failure { try tessera.memoryCreate(size: 1) }?.code == .invalidArgument)
+    #expect(
+      failure { try tessera.memoryCreate(size: pageSize, options: MemoryOptions(rawValue: 1 << 15)) }?
+        .code == .invalidArgument)
+    #expect(failure { try tessera.memoryResize(invalid, size: 1) }?.code == .invalidArgument)
+    #expect(
+      failure { try tessera.memorySlice(invalid, offset: 1, length: pageSize) }?.code
+        == .invalidArgument)
+    #expect(
+      failure { try tessera.memorySlice(invalid, offset: 0, length: 0) }?.code == .invalidArgument)
+    #expect(
+      failure { try tessera.memorySlice(invalid, offset: 0, length: 1) }?.code == .invalidArgument)
+
+    for protection in [Protection(rawValue: 2), Protection(rawValue: 4), Protection(rawValue: 8)] {
+      #expect(
+        failure {
+          try tessera.memoryMap(
+            invalid, offset: 0, length: pageSize, protection: protection, hint: mappingFloor)
+        }?.code == .invalidArgument)
+      #expect(
+        failure { try tessera.memoryProtect(base: mappingFloor, length: pageSize, protection: protection) }?
+          .code == .invalidArgument)
+    }
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          invalid, offset: 1, length: pageSize, protection: .read, hint: mappingFloor)
+      }?.code == .invalidArgument)
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          invalid, offset: 0, length: pageSize + 1, protection: .read, hint: mappingFloor)
+      }?.code == .invalidArgument)
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          invalid, offset: 0, length: pageSize, protection: .read,
+          options: MapOptions(rawValue: 1 << 15), hint: mappingFloor)
+      }?.code == .invalidArgument)
+    // A fixed mapping cannot start half-way through a page. A dynamic hint is
+    // different: it is only the lowest byte the caller accepts, so the kernel
+    // rounds the search floor up to a page.
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          invalid, offset: 0, length: pageSize, protection: .read,
+          options: .fixed, hint: mappingFloor + 1)
+      }?.code == .invalidArgument)
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          invalid, offset: 0, length: pageSize, protection: .read,
+          options: .fixed, hint: UInt64.max - pageSize + 1)
+      }?.code == .invalidArgument)
+
+    #expect(failure { try tessera.memoryUnmap(base: 1, length: pageSize) }?.code == .invalidArgument)
+    #expect(failure { try tessera.memoryUnmap(base: 0, length: 0) }?.code == .invalidArgument)
+    #expect(failure { try tessera.memoryCommit(base: 1, length: pageSize) }?.code == .invalidArgument)
+    #expect(failure { try tessera.memoryDecommit(base: 0, length: pageSize + 1) }?.code == .invalidArgument)
+    #expect(failure { try tessera.memoryReserve(length: 1, alignment: pageSize) }?.code == .invalidArgument)
+    #expect(
+      failure { try tessera.memoryReserve(length: pageSize, alignment: 2048) }?.code
+        == .invalidArgument)
+    #expect(
+      failure { try tessera.memoryReserve(length: pageSize, alignment: 3 * pageSize) }?.code
+        == .invalidArgument)
+    #expect(
+      failure { try tessera.memoryReserve(length: pageSize, alignment: pageSize, hint: UInt64.max) }?
+        .code == .invalidArgument)
+
+    #expect(kernel.entries == entries)
+
+    // Writable-executable requests are not part of that local shape check:
+    // the kernel owns the entitlement refusal and its audit reference even
+    // when the handle is invalid. The entry count moving here is the LT-069
+    // boundary being preserved.
+    #expect(
+      failure {
+        try tessera.memoryMap(
+          invalid, offset: 0, length: pageSize, protection: [.read, .write, .execute],
+          hint: mappingFloor)
+      }?.code == .notEntitled)
+    #expect(
+      failure {
+        try tessera.memoryProtect(
+          base: mappingFloor, length: pageSize, protection: [.read, .write, .execute])
+      }?.code == .notEntitled)
+    #expect(kernel.entries == entries + 2)
   }
 }
 
@@ -725,11 +847,23 @@ private final class StartupFixture {
     try withUnsafeMutableBytes(of: &got) { try tessera.memoryRead(cache, offset: 0, out: $0) }
     #expect(got == 0xABCD)
 
-    // The cache policy is a driver's to set, and only device memory takes
-    // anything but the cached policy.
+    // Cache policy is a driver's operation. Ordinary memory may use the
+    // write-back and write-combining policies; the two device-memory forms
+    // remain the kernel's object-kind judgment rather than a client-side
+    // pre-refusal.
     #expect(failure { try tessera.memorySetCachePolicy(growing, policy: .cached) }?.code == .notEntitled)
     kernel.entitlements = TarwinEntitlement.driver
     try tessera.memorySetCachePolicy(growing, policy: .cached)
-    #expect(failure { try tessera.memorySetCachePolicy(growing, policy: .uncached) } != nil)
+    try tessera.memorySetCachePolicy(growing, policy: .writeCombining)
+    #expect(
+      failure { try tessera.memorySetCachePolicy(growing, policy: .uncached) }?.code == .badState)
+    #expect(
+      failure { try tessera.memorySetCachePolicy(growing, policy: .device) }?.code == .badState)
+
+    let device = try #require(kernel.makeDeviceMemory())
+    try tessera.memorySetCachePolicy(device.handle, policy: .uncached)
+    #expect(kernel.memory.objects.info(device.object)?.cachePolicy == .uncached)
+    try tessera.memorySetCachePolicy(device.handle, policy: .device)
+    #expect(kernel.memory.objects.info(device.object)?.cachePolicy == .device)
   }
 }

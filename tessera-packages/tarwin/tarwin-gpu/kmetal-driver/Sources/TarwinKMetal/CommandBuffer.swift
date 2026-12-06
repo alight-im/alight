@@ -610,14 +610,21 @@ public struct KMetalCommandSlot {
 /// private copy; nothing executes because bytes were written (section 22.8
 /// rule 1).
 ///
+/// A ``KMetalExecutionEngine`` submission counts an execution lease on the
+/// committed buffer. Every finish overload refuses while that lease exists,
+/// so object memory cannot drain behind a device merely because a family
+/// called finish early; the lease ends only after exact terminal ownership.
+///
 /// Submission is explicit: `commit` revalidates every named buffer and
 /// pipeline against the live context and epoch, counts one use of each object
 /// a command names, and freezes the buffer. The family executor publishes the
-/// frozen commands to its device and calls `finish` when exactly that work
-/// completed or was discarded, ending each use it counted, so a buffer or
-/// pipeline closed meanwhile releases its memory only when the device no
-/// longer names it (section 22.6 rule 1). A command buffer that is never
-/// committed holds no use and its destruction releases nothing.
+/// frozen commands to its device only through execution ownership such as
+/// ``KMetalExecutionEngine`` and calls `finish` only after that ownership is
+/// terminally drained and its exact buffer lease is released. Finishing ends
+/// each use commit counted, so a buffer or pipeline closed meanwhile releases
+/// its memory only when the device no longer names it (section 22.6 rule 1).
+/// A command buffer that is never committed holds no use and its destruction
+/// releases nothing.
 ///
 /// The storage is caller-owned and fixed; encoding a command past its
 /// capacity is a refusal, never a reallocation.
@@ -633,6 +640,25 @@ public struct KMetalCommandBuffer: ~Copyable {
   public private(set) var committed = false
   /// The executor reported the batch completed or discarded.
   public private(set) var finished = false
+  /// Execution-engine references admitted but not yet terminally released.
+  /// A family cannot end object uses while one of these references exists.
+  internal var executionUses = 0
+
+  /// Identity of the caller-owned record storage, stable for one buffer even
+  /// when the noncopyable buffer value itself moves.
+  internal var storageIdentity: UInt64 {
+    UInt64(UInt(bitPattern: slots.baseAddress!))
+  }
+
+  internal mutating func beginExecutionUse() -> Bool {
+    guard executionUses == 0 else { return false }
+    executionUses = 1
+    return true
+  }
+
+  internal mutating func endExecutionUse() {
+    if executionUses != 0 { executionUses -= 1 }
+  }
 
   /// Start a command buffer in a live context. nil when the context takes no
   /// work or the storage is empty or already used. Each encoding operation
@@ -2331,7 +2357,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   /// before, or contains a dispatch, draw or texture work; such a batch must
   /// finish through the form accounting for every object it names.
   public mutating func finish(buffers: inout KMetalBufferTable) -> Bool {
-    guard committed, !finished, !recordsPipelineWork(), !recordsTextureWork(),
+    guard committed, !finished, executionUses == 0, !recordsPipelineWork(), !recordsTextureWork(),
       !recordsVideoWork()
     else { return false }
     finished = true
@@ -2348,7 +2374,8 @@ public struct KMetalCommandBuffer: ~Copyable {
   public mutating func finish(
     buffers: inout KMetalBufferTable, pipelines: inout KMetalPipelineTable
   ) -> Bool {
-    guard committed, !finished, !recordsTextureWork(), !recordsVideoWork() else { return false }
+    guard committed, !finished, executionUses == 0, !recordsTextureWork(), !recordsVideoWork()
+    else { return false }
     finished = true
     for index in 0..<count {
       let slot = slots[index]
@@ -2364,7 +2391,8 @@ public struct KMetalCommandBuffer: ~Copyable {
   public mutating func finish(
     buffers: inout KMetalBufferTable, textures: inout KMetalTextureTable
   ) -> Bool {
-    guard committed, !finished, !recordsPipelineWork(), !recordsVideoWork() else { return false }
+    guard committed, !finished, executionUses == 0, !recordsPipelineWork(), !recordsVideoWork()
+    else { return false }
     finished = true
     for index in 0..<count {
       let slot = slots[index]
@@ -2381,7 +2409,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     buffers: inout KMetalBufferTable, textures: inout KMetalTextureTable,
     pipelines: inout KMetalPipelineTable
   ) -> Bool {
-    guard committed, !finished, !recordsVideoWork() else { return false }
+    guard committed, !finished, executionUses == 0, !recordsVideoWork() else { return false }
     finished = true
     for index in 0..<count {
       let slot = slots[index]
@@ -2401,7 +2429,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     buffers: inout KMetalBufferTable, textures: inout KMetalTextureTable,
     pipelines: inout KMetalPipelineTable, sessions: inout KMetalVideoSessionTable
   ) -> Bool {
-    guard committed, !finished else { return false }
+    guard committed, !finished, executionUses == 0 else { return false }
     finished = true
     for index in 0..<count {
       let slot = slots[index]

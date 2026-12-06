@@ -16,7 +16,7 @@ enum TarbootPlatformAdmissionGuide {
         """#)
 
         DocText(#"""
-        This distinction matters because section 5.2 has independent rows. A TPM transport that starts is not yet proof that the pinned rollback counter exists or that protected-slot storage answers. A device-tree node that names a secure element is not proof that the element implements the counters Tarwin needs. tarboot reads the exact objects before issuing the platform token, so later slot and rollback code is not the first discovery of missing mandatory hardware capability.
+        This distinction matters because section 5.2 has independent rows. A TPM transport that starts is not yet proof that the pinned rollback counter exists or that protected-slot storage answers. On UEFI the protected-root row is therefore the answering protected TCG transport itself, while the sealed-storage row is a complete non-mutating read of the exact pinned protected-slot object under its provisioned authorization. Opening a store object is not evidence: it copies policy parameters, but the object may never have existed in the TPM. A device-tree node that names a secure element is not proof that the element implements the counters Tarwin needs. tarboot reads the exact objects before issuing the platform token, so later slot and rollback code is not the first discovery of missing mandatory hardware capability.
         """#)
 
         DocText("Processor inventory").docHeading(1).tocID("processor-inventory")
@@ -50,13 +50,13 @@ enum TarbootPlatformAdmissionGuide {
         """#)
 
         DocText(#"""
-        Absence is never a passing zero. Missing storage discovery becomes zero bytes or zero version evidence and fails exactly. Missing root-of-trust rows are independent boolean evidence and fail as their own cases. A failed or partial TPM entropy draw clears the whole candidate seed and fails the entropy row rather than letting firmware substitute an unproven RNG stream. DMA isolation evidence is generation evidence as well as coverage evidence: an IORT mapping whose destination is an SMMUv1/v2 node is not the mandatory SMMUv3, even when it covers every requester. Higher versions pass by ordering rather than by equality to the current floor.
+        Absence is never a passing zero. Missing storage discovery becomes zero bytes or zero version evidence and fails exactly. Missing root-of-trust rows are independent boolean evidence and fail as their own cases: a machine with a working TPM but a missing, wrongly named, wrong-sized or unreadable protected-slot object has a protected root yet refuses `sealedStorageMissing`. The evidence read does not require those bytes to decode as a valid selection state; malformed selection contents are a later protected-slot refusal, while admission proves that sealed storage itself exists and answers. A failed or partial TPM entropy draw clears the whole candidate seed and fails the entropy row rather than letting firmware substitute an unproven RNG stream. DMA isolation evidence is generation evidence as well as coverage evidence: an IORT mapping whose destination is an SMMUv1/v2 node is not the mandatory SMMUv3, even when it covers every requester. Higher versions pass by ordering rather than by equality to the current floor.
         """#)
 
         DocText("Testing expectations").docHeading(1).tocID("testing")
 
         DocText(#"""
-        Admission tests must damage evidence and observe behavior. They should not duplicate the rule table as a set of constants. Useful tests pair every rejected row with its exact refusal, prove precedence when several rows are missing, compare the boolean compatibility API with typed evidence, exercise the processor intersection at the complete 4,096-processor boundary, and prove boot entropy comes from TPM commands even when no UEFI RNG protocol exists. Machine tests should additionally prove that the UEFI and raw forms produce the same admission decision for equivalent normalized evidence.
+        Admission tests must damage evidence and observe behavior. They should not duplicate the rule table as a set of constants. Useful tests pair every rejected row with its exact refusal, prove precedence when several rows are missing, compare the boolean compatibility API with typed evidence, exercise the processor intersection at the complete 4,096-processor boundary, prove boot entropy comes from TPM commands even when no UEFI RNG protocol exists, and prove UEFI root-of-trust evidence survives a failed protected-slot read while sealed-storage evidence does not. Machine tests should additionally prove that the UEFI and raw forms produce the same admission decision for equivalent normalized evidence.
         """#)
     }
 }
