@@ -1,0 +1,45 @@
+import DocKit
+
+/// Conceptual guide to composing the probe provider into a kernel.
+@DocPage(title: "Tarwin probe kernel integration", path: "tarwin/probes/kernel-integration")
+enum ProbeKernelIntegrationGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Probe kernel integration is a lifetime composition, not merely a system-call registration. The signed image, its hook publication, its pinned map memory and its Probe object capability must have exactly one lifetime edge: the probe is visible only after attachment succeeds, it remains executable while any handle or in-flight hit owns it, it disappears from the hook immediately when the object is destroyed, and its text and map pins are released only after every running hit has drained.
+        """#)
+
+        DocText("Composition pieces").docHeading(1).tocID("composition-pieces")
+
+        DocText(#"""
+        `KernelProbeSpace` owns fixed slabs for Probe object headers, attachment records, image storage, dispatcher-loaded images, map bindings, locks and owner cells. Nothing is allocated during attach or detach. `KernelProbeContext` decodes the seven-word `Probe.attach` call, copies the image-plus-signature wire once, resolves the Probe resource and Memory-object map handles, and publishes the object handle only after all authority, manifest, verification, pinning and hook-publication steps succeed.
+        """#)
+
+        DocText(#"""
+        `ProbeKernelMachine` is the production machine adapter. It forwards every ordinary `CallMachine` and `ProbeCallMachine` operation to the kernel's base machine, but routes object destruction first to `KernelProbeSpace.destroy`. That route only queues the object because destruction can happen beneath handle-table, process-teardown or object-layer locks. A composition must not hand-edit this rule into an unrelated machine implementation; using the adapter keeps the Probe lifetime edge total and testable.
+        """#)
+
+        DocText(#"""
+        `ProbeLifecycleProvider` wraps the composed object or handle provider chain. The wrapped provider still owns call routing, authority and results. After each invocation returns, the wrapper performs one settle and reclaim round outside the handle-table locks. The fast path is two atomic checks when no probe is pending or retired, so ordinary system calls do not scan probe history. `ProbeKernelMaintenance` exposes the same round for the timer tick or an idle CPU.
+        """#)
+
+        DocText("Destruction protocol").docHeading(1).tocID("destruction-protocol")
+
+        DocText(#"""
+        The destruction hook never unseals text or unpins maps directly. It marks the Probe object dead and links it to fixed work storage. Settlement unpublishes the image from its hook first. If a hit registered before unpublishing is still inside, the object remains queued and the image stays sealed with every map pinned. When the hit count reaches zero, settlement unseals text, deinitializes each exact map owner, unpins its token and retires the slot. Reclaim returns retired slots only after the object-space read epoch proves readers are gone.
+        """#)
+
+        DocText(#"""
+        This is the ordering required by the no-loadable-module rule: authority cannot outlive the capability, yet executable memory can never vanish under a running hit. A double close, wrong object kind, wrong koid or ordinary non-last close does not detach. A duplicated or transferred Probe handle extends lifetime exactly through the generic capability rules.
+        """#)
+
+        DocText("Required kernel wiring").docHeading(1).tocID("required-kernel-wiring")
+
+        DocText(#"""
+        A complete kernel composition constructs the hook directory and dispatcher at boot, registers the kernel-wide observation sites, creates and seals the Probe resource registration, builds fixed probe-space and verifier storage, adapts the verified backing through `VerifiedProbeMachine`, then uses `ProbeKernelMachine` as the system-call machine and `ProbeLifecycleProvider` around the provider chain. The architecture port supplies the current-helper-frame symbol, maps the helper vector, performs instruction-fetch synchronization and resumes probe traps through the dispatcher.
+        """#)
+
+        DocText(#"""
+        Probes must not be attached when the per-CPU retired-instruction meter is absent: the static bound would have no run-time enforcement. Network and trace services receive the Probe resource according to system policy and attach packet, endpoint and observer probes through the same signed path. Until those composition rows are present in a booted kernel image, package and hosted evidence remains partial rather than section 27 completion.
+        """#)
+    }
+}

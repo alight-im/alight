@@ -1,0 +1,52 @@
+import DocKit
+
+/// Conceptual guide to native launch transport and the kernel diagnostics
+/// rings exposed through the system-call layer.
+@DocPage(title: "Tarwin launch and diagnostics", path: "tarwin/syscall/launch-diagnostics")
+enum LaunchDiagnosticsGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Launch and diagnostics are opposite directions across the same boundary. Launch moves carefully narrowed authority from a parent through a privileged Launcher into a child. Diagnostics moves carefully bounded evidence out of kernel execution into pinned user-readable rings. Both are fixed-memory transports: neither may allocate proportionally to hostile input, retain arbitrary object references, or turn a full queue into implicit global backpressure.
+        """#)
+
+        DocText("Launch as a capability transaction").docHeading(1).tocID("launch")
+
+        DocText(#"""
+        `Process.launch` does not create a process directly. It validates the executable, optional job and startup entries, copies the bounded entry list into a launch record, reserves exactly one completion and moves the startup capabilities out of the parent's table. The executable must have Read and Execute, a selected job Manage and the argument memory Read. Ordinary startup entries carry the rights mask that will narrow the child's handle. The operation fails before queueing if any proof or reservation cannot be made, so a queued request is a self-contained transaction.
+        """#)
+
+        DocText(#"""
+        The Launch resource is service authority. `Launch.next` proves that authority, takes the oldest queued request and installs its moved capabilities into the Launcher's table. The wire request has a fixed 128-byte header followed by at most 259 sixteen-byte startup entries. Requiring the caller's output capacity to cover the largest request is deliberate: the Launcher cannot meaningfully process a truncated authority transfer, and partial capability delivery would create recovery states the ABI does not define.
+        """#)
+
+        DocText(#"""
+        `Launch.complete` finishes the transaction. Success moves the child process handle and the parent's end of the private channel out of the Launcher's table and into the parent's table, narrowing the process handle to Wait, Inspect, Manage and Duplicate. Error completion moves no success handles. Cancellation, a dead parent, a closed completion port and a full parent table are distinct implementation outcomes, but no outcome may duplicate or leak the moved grants. A generationed launch id prevents an old answer from being applied to a reused record.
+        """#)
+
+        DocText("Kernel diagnostics rings").docHeading(1).tocID("diagnostics-rings")
+
+        DocText(#"""
+        `KernelDiagnosticsSpace` owns pinned page-aligned log, trace and enable-bitmap regions. The log ring is the kernel's global Tarwin User Log format; the trace ring is divided into fixed per-CPU slabs of the Tarwin User Trace Ring format. Region geometry is validated at construction and the memory is zeroed once. Readers do not synchronize with writers through locks: published cursors are atomically ordered evidence and unconsumed records are never overwritten.
+        """#)
+
+        DocText(#"""
+        `Log.write` validates severity, message length and source identity, serializes kernel ring writes, preserves user-cursor read positions and wakes the log service when one is registered. A full ring is not an error hidden from user mode: the completed write result reports the bytes that could not be retained. The logger service is deliberately outside the ring layer so the syscall path remains bounded and does not inherit service backpressure.
+        """#)
+
+        DocText(#"""
+        `Trace.enter` and `Trace.leave` are gated by the per-CPU enable bitmap. An enabled event validates its kind, name and argument shape, writes the fixed 272-byte TUTR slot when the CPU slab has room and otherwise increments that slab's loss counter. Instant events may carry a name without a duration; begin/end pairing is validated at write time. User trace-ring Memory object creation, mapping and thread association remain composition responsibilities above this kernel ring implementation.
+        """#)
+
+        DocText("Panic, debugger and release composition").docHeading(1).tocID("remaining-composition")
+
+        DocText(#"""
+        Panic capture, dump writing and debugger transport are intentionally separable. Kernel code records panic evidence and stops processors through the platform composition; the dump writer and debugger stub consume that evidence without making ordinary system calls depend on their availability. Network transport, NMI stop routing and release-image exclusion are integration policy, not optional add-ons in a production image. Their absence must be visible as composition evidence rather than inferred from the presence of ring primitives.
+        """#)
+
+        DocText("Evidence").docHeading(1).tocID("evidence")
+
+        DocText(#"""
+        Host tests cover launch validation, FIFO ordering, generation reuse, completion ownership, ring geometry, loss accounting, cursor preservation and enable filtering. The remaining high-value evidence is end-to-end: a real Launcher consuming `Process.launch`, a booted diagnostics service draining rings, and a target debugger/dump composition proving that failure paths retain evidence without deadlocking kernel execution.
+        """#)
+    }
+}

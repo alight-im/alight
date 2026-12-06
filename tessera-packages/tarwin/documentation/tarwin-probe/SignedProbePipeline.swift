@@ -1,0 +1,49 @@
+import DocKit
+
+/// Conceptual guide to the signed-probe compiler and artifact pipeline.
+@DocPage(title: "Tarwin signed probe pipeline", path: "tarwin/probes/signed-pipeline")
+enum SignedProbePipeline {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        A Tarwin probe is not a loadable module in the ordinary operating-system sense. It is one Embedded Swift module whose reachable control flow has been statically verified, whose native text is linked into a relocation-free canonical image, and whose exact image bytes are authenticated by the device key in the probe role. The compile service, the canonical artifact and the kernel attach path are one evidence chain: a kernel may execute only the bytes that were verified, bound, signed and parsed as the same immutable object.
+        """#)
+
+        DocText("Pipeline").docHeading(1).tocID("pipeline")
+
+        DocText(#"""
+        The pipeline begins with `probeCompilerArguments` and `ProbeKit.swift`. The author writes `probe(_:) -> ProbeVerdict`; the kit exposes only word-valued helper calls, so probe source never names a kernel pointer. The compiler is invoked under the target's kernel code model: no red zone, no floating-point or vector registers, strict concurrency checking and the architecture's forward-edge and backward-edge hardening flags.
+        """#)
+
+        DocText(#"""
+        `ProbeFrontend` reads the LLVM module printed for that compilation rather than trusting source syntax or machine code. Only code reachable from `tarwin_probe_entry` is judged. The front end proves reducible control flow, counted-loop bounds, scalar ranges, bounded stack and constant memory, whole-lane context access and the exact helper operations permitted at the declared hook. Inline assembly, target intrinsics, indirect calls, recursion, allocation, reference counting, atomics, vectors, floating point, integer-pointer conversion and unresolved symbols are outside the profile.
+        """#)
+
+        DocText(#"""
+        `ProbeAnalysis` re-analyses the canonical postorder term evidence and enforces the worst-case instruction bound. This evidence is not authority by itself: the compile service binds a SHA-256 compile-input digest to the evidence prefix, hook family and identifier, architecture, train, hardening word, ordered map shapes, entry offset and every native-code byte. The binding prevents one verified analysis from being paired with different text inside the service. It does not replace kernel authentication.
+        """#)
+
+        DocText(#"""
+        `ProbeLink` links the compiler's relocatable object itself. The image text begins with an architecture-correct entry veneer and the seven helper-vector stubs, then contains only sections reached from the entry. Padding is trap instructions, writable or thread-local sections are refused, absolute and load-address-dependent relocations are refused, and the architecture audit proves landing pads and, where the machine model requires it, return-address authentication from the emitted bytes rather than from flag names.
+        """#)
+
+        DocText("Canonical image and signature").docHeading(1).tocID("canonical-image-and-signature")
+
+        DocText(#"""
+        The canonical container is an ELF64 `ET_DYN` image with exactly one aligned read/execute text load, the `.text`, `.tarwin.probe` and `.shstrtab` sections in canonical order, canonical zero padding and no trailing bytes. There is no dynamic loader semantics, no writable probe state in the image and no executable zero-fill. The signed manifest carries the exact hook family and nonzero train-private hook-point identifier, target architecture, train, hardening word, worst-case cost and ordered fixed-capacity map shapes.
+        """#)
+
+        DocText(#"""
+        Device-key authentication is a detached hybrid signature: the Ed25519 signature followed by the ML-DSA-65 signature, with no header or chain. Both halves sign the domain-separated input `Tarwin probe image v1`, a NUL separator, the exact image length and every immutable image byte. Private keys remain behind keyring or secure-element signing operations. The compile service never represents private key bytes as compiler data.
+        """#)
+
+        DocText(#"""
+        `buildAndSignProbe` is the complete source-to-artifact operation: verify the module once, compile the same source to native code, link it, write canonical evidence, bind that evidence to the exact bytes and compile facts, emit the canonical ELF and invoke the two signing operations. No partial success is published if evidence production, binding, image emission or either key operation fails. `buildAndSignProbeWithKeyring` is the production-shaped key-custody adapter; `tarwin-probe-build --signed-output` is host and offline development evidence using a 32-byte seed moved into a temporary keyring.
+        """#)
+
+        DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
+
+        DocText(#"""
+        Host compilation proves the compiler, verifier, linker, canonical artifact and signing composition. It does not prove that a booted kernel has a compile service, a provisioned device key, an instruction meter or a hook site wired into production paths. Those are kernel-integration obligations. A signed image is also not proof of correct compilation in the mathematical sense; it is exact evidence binding under Tarwin's trusted compiler boundary. The kernel still parses only authenticated bytes, rechecks target, train, hardening, hook and map facts, and executes under the verified cost and sandbox.
+        """#)
+    }
+}

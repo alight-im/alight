@@ -8,7 +8,7 @@ import Testing
   #expect(!RvIMSIC.identityValid(2048))
   #expect(RvIMSIC.message(identity: 511) == 511)
   #expect(RvIMSIC.message(identity: 0) == nil)
-  #expect(RvIMSIC.topeiIdentity(UInt64(65) << 16) == 65)
+  #expect(RvIMSIC.topeiIdentity((UInt64(65) << 16) | 65) == 65)
   #expect(RvIMSIC.topeiIdentity(0) == nil)
   #expect(RvIMSIC.deliveryEnable == 1 && RvIMSIC.thresholdEnable == 0)
   #expect(RvIMSIC.indirectSelectValid(0x70))
@@ -16,6 +16,38 @@ import Testing
   #expect(RvIMSIC.indirectSelectValid(0xc0))
   #expect(!RvIMSIC.indirectSelectValid(0x71))
   #expect(!RvIMSIC.indirectSelectValid(0x100))
+}
+
+@Test func topeiClaimRefusesMalformedDuplicateOrReservedEvidence() {
+  // The architectural nonzero claim carries the same identity in bits
+  // 26:16 and 10:0. Reserved-high-bit noise, a missing priority copy and a
+  // priority/identity disagreement are controller malfunction evidence, not
+  // dispatchable interrupts.
+  #expect(RvIMSIC.topeiIdentity(UInt64(65) << 16) == nil)
+  #expect(RvIMSIC.topeiIdentity((UInt64(65) << 16) | 64) == nil)
+  #expect(RvIMSIC.topeiIdentity((UInt64(65) << 16) | 65 | (UInt64(1) << 15)) == nil)
+  #expect(RvIMSIC.topeiIdentity((UInt64(65) << 16) | 65 | (UInt64(1) << 27)) == nil)
+  #expect(RvIMSIC.topeiIdentity((UInt64(65) << 16) | 65 | (UInt64(1) << 63)) == nil)
+  #expect(RvIMSIC.topeiIdentity(65) == nil)
+  #expect(RvIMSIC.topeiIdentity((UInt64(2047) << 16) | 2047) == 2047)
+}
+
+@Test func topeiEncodeDecodeRoundTripsAcrossEveryImplementedIdentity() {
+  // This is an encoder/decoder parity proof over the complete architectural
+  // identity population, not a sample of constants. It also proves the
+  // decoder never accepts identity zero as a fabricated claim.
+  #expect(RvIMSIC.topeiValue(identity: 0) == nil)
+  #expect(RvIMSIC.topeiValue(identity: 2048) == nil)
+  var identity: UInt32 = 1
+  while identity <= 2047 {
+    let encoded = RvIMSIC.topeiValue(identity: identity)
+    #expect(encoded != nil)
+    if let encoded {
+      #expect(RvIMSIC.topeiIdentity(encoded) == identity)
+      #expect(RvIMSIC.topeiIdentity(encoded | 1 << 63) == nil)
+    }
+    identity += 1
+  }
 }
 
 @Test func imsicInterruptFileAddressesUseTheExactIndexLayout() {

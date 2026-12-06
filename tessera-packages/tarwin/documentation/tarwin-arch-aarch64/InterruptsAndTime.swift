@@ -1,0 +1,71 @@
+import DocKit
+
+/// Conceptual guide to aarch64 interrupt, timer and hardware-accounting surfaces.
+@DocPage(title: "aarch64 interrupts and time", path: "tarwin/arch-aarch64/interrupts-time")
+enum TarwinAarch64InterruptsTimeGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Tarwin treats the GICv3 CPU interface and architectural timer as machine contracts, not as device-driver conveniences. Interrupt identity, priority, group, trigger, routing, active state and completion are represented exactly because an incorrect interrupt acknowledgement can terminate the wrong device operation or lose a watchdog event. Likewise, the counter and timer registers are shared evidence used by scheduling, user timekeeping, power management and profiling; each surface names which architectural clock it reads.
+        """#)
+
+        DocText("GIC priority model").docHeading(1).tocID("gic-priority-model")
+
+        DocText(#"""
+        GIC priority bytes use their implemented high bits. Numerically lower values are higher priority and ICC_PMR masks priorities numerically greater than its value. The implementation width is read from the CPU interface and only canonical bytes are accepted; rounding a noncanonical byte would silently program a different priority on different silicon.
+        """#)
+
+        DocText(#"""
+        Tarwin's pseudo-NMI plan assigns watchdog evidence a higher priority than profiling, and both a higher priority than ordinary interrupts. Ordinary critical sections therefore mask through ICC_PMR rather than DAIF once the plan is installed. This is not a claim that the architecture has a true unmaskable NMI: it is a precise priority policy that keeps lockup and profiling evidence deliverable inside short ordinary-interrupt exclusion while still allowing full architectural masking at entry boundaries.
+        """#)
+
+        DocText("CPU-interface lifecycle").docHeading(1).tocID("cpu-interface-lifecycle")
+
+        DocText(#"""
+        Local CPU-interface initialization is fail-closed. The primitive enables system-register access, proves the implemented priority width, selects separate priority-drop and deactivation, clears exactly the active-priority registers that exist for that width, programs the binary point and priority mask, enables Group 1 and proves the readback. A CPU that cannot complete that sequence is unsupported interrupt hardware, not a partially usable controller.
+        """#)
+
+        DocText(#"""
+        Group-1 completion is split deliberately. Acknowledgement reads IAR, source quiescence and controller masking happen first, EOIR drops the running priority, and DIR performs deactivation only when the interrupt object is complete. Collapsing those operations would make a device interrupt look finished while its handler-owned work could still be in flight.
+        """#)
+
+        DocText("Wired interrupts, SGIs and LPIs").docHeading(1).tocID("wired-sgi-lpi")
+
+        DocText(#"""
+        Wired interrupt decoding preserves interrupt-parent and trigger evidence from firmware. SPIs, PPIs and private per-CPU interrupts have distinct register geometry even when their numeric interrupt identifiers look adjacent. Group assignment combines IGROUPR and IGRPMODR exactly and reports what the controller read back, because private-peripheral register banking makes a write-only assumption unsafe.
+        """#)
+
+        DocText(#"""
+        Kernel IPIs are architected SGIs with fixed meanings for reschedule, remote function call and stop. Their priority and target-list encoding are validated before one ICC_SGI1R write exists. Stop behavior is terminal and does not share ordering with an ordinary remote call merely because both travel through the same instruction.
+        """#)
+
+        DocText(#"""
+        LPI configuration and pending tables are indexed by architectural interrupt identifier arithmetic. ITS command encodings are width-checked against GITS_TYPER before bytes are formed: device, event, collection and target fields are not clipped into silently different commands. GICv4.1 direct-injection commands are owned at the same layer because the virtual interrupt controller can only consume exact command evidence.
+        """#)
+
+        DocText("Architectural time").docHeading(1).tocID("architectural-time")
+
+        DocText(#"""
+        Host monotonic time is the physical counter and host deadlines use the EL2 physical timer CNTHP. CNTVCT is exposed only for composition code that has proved the fixed VHE host regime in which the virtual-count view has the required meaning. CNTVOFF_EL2 remains owned machine state and is published only by exact write/readback, never zeroed incidentally as part of another operation.
+        """#)
+
+        DocText(#"""
+        User counter access is a deliberate grant field in CNTHCTL_EL2. Publishing access preserves unrelated hypervisor controls and proves the complete resulting value. The architecture package does not decide whether user processes may read counters; it makes the grant boundary exact so the time package cannot accidentally expose more than intended.
+        """#)
+
+        DocText("Watchdogs, metering and lockup evidence").docHeading(1).tocID("watchdogs-metering")
+
+        DocText(#"""
+        The generic watchdog is modeled as control and refresh frames with architecturally exact register offsets and widths. A watchdog operation is MMIO evidence, so width, alignment and kernel-range membership are checked before the scalar access. Refresh and compare programming are separate operations; composing them into a keepalive or escalation policy belongs to the power and panic owners.
+        """#)
+
+        DocText(#"""
+        PMU-based hard-lockup and instruction-meter surfaces expose counter selection, event typing, overflow state and bounded control sequences. They do not infer causality. A hard-lockup source is evidence that a CPU failed to make progress under a policy chosen elsewhere; instruction-meter evidence is accounting input, not a completed scheduler charge.
+        """#)
+
+        DocText("Scale discipline").docHeading(1).tocID("scale-discipline")
+
+        DocText(#"""
+        Controller operations are indexed and fixed-size. Redistributor and distributor register selection is arithmetic over the interrupt identity; ITS command construction is bounded by the command's fixed qwords; invalidation and IPI publication do not scan unrelated interrupts. Where a table grows with the implemented interrupt identifier width, allocation shape is validated once and per-operation cost remains constant.
+        """#)
+    }
+}

@@ -62,13 +62,35 @@ public enum RvIMSIC {
     identityValid(identity) ? identity : nil
   }
 
-  /// Decode the supervisor TOPEI CSR. A zero value means no interrupt; a
-  /// nonzero value carries the external interrupt identity in bits 26:16.
+  /// Decode the supervisor TOPEI CSR. A zero value means no interrupt. A
+  /// nonzero architectural value duplicates the external interrupt identity
+  /// in bits 26:16 and the priority bits 10:0, with every other bit zero.
+  /// The duplicate is not redundant validation input: it is the architectural
+  /// claim format shared with APLIC direct mode. A mismatch or nonzero
+  /// reserved bit is malformed interrupt-controller evidence, never an
+  /// interrupt identity the kernel may dispatch.
   @_semantics("tarwin.context.any")
   public static func topeiIdentity(_ rawValue: UInt64) -> UInt32? {
     guard rawValue != 0 else { return nil }
     let identity = UInt32((rawValue >> 16) & 0x7ff)
-    return identityValid(identity) ? identity : nil
+    let priority = UInt32(rawValue & 0x7ff)
+    let architecturalBits = (UInt64(0x7ff) << 16) | UInt64(0x7ff)
+    guard identityValid(identity), priority == identity,
+      rawValue & ~architecturalBits == 0
+    else { return nil }
+    return identity
+  }
+
+  /// Encode the architectural nonzero TOPEI value for `identity`. This is
+  /// the exact inverse of `topeiIdentity` for an implemented identity: the
+  /// IMSIC has no independent priority, so the architecture repeats the
+  /// identity in the priority field. Firmware models, fault-injection tests
+  /// and machine evidence generators use this instead of open-coding the bit
+  /// positions.
+  @_semantics("tarwin.context.any")
+  public static func topeiValue(identity: UInt32) -> UInt64? {
+    guard identityValid(identity) else { return nil }
+    return (UInt64(identity) << 16) | UInt64(identity)
   }
 
   /// Construct an IMSIC interrupt-file target address from the platform's

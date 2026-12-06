@@ -138,7 +138,8 @@ private func configuredMeter(
 @Test func anArmedMeterCountsKernelInstructionsAndExcludesUserInstructions() throws {
   var machine = MeterMachine()
   var meter = try configuredMeter(&machine)
-  #expect(meter.arm(&machine))
+  let armed = meter.arm(&machine)
+  #expect(armed)
   #expect(machine.control & ArmPMU.controlEnable != 0)
   #expect(machine.control & ArmPMU.controlLongEventCounters == 0)
   #expect(machine.counterEnable & meter.counter.bit != 0)
@@ -157,7 +158,8 @@ private func configuredMeter(
 @Test func meterWideningCrossesThe32BitCounterWrapExactly() throws {
   var machine = MeterMachine()
   var meter = try configuredMeter(&machine)
-  #expect(meter.arm(&machine))
+  let armed = meter.arm(&machine)
+  #expect(armed)
   machine.retire(100, user: false)
   #expect(meter.read(&machine) == 100)
   machine.retire(ArmPMU.counterMask - 100, user: false)
@@ -170,7 +172,8 @@ private func configuredMeter(
 @Test func aMeterWithBrokenOwnershipEvidenceRefusesToAdvance() throws {
   var machine = MeterMachine()
   var meter = try configuredMeter(&machine)
-  #expect(meter.arm(&machine))
+  let armed = meter.arm(&machine)
+  #expect(armed)
   machine.retire(100, user: false)
   #expect(meter.read(&machine) == 100)
 
@@ -190,7 +193,8 @@ private func configuredMeter(
   var machine = MeterMachine()
   var meter = try configuredMeter(&machine)
   machine.dropsWrites = true
-  #expect(!meter.arm(&machine))
+  let armed = meter.arm(&machine)
+  #expect(!armed)
   #expect(machine.counterEnable == 0)
   #expect(machine.interruptEnable == 0)
 }

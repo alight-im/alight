@@ -154,7 +154,9 @@ final class Host: @unchecked Sendable {
     words.deallocate()
   }
 
-  func machine(cpu: Int = 0) -> Machine { Machine(host: self, threadSlot: cpu, cpuSlot: cpu) }
+  func machine(cpu: Int = 0, routesProbes: Bool = true) -> Machine {
+    Machine(host: self, threadSlot: cpu, cpuSlot: cpu, routesProbes: routesProbes)
+  }
 
   /// An object of `kind` the host owns; the caller installs handles to it.
   func object(_ kind: UInt32, rights: UInt64 = TarwinRights.defaultCreated) -> UnsafePointer<ObjectHeader> {
@@ -289,6 +291,7 @@ final class Host: @unchecked Sendable {
     let host: Host
     let threadSlot: Int
     let cpuSlot: Int
+    let routesProbes: Bool
     var copy: Copy { Copy(host: host) }
     var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
     func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
@@ -310,7 +313,7 @@ final class Host: @unchecked Sendable {
       bytesAvailable: UInt64
     ) -> ObjectInfoOutcome { .unsupported }
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
-      if host.probes.pointee.destroy(header) { return }
+      if routesProbes, host.probes.pointee.destroy(header) { return }
       host.record { $0.destroyedElsewhere += 1 }
     }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {}
