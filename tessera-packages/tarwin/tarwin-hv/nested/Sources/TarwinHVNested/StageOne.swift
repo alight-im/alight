@@ -9,8 +9,8 @@
 /// - bit 18: aarch64 WXN, x64 NXE, rv64 Zicfiss shadow-stack memory
 /// - bit 19: aarch64 FEAT_LPA2 output addresses, x64 SMEP, rv64 Svnapot
 /// - bit 20: x64 SMAP, rv64 Svpbmt, otherwise reserved-zero
-/// - bits 21...28: aarch64 translation-granule shift (12 or 14);
-///   bit 21 is rv64 Svrsw60t59b, and all are reserved-zero on x64
+/// - bit 21: x64 CR4.PKE user protection keys, rv64 Svrsw60t59b
+/// - bits 21...28: aarch64 translation-granule shift (12 or 14)
 ///
 /// Every bit not named here is reserved and must be zero. This packing is a
 /// Tarwin nested-virtualization contract, not a hardware descriptor format.
@@ -50,6 +50,7 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       if configuration.nxe { value |= 1 << 18 }
       if configuration.smep { value |= 1 << 19 }
       if configuration.smap { value |= 1 << 20 }
+      if configuration.protectionKeys { value |= 1 << 21 }
       return value
     case .rv64(let configuration, _):
       var value = UInt64(configuration.levels) | UInt64(configuration.physicalBits) << 8
@@ -117,11 +118,13 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       else { return nil }
       self = .arm(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     case 2:
-      guard packedConfiguration >> 21 == 0 else { return nil }
+      // Bit 21 is x64 CR4.PKE evidence. Higher bits remain reserved so
+      // malformed control cannot smuggle a future encoding into the page.
+      guard packedConfiguration >> 22 == 0 else { return nil }
       let configuration = X64StageOneConfiguration(
         levels: first, physicalBits: physical, nxe: flag(18),
         writeProtect: flag(17), smep: flag(19), smap: flag(20),
-        accessAndDirtyBits: flag(16))
+        protectionKeys: flag(21), accessAndDirtyBits: flag(16))
       guard configuration.valid,
         rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0
       else { return nil }
@@ -150,7 +153,8 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     operation: NestedMemoryOperation,
     privilege: NestedPrivilege,
     stage2: S,
-    memory: M
+    memory: M,
+    protectionKey: UInt32 = 0
   ) -> NestedTranslation {
     switch self {
     case .arm(let configuration, let root):
@@ -160,7 +164,8 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     case .x64(let configuration, let root):
       return X64StageOneWalker(configuration: configuration).translate(
         virtualAddress: virtualAddress, rootIntermediateAddress: root,
-        operation: operation, privilege: privilege, stage2: stage2, memory: memory)
+        operation: operation, privilege: privilege, stage2: stage2, memory: memory,
+        protectionKey: protectionKey)
     case .rv64(let configuration, let root):
       return RVStageOneWalker(configuration: configuration).translate(
         virtualAddress: virtualAddress, rootIntermediateAddress: root,

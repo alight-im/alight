@@ -69,6 +69,10 @@ private func admittedSpeculation() -> [CpuSpeculationState] {
 private struct BootSummary {
   var admitted = false
   var predictorBarrier = false
+  var branchHistoryClear = false
+  var returnStackFill = false
+  var guestEntryFlush = false
+  var guestExitFlush = false
   var keyringCapacity = -1
   var installationKind: InstallationKind?
   var softReboot = false
@@ -82,6 +86,10 @@ private func summarize(_ boot: consuming KernelSecurityBoot?) -> BootSummary {
     return BootSummary(
       admitted: true,
       predictorBarrier: value.speculationPolicy.processPredictorBarrier,
+      branchHistoryClear: value.speculationPolicy.branchHistoryClearOnUserEntry,
+      returnStackFill: value.speculationPolicy.returnStackFillOnUserEntry,
+      guestEntryFlush: value.speculationPolicy.guestEntryFlush,
+      guestExitFlush: value.speculationPolicy.guestExitFlush,
       keyringCapacity: value.keyring.capacity,
       installationKind: value.securityState.installationKind,
       softReboot: value.securityState.softReboot)
@@ -100,6 +108,10 @@ final class KernelSecurityBootTests: XCTestCase {
       storage: slots.storage))
     XCTAssertTrue(summary.admitted)
     XCTAssertEqual(summary.predictorBarrier, true)
+    XCTAssertEqual(summary.branchHistoryClear, true)
+    XCTAssertEqual(summary.returnStackFill, true)
+    XCTAssertEqual(summary.guestEntryFlush, true)
+    XCTAssertEqual(summary.guestExitFlush, true)
     XCTAssertEqual(summary.keyringCapacity, 4)
     XCTAssertEqual(summary.installationKind, .certified)
   }

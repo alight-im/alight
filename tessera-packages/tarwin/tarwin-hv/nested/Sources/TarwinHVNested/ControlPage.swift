@@ -20,6 +20,8 @@
 /// - 12...15: list registers
 /// - 16...46: general registers 0...30
 /// - 47...50: exit cause, qualification, address and instruction register
+/// - 51: x64 user protection-key register PKRU; zero and reserved on the
+///   other architectures
 ///
 /// The exit fields are output state written before control returns to either
 /// consumer. Cause zero means no exit is recorded; every architectural exit
@@ -52,7 +54,8 @@ public enum NestedRegisterLayout {
   public static let exitQualification: UInt64 = 48
   public static let exitAddress: UInt64 = 49
   public static let exitInstructionRegister: UInt64 = 50
-  public static let usedSlots: UInt64 = 51
+  public static let x64ProtectionKey: UInt64 = 51
+  public static let usedSlots: UInt64 = 52
 
   public static let versionMask: UInt64 = 0xff
   public static let version: UInt64 = 1
@@ -105,6 +108,10 @@ public struct NestedControlState: Equatable, Sendable {
   public var exitQualification: UInt64 = 0
   public var exitAddress: UInt64 = 0
   public var exitInstructionRegister: UInt64 = 0
+  /// PKRU of an x64 inner vCPU. It is control state rather than a TVISA
+  /// general register: an inner guest changes it only when its hypervisor
+  /// handles the architectural system-register exit and writes this page.
+  public var x64ProtectionKey: UInt64 = 0
   public var state: TVISAGuestState
 
   public init(
@@ -188,6 +195,7 @@ public struct NestedControlState: Equatable, Sendable {
     case 48: return exitQualification
     case 49: return exitAddress
     case 50: return exitInstructionRegister
+    case NestedRegisterLayout.x64ProtectionKey: return x64ProtectionKey
     default:
       return nil
     }
@@ -209,7 +217,7 @@ public struct NestedControlState: Equatable, Sendable {
     case .failure(let fault): return .failure(.memory(fault))
     case .success(let host): hostBase = host
     }
-    var words = InlineArray<51, UInt64>(repeating: 0)
+    var words = InlineArray<52, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
       let (host, overflow) = hostBase.addingReportingOverflow(UInt64(slot) * 8)
       guard !overflow else { return .failure(.memory(.memoryMissing(hostBase))) }
@@ -225,7 +233,7 @@ public struct NestedControlState: Equatable, Sendable {
   }
 
   public static func decode(
-    words: InlineArray<51, UInt64>, expectedArchitecture: NestedArchitecture
+    words: InlineArray<52, UInt64>, expectedArchitecture: NestedArchitecture
   ) -> Result<NestedControlState, NestedControlError> {
     func error(_ slot: UInt64, _ reason: NestedControlError.Reason) -> NestedControlError {
       NestedControlError(slot: slot, value: words[Int(slot)], reason: reason)
@@ -317,6 +325,18 @@ public struct NestedControlState: Equatable, Sendable {
     controlState.exitQualification = words[Int(NestedRegisterLayout.exitQualification)]
     controlState.exitAddress = words[Int(NestedRegisterLayout.exitAddress)]
     controlState.exitInstructionRegister = words[Int(NestedRegisterLayout.exitInstructionRegister)]
+    let protectionKey = words[Int(NestedRegisterLayout.x64ProtectionKey)]
+    switch expectedArchitecture {
+    case .x64VMX, .x64SVM:
+      guard protectionKey <= UInt64(UInt32.max) else {
+        return .failure(error(NestedRegisterLayout.x64ProtectionKey, .reservedBits))
+      }
+    case .aarch64, .rv64:
+      guard protectionKey == 0 else {
+        return .failure(error(NestedRegisterLayout.x64ProtectionKey, .reservedBits))
+      }
+    }
+    controlState.x64ProtectionKey = protectionKey
     return .success(controlState)
   }
 
@@ -335,9 +355,9 @@ public struct NestedControlState: Equatable, Sendable {
     case .failure(let fault): return fault
     case .success(let host): hostBase = host
     }
-    var hosts = InlineArray<51, UInt64>(repeating: 0)
-    var values = InlineArray<51, UInt64>(repeating: 0)
-    var oldValues = InlineArray<51, UInt64>(repeating: 0)
+    var hosts = InlineArray<52, UInt64>(repeating: 0)
+    var values = InlineArray<52, UInt64>(repeating: 0)
+    var oldValues = InlineArray<52, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
       guard let value = encoded(slot: UInt64(slot)) else { return .invalidState }
       let (host, overflow) = hostBase.addingReportingOverflow(UInt64(slot) * 8)

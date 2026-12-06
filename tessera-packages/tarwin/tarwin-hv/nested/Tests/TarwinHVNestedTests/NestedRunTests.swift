@@ -311,6 +311,43 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
   }
 
+  func testProtectionKeyControlIsExactForItsArchitecture() {
+    for (architecture, value, malformed) in [
+      (NestedArchitecture.x64VMX, UInt64(1) << 32, true),
+      (.x64VMX, UInt64(UInt32.max), false),
+      (.x64SVM, UInt64(UInt32.max), false),
+      (.aarch64, UInt64(1), true),
+      (.rv64, UInt64(1), true),
+    ] {
+      var (memory, stage2) = makeIdentityMachine()
+      memory.writeInstruction(0, .enterGuest)
+      memory.writeInstruction(0x4000, .hypercall(3))
+      writeControl(
+        memory, architecture: architecture,
+        interceptMask: UInt64(1) << NestedExitCause.hypercall, pc: 0x4000)
+      _ = memory.store64(
+        0x1000 + NestedRegisterLayout.x64ProtectionKey * 8, value)
+      var state = TVISAGuestState()
+      var hardware = TestHardware()
+      let coordinator = NestedOuterCoordinator(
+        architecture: architecture, registerPageBase: 0x1000,
+        outerInterceptMask: UInt64(1) << NestedExitCause.hypercall)
+      let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+      if malformed {
+        guard case .controlFailure(.control(let error)) = result else {
+          XCTFail("expected malformed PKRU control for \(architecture), got \(result)")
+          return
+        }
+        XCTAssertEqual(error.slot, NestedRegisterLayout.x64ProtectionKey)
+        XCTAssertEqual(error.reason, .reservedBits)
+      } else {
+        XCTAssertEqual(result, .exit(.hypercall(3)))
+        XCTAssertEqual(
+          memory.readWord(0x1000 + NestedRegisterLayout.x64ProtectionKey * 8), value)
+      }
+    }
+  }
+
   func testEnterGuestControlReadFaultIsOrdinaryMemoryFault() {
     var (memory, stage2) = makeIdentityMachine()
     stage2.unmap(intermediate: 0x1000, length: 0x1000)

@@ -12,7 +12,7 @@ enum TarwinNestedVirtualization {
         DocText("The register page is a control contract").docHeading(1).tocID("control-contract")
 
         DocText(#"""
-        The guest-visible control state is a four-KiB register page on machines whose virtual bits fit that page and a sixteen-KiB page where wider control state requires it. Slots zero through fifty are architecturally assigned and their reserved bits are validated exactly. A malformed control image never selects a partial inner CPU. Writes are atomic across all slots: the coordinator preflights every slot, publishes the complete accepted image, and rolls back publication if any piece is invalid. This removes the dangerous intermediate state in which a vCPU appears half-entered or half-configured.
+        The guest-visible control state is a four-KiB register page on machines whose virtual bits fit that page and a sixteen-KiB page where wider control state requires it. Slots zero through fifty-one are architecturally assigned and their reserved bits are validated exactly. A malformed control image never selects a partial inner CPU. Writes are atomic across all slots: the coordinator preflights every slot, publishes the complete accepted image, and rolls back publication if any piece is invalid. This removes the dangerous intermediate state in which a vCPU appears half-entered or half-configured.
         """#)
 
         DocText(#"""
@@ -32,7 +32,7 @@ enum TarwinNestedVirtualization {
         DocText("Stage-one translation is evidence-bearing").docHeading(1).tocID("stage-one")
 
         DocText(#"""
-        Nested translation uses separate stage-one walkers for aarch64, x64 and rv64 rather than a pretend universal page-table format. Each walker models the architecture's hierarchical entries, access and dirty behavior, permission filtering and leaf-size rules. Extension bits are admitted only with machine evidence: aarch64's 52-bit output descriptor format requires FEAT_LPA2 evidence, rv64 shadow-stack memory requires Zicfiss evidence, Svnapot requires its extension evidence, PBMT encodings require Svpbmt and software-reserved bits 60/59 require their exact evidence. A leaf that is invalid under the exposed extension closure is not translated as a close-enough ordinary leaf.
+        Nested translation uses separate stage-one walkers for aarch64, x64 and rv64 rather than a pretend universal page-table format. Each walker models the architecture's hierarchical entries, access and dirty behavior, permission filtering and leaf-size rules. Extension bits are admitted only with machine evidence: aarch64's 52-bit output descriptor format requires FEAT_LPA2 evidence, rv64 shadow-stack memory requires Zicfiss evidence, Svnapot requires its extension evidence, PBMT encodings require Svpbmt and software-reserved bits 60/59 require their exact evidence, and x64 user-page protection keys require CR4.PKE evidence. A leaf that is invalid under the exposed extension closure is not translated as a close-enough ordinary leaf.
         """#)
 
         DocText(#"""
@@ -41,6 +41,10 @@ enum TarwinNestedVirtualization {
 
         DocText(#"""
         FEAT_LPA2 is intentionally evidence-bearing rather than a width hint. When admitted, descriptor bits 9:8 become output-address bits 51:50 for the four- and sixteen-KiB granules, while descriptor bit 51 remains the dirty-bit-management bit. The nested walker validates output bits against the admitted width before permissions or access-state updates, rejects the sixteen-KiB descriptor address holes exactly as in the base format and decodes table and leaf descriptors with the same high-output rule. Leaf shape is part of that format too: the sixteen-KiB granule's level-one sixty-four-GiB block exists only with LPA2 evidence and is reserved in the base format. Root table addresses receive the same width validation in all three architecture walkers before any table word is used. For aarch64, without LPA2 evidence a physical width above forty-eight bits is malformed control, so a guest hypervisor cannot smuggle a second descriptor format into shared radix-table bytes.
+        """#)
+
+        DocText(#"""
+        Slot fifty-one carries the x64 protection-key register PKRU when the inner machine exposes CR4.PKE. The slot is zero-reserved on aarch64 and rv64 and exactly thirty-two bits on x64. It is control state rather than a TVISA general register because an inner guest changes protection domains architecturally through a system-register exit handled by its hypervisor, which then publishes the next control image. The x64 walker interprets leaf bits 62...59 only under CR4.PKE evidence: the access-disable bit blocks both read and write data access, the write-disable bit blocks writes alone, neither bit restricts instruction fetch, and supervisor data access to a user page remains subject to the key when SMAP otherwise permits it. Disabled-key bits remain inert metadata rather than becoming invented permissions or reserved-word failures.
         """#)
 
         DocText("Hardware and interpreter composition").docHeading(1).tocID("composition")

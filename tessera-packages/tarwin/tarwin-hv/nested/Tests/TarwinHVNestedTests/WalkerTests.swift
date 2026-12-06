@@ -233,6 +233,94 @@ final class WalkerTests: XCTestCase {
         permissions: .all))
   }
 
+  func testX64ProtectionKeysRestrictUserPageDataButNotExecute() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let pt: UInt64 = 0x13000
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x3456
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(3) * 8, x64Entry(pdpt))
+    _ = memory.store64(pdpt + index(2) * 8, x64Entry(pd))
+    _ = memory.store64(pd + index(1) * 8, x64Entry(pt))
+    let leafAddress = pt + index(0) * 8
+    // Protection key three occupies bits 62...59 of the leaf.
+    _ = memory.store64(leafAddress, x64Entry(data) | UInt64(3) << 59)
+
+    let walker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(protectionKeys: true))
+    // AD of key three is bit six of PKRU. It blocks read and write data
+    // accesses, including supervisor data accesses, but not instruction use.
+    let accessDisable = UInt32(1) << 6
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory,
+        protectionKey: accessDisable),
+      .fault(.stage1Permission(va, .read)))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .supervisor, stage2: stage2, memory: memory,
+        protectionKey: accessDisable),
+      .fault(.stage1Permission(va, .write)))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .execute,
+        privilege: .user, stage2: stage2, memory: memory,
+        protectionKey: accessDisable),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: [.execute]))
+
+    // WD alone leaves reads available while writes fault before dirty state.
+    let writeDisable = UInt32(1) << 7
+    guard case .translated(_, _, let readRights) = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+      privilege: .user, stage2: stage2, memory: memory,
+      protectionKey: writeDisable)
+    else {
+      XCTFail("a key with only WD set must still read")
+      return
+    }
+    XCTAssertEqual(readRights, [.read, .execute])
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory,
+        protectionKey: writeDisable),
+      .fault(.stage1Permission(va, .write)))
+    XCTAssertTrue(memory.readWord(leafAddress) & (1 << 6) == 0)
+
+    // Without CR4.PKE evidence the architectural key bits are inert metadata;
+    // no permission can be invented from them.
+    let disabled = X64StageOneWalker(configuration: X64StageOneConfiguration())
+    XCTAssertEqual(
+      disabled.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory,
+        protectionKey: accessDisable),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: .all))
+
+    // Keys do not restrict supervisor-only pages at all: PKU is the user-page
+    // facility, while supervisor protection keys are the separate PKS/PKRS
+    // architecture and are not admitted by bit twenty-one.
+    _ = memory.store64(
+      leafAddress, x64Entry(data, user: false) | UInt64(3) << 59)
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .supervisor, stage2: stage2, memory: memory,
+        protectionKey: accessDisable),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: .all))
+  }
+
   private func armTable(_ next: UInt64) -> UInt64 { next | 3 }
   private func armLeaf(_ physical: UInt64, ap: UInt64, af: Bool, dbm: Bool = false, xn: Bool = false) -> UInt64 {
     physical | 3 | (ap & 3) << 6 | (af ? 1 << 10 : 0) | (dbm ? 1 << 51 : 0)
@@ -867,7 +955,7 @@ final class WalkerTests: XCTestCase {
 
     let x64Configuration = X64StageOneConfiguration(
       levels: 5, physicalBits: 52, nxe: true, writeProtect: true,
-      smep: true, smap: true, accessAndDirtyBits: true)
+      smep: true, smap: true, protectionKeys: true, accessAndDirtyBits: true)
     let x64 = NestedStageOneDescription.x64(
       configuration: x64Configuration, rootIntermediateAddress: 0x11000)
     XCTAssertEqual(
@@ -877,8 +965,9 @@ final class WalkerTests: XCTestCase {
       x64)
     XCTAssertNil(
       NestedStageOneDescription(
-        mode: x64.mode, packedConfiguration: x64.packedConfiguration | 1 << 21,
-        rootIntermediateAddress: x64.rootIntermediateAddress))
+        mode: x64.mode, packedConfiguration: x64.packedConfiguration | 1 << 22,
+        rootIntermediateAddress: x64.rootIntermediateAddress),
+      "x64 configuration bit 22 is reserved")
 
     let rvConfiguration = RVStageOneConfiguration(
       levels: 4, physicalBits: 56,

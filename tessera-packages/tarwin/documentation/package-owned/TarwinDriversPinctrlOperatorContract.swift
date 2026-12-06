@@ -33,6 +33,13 @@ enum TarwinDriversPinctrlOperatorContract {
           A pin's bias, input Schmitt trigger, drive strength, slew rate and low
           power mode are read and changed through the encodings of the state that
           holds it.
+        - `PinGPIOController` is the pin controller's GPIO-muxing surface. A GPIO
+          line's pin is requested before the manager hands that line to a consumer:
+          the first firmware range covering the pin selects its GPIO function, the
+          pin is owned independently of states, state selection and duplicate GPIO
+          requests conflict atomically, and release applies the same unused-pin
+          parking rule as a released state. Overlapping ranges resolve in firmware
+          order and malformed ranges are diagnostics rather than partial evidence.
         - `PinctrlSingleDriver` is the DeviceKit `Driver`. Starting and stopping
           touch no register, so pins firmware set up keep working until the
           manager selects. States the registers cannot hold are not offered and
@@ -67,9 +74,9 @@ enum TarwinDriversPinctrlOperatorContract {
         DocText("Not here").docHeading(1).tocID("not-here")
 
         DocMarkdown(#"""
-        - The GPIO-request use of `pinctrl-single,gpio-range` (the GPIO manager and
-          driver runtime do not exist yet), the binding's interrupt controller part,
-          and vendor compatibles with their quirks.
+        - The manager runtime that joins standard `gpio-ranges` on a GPIO
+          controller to `PinGPIOController` does not exist yet, the binding's
+          interrupt controller part, and vendor compatibles with their quirks.
         - A conformer of `PinctrlSingleEnvironment`, and the manager code that
           maps a device's `pinctrl-N` properties onto states: the driver runtime
           does not exist yet.

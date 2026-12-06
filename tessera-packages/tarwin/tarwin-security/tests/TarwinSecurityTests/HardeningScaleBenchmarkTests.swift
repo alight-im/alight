@@ -69,6 +69,35 @@ final class HardeningScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(best, 1_000_000_000, "64-row mitigation table lookups")
   }
 
+  func testTransferObligationEvaluationAtSchedulerScale() {
+    // Process switches and guest exits are hot operations. Deriving and
+    // proving the dynamic speculation obligations must remain fixed bitwise
+    // work, independent of machine population and scheduling history.
+    let policy = MachineSpeculationPolicy(
+      processPredictorBarrier: true, coreScheduling: true,
+      branchHistoryClearOnUserEntry: true, returnStackFillOnUserEntry: true,
+      guestEntryFlush: true, guestExitFlush: true)
+    let transfers: [SpeculationControlTransfer] = [
+      .userEntry, .processSwitch(sameJob: false), .processSwitch(sameJob: true),
+      .guestEntry, .guestExit,
+    ]
+    let completed: SpeculationTransferOperations = [
+      .branchHistoryClear, .returnStackFill, .processPredictorBarrier, .guestBufferFlush,
+    ]
+    let best = hardeningBestOf(3) {
+      var admitted = 0
+      for iteration in 0..<2_000_000 {
+        let transfer = transfers[iteration % transfers.count]
+        if speculationTransferOperationsSatisfied(
+          policy: policy, transfer: transfer, completed: completed) {
+          admitted += 1
+        }
+      }
+      XCTAssertEqual(admitted, 2_000_000)
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "2 million speculation transfer decisions")
+  }
+
   func testMaskedIndexAtTableReadScale() {
     // Every table read with an index from user space pays the mask
     // (section 25.8). Twenty million masked reads of a table, most in
