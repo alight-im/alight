@@ -132,6 +132,45 @@ public enum UserTraceRingLayout {
     let bytes = recordsOffset + capacity &* UInt64(UserTraceRecord.byteCount)
     return (bytes + pageBytes - 1) & ~(pageBytes - 1)
   }
+
+  /// Initialize fresh ring memory as the canonical shared region. This is
+  /// separate from `ThreadTraceRing.init(region:…)` because the spawning
+  /// composition initializes a ring before any clock or writer exists.
+  /// False when the capacity or region cannot describe a canonical ring.
+  public static func initialize(
+    region: UnsafeMutableRawBufferPointer, capacity: UInt64
+  ) -> Bool {
+    guard let bytes = regionBytes(capacity: capacity), let base = region.baseAddress,
+      UInt64(region.count) >= bytes, UInt(bitPattern: base) % UInt(pageBytes) == 0,
+      MemoryLayout<Atomic<UInt64>>.stride == 8
+    else { return false }
+    region[0..<Int(bytes)].initializeMemory(as: UInt8.self, repeating: 0)
+    Wire.put(magic, region, 0)
+    Wire.put(version, region, 4)
+    Wire.put(UInt16(UserTraceRecord.byteCount), region, 6)
+    Wire.put(UInt32(capacity), region, 8)
+    Wire.put(UInt32(0), region, 12)
+    (base + Int(headOffset)).assumingMemoryBound(to: Atomic<UInt64>.self).initialize(
+      to: Atomic<UInt64>(0))
+    (base + Int(tailOffset)).assumingMemoryBound(to: Atomic<UInt64>.self).initialize(
+      to: Atomic<UInt64>(0))
+    (base + Int(droppedOffset)).assumingMemoryBound(to: Atomic<UInt64>.self).initialize(
+      to: Atomic<UInt64>(0))
+    return true
+  }
+
+  /// Read the capacity of an already initialized ring header, or nil when
+  /// the header is not the canonical one. `region` need only cover the
+  /// first page.
+  public static func capacity(of region: UnsafeRawBufferPointer) -> UInt64? {
+    guard region.count >= Int(pageBytes), Wire.u32(region, 0) == magic,
+      Wire.u16(region, 4) == version,
+      Wire.u16(region, 6) == UInt16(UserTraceRecord.byteCount),
+      Wire.u32(region, 12) == 0
+    else { return nil }
+    let capacity = UInt64(Wire.u32(region, 8))
+    return validCapacity(capacity) ? capacity : nil
+  }
 }
 
 /// A thread's trace ring, its writing end. One thread owns it and is its
@@ -173,26 +212,15 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     region: UnsafeMutableRawBufferPointer, capacity: UInt64,
     enables: TraceEnableMap, clock: TimePage<C>
   ) {
-    guard let bytes = UserTraceRingLayout.regionBytes(capacity: capacity),
-      let base = region.baseAddress, UInt64(region.count) >= bytes,
-      UInt(bitPattern: base) % UInt(UserTraceRingLayout.pageBytes) == 0,
-      MemoryLayout<Atomic<UInt64>>.stride == 8
+    guard UserTraceRingLayout.initialize(region: region, capacity: capacity),
+      let base = region.baseAddress
     else { return nil }
-    region[0..<Int(bytes)].initializeMemory(as: UInt8.self, repeating: 0)
-    Wire.put(UserTraceRingLayout.magic, region, 0)
-    Wire.put(UserTraceRingLayout.version, region, 4)
-    Wire.put(UInt16(UserTraceRecord.byteCount), region, 6)
-    Wire.put(UInt32(capacity), region, 8)
-    Wire.put(UInt32(0), region, 12)
     let head = (base + Int(UserTraceRingLayout.headOffset)).assumingMemoryBound(
       to: Atomic<UInt64>.self)
     let tail = (base + Int(UserTraceRingLayout.tailOffset)).assumingMemoryBound(
       to: Atomic<UInt64>.self)
     let dropped = (base + Int(UserTraceRingLayout.droppedOffset)).assumingMemoryBound(
       to: Atomic<UInt64>.self)
-    head.initialize(to: Atomic<UInt64>(0))
-    tail.initialize(to: Atomic<UInt64>(0))
-    dropped.initialize(to: Atomic<UInt64>(0))
     self.capacity = capacity
     let recordsStart = Int(UserTraceRingLayout.recordsOffset)
     slots = UnsafeMutableRawBufferPointer(
@@ -203,6 +231,62 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     self.enables = enables
     self.clock = clock
     produced = 0
+  }
+
+  /// Attach a writer to a ring the spawning composition has already
+  /// initialized and mapped. The shared head is the durable producer count:
+  /// constructing this writer does not reset, reorder or repeat a record,
+  /// so a runtime may make the writer when its thread starts even though the
+  /// kernel-facing association was made when the thread was spawned. Nil when
+  /// the bytes are not a canonical initialized ring or the region is short.
+  public init?(
+    attaching region: UnsafeMutableRawBufferPointer,
+    enables: TraceEnableMap, clock: TimePage<C>
+  ) {
+    guard let base = region.baseAddress,
+      UInt(bitPattern: base) % UInt(UserTraceRingLayout.pageBytes) == 0,
+      MemoryLayout<Atomic<UInt64>>.stride == 8, region.count >= Int(UserTraceRingLayout.pageBytes),
+      let capacity = UserTraceRingLayout.capacity(of: UnsafeRawBufferPointer(region)),
+      let bytes = UserTraceRingLayout.regionBytes(capacity: capacity),
+      UInt64(region.count) >= bytes
+    else { return nil }
+    let head = (base + Int(UserTraceRingLayout.headOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    let tail = (base + Int(UserTraceRingLayout.tailOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    let dropped = (base + Int(UserTraceRingLayout.droppedOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    self.capacity = capacity
+    let recordsStart = Int(UserTraceRingLayout.recordsOffset)
+    slots = UnsafeMutableRawBufferPointer(
+      rebasing: region[recordsStart..<recordsStart + Int(capacity) * UserTraceRecord.byteCount])
+    self.head = head
+    self.tail = UnsafePointer(tail)
+    droppedWord = dropped
+    self.enables = enables
+    self.clock = clock
+    produced = head.pointee.load(ordering: .acquiring)
+  }
+
+  /// Attach a writer to the initialized canonical ring at `baseAddress`,
+  /// whose exact extent is read from the ring's own header. This is the
+  /// companion of `threadTraceAddresses()`: the runtime record supplies the
+  /// base once at thread start, and the already initialized header supplies
+  /// the capacity. Nil when the base is not page-aligned or its header is
+  /// not canonical.
+  public init?(
+    attachingBase baseAddress: UInt64, enables: TraceEnableMap, clock: TimePage<C>
+  ) {
+    guard baseAddress != 0, baseAddress % UserTraceRingLayout.pageBytes == 0,
+      let base = UnsafeMutableRawPointer(bitPattern: UInt(baseAddress))
+    else { return nil }
+    let header = UnsafeMutableRawBufferPointer(start: base, count: Int(UserTraceRingLayout.pageBytes))
+    guard let capacity = UserTraceRingLayout.capacity(of: UnsafeRawBufferPointer(header)),
+      let bytes = UserTraceRingLayout.regionBytes(capacity: capacity)
+    else { return nil }
+    self.init(
+      attaching: UnsafeMutableRawBufferPointer(start: base, count: Int(bytes)),
+      enables: enables, clock: clock)
   }
 
   /// Events of enabled categories that were not written: the ring was full
@@ -330,5 +414,64 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     produced += 1
     head.pointee.store(produced, ordering: .releasing)
     return .stored
+  }
+}
+
+/// The trace surface of one running thread after it has discovered its
+/// runtime-record addresses. This is the no-kernel-entry implementation of
+/// LibTessera.md section 20.1 for a thread that has a ring; the kernel-entering
+/// `LibTessera.trace*` methods remain the implementation for a thread that
+/// does not. The value must stay with that one thread because it is the ring's
+/// only writer.
+public struct ThreadTrace<C: CounterSource>: ~Copyable {
+  private var ring: ThreadTraceRing<C>
+
+  /// Nil when either address is zero or misaligned, the bitmap cannot be a
+  /// canonical enable map, or the ring bytes are not an initialized canonical
+  /// ring. `ringBase` and `enableMapBase` normally come once from
+  /// `LibTessera.threadTraceAddresses()`.
+  public init?(clock: TimePage<C>, ringBase: UInt64, enableMapBase: UInt64) {
+    guard ringBase != 0, enableMapBase != 0,
+      enableMapBase % UserTraceRingLayout.pageBytes == 0,
+      let bitmapBase = UnsafeRawPointer(bitPattern: UInt(enableMapBase))
+    else { return nil }
+    let bitmap = UnsafeRawBufferPointer(
+      start: bitmapBase, count: Int(ThreadTraceConfiguration.enableMapBytes))
+    guard let enables = TraceEnableMap(bitmap: bitmap),
+      let ring = ThreadTraceRing(attachingBase: ringBase, enables: enables, clock: clock)
+    else { return nil }
+    self.ring = ring
+  }
+
+  public func traceEnabled(category: TraceCategory) -> Bool { ring.enabled(category) }
+
+  public mutating func traceBegin(
+    category: TraceCategory, name: UnsafeRawBufferPointer,
+    arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
+  ) -> ThreadTraceRing<C>.Outcome {
+    ring.begin(category, name: name, arguments: arguments)
+  }
+
+  public mutating func traceEnd(category: TraceCategory) -> ThreadTraceRing<C>.Outcome {
+    ring.end(category)
+  }
+
+  public mutating func traceInstant(
+    category: TraceCategory, name: UnsafeRawBufferPointer,
+    arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
+  ) -> ThreadTraceRing<C>.Outcome {
+    ring.instant(category, name: name, arguments: arguments)
+  }
+
+  public mutating func traceCounter(
+    category: TraceCategory, name: UnsafeRawBufferPointer, value: Int64
+  ) -> ThreadTraceRing<C>.Outcome {
+    ring.counter(category, name: name, value: value)
+  }
+
+  public mutating func traceFlow(
+    category: TraceCategory, name: UnsafeRawBufferPointer, flowId: UInt64, phase: FlowPhase
+  ) -> ThreadTraceRing<C>.Outcome {
+    ring.flow(category, name: name, flowId: flowId, phase: phase)
   }
 }

@@ -1,3 +1,4 @@
+import Tarboot
 import TarwinImage
 import TarwinImageLink
 import TarwinLoader
@@ -13,17 +14,52 @@ private let verificationTrain = KernelImageVersion(year: 26, month: 11, week: 1)
 
 private func verifyKernelImage(
   architecture: KernelImageArchitecture = .aarch64, slots: Int = 64,
-  role: ImageRole = .kernel, entitlements: [UInt8] = [91, 93], tlsDataBytes: Int = 0
+  role: ImageRole = .kernel, entitlements: [UInt8] = [91, 93], tlsDataBytes: Int = 0,
+  extraSection: (name: String, flags: UInt64)? = nil, extraSectionAddress: UInt64? = nil,
+  metadataSections: [(name: String, content: [UInt8])] = [], tirImportContent: [UInt8]? = nil
 ) throws -> [UInt8] {
   var link = StaticLink(architecture: architecture)
   link.relocatedSlots = slots
   link.tlsDataBytes = tlsDataBytes
+  link.extraSection = extraSection
+  link.extraSectionAddress = extraSectionAddress
+  link.metadataSections = metadataSections
+  link.tirImportContent = tirImportContent
   var metadata = KernelImageMetadata.baseline(
     architecture, buildTrain: verificationTrain, tirVersion: verificationTrain,
     expiryTrain: verificationTrain)!
   metadata.role = role
   metadata.entitlements = entitlements
   return try linkKernelImage(link.bytes(), architecture: architecture, metadata: metadata).bytes
+}
+
+/// Derive the same reservation geometry through tarboot's consumer-side
+/// load cursor. Verification tests compare behavior across that boundary
+/// instead of restating layout constants that a legitimate link may change.
+private func tarbootMeasuredLoadGeometry(
+  _ image: [UInt8], architecture: KernelImageArchitecture
+) -> (bytes: UInt64, alignment: UInt64)? {
+  image.withUnsafeBytes { raw in
+    var scratch = BootBlake3Scratch()
+    guard
+      let inspected = Tarboot.inspectUnsignedELF(
+        raw, target: architecture.machine, addressLimit: kernelImageByteLimit,
+        finalized: false, requiresEntry: true, requiresLoaderRecords: true,
+        scratch: &scratch),
+      var cursor = Tarboot.ImageLoadCursor(
+        inspected, file: raw, addressLimit: kernelImageByteLimit)
+    else { return nil }
+    var end: UInt64 = 0
+    var alignment = architecture.pageBytes
+    while let segment = cursor.next() {
+      guard segment.memoryBytes <= UInt64.max - segment.virtualAddress else { return nil }
+      end = max(end, segment.virtualAddress + segment.memoryBytes)
+      alignment = max(alignment, segment.alignment)
+    }
+    let page = architecture.pageBytes
+    guard end != 0, end <= UInt64.max - (page - 1) else { return nil }
+    return ((end + page - 1) & ~(page - 1), alignment)
+  }
 }
 
 private func finalizationTestEvidence(seed: UInt32 = 0x1000_0001) -> LoaderFinalizationEvidence {
@@ -46,7 +82,9 @@ private func signedKernelImage() throws -> [UInt8] {
 /// Restamp note 7 of an unsigned test image as the kernel role and recompute
 /// note 1 honestly. This constructs cross-role bytes for validation tests;
 /// it never treats the producer's original role as evidence.
-private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
+private func restampUnsignedImage(
+  _ image: [UInt8], mutate: (inout [UInt8], Int, Int) -> Void
+) -> [UInt8]? {
   func u16(_ at: Int) -> Int { Int(image[at]) | Int(image[at + 1]) << 8 }
   func u32(_ at: Int) -> Int {
     var value = 0
@@ -89,8 +127,7 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
     buildIDAt + 32 <= image.count, profileAt + 2 <= image.count
   else { return nil }
   var output = image
-  output[profileAt] = 3
-  output[profileAt + 1] = 4
+  mutate(&output, buildIDAt, profileAt)
   for index in 0..<32 { output[buildIDAt + index] = 0 }
   var scratch = [BlakeCv](
     repeating: BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
@@ -108,6 +145,16 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
     }
   }
   return output
+}
+
+/// Restamp note 7 of an unsigned test image as the kernel role and recompute
+/// note 1 honestly. This constructs cross-role bytes for validation tests;
+/// it never treats the producer's original role as evidence.
+private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
+  restampUnsignedImage(image) { output, _, profileAt in
+    output[profileAt] = 3
+    output[profileAt + 1] = 4
+  }
 }
 
 @Suite struct ImageVerificationTests {
@@ -142,6 +189,73 @@ private func restampAsKernelRole(_ image: [UInt8]) -> [UInt8]? {
         && census.readWriteLoads == 2 && census.otherProtectionLoads == 0
         && census.tlsDescriptions == 0 && census.relroDescriptions == 1
         && census.noteDescriptions == 1 && census.otherHeaders == 0)
+  }
+
+  /// Verification reports the exact measured reservation geometry: the
+  /// complete zero-based image extent rounded to the target page, and the
+  /// strictest load alignment. The empty first page and inter-segment gaps
+  /// are part of that extent because placement reserves one contiguous image.
+  @Test func verificationReportsMeasuredKernelPlacementGeometry() throws {
+    let image = try verifyKernelImage()
+    let expected = try #require(tarbootMeasuredLoadGeometry(image, architecture: .aarch64))
+    let verification = try verifyImageArtifact(image, architecture: .aarch64)
+    let geometry = try verifyKernelImagePlacementGeometry(image, architecture: .aarch64)
+    #expect(
+      verification.imageExtentBytes == expected.bytes
+        && verification.strictestLoadAlignment == expected.alignment
+        && geometry.bytes == expected.bytes
+        && geometry.alignment == expected.alignment)
+  }
+
+  /// A stricter PT_LOAD alignment is authenticated image evidence, not a
+  /// consumer hint. The reported geometry carries it into the same placement
+  /// type the boot-options draw and kernel handoff validator use.
+  @Test func placementGeometryCarriesTheStrictestLoadAlignment() throws {
+    let image = try verifyKernelImage()
+    func u16(_ at: Int) -> Int { Int(image[at]) | Int(image[at + 1]) << 8 }
+    func u64(_ at: Int) -> Int {
+      var value = 0
+      for index in 0..<8 { value |= Int(image[at + index]) << (index * 8) }
+      return value
+    }
+    let firstLoad = u64(32) + 48
+    let stricter = KernelImageArchitecture.aarch64.pageBytes * 2
+    let mutated = try #require(
+      restampUnsignedImage(image) { output, _, _ in
+        for byte in 0..<8 {
+          output[firstLoad + byte] = UInt8(truncatingIfNeeded: stricter >> (byte * 8))
+        }
+      })
+    let geometry = try verifyKernelImagePlacementGeometry(mutated, architecture: .aarch64)
+    let expected = try #require(tarbootMeasuredLoadGeometry(mutated, architecture: .aarch64))
+    #expect(
+      u16(56) > 0 && geometry.alignment == stricter
+        && geometry.bytes == expected.bytes && expected.alignment == stricter)
+  }
+
+  /// The kernel inventory rejection is not limited to TLS: unwind machinery
+  /// valid in another role remains foreign when note 7 is honestly restamped
+  /// as the kernel role.
+  @Test func kernelRoleRejectsUnwindMachineryEvenWithAnHonestBuildID() throws {
+    let executable = try verifyKernelImage(
+      role: .systemExecutable, extraSection: (".eh_frame", 2),
+      extraSectionAddress: 2 * KernelImageArchitecture.aarch64.pageBytes + 128)
+    let restamped = try #require(restampAsKernelRole(executable))
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(restamped, architecture: .aarch64, role: .kernel)
+    }
+  }
+
+  /// Native binding storage is allocated RELRO machinery of other boot-set
+  /// roles. It is outside IM-002's kernel inventory even when note 7 is
+  /// honestly restamped and the build identifier recomputed.
+  @Test func kernelRoleRejectsNativeBindingStorageEvenWithAnHonestBuildID() throws {
+    let driver = try verifyKernelImage(
+      role: .driver, tirImportContent: [UInt8](repeating: 0, count: 16))
+    let restamped = try #require(restampAsKernelRole(driver))
+    #expect(throws: ImageVerificationRejection.notAnImage) {
+      try verifyImageArtifact(restamped, architecture: .aarch64, role: .kernel)
+    }
   }
 
   /// A TLS template is its own PT_TLS description, never a second load of

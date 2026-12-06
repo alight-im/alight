@@ -12,7 +12,7 @@ enum DecisionIP064BlockingchannelcallStartActiveservicecallsSubmittrackedF0E46A4
         `BlockingChannelCall.start`, `ActiveServiceCalls.submitTracked` and `ServiceWaiters.submitCall` take `direct:`; with false the request takes the ordered channel path even when a receiver is parked on the caller's CPU, and that receiver is woken. `KernelServiceSpace` passes false when the donation directory has no room.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         The channel path is always a valid delivery (§16.4 rule 3 names it for larger messages), so the call degrades to a queued call instead of failing. Which tables are held is IP-065.

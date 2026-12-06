@@ -105,6 +105,9 @@ public struct RVStageOneWalker: Sendable {
     guard nestedAligned(rootIntermediateAddress, to: 4096) else {
       return .fault(.unalignedAddress(rootIntermediateAddress))
     }
+    guard rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0 else {
+      return .fault(.stage1Reserved(rootIntermediateAddress))
+    }
     guard canonical(virtualAddress) else { return .fault(.nonCanonical(virtualAddress)) }
 
     var entries = InlineArray<5, UInt64>(repeating: 0)

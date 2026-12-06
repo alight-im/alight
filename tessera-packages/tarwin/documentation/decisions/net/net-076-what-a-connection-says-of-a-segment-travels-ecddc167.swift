@@ -18,7 +18,7 @@ enum DecisionNET076WhatAConnectionSaysOfAECDDC167 {
         The facts were a class instance the connection wrote and the pump read after the closure ran, because the closure cannot read a connection that is being mutated; a class cannot exist in the kernel profile (NET-036), and a side channel holds the facts of whichever segment last wrote them, so a reader has to know they belong to the segment it was just handed. Carrying the facts in the call makes them exactly those of the segment handed over. Copying unaccepted Fast Open data into an array and back cost an allocation per open and twice the bytes; the flight already holds them. A reader that returns an array allocates per range adopted; filling the ring's room costs the bytes once (measured: the same cost per byte for 200 KB and 4 MB held).
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keeping the class and reading it after the call (not expressible in the profile). Separate closures for plain and referenced segments (two paths through every send site for one fact). Returning the facts from the emit closure's caller (the closure runs inside the mutation that knows them). Dropping the SYN's flight and writing the unaccepted bytes again (loses the retransmission state and copies).

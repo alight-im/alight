@@ -18,7 +18,7 @@ enum DecisionNET063TheSegmentsAStreamHasSentF54F8DE3 {
         AC-008, NET-036 and the rule that no operation costs more as its data grows: the connection held flights in an array, removed the oldest by shifting the rest, and on every acknowledgment scanned all of them for the in-flight count, for each selective acknowledgment block, for loss by time and for flights to send again; with a window of tens of thousands of segments each acknowledgment cost the whole window. The benchmark in `tests/TarwinNetTests/TcpFlightRing.swift` runs one acknowledgment round at 64 and at 32,768 flights and requires the same cost. Carving the flights out of the 3,500-line connection first lets the connection be converted against storage it takes from its owner.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A balanced tree keyed by send time: the list is enough because send times only grow, and it needs two half-words per record. Keeping a separate list of lost flights: retransmission wants them in sequence order, which a count and a lower bound over the ring give without more links. Leaving selectively acknowledged flights in the send-order list: loss by time would then walk every flight a receiver has already acknowledged.

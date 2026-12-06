@@ -287,3 +287,23 @@ private func startMockUART(
   #expect(mock.wire.count == 256)
   #expect(mock.wire.allSatisfy { $0 == 88 })
 }
+
+@Test func memoryMappedRegistersUseExactlyOneVolatileBytePerLogicalAccess() {
+  let allocation = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 8)
+  defer { allocation.deallocate() }
+  for index in 0..<64 { allocation[index] = 0 }
+  guard let base = allocation.baseAddress else { return }
+  guard var registers = UART16550MemoryMappedRegisters(
+    baseAddress: UInt(bitPattern: base), registerStride: 4)
+  else {
+    Issue.record("representable MMIO register window was refused")
+    return
+  }
+  registers.writeUART16550(.scratch, value: 0x5a)
+  #expect(allocation[7 * 4] == 0x5a)
+  allocation[5 * 4] = 0x60
+  #expect(registers.readUART16550(.lineStatus) == 0x60)
+  #expect(UART16550MemoryMappedRegisters(baseAddress: 0, registerStride: 4) == nil)
+  #expect(
+    UART16550MemoryMappedRegisters(baseAddress: UInt(bitPattern: base), registerStride: 0) == nil)
+}

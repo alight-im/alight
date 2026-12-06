@@ -28,11 +28,29 @@ final class PlacementBoardStorage {
 
 struct SMPTopology {
   var cluster: UInt32
-  var features: UInt64 = .max
-  var capacity: UInt32 = 1_000
+  var features: UInt64
+  var capacity: UInt32
   var energy: UInt32
-  var efficiency = false
-  var isolatedSiblings = false
+  var efficiency: Bool
+  var isolatedSiblings: Bool
+  var energyPlacementClass: UInt16
+
+  // Keep the long-standing test initializer small: complex scale-test map
+  // closures were already near the type checker's expression limit before
+  // exact energy classes existed. Tests that need distinct classes assign
+  // this property after construction.
+  init(
+    cluster: UInt32, features: UInt64 = .max, capacity: UInt32 = 1_000,
+    energy: UInt32, efficiency: Bool = false, isolatedSiblings: Bool = false
+  ) {
+    self.cluster = cluster
+    self.features = features
+    self.capacity = capacity
+    self.energy = energy
+    self.efficiency = efficiency
+    self.isolatedSiblings = isolatedSiblings
+    self.energyPlacementClass = 0
+  }
 }
 
 final class SMPFixture {
@@ -56,7 +74,8 @@ final class SMPFixture {
           heart: hearts.advanced(by: i), cluster: topology[i].cluster,
           features: topology[i].features, capacity: topology[i].capacity,
           energy: topology[i].energy, efficiency: topology[i].efficiency,
-          isolatedSiblings: topology[i].isolatedSiblings))
+          isolatedSiblings: topology[i].isolatedSiblings,
+          energyPlacementClass: topology[i].energyPlacementClass))
     }
   }
 

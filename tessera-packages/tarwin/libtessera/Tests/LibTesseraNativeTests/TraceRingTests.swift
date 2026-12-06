@@ -141,6 +141,28 @@ private func bytes<R>(_ text: [UInt8], _ body: (UnsafeRawBufferPointer) -> R) ->
   text.withUnsafeBytes(body)
 }
 
+/// Whether attaching accepts these bytes, without putting a noncopyable ring
+/// through the generic testing macros.
+private func attaches<C: CounterSource>(
+  to region: UnsafeMutableRawBufferPointer, enables: TraceEnableMap, clock: TimePage<C>
+) -> Bool {
+  guard let ring = ThreadTraceRing(attaching: region, enables: enables, clock: clock) else {
+    return false
+  }
+  _ = consume ring
+  return true
+}
+
+private func attaches<C: CounterSource>(
+  base: UInt64, enables: TraceEnableMap, clock: TimePage<C>
+) -> Bool {
+  guard let ring = ThreadTraceRing(attachingBase: base, enables: enables, clock: clock) else {
+    return false
+  }
+  _ = consume ring
+  return true
+}
+
 /// The same event as the trace package encodes it.
 private func reference(
   _ time: UInt64, _ kind: UserTraceKind, value: UInt64 = 0, phase: UInt8 = 0, _ category: String,
@@ -431,4 +453,77 @@ private func reference(
     while seen.load(ordering: .acquiring) != total { Thread.sleep(forTimeInterval: 0.001) }
     #expect(inOrder.load(ordering: .relaxed) && ring.produced == total)
   }
+  @Test func attachingToAnInitializedRingKeepsItsPublicationPosition() throws {
+    let world = TraceWorld()
+    world.record("render")
+    guard let first = world.ring() else {
+      Issue.record("no ring")
+      return
+    }
+    let name = Array("frame".utf8)
+    inCategory("render", { category in
+        #expect(bytes(name, { first.counter(category, name: $0, value: 1) }) == .stored)
+      })
+    #expect(world.written == 1)
+
+    guard let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(world.bitmap)),
+      let clock = TimePage(page: UnsafeRawBufferPointer(world.page), counter: world.counter),
+      var attached = ThreadTraceRing(
+        attaching: world.region, enables: enables, clock: clock)
+    else {
+      Issue.record("the initialized ring was not accepted")
+      return
+    }
+    #expect(attached.produced == 1 && attached.capacity == 64)
+    inCategory("render", { category in
+        #expect(bytes(name, { attached.counter(category, name: $0, value: 2) }) == .stored)
+      })
+    #expect(world.written == 2 && attached.produced == 2)
+    let slot = world.slot(1)
+    let record = try #require(parseUserTraceRecord { slot[Int($0)] })
+    #expect(record.kind == .counter && record.value == 2)
+
+    // The base-address form is how a thread uses the control block: it reads
+    // the first page, learns the capacity from the initialized header, and
+    // attaches over exactly the canonical extent.
+    let base = UInt64(UInt(bitPattern: world.region.baseAddress!))
+    #expect(attaches(base: base, enables: enables, clock: clock))
+    #expect(!attaches(base: base + 8, enables: enables, clock: clock))
+    let bitmapBase = UInt64(UInt(bitPattern: world.bitmap.baseAddress!))
+    guard var trace = ThreadTrace(clock: clock, ringBase: base, enableMapBase: bitmapBase) else {
+      Issue.record("no thread trace surface")
+      return
+    }
+    inCategory("render", { category in
+        let enabled = trace.traceEnabled(category: category)
+        let outcome = bytes(name, { trace.traceCounter(category: category, name: $0, value: 3) })
+        #expect(enabled)
+        #expect(outcome == .stored)
+      })
+    #expect(world.written == 3)
+  }
+
+  @Test func attachingRefusesBytesThatAreNotAnInitializedCanonicalRing() throws {
+    let world = TraceWorld()
+    guard let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(world.bitmap)),
+      let clock = TimePage(page: UnsafeRawBufferPointer(world.page), counter: world.counter)
+    else {
+      Issue.record("no trace inputs")
+      return
+    }
+    // Never initialized: the trace service would refuse it, and so does the
+    // writer rather than publishing into memory of unknown meaning.
+    #expect(!attaches(to: world.region, enables: enables, clock: clock))
+    guard world.ring() != nil else {
+      Issue.record("no ring")
+      return
+    }
+    let original = world.region[0]
+    world.region[0] = original ^ 1
+    #expect(!attaches(to: world.region, enables: enables, clock: clock))
+    world.region[0] = original
+    let short = UnsafeMutableRawBufferPointer(rebasing: world.region[0..<(world.region.count - 1)])
+    #expect(!attaches(to: short, enables: enables, clock: clock))
+  }
+
 }

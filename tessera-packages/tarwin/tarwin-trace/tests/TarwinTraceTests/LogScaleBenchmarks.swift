@@ -233,3 +233,55 @@ private func benchmarkNanoseconds() -> UInt64 {
   #expect(largePerEntry <= smallPerEntry * 8)
   #expect(largePerEntry < 1_000)
 }
+
+/// Scale benchmark for the kernel's bounded control application point. A
+/// reinstall compiles the same bounded wire input and publishes the same fixed
+/// matrix; the writer exclusion work may not accumulate state or become slower
+/// as installation history grows.
+@Test func kernelLogListWireInstallCostDoesNotGrowWithInstallHistory() {
+  let entry = KernelLogListEntry(category: .sched, level: .info, action: .enable)
+  guard let bytes = KernelLogListWireLayout.byteCount(entries: 128) else {
+    Issue.record("log-list wire size")
+    return
+  }
+  var wire = [UInt8](repeating: 0, count: Int(bytes))
+  guard
+    encodeKernelLogListWire(entryCount: 128, entry: { _ in entry }, write: { index, byte in
+      wire[Int(index)] = byte
+      return true
+    })
+  else {
+    Issue.record("log-list wire encoding")
+    return
+  }
+  guard let box = TestLog(capacity: 64, filter: KernelLogFilter(defaultLevel: nil)) else {
+    Issue.record("kernel log")
+    return
+  }
+  let iterations = 512
+  let batch = 128
+  var batchTimes: [UInt64] = []
+  var installed: UInt64 = 0
+  var start = benchmarkNanoseconds()
+  for iteration in 0..<iterations {
+    if box.installWire(length: UInt64(wire.count), byte: { wire[Int($0)] }, cpu: UInt64(iteration & 3))
+      == .installed
+    {
+      installed += 1
+    }
+    if (iteration + 1) % batch == 0 {
+      let end = benchmarkNanoseconds()
+      batchTimes.append(end - start)
+      start = end
+    }
+  }
+  #expect(installed == UInt64(iterations))
+  #expect(box.write(.sched, .info, cpu: 0, at: { 1 }, "enabled") == .stored)
+  guard let first = batchTimes.prefix(2).min(), let last = batchTimes.suffix(2).min(),
+    let finalBatch = batchTimes.last
+  else { return }
+  let perInstall = Double(finalBatch) / Double(batch)
+  print("kernel log-list wire install: \(perInstall) ns per install in the final batch")
+  print("kernel log-list wire install batch times (ns per \(batch)): \(batchTimes)")
+  #expect(last <= first * 5)
+}

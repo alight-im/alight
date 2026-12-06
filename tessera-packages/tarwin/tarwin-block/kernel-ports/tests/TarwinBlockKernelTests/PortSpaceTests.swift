@@ -238,9 +238,11 @@ final class KernelPortsTests: XCTestCase {
 
     XCTAssertTrue(ports.retainPort(first.koid))
     XCTAssertFalse(ports.retainPort(second.koid))
+    XCTAssertTrue(ports.didOverflow)
     ports.releasePort(first.koid)
     XCTAssertTrue(space.state.destroyed.isEmpty, "the open handle still owns the first port")
     XCTAssertTrue(ports.retainPort(second.koid))
+    XCTAssertTrue(ports.didOverflow, "reuse must not erase undersized-composition evidence")
     XCTAssertFalse(ports.retainPort(first.koid))
     XCTAssertEqual(second.close(), .stillLive)
     ports.releasePort(second.koid)

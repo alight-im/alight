@@ -162,8 +162,12 @@ private func makeCLIAuthenticationFixture(
     let fixture = try makeCLIAuthenticationFixture()
     defer { fixture.remove() }
     let report = try runTarwinImageVerify(arguments: ["aarch64", fixture.image])
+    let imageBytes = Array(try Data(contentsOf: URL(fileURLWithPath: fixture.image)))
+    let verification = try verifyImageArtifact(imageBytes, architecture: .aarch64, role: .kernel)
     #expect(
-      report.contains("segment-census-program-headers=")
+      report.contains("image-extent-bytes=\(verification.imageExtentBytes)\n")
+        && report.contains("load-alignment=\(verification.strictestLoadAlignment)\n")
+        && report.contains("segment-census-program-headers=")
         && report.contains("segment-census-loads=")
         && report.contains("segment-census-read-execute=")
         && report.contains("segment-census-read-only=")

@@ -12,7 +12,7 @@ enum DecisionPN004AFaultTakenInKernelModeF4D6C00B {
         A fault taken in kernel mode resumes only when the faulting program counter is a registered copy-routine access in the image's fixup table; every other kernel fault panics.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §18.3: "Kernel faults are either expected faults in copy routines or panics."

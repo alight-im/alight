@@ -18,7 +18,7 @@ enum DecisionNET069AConnectionSendsFromViewsWhat22E2C7B6 {
         The kernel profile (AC-008, NET-036) allows no array. The array form made a new array for every segment, one for the payload of every send out of the output ring and one for every retransmission out of the flight ring. A ring's run is in two pieces at most, so two views describe any payload without copying it together. The room is taken out of the connection while a segment is written, so writing may read and change the connection without overlapping access.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Copy a two-piece run into scratch first (one more copy of every wrapped payload); give `emit` a writer to fill (every transmit path would have to compose segments); distinct names for the view forms instead of `@_disfavoredOverload` (every converted caller would be renamed again when the array forms go).

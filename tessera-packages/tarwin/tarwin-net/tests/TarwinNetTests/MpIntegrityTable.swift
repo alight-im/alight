@@ -75,10 +75,10 @@ final class MpIntegrityTableTests: XCTestCase {
   func testHostedPipeRefusesTheSubflowBeyondItsTableAndKeepsServing() {
     var pipe = MpPipe(
       session: MpSession(role: .initiator, localKey: 1, peerKey: 2, entropy: 3))
-    for id: UInt64 in 1...UInt64(MpIntegrityStore.subflows) {
+    for id: UInt64 in 1...UInt64(MpPipeLayout.defaultSubflows) {
       XCTAssertTrue(pipe.addSubflow(id, mss: 1000, first: id == 1))
     }
-    let extra = UInt64(MpIntegrityStore.subflows) + 1
+    let extra = UInt64(MpPipeLayout.defaultSubflows) + 1
     XCTAssertFalse(pipe.addSubflow(extra, mss: 1000))
     XCTAssertFalse(pipe.hasSubflow(extra))
     XCTAssertTrue(pipe.hasSubflow(1))

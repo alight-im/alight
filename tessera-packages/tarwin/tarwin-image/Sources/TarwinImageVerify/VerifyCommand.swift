@@ -458,6 +458,8 @@ public func runTarwinImageVerify(
   lines.append("build-id=\(hex(verification.buildID))")
   lines.append("entry=0x\(String(verification.entry, radix: 16))")
   lines.append("segments=\(verification.loadSegments)")
+  lines.append("image-extent-bytes=\(verification.imageExtentBytes)")
+  lines.append("load-alignment=\(verification.strictestLoadAlignment)")
   let census = verification.segmentCensus
   lines.append("segment-census-program-headers=\(census.programHeaders)")
   lines.append("segment-census-loads=\(census.loads)")

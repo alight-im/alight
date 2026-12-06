@@ -1,3 +1,4 @@
+import Tarboot
 import TarwinBootOpts
 import TarwinImage
 import Testing
@@ -47,6 +48,43 @@ private func geometry(bytes: UInt64 = 8192, alignment: UInt64 = 4096) -> KernelI
     {
     case .placement(let base): #expect(base == 0x1_0000)
     default: Issue.record("the placement crossing adjacent memory banks was omitted")
+    }
+  }
+
+  @Test func contiguousRangePositionsAgreeWithTarbootsPhysicalSampler() {
+    let bootBanks = spans([(0x1_1000, 0x2_0000), (0x3_1000, 0x1_0000)])
+    let bootExclusions = spans([(0x1_2345, 0x2345)])
+    let socBanks = bootBanks.map { SoCMemorySpan(base: $0.base, length: $0.length) }
+    let socExclusions = bootExclusions.map { SoCMemorySpan(base: $0.base, length: $0.length) }
+    let empty: [SoCMemorySpan] = []
+    var cuts = [UInt64](repeating: 0, count: 2 * (socExclusions.count + 1))
+    let geometry = geometry(bytes: 4096, alignment: 8192)
+
+    for word in UInt64(0)..<32 {
+      let kernelSide = chooseKernelPhysicalPlacement(
+        geometry: geometry, randomWord: word,
+        bankCount: UInt64(bootBanks.count), bankAt: spanAt(bootBanks),
+        exclusionCount: UInt64(bootExclusions.count), exclusionAt: spanAt(bootExclusions))
+      let tarbootSide = socBanks.withUnsafeBufferPointer { banks in
+        socExclusions.withUnsafeBufferPointer { reservations in
+          empty.withUnsafeBufferPointer { pinned in
+            cuts.withUnsafeMutableBufferPointer { scratch in
+              chooseSoCPhysicalPlacement(
+                memoryBanks: banks, reservations: reservations, pinned: pinned,
+                pageSize: 4096, bytes: geometry.bytes, alignment: geometry.alignment,
+                randomWord: word, cuts: scratch)
+            }
+          }
+        }
+      }
+      switch (kernelSide, tarbootSide) {
+      case (.placement(let kernelBase), .placement(let tarbootBase)?):
+        #expect(kernelBase == tarbootBase)
+      case (.redraw, .drawAgain?), (.unavailable, .unavailable?):
+        break
+      default:
+        Issue.record("placement samplers disagree for word \(word): \(kernelSide) vs \(String(describing: tarbootSide))")
+      }
     }
   }
 

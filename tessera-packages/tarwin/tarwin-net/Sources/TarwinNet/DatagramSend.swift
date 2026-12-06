@@ -165,6 +165,7 @@ public struct DatagramSend: ~Copyable {
           accepted += 1
         }
       }
+      let messages = self.messages
       let records = self.records
       let firstBytes = messages[0].bytes
       grant.finish(at: now, ports: &ports, releasePins: releasePins, retire: retire) {

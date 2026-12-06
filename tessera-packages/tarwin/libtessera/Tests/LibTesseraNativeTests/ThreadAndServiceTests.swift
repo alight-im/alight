@@ -15,11 +15,13 @@ final class AddressSpace {
   var reservations: [UInt64: (pointer: UnsafeMutableRawPointer, length: Int)] = [:]
   var mapped: [(base: UInt64, length: UInt64, offset: UInt64)] = []
   var unmapped: [(base: UInt64, length: UInt64)] = []
+  var protected: [(base: UInt64, length: UInt64, protection: UInt64)] = []
   var closed: [UInt64] = []
   var terminated: Set<UInt64> = []
   var names: [UInt64: String] = [:]
   var qos: [UInt64: UInt64] = [:]
   var tlsBase: UInt64 = 0
+  var currentThread: UInt64 = 0x77
   var refuse: UInt64?
   var nextHandle: UInt64 = 0x100
   let pageSize: Int
@@ -29,9 +31,12 @@ final class AddressSpace {
 
   static let counts: [UInt64: UInt32] = [
     TarwinCall.memoryReserve: 3, TarwinCall.memoryCreate: 2, TarwinCall.memoryMap: 6,
-    TarwinCall.memoryUnmap: 2, TarwinCall.handleClose: 1, TarwinCall.handleDuplicate: 2,
+    TarwinCall.memoryUnmap: 2, TarwinCall.memoryProtect: 3, TarwinCall.handleClose: 1,
+    TarwinCall.handleDuplicate: 2,
     TarwinCall.objectSetName: 3, TarwinCall.threadSetQos: 2, TarwinCall.threadKill: 1,
-    TarwinCall.objectWait: 3, TarwinCall.threadTlsBase: 0, TarwinCall.threadExit: 1,
+    TarwinCall.objectWait: 3, TarwinCall.threadTlsBase: 0, TarwinCall.threadCurrent: 0,
+    TarwinCall.handleInfo: 2,
+    TarwinCall.threadExit: 1,
   ]
 
   func answer(_ number: UInt64, _ w: [UInt64]) -> CallResult {
@@ -51,10 +56,19 @@ final class AddressSpace {
       nextHandle += 1
       return CallResult(first: nextHandle)
     case TarwinCall.memoryMap:
-      mapped.append((w[5], w[2], w[1]))
-      return CallResult(first: w[5])
+      var base = w[5]
+      if base == 0 {
+        let p = UnsafeMutableRawPointer.allocate(byteCount: Int(w[2]), alignment: pageSize)
+        p.initializeMemory(as: UInt8.self, repeating: 0, count: Int(w[2]))
+        base = UInt64(UInt(bitPattern: p))
+        reservations[base] = (p, Int(w[2]))
+      }
+      mapped.append((base, w[2], w[1]))
+      return CallResult(first: base)
     case TarwinCall.memoryUnmap:
       unmapped.append((w[0], w[1]))
+    case TarwinCall.memoryProtect:
+      protected.append((w[0], w[1], w[2]))
     case TarwinCall.handleClose:
       closed.append(w[0])
     case TarwinCall.objectSetName:
@@ -66,6 +80,14 @@ final class AddressSpace {
         ? CallResult(first: UInt64(Signals.terminated.rawValue)) : CallResult(status: 25 | 1 << 32)
     case TarwinCall.threadTlsBase:
       return CallResult(first: tlsBase)
+    case TarwinCall.threadCurrent:
+      return CallResult(first: currentThread)
+    case TarwinCall.handleInfo:
+      guard let out = UnsafeMutableRawPointer(bitPattern: UInt(w[1])) else {
+        return CallResult(status: 1 | 1 << 32)
+      }
+      out.initializeMemory(as: UInt8.self, repeating: 0, count: 32)
+      out.storeBytes(of: UInt64(0x1d00_0000_0000) + w[0], toByteOffset: 16, as: UInt64.self)
     default: break
     }
     return CallResult()
@@ -381,5 +403,147 @@ func withThreads(
       transaction: 5,
       header: MessageHeader(transactionId: 5, ordinal: 1, flags: [.response, .error], version: 1))
     #expect(seen.replies.count == 1)
+  }
+}
+
+@Test func aTracedSpawnCreatesMapsInitializesAndAssociatesASeparateRing() throws {
+  try withThreads(.blocksAbove) { tessera, seen, space, runtime, _ in
+    guard
+      let trace = ThreadTraceConfiguration(enableMapBase: 0x2_0000_0000, ringCapacity: 64),
+      let traced = ThreadRuntime(
+        side: runtime.side, pageSize: runtime.pageSize,
+        defaultStackSize: runtime.defaultStackSize, stackProtector: runtime.stackProtector,
+        images: runtime.images, trace: trace)
+    else {
+      Issue.record("no traced runtime")
+      return
+    }
+    let spawned = try tessera.threadSpawnTraced(entry: 0x5000, argument: 91, runtime: traced)
+    let association = try #require(spawned.trace)
+    #expect(spawned.thread.isValid && association.threadId != 0)
+    #expect(association.ringMemory.isValid && association.capacity == 64)
+    #expect(association.ringBase % UserTraceRingLayout.pageBytes == 0)
+    #expect(association.ringBytes == UserTraceRingLayout.regionBytes(capacity: 64))
+
+    // The ring is after stack, guard, TLS and control block, and is its own
+    // Memory mapping rather than part of the stack object.
+    let launch = try #require(seen.created.first)
+    #expect(association.ringBase > launch.stackBase + launch.stackSize)
+    #expect(space.mapped.count == 3)
+    #expect(space.mapped.contains { $0.base == association.ringBase && $0.length == association.ringBytes })
+
+    // Its bytes are already canonical before the thread runs: the service
+    // can validate the object immediately when the association reaches it.
+    let ring = UnsafeRawPointer(bitPattern: UInt(association.ringBase))!
+    let header = UnsafeRawBufferPointer(start: ring, count: 16)
+    #expect(Wire.u32(header, 0) == UserTraceRingLayout.magic)
+    #expect(Wire.u16(header, 4) == UserTraceRingLayout.version)
+    #expect(Wire.u16(header, 6) == UInt16(UserTraceRecord.byteCount))
+    #expect(Wire.u32(header, 8) == 64)
+    #expect(u64(association.ringBase, Int(UserTraceRingLayout.headOffset)) == 0)
+    #expect(u64(association.ringBase, Int(UserTraceRingLayout.tailOffset)) == 0)
+    #expect(u64(association.ringBase, Int(UserTraceRingLayout.droppedOffset)) == 0)
+
+    // The control block's kernel-reserved words stay zero. The thread
+    // instead follows its runtime-state word into LibTessera's record once;
+    // those are runtime cues, not service-side association proof.
+    #expect(u64(launch.threadControlBlock, 48) == 0)
+    #expect(u64(launch.threadControlBlock, 56) == 0)
+    let state = u64(launch.threadControlBlock, ThreadControlBlock.libraryStateOffset)
+    let ringOffset = try #require(MemoryLayout<ThreadRecord>.offset(of: \.traceRingBase))
+    let mapOffset = try #require(MemoryLayout<ThreadRecord>.offset(of: \.traceEnableMapBase))
+    #expect(u64(state, ringOffset) == association.ringBase)
+    #expect(u64(state, mapOffset) == trace.enableMapBase)
+    space.tlsBase = launch.threadControlBlock
+    let addresses = try #require(tessera.threadTraceAddresses())
+    #expect(addresses.ringBase == association.ringBase)
+    #expect(addresses.enableMapBase == trace.enableMapBase)
+  }
+}
+
+@Test func anUntracedSpawnPublishesNoTraceAddresses() throws {
+  try withThreads(.blocksAbove) { tessera, seen, space, runtime, _ in
+    let thread = try tessera.threadSpawn(entry: 0x5000, argument: 0, runtime: runtime)
+    let launch = try #require(seen.created.first)
+    #expect(thread.isValid)
+    #expect(u64(launch.threadControlBlock, 48) == 0)
+    #expect(u64(launch.threadControlBlock, 56) == 0)
+    let state = u64(launch.threadControlBlock, ThreadControlBlock.libraryStateOffset)
+    let ringOffset = try #require(MemoryLayout<ThreadRecord>.offset(of: \.traceRingBase))
+    let mapOffset = try #require(MemoryLayout<ThreadRecord>.offset(of: \.traceEnableMapBase))
+    #expect(u64(state, ringOffset) == 0)
+    #expect(u64(state, mapOffset) == 0)
+    space.tlsBase = launch.threadControlBlock
+    var discovered = false
+    if let _ = tessera.threadTraceAddresses() { discovered = true }
+    #expect(!discovered)
+  }
+}
+
+@Test func theTraceEnableMapIsCreatedInitializedAndMadeReadOnlyInProcess() throws {
+  try onEveryISA { tessera, seen in
+    let space = AddressSpace(pageSize: 16_384)
+    seen.rawAnswer = { space.answer($0, $1) }
+    var machine = [UInt8](repeating: 0, count: MachineInfo.byteCount)
+    machine.withUnsafeMutableBytes {
+      Wire.put(UInt32(16_384), $0, 4)
+      Wire.put(UInt32(1), $0, 8)
+    }
+    seen.info[InfoTopic.machine.rawValue] = machine
+
+    let publication = try tessera.threadTraceEnableMapCreate()
+    #expect(publication.memory.isValid)
+    #expect(publication.base % UserTraceRingLayout.pageBytes == 0)
+    #expect(publication.bytes == ThreadTraceConfiguration.enableMapBytes)
+    #expect(space.mapped.count == 1 && space.mapped[0].length == 16_384)
+    #expect(space.protected.count == 1)
+    #expect(space.protected[0].base == publication.base && space.protected[0].length == 16_384)
+    #expect(load(publication.base, Int(publication.bytes)).allSatisfy { $0 == 0 })
+    #expect(space.closed.count == 1 && !space.closed.contains(publication.memory.raw))
+  }
+}
+
+@Test func aDetachedTracedSpawnStillHasAssociationEvidence() throws {
+  try withThreads(.blocksAbove) { tessera, seen, _, runtime, _ in
+    guard
+      let trace = ThreadTraceConfiguration(enableMapBase: 0x2_0000_0000, ringCapacity: 64),
+      let traced = ThreadRuntime(
+        side: runtime.side, pageSize: runtime.pageSize,
+        defaultStackSize: runtime.defaultStackSize, stackProtector: runtime.stackProtector,
+        images: runtime.images, trace: trace)
+    else {
+      Issue.record("no traced runtime")
+      return
+    }
+    var options = ThreadOptions()
+    options.detached = true
+    let spawned = try tessera.threadSpawnTraced(
+      entry: 0x5000, argument: 0, options: options, runtime: traced)
+    let association = try #require(spawned.trace)
+    #expect(!spawned.thread.isValid)
+    #expect(association.threadId != 0 && association.ringMemory.isValid)
+    #expect(seen.started.count == 1)
+  }
+}
+
+@Test func anAlreadyRunningThreadCanAdoptAnInitializedTracedRing() throws {
+  try onEveryISA { tessera, seen in
+    let space = AddressSpace(pageSize: 16_384)
+    seen.rawAnswer = { space.answer($0, $1) }
+    guard let trace = ThreadTraceConfiguration(enableMapBase: 0x2_0000_0000, ringCapacity: 64)
+    else {
+      Issue.record("no trace configuration")
+      return
+    }
+    let association = try tessera.threadTraceAdopt(trace: trace)
+    #expect(association.threadId != 0 && association.ringMemory.isValid)
+    #expect(association.ringBase % UserTraceRingLayout.pageBytes == 0)
+    #expect(association.ringBytes == UserTraceRingLayout.regionBytes(capacity: 64))
+    #expect(space.mapped.count == 1 && space.mapped[0].base == association.ringBase)
+    let ring = UnsafeRawPointer(bitPattern: UInt(association.ringBase))!
+    let header = UnsafeRawBufferPointer(start: ring, count: 16)
+    #expect(Wire.u32(header, 0) == UserTraceRingLayout.magic)
+    #expect(Wire.u32(header, 8) == 64)
+    #expect(space.unmapped.isEmpty)
   }
 }

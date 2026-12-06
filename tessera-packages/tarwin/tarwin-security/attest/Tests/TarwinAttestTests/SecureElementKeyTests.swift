@@ -52,6 +52,7 @@ private final class SecureElementKeyModelRegisters: SecureElementRegisters {
   var storageFailing = false
   var lockFailing = false
   var lockTransportFailing = false
+  var eraseTransportFailing = false
   var corruptUnsealAnswer = false
   var refuseDeriveKey = false
   private(set) var commands: [SecureElementCommand] = []
@@ -203,6 +204,32 @@ private final class SecureElementKeyModelRegisters: SecureElementRegisters {
         return
       }
       lockedSlots[Int(slotNumber)] = true
+      answer(.done)
+    case .erase:
+      guard operands.count == 4 else {
+        answer(.malformed)
+        return
+      }
+      let slotNumber = word(in: operands, at: 0)
+      guard slotNumber < UInt32(slots.count) else {
+        answer(.outOfRange)
+        return
+      }
+      guard !storageFailing else {
+        answer(.storageFailure)
+        return
+      }
+      guard !eraseTransportFailing else {
+        status = 0
+        length = 0
+        return
+      }
+      let slot = Int(slotNumber)
+      guard slots[slot] != nil else {
+        answer(.empty)
+        return
+      }
+      slots[slot] = nil
       answer(.done)
     case .deriveKey:
       guard operands.count <= 64 else {
@@ -752,6 +779,494 @@ final class SecureElementKeyTests: XCTestCase {
       }
     }
   }
+
+  private func provisionAndInstallOneKey(
+    keyring: inout KernelKeyring,
+    element: inout SecureElementMailbox<SecureElementKeyModelRegisters>,
+    description: SecureElementDescription,
+    scratch: UnsafeMutableRawBufferPointer,
+    chainByte: UInt8,
+    slot: UInt32 = 0
+  ) -> UInt64? {
+    let chain = keyInline32(chainByte)
+    var policy = [UInt8](repeating: 0, count: 32)
+    guard
+      policy.withUnsafeMutableBytes({
+        writeSecureElementKeyPolicy(currentChain: chain, softRebootChain: nil, into: $0)
+      })
+    else { return nil }
+    var secret = [UInt8](repeating: chainByte, count: 32)
+    guard
+      policy.withUnsafeBytes({ policies in
+        secret.withUnsafeMutableBytes { bytes in
+          sealSecureElementKey(
+            secureElement: &element, description: description, slot: slot,
+            keyClass: .authentication, policies: policies, secret: bytes)
+        }
+      }) == .sealed
+    else { return nil }
+    let result = unsealSecureElementKeyIntoKeyring(
+      secureElement: &element, description: description, slot: slot,
+      keyClass: .authentication, keyring: &keyring, scratch: scratch)
+    guard case .installed(let reference) = result else { return nil }
+    return reference
+  }
+
+  func testSecureElementKeyDestructionErasesBothCopiesAndRepeatsIdempotently() throws {
+    try withSecureElementKeyring(capacity: 3) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x84)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let description = try XCTUnwrap(element.describe())
+        let reference = try XCTUnwrap(
+          provisionAndInstallOneKey(
+            keyring: &keyring, element: &element,
+            description: description, scratch: keyScratch, chainByte: 0x84))
+        XCTAssertTrue(registers.isOccupied(slot: 0))
+        XCTAssertTrue(keyring.usable(reference))
+
+        let first = try XCTUnwrap(
+          destroySecureElementKey(
+            secureElement: &element, description: description, slot: 0,
+            keyring: &keyring, reference: reference))
+        XCTAssertEqual(first.slotOutcome, .erased)
+        XCTAssertTrue(first.keyringCopyDestroyed)
+        XCTAssertTrue(first.complete)
+        XCTAssertFalse(registers.isOccupied(slot: 0))
+        XCTAssertFalse(keyring.usable(reference))
+        XCTAssertEqual(keyring.liveCount, 0)
+
+        // Repeating with the original reference is also idempotent: its
+        // generation no longer names a live key, which is positive
+        // already-destroyed evidence for the exact kernel copy.
+        let retry = try XCTUnwrap(
+          destroySecureElementKey(
+            secureElement: &element, description: description, slot: 0,
+            keyring: &keyring, reference: reference))
+        XCTAssertEqual(retry.slotOutcome, .alreadyEmpty)
+        XCTAssertFalse(retry.keyringCopyDestroyed)
+        XCTAssertTrue(retry.complete)
+        XCTAssertEqual(
+          registers.commands,
+          [.describe, .seal, .unseal, .lockSlot, .erase, .erase])
+      }
+    }
+  }
+
+  func testInvalidSecureElementEraseGeometryDoesNotDestroyKeyringReference() throws {
+    try withSecureElementKeyring(capacity: 2) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, _ in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x85)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let description = try XCTUnwrap(element.describe())
+        let reference = try XCTUnwrap(
+          installSecureElementTestKey(
+            &keyring, [UInt8](repeating: 5, count: 32), .authentication))
+        let report = destroySecureElementKey(
+          secureElement: &element, description: description, slot: description.slots,
+          keyring: &keyring, reference: reference)
+        XCTAssertNil(report)
+        XCTAssertTrue(keyring.usable(reference))
+
+        var unsupported = description
+        unsupported.interfaceVersion = 2
+        let unsupportedReport = destroySecureElementKey(
+          secureElement: &element, description: unsupported, slot: 0,
+          keyring: &keyring, reference: reference)
+        XCTAssertNil(unsupportedReport)
+        XCTAssertTrue(keyring.usable(reference))
+        XCTAssertEqual(registers.commands, [.describe])
+      }
+    }
+  }
+
+  func testSecureElementEraseFailureStillDestroysKernelCopyAndRetryCompletes() throws {
+    try withSecureElementKeyring(capacity: 3) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x86)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let description = try XCTUnwrap(element.describe())
+        let reference = try XCTUnwrap(
+          provisionAndInstallOneKey(
+            keyring: &keyring, element: &element,
+            description: description, scratch: keyScratch, chainByte: 0x86))
+
+        registers.storageFailing = true
+        let failed = try XCTUnwrap(
+          destroySecureElementKey(
+            secureElement: &element, description: description, slot: 0,
+            keyring: &keyring, reference: reference))
+        XCTAssertEqual(failed.slotOutcome, .refused(.storageFailure))
+        XCTAssertTrue(failed.keyringCopyDestroyed)
+        XCTAssertFalse(failed.complete)
+        XCTAssertTrue(registers.isOccupied(slot: 0))
+        XCTAssertFalse(keyring.usable(reference))
+
+        registers.storageFailing = false
+        let retry = try XCTUnwrap(
+          destroySecureElementKey(
+            secureElement: &element, description: description, slot: 0,
+            keyring: &keyring, reference: 0))
+        XCTAssertEqual(retry.slotOutcome, .erased)
+        XCTAssertFalse(retry.keyringCopyDestroyed)
+        XCTAssertTrue(retry.complete)
+        XCTAssertFalse(registers.isOccupied(slot: 0))
+      }
+    }
+  }
+
+  func testSecureElementEraseTransportFailureStillDestroysKernelCopy() throws {
+    try withSecureElementKeyring(capacity: 3) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x87)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let description = try XCTUnwrap(element.describe())
+        let reference = try XCTUnwrap(
+          provisionAndInstallOneKey(
+            keyring: &keyring, element: &element,
+            description: description, scratch: keyScratch, chainByte: 0x87))
+        registers.eraseTransportFailing = true
+        let report = try XCTUnwrap(
+          destroySecureElementKey(
+            secureElement: &element, description: description, slot: 0,
+            keyring: &keyring, reference: reference))
+        XCTAssertEqual(report.slotOutcome, .indeterminate)
+        XCTAssertTrue(report.keyringCopyDestroyed)
+        XCTAssertFalse(report.complete)
+        XCTAssertTrue(element.stopped)
+        XCTAssertTrue(registers.isOccupied(slot: 0))
+        XCTAssertFalse(keyring.usable(reference))
+      }
+    }
+  }
+}
+
+private func withSecureElementInventory(
+  capacity: Int,
+  _ body: (inout SecureElementKeyInventory) throws -> Void
+) rethrows {
+  var entries = [SecureElementKeyBinding](repeating: SecureElementKeyBinding(), count: capacity + 1)
+  try entries.withUnsafeMutableBufferPointer { storage in
+    var inventory = SecureElementKeyInventory(storage: storage)!
+    try body(&inventory)
+  }
+}
+
+final class SecureElementKeyInventoryTests: XCTestCase {
+  func testInventoryRecordsBindsAndRetiresGenerationCheckedAssociations() throws {
+    try withSecureElementKeyring(capacity: 2) { keyring, _ in
+      try withSecureElementInventory(capacity: 2) { inventory in
+        XCTAssertEqual(inventory.capacity, 2)
+        try withSecureElementScratchPair { mailboxScratch, _ in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x88)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let binding = try XCTUnwrap(
+            inventory.record(description: description, slot: 0))
+          XCTAssertEqual(inventory.liveCount, 1)
+          XCTAssertEqual(
+            inventory.binding(binding),
+            SecureElementKeyBindingSnapshot(slot: 0, keyringReference: 0))
+          XCTAssertNil(inventory.record(description: description, slot: 0))
+          XCTAssertNil(inventory.record(description: description, slot: description.slots))
+
+          let key = try XCTUnwrap(
+            installSecureElementTestKey(
+              &keyring, [UInt8](repeating: 8, count: 32), .authentication))
+          XCTAssertFalse(inventory.bindKeyringCopy(binding, keyring: keyring, keyringReference: 0))
+          XCTAssertTrue(inventory.bindKeyringCopy(binding, keyring: keyring, keyringReference: key))
+          XCTAssertFalse(inventory.bindKeyringCopy(binding, keyring: keyring, keyringReference: key))
+          XCTAssertEqual(
+            inventory.binding(binding),
+            SecureElementKeyBindingSnapshot(slot: 0, keyringReference: key))
+
+          XCTAssertTrue(inventory.retire(binding))
+          XCTAssertNil(inventory.binding(binding))
+          XCTAssertFalse(inventory.retire(binding))
+          let rebound = try XCTUnwrap(inventory.record(description: description, slot: 0))
+          XCTAssertNotEqual(rebound, binding)
+          XCTAssertEqual(inventory.liveCount, 1)
+        }
+      }
+    }
+  }
+
+  func testInventoryDestructionErasesEveryBindingAndRepeatsAsEmpty() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, _ in
+      try withSecureElementInventory(capacity: 3) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x89)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let firstKey = try XCTUnwrap(
+            provisionAndInstallOneInventoryKey(
+              keyring: &keyring, element: &element,
+              description: description, scratch: keyScratch, chainByte: 0x89, slot: 0))
+          let secondKey = try XCTUnwrap(
+            provisionAndInstallOneInventoryKey(
+              keyring: &keyring, element: &element,
+              description: description, scratch: keyScratch, chainByte: 0x89, slot: 1))
+          let firstBinding = try XCTUnwrap(
+            inventory.record(description: description, slot: 0))
+          let secondBinding = try XCTUnwrap(
+            inventory.record(description: description, slot: 1))
+          XCTAssertTrue(
+            inventory.bindKeyringCopy(
+              firstBinding, keyring: keyring, keyringReference: firstKey))
+          XCTAssertTrue(
+            inventory.bindKeyringCopy(
+              secondBinding, keyring: keyring, keyringReference: secondKey))
+
+          let report = destroySecureElementKeyInventory(
+            secureElement: &element, description: description,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertEqual(report.bindingsPresent, 2)
+          XCTAssertEqual(report.slotsErased, 2)
+          XCTAssertEqual(report.keyringCopiesDestroyed, 2)
+          XCTAssertEqual(report.bindingsRetired, 2)
+          XCTAssertEqual(report.incomplete, 0)
+          XCTAssertEqual(report.invalid, 0)
+          XCTAssertTrue(report.complete)
+          XCTAssertEqual(inventory.liveCount, 0)
+          XCTAssertFalse(registers.isOccupied(slot: 0))
+          XCTAssertFalse(registers.isOccupied(slot: 1))
+          XCTAssertFalse(keyring.usable(firstKey))
+          XCTAssertFalse(keyring.usable(secondKey))
+          XCTAssertEqual(registers.commands.filter { $0 == .erase }.count, 2)
+
+          let retry = destroySecureElementKeyInventory(
+            secureElement: &element, description: description,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertEqual(retry.bindingsPresent, 0)
+          XCTAssertTrue(retry.complete)
+          XCTAssertEqual(registers.commands.filter { $0 == .erase }.count, 2)
+        }
+      }
+    }
+  }
+
+  func testInventoryEraseFailureDestroysAllKernelCopiesAndRetryCompletesEverySlot() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, _ in
+      try withSecureElementInventory(capacity: 3) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x8a)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let firstKey = try XCTUnwrap(
+            provisionAndInstallOneInventoryKey(
+              keyring: &keyring, element: &element,
+              description: description, scratch: keyScratch, chainByte: 0x8a, slot: 0))
+          let secondKey = try XCTUnwrap(
+            provisionAndInstallOneInventoryKey(
+              keyring: &keyring, element: &element,
+              description: description, scratch: keyScratch, chainByte: 0x8a, slot: 1))
+          let firstBinding = try XCTUnwrap(
+            inventory.record(description: description, slot: 0))
+          let secondBinding = try XCTUnwrap(
+            inventory.record(description: description, slot: 1))
+          XCTAssertTrue(
+            inventory.bindKeyringCopy(
+              firstBinding, keyring: keyring, keyringReference: firstKey))
+          XCTAssertTrue(
+            inventory.bindKeyringCopy(
+              secondBinding, keyring: keyring, keyringReference: secondKey))
+
+          registers.storageFailing = true
+          let failed = destroySecureElementKeyInventory(
+            secureElement: &element, description: description,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertEqual(failed.bindingsPresent, 2)
+          XCTAssertEqual(failed.keyringCopiesDestroyed, 2)
+          XCTAssertEqual(failed.incomplete, 2)
+          XCTAssertEqual(failed.bindingsRetired, 0)
+          XCTAssertFalse(failed.complete)
+          XCTAssertEqual(inventory.liveCount, 2)
+          XCTAssertTrue(registers.isOccupied(slot: 0))
+          XCTAssertTrue(registers.isOccupied(slot: 1))
+          XCTAssertFalse(keyring.usable(firstKey))
+          XCTAssertFalse(keyring.usable(secondKey))
+
+          registers.storageFailing = false
+          let retry = destroySecureElementKeyInventory(
+            secureElement: &element, description: description,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertEqual(retry.bindingsPresent, 2)
+          XCTAssertEqual(retry.slotsErased, 2)
+          XCTAssertEqual(retry.keyringCopiesDestroyed, 0)
+          XCTAssertEqual(retry.bindingsRetired, 2)
+          XCTAssertTrue(retry.complete)
+          XCTAssertEqual(inventory.liveCount, 0)
+          XCTAssertFalse(registers.isOccupied(slot: 0))
+          XCTAssertFalse(registers.isOccupied(slot: 1))
+        }
+      }
+    }
+  }
+
+  func testInventoryUnsealBindsCopyAsOneCustodyBoundary() throws {
+    try withSecureElementKeyring(capacity: 2) { keyring, _ in
+      try withSecureElementInventory(capacity: 2) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x8d)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let chain = keyInline32(0x8d)
+          var policy = [UInt8](repeating: 0, count: 32)
+          XCTAssertTrue(
+            policy.withUnsafeMutableBytes {
+              writeSecureElementKeyPolicy(currentChain: chain, softRebootChain: nil, into: $0)
+            })
+          var secret = [UInt8](repeating: 0x8d, count: 32)
+          XCTAssertEqual(
+            policy.withUnsafeBytes { policies in
+              secret.withUnsafeMutableBytes { bytes in
+                sealSecureElementKey(
+                  secureElement: &element, description: description, slot: 0,
+                  keyClass: .authentication, policies: policies, secret: bytes)
+              }
+            }, .sealed)
+          let binding = try XCTUnwrap(inventory.record(description: description, slot: 0))
+
+          let result = unsealSecureElementKeyIntoKeyringAndInventory(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+            inventory: &inventory, bindingReference: binding)
+          guard case .installed(let key) = result else {
+            XCTFail("inventory-composed unseal did not install: \(result)")
+            return
+          }
+          XCTAssertTrue(keyring.usable(key))
+          XCTAssertEqual(
+            inventory.binding(binding),
+            SecureElementKeyBindingSnapshot(slot: 0, keyringReference: key))
+
+          let erase = destroySecureElementKeyInventory(
+            secureElement: &element, description: description,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertTrue(erase.complete)
+          XCTAssertEqual(erase.keyringCopiesDestroyed, 1)
+          XCTAssertFalse(keyring.usable(key))
+          XCTAssertFalse(registers.isOccupied(slot: 0))
+        }
+      }
+    }
+  }
+
+  func testInventoryComposedUnsealRefusesWrongBindingBeforeMailboxAndPreservesKeyringRefusal() throws {
+    try withSecureElementKeyring(capacity: 1) { keyring, _ in
+      try withSecureElementInventory(capacity: 2) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x8e)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let binding = try XCTUnwrap(inventory.record(description: description, slot: 0))
+          let wrongSlot = unsealSecureElementKeyIntoKeyringAndInventory(
+            secureElement: &element, description: description, slot: 1,
+            keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+            inventory: &inventory, bindingReference: binding)
+          XCTAssertEqual(wrongSlot, .invalidBinding)
+          XCTAssertFalse(registers.commands.contains(.unseal))
+
+          let occupant = try XCTUnwrap(
+            installSecureElementTestKey(
+              &keyring, [UInt8](repeating: 14, count: 32), .authentication))
+          let chain = keyInline32(0x8e)
+          var policy = [UInt8](repeating: 0, count: 32)
+          XCTAssertTrue(
+            policy.withUnsafeMutableBytes {
+              writeSecureElementKeyPolicy(currentChain: chain, softRebootChain: nil, into: $0)
+            })
+          var secret = [UInt8](repeating: 0x8e, count: 32)
+          XCTAssertEqual(
+            policy.withUnsafeBytes { policies in
+              secret.withUnsafeMutableBytes { bytes in
+                sealSecureElementKey(
+                  secureElement: &element, description: description, slot: 0,
+                  keyClass: .authentication, policies: policies, secret: bytes)
+              }
+            }, .sealed)
+          let full = unsealSecureElementKeyIntoKeyringAndInventory(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+            inventory: &inventory, bindingReference: binding)
+          XCTAssertEqual(full, .unsealIncomplete(.keyringRefused))
+          XCTAssertEqual(
+            inventory.binding(binding),
+            SecureElementKeyBindingSnapshot(slot: 0, keyringReference: 0))
+          XCTAssertEqual(keyring.liveCount, 1)
+          XCTAssertTrue(keyring.usable(occupant))
+          XCTAssertTrue(registers.isOccupied(slot: 0))
+        }
+      }
+    }
+  }
+
+  func testInventoryInvalidGeometryLeavesBothCopiesAndAssociationUntouched() throws {
+    try withSecureElementKeyring(capacity: 2) { keyring, _ in
+      try withSecureElementInventory(capacity: 2) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, _ in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x8b)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let key = try XCTUnwrap(
+            installSecureElementTestKey(
+              &keyring, [UInt8](repeating: 11, count: 32), .authentication))
+          let binding = try XCTUnwrap(
+            inventory.record(description: description, slot: 1))
+          XCTAssertTrue(
+            inventory.bindKeyringCopy(binding, keyring: keyring, keyringReference: key))
+          var reduced = description
+          reduced.slots = 1
+          let report = destroySecureElementKeyInventory(
+            secureElement: &element, description: reduced,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertEqual(report.bindingsPresent, 1)
+          XCTAssertEqual(report.invalid, 1)
+          XCTAssertEqual(report.incomplete, 0)
+          XCTAssertEqual(report.bindingsRetired, 0)
+          XCTAssertFalse(report.complete)
+          XCTAssertEqual(inventory.liveCount, 1)
+          XCTAssertEqual(
+            inventory.binding(binding),
+            SecureElementKeyBindingSnapshot(slot: 1, keyringReference: key))
+          XCTAssertTrue(keyring.usable(key))
+          XCTAssertFalse(registers.commands.contains(.erase))
+        }
+      }
+    }
+  }
+
+  private func provisionAndInstallOneInventoryKey(
+    keyring: inout KernelKeyring,
+    element: inout SecureElementMailbox<SecureElementKeyModelRegisters>,
+    description: SecureElementDescription,
+    scratch: UnsafeMutableRawBufferPointer,
+    chainByte: UInt8,
+    slot: UInt32
+  ) -> UInt64? {
+    let chain = keyInline32(chainByte)
+    var policy = [UInt8](repeating: 0, count: 32)
+    guard
+      policy.withUnsafeMutableBytes({
+        writeSecureElementKeyPolicy(currentChain: chain, softRebootChain: nil, into: $0)
+      })
+    else { return nil }
+    var secret = [UInt8](repeating: chainByte + UInt8(truncatingIfNeeded: slot), count: 32)
+    guard
+      policy.withUnsafeBytes({ policies in
+        secret.withUnsafeMutableBytes { bytes in
+          sealSecureElementKey(
+            secureElement: &element, description: description, slot: slot,
+            keyClass: .authentication, policies: policies, secret: bytes)
+        }
+      }) == .sealed
+    else { return nil }
+    let result = unsealSecureElementKeyIntoKeyring(
+      secureElement: &element, description: description, slot: slot,
+      keyClass: .authentication, keyring: &keyring, scratch: scratch)
+    guard case .installed(let reference) = result else { return nil }
+    return reference
+  }
 }
 
 final class SecureElementKeyBenchmarkTests: XCTestCase {
@@ -861,5 +1376,112 @@ final class SecureElementKeyBenchmarkTests: XCTestCase {
     XCTAssertLessThan(
       occupiedCost, max(emptyCost * 8, 2_000_000),
       "1024 live keys must not slow indexed hardware-root key installation")
+  }
+
+  /// Combined destruction is one bounded mailbox command plus the keyring's
+  /// indexed generation-checked destroy. It must not scan either key storage,
+  /// because device erase latency is part of the section 30.3 recovery
+  /// security contract.
+  func testSecureElementKeyDestructionCostDoesNotGrowWithKeyringOccupancy() throws {
+    func measure(liveKeys: Int) throws -> UInt64 {
+      var slots = [KeyringSlot](repeating: KeyringSlot(), count: liveKeys + 8)
+      return try slots.withUnsafeMutableBufferPointer { storage in
+        var keyring = KernelKeyring(storage: storage)!
+        for index in 0..<liveKeys {
+          var material = [UInt8](repeating: UInt8(truncatingIfNeeded: index), count: 32)
+          XCTAssertNotNil(
+            material.withUnsafeMutableBytes {
+              keyring.install(material: $0, as: .authentication)
+            })
+        }
+        return try withSecureElementScratchPair { mailboxScratch, _ in
+          var samples: [UInt64] = []
+          for round in 0..<8 {
+            let chainByte = UInt8(0x60 + round)
+            let registers = SecureElementKeyModelRegisters(chainByte: chainByte)
+            var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+            let description = try XCTUnwrap(element.describe())
+            let chain = keyInline32(chainByte)
+            var policy = [UInt8](repeating: 0, count: 32)
+            XCTAssertTrue(
+              policy.withUnsafeMutableBytes {
+                writeSecureElementKeyPolicy(currentChain: chain, softRebootChain: nil, into: $0)
+              })
+            var secret = [UInt8](repeating: chainByte, count: 32)
+            XCTAssertEqual(
+              policy.withUnsafeBytes { policies in
+                secret.withUnsafeMutableBytes { bytes in
+                  sealSecureElementKey(
+                    secureElement: &element, description: description, slot: 0,
+                    keyClass: .authentication, policies: policies, secret: bytes)
+                }
+              }, .sealed)
+            var kernelCopy = [UInt8](repeating: chainByte, count: 32)
+            let reference = try XCTUnwrap(
+              kernelCopy.withUnsafeMutableBytes {
+                keyring.install(material: $0, as: .authentication)
+              })
+            let start = DispatchTime.now().uptimeNanoseconds
+            let report = destroySecureElementKey(
+              secureElement: &element, description: description, slot: 0,
+              keyring: &keyring, reference: reference)
+            let cost = DispatchTime.now().uptimeNanoseconds - start
+            XCTAssertEqual(report?.slotOutcome, .erased)
+            XCTAssertEqual(report?.complete, true)
+            samples.append(cost)
+          }
+          return samples.min() ?? .max
+        }
+      }
+    }
+
+    let emptyCost = try measure(liveKeys: 8)
+    let occupiedCost = try measure(liveKeys: 1024)
+    XCTAssertLessThan(
+      occupiedCost, max(emptyCost * 8, 2_000_000),
+      "1024 live keys must not slow indexed secure-element key destruction")
+  }
+
+  /// Inventory references are indexed like keyring references. Erase itself
+  /// is necessarily linear in the number of keys because every non-volatile
+  /// copy needs its own hardware command, but looking up or validating one
+  /// association must not scan the inventory.
+  func testSecureElementInventoryLookupCostDoesNotGrowWithOccupancy() throws {
+    func measure(liveBindings: Int) throws -> UInt64 {
+      var entries = [SecureElementKeyBinding](
+        repeating: SecureElementKeyBinding(), count: liveBindings + 8)
+      return try entries.withUnsafeMutableBufferPointer { storage in
+        var inventory = SecureElementKeyInventory(storage: storage)!
+        return try withSecureElementScratchPair { mailboxScratch, _ in
+          let registers = SecureElementKeyModelRegisters(
+            chainByte: 0x8c, slotCount: liveBindings + 8)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          var last: UInt64 = 0
+          for slot in 0..<liveBindings {
+            last = try XCTUnwrap(
+              inventory.record(description: description, slot: UInt32(slot)))
+          }
+          var samples: [UInt64] = []
+          for _ in 0..<8 {
+            var found = 0
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<512 {
+              if inventory.binding(last) != nil { found += 1 }
+            }
+            let cost = DispatchTime.now().uptimeNanoseconds - start
+            XCTAssertEqual(found, 512)
+            samples.append(cost)
+          }
+          return samples.min() ?? .max
+        }
+      }
+    }
+
+    let emptyCost = try measure(liveBindings: 8)
+    let occupiedCost = try measure(liveBindings: 1024)
+    XCTAssertLessThan(
+      occupiedCost, max(emptyCost * 8, 2_000_000),
+      "1024 live bindings must not slow indexed secure-element inventory lookup")
   }
 }

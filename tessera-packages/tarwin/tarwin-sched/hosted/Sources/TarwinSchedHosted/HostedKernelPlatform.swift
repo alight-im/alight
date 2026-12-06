@@ -1,6 +1,7 @@
 import TarwinArchHostedMachine
 import TarwinPower
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinSchedKernel
 import TarwinTime
 import TarwinTimeDeep
@@ -25,11 +26,22 @@ import TarwinTimeDeep
 /// power composer passes one value per state of each CPU, exactly as it does
 /// from firmware on hardware.
 public final class HostedKernelSchedulerTables: @unchecked Sendable {
+  private struct WakeClassKey: Equatable {
+    var features: UInt64
+    var capacity: UInt32
+    var energy: UInt32
+    var efficiency: Bool
+    var isolatedSiblings: Bool
+    var cluster: UInt32
+  }
+
   private struct CopiedTables {
     var frequency: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
     var idle: [UnsafeMutableBufferPointer<IdleState>] = []
     var capacities: [CPUCapacityModel] = []
     var staticEnergy: [CPUStaticEnergyModel] = []
+    var wakeStates: [CPUPerformanceState] = []
+    var wakeStateRanges: [PerformanceStateRange] = []
     var clusters: [UInt32] = []
     var cores: [UInt32] = []
     var vulnerableToSiblingLeak: [Bool] = []
@@ -45,6 +57,12 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
   private let cpuClusters: [UInt32]
   private let cpuCores: [UInt32]
   private let cpuVulnerableToSiblingLeak: [Bool]
+  private let wakeCPUStorage: UnsafeMutableBufferPointer<EnergyPlacementCPU>
+  private let wakeStateStorage: UnsafeMutableBufferPointer<CPUPerformanceState>
+  /// Exact normalized wake-placement evaluation over the pinned hosted
+  /// operating-point tables. Nil only when the generated table is internally
+  /// unrepresentable; callers then use the owner hook or static summaries.
+  public let wakeEvaluationTable: EnergyWakeEvaluationTable?
 
   /// QoS boosts used in every frequency domain this machine has.
   public let frequencyBoost: FrequencyBoostPolicy
@@ -68,6 +86,9 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       cpuClusters = []
       cpuCores = []
       cpuVulnerableToSiblingLeak = []
+      wakeCPUStorage = Self.pinCopy([])
+      wakeStateStorage = Self.pinCopy([])
+      wakeEvaluationTable = nil
       return nil
     }
     frequencyPointStorage = copied.frequency
@@ -77,6 +98,31 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     cpuClusters = copied.clusters
     cpuCores = copied.cores
     cpuVulnerableToSiblingLeak = copied.vulnerableToSiblingLeak
+    wakeStateStorage = Self.pinCopy(copied.wakeStates)
+    var wakeCPUs: [EnergyPlacementCPU] = []
+    wakeCPUs.reserveCapacity(copied.capacities.count)
+    for cpu in 0..<copied.capacities.count {
+      wakeCPUs.append(EnergyPlacementCPU(
+        offer: CpuOffer(
+          online: true, features: 0, capacity: copied.capacities[cpu].capacityPpb,
+          energy: copied.staticEnergy[cpu].energyMicrowattsPerReferenceCPU,
+          load: 0, efficiency: false, idle: true, thermalHeadroom: true,
+          runningSiblingJob: 0, isolatedSiblings: copied.vulnerableToSiblingLeak[cpu]),
+        cluster: copied.clusters[cpu], states: copied.wakeStateRanges[cpu],
+        thermalCeilingHz: .max))
+    }
+    wakeCPUStorage = Self.pinCopy(wakeCPUs)
+    wakeEvaluationTable = EnergyWakeEvaluationTable(
+      cpus: UnsafeBufferPointer(wakeCPUStorage),
+      states: UnsafeBufferPointer(wakeStateStorage))
+  }
+
+  private static func pinCopy<Element>(_ values: [Element]) -> UnsafeMutableBufferPointer<Element> {
+    let buffer = UnsafeMutableBufferPointer<Element>.allocate(capacity: values.count)
+    for index in values.indices {
+      buffer.baseAddress!.advanced(by: index).initialize(to: values[index])
+    }
+    return buffer
   }
 
   private static func copyTables(
@@ -129,6 +175,8 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
           capacityPpb: 0, efficientCapacityPpb: 0, energyMicrowattsPerReferenceCPU: 0),
         count: machine.cpuCount)
     }
+    copied.wakeStateRanges = [PerformanceStateRange](
+      repeating: PerformanceStateRange(offset: 0, count: 0), count: machine.cpuCount)
     copied.clusters.reserveCapacity(machine.cpuCount)
     copied.cores.reserveCapacity(machine.cpuCount)
     copied.vulnerableToSiblingLeak.reserveCapacity(machine.cpuCount)
@@ -157,7 +205,16 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
         !conversion.points.isEmpty
       else { return nil }
       frequencyBuffers.append(copy(conversion.points))
-      for cpu in cpus { copied.staticEnergy[cpu] = conversion.staticEnergy }
+      guard copied.wakeStates.count <= Int(UInt32.max),
+        conversion.states.count <= Int(UInt32.max) - copied.wakeStates.count
+      else { return nil }
+      let stateRange = PerformanceStateRange(
+        offset: UInt32(copied.wakeStates.count), count: UInt32(conversion.states.count))
+      copied.wakeStates.append(contentsOf: conversion.states)
+      for cpu in cpus {
+        copied.staticEnergy[cpu] = conversion.staticEnergy
+        copied.wakeStateRanges[cpu] = stateRange
+      }
     }
     idleBuffers.reserveCapacity(machine.cpuCount)
     for cpu in 0..<machine.cpuCount {
@@ -181,6 +238,10 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       buffer.deinitialize()
       buffer.deallocate()
     }
+    wakeCPUStorage.deinitialize()
+    wakeCPUStorage.deallocate()
+    wakeStateStorage.deinitialize()
+    wakeStateStorage.deallocate()
   }
 
   /// One cluster's pinned operating points and this composition's boost
@@ -223,13 +284,31 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     else { return nil }
     var cpus: [KernelSchedulerCPU] = []
     cpus.reserveCapacity(count)
+    var wakeClasses: [WakeClassKey] = []
     for cpu in 0..<count {
+      // Hosted operating tables are cluster tables, so CPUs of one cluster
+      // have byte-identical normalized content. Keying the class by the
+      // cluster as well as every static placement fact is therefore exact;
+      // keeping identical content in different clusters separate is the
+      // required conservative split because their thermal ceilings differ.
+      let key = WakeClassKey(
+        features: features[cpu], capacity: capacityModels[cpu].capacityPpb,
+        energy: staticEnergyModels[cpu].energyMicrowattsPerReferenceCPU,
+        efficiency: efficiency[cpu], isolatedSiblings: cpuVulnerableToSiblingLeak[cpu],
+        cluster: cpuClusters[cpu])
+      var classIndex = wakeClasses.firstIndex(of: key)
+      if classIndex == nil {
+        wakeClasses.append(key)
+        classIndex = wakeClasses.count - 1
+      }
+      guard let index = classIndex, index < Int(UInt16.max) else { return nil }
       cpus.append(KernelSchedulerCPU(
         cluster: cpuClusters[cpu], features: features[cpu],
         capacity: capacityModels[cpu].capacityPpb,
         energy: staticEnergyModels[cpu].energyMicrowattsPerReferenceCPU,
         efficiency: efficiency[cpu], core: cpuCores[cpu],
-        vulnerableToSiblingLeak: cpuVulnerableToSiblingLeak[cpu]))
+        vulnerableToSiblingLeak: cpuVulnerableToSiblingLeak[cpu],
+        energyPlacementClass: UInt16(index + 1)))
     }
     return cpus
   }
@@ -251,6 +330,10 @@ public protocol HostedKernelSchedulerOwner {
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>?
   /// What placement must know of a thread.
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement
+  /// Exact energy evidence for one CPU and demand, or nil where the CPU is
+  /// unmodelled. Calls under the scheduler lock are proportional to examined
+  /// placement classes, never to CPU count.
+  static func wakeEnergyEvaluation(cpu: Int, demandPpb: UInt32) -> SchedulerWakeEnergyEvaluation?
 
   /// The frequency thermal policy allows a cluster now.
   static func thermalCeilingHz(cluster: UInt32) -> UInt64
@@ -317,6 +400,12 @@ public protocol HostedKernelSchedulerOwner {
 }
 
 extension HostedKernelSchedulerOwner {
+  /// A composition with no normalized wake tables keeps the placement
+  /// summary published in its CPU descriptions.
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32
+  ) -> SchedulerWakeEnergyEvaluation? { nil }
+
   /// A composition without deep timer lanes keeps the legacy direct-comparator
   /// programming of `KernelSchedulerPlatform`.
   public static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? { nil }
@@ -771,6 +860,19 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
 
   public static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
     Owner.placement(of: thread)
+  }
+
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32
+  ) -> SchedulerWakeEnergyEvaluation? {
+    if let table = Owner.schedulerTables.wakeEvaluationTable,
+      let exact = table.wakeEvaluation(
+        cpu: cpu, demandPpb: demandPpb,
+        thermalCeilingHzForCluster: { cluster in Owner.thermalCeilingHz(cluster: cluster) })
+    {
+      return exact
+    }
+    return Owner.wakeEnergyEvaluation(cpu: cpu, demandPpb: demandPpb)
   }
 
   public static func workIntervalThreadExited(_ thread: UInt64) {

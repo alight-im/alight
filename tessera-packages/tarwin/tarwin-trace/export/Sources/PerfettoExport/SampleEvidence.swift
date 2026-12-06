@@ -140,6 +140,7 @@ public struct PerfettoPerformanceSampleSeries: ~Copyable {
 public struct PerfettoPerformanceSampleRing: ~Copyable {
   private var ring: PerformanceSampleServiceRing
   private var series: PerfettoPerformanceSampleSeries
+  private var loss = PerfettoLossExportState()
 
   public var track: UInt64 { series.track }
   public var consumed: UInt64 { ring.drain.consumed }
@@ -160,10 +161,16 @@ public struct PerfettoPerformanceSampleRing: ~Copyable {
     self.series = series
   }
 
-  /// Export at most one sample record. The ring's shared byte tail moves
-  /// only after the declaration (when needed) and complete sample packet are
-  /// both accepted by `sink`.
+  /// Export at most one sample record, or one sequence-level marker for a
+  /// sample the producer counted as lost and the output stream has not yet
+  /// reported. The ring's shared byte tail moves only after the declaration
+  /// (when needed) and complete sample packet are both accepted by `sink`.
+  /// Loss-marker acceptance moves only the exporter's loss high-water mark,
+  /// never the record tail; a regression of the ring's monotonic loss count
+  /// is invalid shared evidence.
   public mutating func step(sink: ([UInt8]) -> Bool) -> DrainResult {
+    let lossResult = loss.step(current: ring.view.lost, sink: sink)
+    if lossResult != .empty { return lossResult }
     var malformed = false
     let result = ring.step { length, byte in
       switch series.step(length: length, byte: byte, sink: sink) {

@@ -18,7 +18,7 @@ enum DecisionNET061TheVpnTunnelMechanismOfSection7092306D {
         AC-008 and NET-036 require every kernel module to compile as Embedded Swift without allocation; the previous forms were dictionaries of arrays, a dictionary memo cleared on change and an array of array-owning packets. Section 21.3 rule 3 routes the configured traffic into the tunnel ring; a configuration is one unit, so a partly applied one would route traffic the application never selected. A keyed index keeps a peer who chooses destinations from choosing collisions.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A binary trie of prefixes: 128 steps and a node allocation per bit for IPv6 where the installed lengths are few. Building the new set aside and swapping: needs a second table's storage for every replacement. Completing the checksum before the copy into the ring: a second copy of each selected packet. Reporting `full` first: a wrong request would be retried with larger storage by a growing owner.

@@ -18,7 +18,7 @@ enum DecisionLD139Section72Step4Registers499E47DF {
         Both searches are binary (images by address, sites by offset), so a trap costs the same in a process with thousands of images or an image with hundreds of thousands of sites (benchmark `testTrapSiteLookupIsLogarithmicInImagesAndSites`); registration moves at most the process's own records, once per load. Reading the table in place avoids a per-process copy of shared read-only bytes.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Specification references").docHeading(1).tocID("specification-references")
 
         DocText(#"""
         Section 7.2 step 4 names the registration, and sections 10.1 and 11.4 its two readers; the spec gives no structure or operation.

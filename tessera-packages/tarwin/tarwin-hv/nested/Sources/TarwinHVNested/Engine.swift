@@ -232,7 +232,7 @@ public struct NestedVirtualizationEngine: Sendable {
     if control.translationMode == 0 {
       mode = .direct
     } else {
-      guard NestedStageOneDescription.hasAlignedRoot(
+      guard NestedStageOneDescription.hasValidRoot(
         mode: control.translationMode,
         packedConfiguration: control.stage1Configuration,
         rootIntermediateAddress: control.stage1Root)

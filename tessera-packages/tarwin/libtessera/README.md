@@ -26,7 +26,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, the complete namespace and file operation banks, endpoint operations (LT-036), device and stream operations with caller-pinned wire storage, and every other asynchronous call by its number |
 | `Memory.swift` | Memory objects and mappings |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance, exact 31-bit owner identities and wake chaining) |
-| `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
+| `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads; the trace-aware spawn also creates and initializes each thread's separate ring Memory object and returns its service association |
 | `Time.swift` | Clocks, the time page (`Time.read` of its three clocks never enters the kernel, LT-049), timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
@@ -117,9 +117,14 @@ ring over many laps and from a second thread, and shows a disabled category
 read neither the clock nor the ring. The initialized region is read through
 the trace package's own service end (`UserTraceRingView`): the canonical
 header bytes, the capacity it validates, the head and tail it publishes and
-the shared dropped count it reads are the same words LibTessera writes. The
-test owns the bitmap and acts as the service's cursor, since nothing maps a
-ring into a process yet.
+the shared dropped count it reads are the same words LibTessera writes.
+`ThreadAndServiceTests` proves the spawning composition: the ring is a
+separate Memory mapping, its header is initialized before the thread starts,
+the control block's reserved words stay zero while its runtime record carries
+the thread's discovery addresses, and the returned association pairs the
+thread's immutable kernel object identifier with the ring Memory handle. The
+trace-ring tests also prove that attaching to that initialized region keeps
+the shared publication position rather than reinitializing it.
 `DeviceKernelTests` drives the fifteen device calls through the kernel's
 providers for them (`TarwinDevice`, `TarwinGPU.FenceCalls`). Register ranges
 are listed and mapped over the kernel's job tree, handle table and hardware

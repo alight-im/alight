@@ -220,6 +220,24 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
         ]
           .joined(separator: "\t"))
     }
+    lines.append(
+      [
+        "performance-method-artifact", "workload-versions", "workload-versions.tsv",
+        "tarwin-workload-versions", "v1", "collection-arch-serial-bound",
+        "canonical-budget-population", "budget-key-workload-version",
+      ].joined(separator: "\t"))
+    lines.append(
+      [
+        "performance-method-artifact", "workload-configuration", "workload-configuration.tsv",
+        "tarwin-workload-configuration", "v1", "collection-arch-serial-bound",
+        "canonical-budget-population", "budget-key-configuration-sha256-payload-configuration-utf8-hex",
+      ].joined(separator: "\t"))
+    lines.append(
+      [
+        "performance-method-artifact", "compiler-options", "compiler-options.txt",
+        "tarwin-compiler-options", "v1", "collection-arch-serial-bound",
+        "canonical-budget-population", "budget-key-compiler-options-sha256-payload-options-utf8-hex",
+      ].joined(separator: "\t"))
     if let backend = ref.backend {
       lines.append(["reference-isa-backend", backend].joined(separator: "\t"))
     }

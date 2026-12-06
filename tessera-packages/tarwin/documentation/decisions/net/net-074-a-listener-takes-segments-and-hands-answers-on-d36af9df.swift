@@ -18,7 +18,7 @@ enum DecisionNET074AListenerTakesSegmentsAndHandsD36AF9DF {
         The kernel profile (AC-008, NET-036) allows no array. The array form made an array for every SYN/ACK and reset, copied the SYN's payload and option bodies out of the packet, and grew an event array on every MPTCP handshake that the pump then copied out and emptied after each call. An answer of a listener has no payload, so an IPv6 header and a full TCP header (100 bytes) on the stack hold any of them. The registry the pump keeps is a separate object, so telling it directly is as safe as the deferred drain and needs no storage.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the event array in owner-supplied words (storage and a bound for something that need not be stored); return the changes from `input` (the result is already an enum that may carry a connection, and expiry can end many reservations in one call); give `emit` a writer to fill (every transmit path would compose the listener's answers).

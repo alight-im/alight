@@ -202,6 +202,16 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
     ? ["linux-ext4", "linux-btrfs"]
     : budget.baseline == "absolute" ? [] : [budget.baseline]
   let systems = ["tarwin"] + comparators
+  guard ref.target == .physical,
+    let methodFacts = performanceMethodFacts(root: root, ref: ref, collection: collection)
+  else {
+    // Physical performance rows are meaningless apart from the sealed method
+    // artifacts. Scoring still reports this as missing evidence rather than a
+    // failed measurement because the contradiction-free method table itself
+    // is absent or malformed.
+    return .missing
+  }
+  guard let method = methodFacts[budget.name] else { return .missing }
   var values: [String: [Double]] = [:]
   var healths: [PerformanceHealth] = []
   var missing = false
@@ -219,7 +229,7 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
         missing = true
         continue
       }
-      if !health.healthy(key: budget.name) { methodFailed = true }
+      if !health.healthy(key: budget.name) || !method.matches(health) { methodFailed = true }
       healths.append(health)
       measurements.append(value)
     }

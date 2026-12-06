@@ -18,7 +18,7 @@ enum DecisionNET075AConnectionHandsItsSessionOne6F4BDE04 {
         The kernel profile (AC-008, NET-036) allows no array. Each drain made an array on every segment of every session subflow, seven of them when only to be thrown away, although the converted queue (NET-066) already gives its events one at a time and the pipe reads them once in order.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Give the pipe the queue itself (it would reach inside the connection's state); a single `take` returning an enum of every kind (the pipe handles the kinds in a fixed order, not arrival order, and the integrity machine is consulted between them); keep the arrays and convert the pipe first (the pipe cannot be converted while its subflows return arrays).

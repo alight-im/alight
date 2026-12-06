@@ -8,10 +8,13 @@ import DocKit
 enum Section30PanicsWatchdogsAndRecoveryAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 32524–33275. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "32524-33275")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -318,6 +321,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
           `tessera/build/tarwin-kernel`). This closes the gap the entries above
           repeat ("the linked kernel defines no `tarwin_panic_platform_*`",
           "the linked kernel halts on every fault"):
+        """#)
+
+        DocText(#"""
           ◦ `build-kernel.sh:100` and `:101` compile `TarwinPanic` and
             `TarwinPanicEntry` into the image, and
             `tessera/build/tarwin-kernel/Sources/TarwinKernel/Panic.swift`
@@ -329,6 +335,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             which calls `tarwinPanic(.kernelFault(…))` (`Panic.swift:329`), and
             the end of the bootstrap is an assertion panic instead of a halt
             (`Bootstrap.swift:316`).
+        """#)
+
+        DocText(#"""
           ◦ Read against §30.1 ("A panic stops other CPUs, writes the panic
             record (section 28.4), and reboots") and §28.4 item 2: the record
             is written into the memory map's panic-record extent through the
@@ -353,6 +362,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             at the next boot": the next boot finds the record
             (`Bootstrap.swift:286` to `:292` reads it to decide the probe); no
             logger service exists.
+        """#)
+
+        DocText(#"""
           ◦ Evidence: read, not run here. The panic boot check
             (`tessera/build/tarwin-kernel/boot-check.sh <arch> <directory> -
             panic`, over a kernel built with `TARWIN_KERNEL_FAULT_PROBE=1`) is
@@ -363,6 +375,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             panicked, wrote its record and reset through firmware, and the next
             boot found the record. This entry does not claim that result as
             its own.
+        """#)
+
+        DocText(#"""
           ◦ Overall item 1's "any exception halts" and item 4's list (no
             `TarwinPanic` in the module list) are superseded by this for the
             panic path; item 4's other modules (`TarwinUpdate`, `TarwinObserve`,
@@ -381,6 +396,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
           `reinstallSlot`). Clause by clause against "can repair or reinstall
           both slots, erase the device after confirming the user's credential,
           and export diagnostics":
+        """#)
+
+        DocText(#"""
           ◦ "repair": `repairSlot`
             (`recovery/Sources/TarwinPanicRecovery/Slots.swift:61`) reads the
             slot's boot set back, has the device's verifier authenticate it,
@@ -390,19 +408,34 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             every link target) and only then writes protected slot state: the
             slot active, unconfirmed, with a full set of tries, every write
             read back (PN-045, PN-046).
+        """#)
+
+        DocText(#"""
           ◦ "reinstall": `reinstallSlot` (`Slots.swift`) runs
             `TarwinUpdate.reinstallSlot` under the session, refuses in the
             middle of an erase and reports the result to the session.
+        """#)
+
+        DocText(#"""
           ◦ "erase the device after confirming the user's credential":
             `eraseDevice` (`Erase.swift`) gives the credential to the secure
             element and nowhere else, then runs the session's steps in order,
             keys first; a failed step stops there and `continueErase` retries
             it (PN-047).
+        """#)
+
+        DocText(#"""
           ◦ "export diagnostics": `exportDiagnostics` (`Export.swift`) streams
             each permitted artifact with the SHA-256 of what was sent, one
             failure not costing the others, and leaves the panic record for
             the next normal boot's logger service (PN-048, §28.4).
+        """#)
+
+        DocText(#"""
           Gaps that stand:
+        """#)
+
+        DocText(#"""
           ◦ Nothing outside the package's tests and its benchmark
             (`recovery/Sources/tarwin-recovery-bench`) names the module. The
             device-specific parts are protocols (`EraseDevice`,
@@ -410,6 +443,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             test conformers only, and there is still no recovery boot set, no
             program in one, and no way a user's credential reaches a recovery
             kernel (no input or display path is composed).
+        """#)
+
+        DocText(#"""
           ◦ Two repairs carry one name and are not joined. This `repairSlot`
             needs no train: it verifies in place and refuses a damaged slot,
             which "has to be reinstalled". `TarwinUpdate.repairSlot`
@@ -424,6 +460,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             erase is in progress, and reports nothing to the session. Which of
             the two "repair" of §30.3 means is not stated by the specification;
             each decision (PN-045, UP-036) gives its own reading.
+        """#)
+
+        DocText(#"""
           ◦ "both slots": each operation takes one slot; nothing iterates the
             two or decides the order, which is left to the absent recovery
             program.
@@ -473,6 +512,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
         DocText(#"""
         • Folded at 4484 (PN-051 and PN-052, the change of 4444; read, the
           probe and the tests not run).
+        """#)
+
+        DocText(#"""
           ◦ §30.3 ("export diagnostics"): `BootDiagnosticSource`
             (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/BootDiagnostics.swift:47`)
             is a `DiagnosticSource` over the boot information block of Appendix
@@ -486,6 +528,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             memory it works over, has no conformer outside the tests and the
             benchmark (`Sources/tarwin-recovery-bench/main.swift:512`), and no
             recovery program constructs the source.
+        """#)
+
+        DocText(#"""
           ◦ §30.2 (the watchdog): the live probe now asks each machine's
             watchdog driver for the previous boot's reset indication on every
             boot and holds the answer to what the machine keeps
@@ -527,27 +572,45 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
           here). The specification's text of §30.1 and §30.2 rule 3 changed in
           this round (TW-044, see Corrections); quotations in the entries above
           are of the text before it.
+        """#)
+
+        DocText(#"""
           ◦ §30.1, the causes, one by one, by who raises them in the linked
             kernel (`tessera/build/tarwin-kernel`, the one image that panics
             through `PanicCoordinator`):
+        """#)
+
+        DocText(#"""
             ▪ "an unexpected kernel fault": `panicOnKernelFault`
               (`Sources/TarwinKernel/Panic.swift:326`), from the three ports'
               dispatch. Composed.
+        """#)
+
+        DocText(#"""
             ▪ "a failed internal assertion": one site, the end of the bootstrap
               (`Bootstrap.swift:316`). No package's assertion reaches
               `tarwinPanic`: the only callers of it outside `tarwin-panic` are
               those two lines.
+        """#)
+
+        DocText(#"""
             ▪ "the kernel's stack protector (`TARWIN-P0003`)": composed since
               the 3633 re-read of §25 (`Sources/TarwinKernelAsm/Platform.S:89`,
               `:173`, `:257` enter `tarwin_stack_check_failed`). The 3028 entry
               above, which lists the stack protector among the causes with "no
               composed source", is out of date on that one cause.
+        """#)
+
+        DocText(#"""
             ▪ "a lock-order cycle on debug images": `enterOrPanic`
               (`tarwin-sync/Sources/TarwinSync/LockOrder.swift:218`) hands the
               cycle to a `report` closure "so the composition can write the
               `TARWIN-P0004` panic record before the trap". Gap: no source
               passes a `report`, and the image is built as `.release`
               (`Panic.swift:134`); no debug image is built.
+        """#)
+
+        DocText(#"""
             ▪ "memory corruption detected by tagging, the allocator": no source
               outside `tarwin-panic` constructs `.tagCheck` or
               `.allocatorCorruption` of `PanicCause`
@@ -555,10 +618,19 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
               a tag-check fault is routed as a user fault by the aarch64 port
               and the page-fault entry, and the kernel heap is not composed
               (section 14). Gap.
+        """#)
+
+        DocText(#"""
             ▪ "a kernel trap (`TARWIN-P` codes, section 35)": `.kernelTrap`
               (`PanicCause.swift:54`) has no constructor outside the package.
+        """#)
+
+        DocText(#"""
             ▪ "the loss of `tessera.init` or of a system-critical process that
               is not restarted": see rule 3 below. Gap.
+        """#)
+
+        DocText(#"""
             ▪ §13.10 rule 5 ("the system panics with a diagnostic") and §18.5
               (an uncorrectable error "in kernel memory it panics") name two
               more: `MemoryPressureMachine.panicMisconfigured`
@@ -567,11 +639,17 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
               `fatalError()`, and `.criticalProcessJetsam` and
               `.uncorrectableMemoryError` (`PanicCause.swift:68`, `:74`) have
               no constructor outside the package.
+        """#)
+
+        DocText(#"""
           ◦ §30.1 ("A panic stops other CPUs, writes the panic record (section
             28.4), and reboots"): as the 3028 entry records, line for line
             (`request_stop` `Panic.swift:256`, `force_stop` `:259`, both empty;
             `write_record` `:289`; `reset` `:319`). The image still runs one
             processor.
+        """#)
+
+        DocText(#"""
           ◦ §30.1 ("Repeated panics on an unconfirmed slot exhaust its tries
             and fall back to the other slot"): the try is spent by tarboot's
             selection before the kernel is entered
@@ -583,6 +661,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             starts the kernel staged, without tarboot and without protected
             slot state, and no row of `conformance/e2e/boundaries.tsv` is a
             boot that panicked.
+        """#)
+
+        DocText(#"""
           ◦ §30.2 rule 1 ("The kernel services the platform's hardware
             watchdog"): `WatchdogServicer`
             (`tarwin-panic/Sources/TarwinPanic/Watchdog.swift:79`) and the
@@ -593,6 +674,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             machine, emulated or real: the rv64 probe's watchdog is a PCI
             6300ESB driven through `ChipsetWatchdog` (PN-041,
             `tarwin-panic/README.md:308` to `:313`).
+        """#)
+
+        DocText(#"""
           ◦ §30.2 rule 2 ("A soft-lockup detector flags a CPU that has not
             scheduled for 10 s; a hard-lockup detector using NMIs or
             pseudo-NMIs flags one that has not taken interrupts for 20 s. Both
@@ -612,11 +696,17 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             resumable-NMI extension" (`tarwin-panic/README.md:310`, PN-041).
             So a hart that masks interrupts can be found by a neighbour and
             cannot be stopped or captured by the port as it is. Gap.
+        """#)
+
+        DocText(#"""
           ◦ The live probe has an rv64 machine since PN-041
             (`tarwin-panic/tests/LivePanicProbe/rv64`; QEMU `virt`), which the
             entries of 2445 and 2660 above ("there is no rv64 run") do not
             say. Its five boots are those of the other two machines
             (`tarwin-panic/README.md:72` to `:112`). Not run here.
+        """#)
+
+        DocText(#"""
           ◦ §30.2 rule 3 ("`tessera.init` watches the system-critical
             services ... a service that cannot be restarted panics the
             system"): `CriticalServiceTable`
@@ -625,6 +715,9 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             `:170`, `restartFailed` `:211`, `poll` `:230`; PN-020: 30 s to
             register a replacement, the fifth loss within 5 minutes panics).
             Gaps:
+        """#)
+
+        DocText(#"""
             ▪ No source outside the package's tests and the fuzz target
               constructs the table or calls one of the five. The process exit
               path (`tarwin-task/Sources/TarwinTaskCore/ProcessTermination.swift:116`)
@@ -634,13 +727,22 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
               registrations by the supervisor, and "Only processes the kernel
               has flagged system-critical are reported here" (`:74`) has no
               kernel that flags.
+        """#)
+
+        DocText(#"""
             ▪ `register` and `restartFailed` are what `tessera.init` would
               call, and no system call of §10 carries either (open question
               31).
+        """#)
+
+        DocText(#"""
             ▪ No `tessera.init` exists as a program. The name is in the
               boot-set inventories and measurements (`tarboot`, `tarwin-boot`,
               `tessera/build/tarwin`), not in a source that starts or
               supervises a service.
+        """#)
+
+        DocText(#"""
           ◦ §30.3: nothing moved since the fold of 4705. `RecoveryProgram`,
             `RecoveryMachine` and `RecoveryLink` are still named only by
             `tarwin-panic/recovery` and its benchmark
@@ -657,10 +759,16 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             The gap on the device stands: `RecoveryMachine` is conformed to
             only by the benchmark and the tests, and no boot set holds the
             program.
+        """#)
+
+        DocText(#"""
           ◦ The decisions of this section (PN-001 to PN-053) are in
             `tarwin-panic/decisions.md` and none is in `docs/decisions.md`,
             which §1.4 rule 1 names as the place; the 4705 fold says it of
             PN-053 alone.
+        """#)
+
+        DocText(#"""
           ◦ Status stays Partial: of the section's sentences the linked kernel
             performs the panic for three causes on one processor, writes the
             record to RAM and resets; no watchdog, no lockup detector, no
@@ -706,12 +814,18 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
           §30.3 ("The recovery boot set
           (section 6.5) can repair or reinstall both slots, erase the device
           after confirming the user's credential, and export diagnostics").
+        """#)
+
+        DocText(#"""
           ◦ `RecoveryLink` has its first conformer that is a device:
             `SerialRecoveryLink`
             (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/SerialLink.swift`),
             polled, over an Arm PL011 (`PL011Port`) or a 16550
             (`NS16550Port`); PN-056. The specification names no transport for
             recovery, so this is the package's choice.
+        """#)
+
+        DocText(#"""
           ◦ `recovery/LiveRecoveryProbe` (PN-057) runs `RecoveryProgram` as
             no-allocation Embedded Swift, bare on QEMU's `virt` (aarch64 at
             EL1, rv64 in M-mode), and drives it with the real
@@ -722,10 +836,16 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             and checked on the host. By its script this is every verb of
             §30.3 on a target,
             where the entries above had them against host models only.
+        """#)
+
+        DocText(#"""
           ◦ PN-058: recovery restores from a train's whole system image only,
             never a delta (TW-043's editions), since it cannot assume the
             device holds the snapshot a delta extends. Consistent with §29.1
             as corrected.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. The probe is a program started bare, not a
             recovery boot set (§6.5 rule 4): no recovery kernel is built or
             booted, and the slots, device block and panic
@@ -756,10 +876,16 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
           kernel is built or booted" and "no recovery boot set exists" in
           this section's entries above, for aarch64 and for the boot path
           only.
+        """#)
+
+        DocText(#"""
           ◦ Not in the specification, chosen by PN-059: that the recovery
             kernel refuses to serve as slot A's or B's kernel, that it stays
             at EL2, and that an exception in it records its cause and stops
             the CPU. §6.5 and §30.3 state none; none contradicts them.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand (`tarwin-panic/README.md:380` to `:392`,
             confirmed in the sources): aarch64 only, on QEMU, from memory the
             harness loaded and not from a recovery partition; the storage,
@@ -788,18 +914,30 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
           (`disarm`, `:271`). The tests model Intel, AMD and PerfMonV2
           counters and a processor that drops the writes, with a benchmark of
           the claim. Gaps that stand:
+        """#)
+
+        DocText(#"""
           ◦ No source outside the file and its tests names either type: no
             NMI handler calls `claim`, and `LockupDetector.checkHard` still
             has no caller outside `tarwin-panic`'s tests and probe. The
             linked kernel arms nothing.
+        """#)
+
+        DocText(#"""
           ◦ It has run on no processor, real or emulated: "no emulator
             available to the package's probes implements performance
             counters ... so there is no live probe yet" (AX-060).
+        """#)
+
+        DocText(#"""
           ◦ Where a processor has no usable counter (`X64LockupCounter` is
             nil, or `arm` answers false) the CPU "has no NMI source and only
             its neighbour's timer checks it" (`TARWIN-CHANGES.md`), which is
             not a detector "using NMIs": under a hypervisor without a
             virtual PMU, x64 meets the rule no better than rv64 does.
+        """#)
+
+        DocText(#"""
           ◦ rv64, as the entry on this rule above found and AX-060 point 6 now
             says in the decisions: "the supervisor ISA has no non-maskable
             interrupt", so a hart is checked by its neighbour's timer only.
@@ -807,12 +945,18 @@ enum Section30PanicsWatchdogsAndRecoveryAudit {
             and nothing records this as a deviation for rv64; it is a gap
             until the text allows it or the port has a forced interrupt
             (the resumable-NMI extension or an SBI call).
+        """#)
+
+        DocText(#"""
           ◦ AX-060 point 5 gives the counter to the watchdog and takes it
             from the profiler of §28.3 ("while a source is armed every
             performance-counter interrupt of that CPU is an NMI"); no source
             of `tarwin-trace/counters` knows of the reservation, so the two
             would both program Intel fixed counter 2 or AMD counter 0 if both
             were composed.
+        """#)
+
+        DocText(#"""
           The status stays Partial.
         """#)
 

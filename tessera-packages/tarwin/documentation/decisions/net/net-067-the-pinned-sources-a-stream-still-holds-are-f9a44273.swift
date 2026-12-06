@@ -18,7 +18,7 @@ enum DecisionNET067ThePinnedSourcesAStreamStillF9A44273 {
         The kernel profile (AC-008, NET-036) allows no allocation, and the connection kept the holds as an array it searched from the front for every withdrawal and shifted for every source finished. Releases are reported by source, so two holds of one source could not be told apart by the application; the worker hands out a new source token for every send, so the refusal restricts no caller.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A count per source instead of one hold (the release report carries no count, section 21 names one completion per pinned send). Removing a withdrawn record by shifting the ring (cost grows with the sources held).

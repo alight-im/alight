@@ -18,7 +18,7 @@ enum DecisionNET085APumpSLastRenderedTransport1C3793EC {
         Tarwin §21.2 renders endpoint state transitions to waiters and completions, while the kernel profile (AC-008, NET-036) allows no dictionary. `NetPump` keyed the snapshots in a Swift dictionary, so every transition comparison depended on hosted allocation and hashing outside the owner's memory. Exact connection-table capacity suffices because only live connections have snapshots and the connection table already bounds them.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the dictionary (not expressible in the profile). Grow the hosted table independently of the connection table (a second failure policy and no meaning for a state without a connection). Scan all states for transitions (cost grows with unrelated connections). Store the enum by tag-and-payload layout rather than explicit words (an implementation detail rather than a stable owner-storage spelling).

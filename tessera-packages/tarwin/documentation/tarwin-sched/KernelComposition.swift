@@ -6,7 +6,7 @@ import DocKit
 enum TarwinSchedulerKernelComposition {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        `TarwinSchedKernel` is the composition boundary between the portable scheduler and a concrete kernel. It is generic over `KernelSchedulerPlatform`; the platform supplies the counter, interrupt mask, processor identity, wake programming, context switch, reschedule interrupt, spin hint, idle entry, frequency and thermal facts, thread records, placement facts, timer objects, deep-timer lanes, CPU accounting, process-energy accounting, target meters and direct-wait completion. Nothing in the scheduler guesses those facts.
+        `TarwinSchedKernel` is the composition boundary between the portable scheduler and a concrete kernel. It is generic over `KernelSchedulerPlatform`; the platform supplies the counter, interrupt mask, processor identity, wake programming, context switch, reschedule interrupt, spin hint, idle entry, frequency and thermal facts, exact wake-energy evaluation, thread records, placement facts, timer objects, deep-timer lanes, CPU accounting, process-energy accounting, target meters and direct-wait completion. Nothing in the scheduler guesses those facts.
         """#)
 
         DocText(#"""
@@ -35,6 +35,16 @@ enum TarwinSchedulerKernelComposition {
 
         DocText(#"""
         Idle entry has the same evidence discipline. Before migration pulling or the run-queue scan decides that a processor has no work, `prepareIdleWait(on:)` lets the platform take a bounded architecture-private wake observation. x64 MONITOR/MWAIT is the motivating case: its expected wake-word value is correct only if read before that decision. The hook is not a second scheduler scan, allocation point or blocking operation; deep idle still occurs only after the scheduler lock is released.
+        """#)
+
+        DocText("Exact energy placement").docHeading(1).tocID("exact-energy-placement")
+
+        DocText(#"""
+        Wake, periodic-balancing and offline-evacuation calls pass the platform's `wakeEnergyEvaluation` hook into the SMP coordinator. The hook evaluates one CPU representative for one demand under the present thermal ceiling and returns exact machine-wide capacity and model cost. The coordinator ranks capacity adequacy before energy exactly as section 12.6 requires, refuses internally inconsistent evidence for that placement class and falls back to the boot capacity/energy summary only when the hook reports that the CPU is unmodelled. Boot-pinned normalized tables remain in caller-owned memory through `EnergyWakeEvaluationTable`; no evaluation allocates in the scheduler lock.
+        """#)
+
+        DocText(#"""
+        Placement-class identity includes the boot-computed energy class as well as ISA, capacity, static energy, efficiency and sibling isolation. Two CPUs with equal static summaries but different normalized table content therefore cannot be hidden behind one representative. This is the correctness condition that makes representative evaluation exact rather than a sampling heuristic.
         """#)
 
         DocText("WorkIntervals, donation and accounting").docHeading(1).tocID("workintervals-donation-accounting")

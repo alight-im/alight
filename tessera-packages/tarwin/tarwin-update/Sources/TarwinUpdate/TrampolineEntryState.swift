@@ -23,16 +23,22 @@ public enum SoftRebootTrampolineEntryControl {
   /// `pan` is the raw PSTATE.PAN value at the same instruction and must be
   /// zero: section 6.7 has the entered kernel enable privileged-access-never
   /// itself before any other kernel code, rather than inheriting the old
-  /// kernel's access policy. `gcscrEL2` and `gcscre0EL1` are the two GCS
-  /// controls when ID_AA64PFR1_EL1.GCS is implemented, and zero when it is
-  /// not; they must be exactly zero, since even one enable or locked bit
-  /// would make the first calls of the new kernel use guarded-control-stack
-  /// state owned by the old kernel.
+  /// kernel's access policy. `tco` is the raw PSTATE.TCO value where memory
+  /// tagging is implemented, and zero where it is not; checking override is
+  /// memory-protection state the new kernel chooses only with its own MTE
+  /// composition. SCTLR_EL2 BT0 (35), the tag-check modes and allocation-tag
+  /// access controls (bits 43 through 38) and EPAN (57) are composition-owned
+  /// optional protection controls and must likewise be clear. `gcscrEL2` and
+  /// `gcscre0EL1` are the two GCS controls when ID_AA64PFR1_EL1.GCS is
+  /// implemented, and zero when it is not; they must be exactly zero, since
+  /// even one enable or locked bit would make the first calls of the new
+  /// kernel use guarded-control-stack state owned by the old kernel.
   public static func aarch64Neutral(
-    sctlrEL2: UInt64, pan: UInt64, gcscrEL2: UInt64, gcscre0EL1: UInt64
+    sctlrEL2: UInt64, pan: UInt64, tco: UInt64, gcscrEL2: UInt64, gcscre0EL1: UInt64
   ) -> Bool {
-    let controls: UInt64 = 1 | 4 | (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31) | (1 << 36)
-    return sctlrEL2 & controls == 0 && pan == 0 && gcscrEL2 == 0 && gcscre0EL1 == 0
+    let controls: UInt64 = 1 | 4 | (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31)
+      | (1 << 35) | (1 << 36) | (0x3f << 38) | (1 << 57)
+    return sctlrEL2 & controls == 0 && pan == 0 && tco == 0 && gcscrEL2 == 0 && gcscre0EL1 == 0
   }
 
   /// aarch64: whether every pointer-authentication key register is neutral.
@@ -59,15 +65,22 @@ public enum SoftRebootTrampolineEntryControl {
   /// x64: whether the inherited control state is neutral.
   ///
   /// CR4.CET (bit 23) is the master control-flow-integrity enable. SMEP
-  /// (bit 20), SMAP (bit 21) and UMIP (bit 11) are the supervisor protection
-  /// controls section 6.7 has the entered kernel install and prove itself.
+  /// (bit 20), SMAP (bit 21), UMIP (bit 11) and PKE (bit 22) are the
+  /// protection controls section 6.7 has the entered kernel install and
+  /// prove itself. PKS (bit 24) is the optional supervisor-protection-key
+  /// activation of section 25.2; it is no less old-kernel access policy
+  /// because a composition enables it later than the mandatory controls.
   /// PCIDE (bit 17) and PGE (bit 7) are process-context and global
   /// translation caching state which must not survive the trampoline's root
-  /// switch. The trampoline clears all six before writing CR3; other
-  /// architectural CR4 bits, such as PAE, are part of long mode rather than
-  /// old-kernel state.
+  /// LASS (bit 27) is the kernel's linear-address-space separation policy
+  /// and is cleared by the upper-half pre-jump helper because the low-half
+  /// trampoline could not even fetch its first instruction with it active.
+  /// The trampoline clears all nine before writing CR3; other architectural
+  /// CR4 bits, such as PAE, are part of long mode rather than old-kernel
+  /// state.
   public static func x64Neutral(cr4: UInt64) -> Bool {
-    cr4 & ((1 << 23) | (1 << 21) | (1 << 20) | (1 << 17) | (1 << 11) | (1 << 7)) == 0
+    cr4 & ((1 << 27) | (1 << 24) | (1 << 23) | (1 << 22) | (1 << 21) | (1 << 20)
+      | (1 << 17) | (1 << 11) | (1 << 7)) == 0
   }
 
   /// rv64: whether the inherited control state is neutral.

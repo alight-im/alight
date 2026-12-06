@@ -12,7 +12,7 @@ enum DecisionPD063UsbnetworknodedriverBindsTheCommunicationInterfaceS854DF91B {
         `UsbNetworkNodeDriver` binds the communication interface's node and serves the function whose control interface is that node's `usb.interfaceNumber`; `start` fails with `unsupported` when the node's `UsbDevice` scope does not cover the function's interfaces (PD-061). The interface's ring pair, frame memory and epoch come from the driver runtime (`UsbNetworkEnvironment`), since registering rings with the kernel is the runtime's. Bring-up is bounded: `start` fails with `deviceNotResponding` when the function has not come up after a fixed number of waits without news from the session or a fixed number of turns, and a failed start closes the session and returns the interface's grant. The driver publishes `net.macAddress` as bytes, reports the offloads and link reporting of the function's registration, one queue and a minimum transmission unit of 68. Every low-power target takes the function's transfers off the bus the same way; `suspend` is refused unless the interface is running. `prepareForRemoval` quiesces the function and ends the interface before the device goes. A remote wakeup is logged only, as nothing arms it (PD-060).
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit.md 6.4 and 11.2 name the class driver and the family; how the node driver sits between the manager, the USB session and the stack is left to the driver.

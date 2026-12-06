@@ -44,7 +44,9 @@ public func acpiProfile(
   _ performanceCPUs: UnsafeMutablePointer<AcpiCPUPerformance>,
   _ energy: UnsafeMutablePointer<CPUEnergyPoint>, _ energyCount: Int,
   _ energyRanges: UnsafeMutablePointer<CPUEnergyRange>,
-  _ powerStates: UnsafeMutablePointer<CPUFirmwarePowerState>
+  _ powerStates: UnsafeMutablePointer<CPUFirmwarePowerState>,
+  _ throttling: UnsafeMutablePointer<AcpiThrottlingState>, _ throttlingCount: Int,
+  _ throttlingCPUs: UnsafeMutablePointer<AcpiCPUThrottling>
 ) -> Int {
   var acpi = AcpiInterpreter(host: host)
   guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
@@ -110,6 +112,67 @@ public func acpiProfile(
         acpiSchedulerPowerStates(
           UnsafeBufferPointer(start: energy + range.start, count: range.count),
           into: UnsafeMutableBufferPointer(start: powerStates, count: energyCount)) ?? 0
+    }
+  }
+  let throttlingStates = UnsafeMutableBufferPointer(start: throttling, count: throttlingCount)
+  let throttlingCPUBuffer = UnsafeMutableBufferPointer(start: throttlingCPUs, count: cpus)
+  if case .success(let throttleTables) = acpiThrottlingStates(
+    &acpi, processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)),
+    states: throttlingStates, cpus: throttlingCPUBuffer)
+  {
+    total += throttleTables.stateCount
+    let states = UnsafeBufferPointer(throttlingStates)
+    let cpuSlice = UnsafeBufferPointer(throttlingCPUBuffer)
+    for cpu in 0..<throttleTables.cpuCount {
+      if let limit = acpiThrottlingLimit(&acpi, cpu: throttlingCPUs[cpu], states: states) {
+        total += Int(limit)
+      }
+      if let index = acpiThrottlingStateIndex(
+        notAbove: 100, cpu: throttlingCPUs[cpu], states: states)
+      {
+        total += Int(states[index].control)
+      }
+    }
+
+    // Instantiate the fixed event table and its generic Notify path as well.
+    // The arrays are boot-time storage in this profile; production callers pin
+    // the same shapes in composition memory.
+    var slots = [AcpiThrottlingEventSlot](
+      repeating: AcpiThrottlingEventSlot(), count: max(1, throttleTables.cpuCount))
+    var bucketCount = 1
+    while bucketCount < max(1, throttleTables.cpuCount) { bucketCount <<= 1 }
+    var nodeBuckets = [Int](repeating: -1, count: bucketCount)
+    var cpuBuckets = [Int](repeating: -1, count: bucketCount)
+    var domainBuckets = [Int](repeating: -1, count: bucketCount)
+    slots.withUnsafeMutableBufferPointer { slotBuffer in
+      nodeBuckets.withUnsafeMutableBufferPointer { nodeBuffer in
+        cpuBuckets.withUnsafeMutableBufferPointer { cpuBuffer in
+          domainBuckets.withUnsafeMutableBufferPointer { domainBuffer in
+            if var events = AcpiThrottlingEventTable(
+              slots: slotBuffer, nodeBuckets: nodeBuffer,
+              cpuBuckets: cpuBuffer, domainBuckets: domainBuffer)
+            {
+              for cpu in 0..<throttleTables.cpuCount {
+                let percent = max(1, throttlingCPUs[cpu].maximumPercent)
+                if events.bind(
+                  node: throttlingCPUs[cpu].node, cpu: UInt32(cpu), domain: 0,
+                  ceilingPercent: percent, ceilingValid: true)
+                {
+                  switch events.throttlingChanged(
+                    &acpi, node: throttlingCPUs[cpu].node, cpus: cpuSlice, states: states)
+                  {
+                  case .ceilingUnchanged(_, _, let ceiling), .ceilingChanged(_, _, let ceiling):
+                    total += Int(ceiling)
+                  case .unboundNode, .staleBinding, .ceilingInvalidated:
+                    total += 1
+                  }
+                }
+              }
+              total += events.count
+            }
+          }
+        }
+      }
     }
   }
   return total

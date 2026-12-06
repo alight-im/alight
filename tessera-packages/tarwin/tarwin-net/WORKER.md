@@ -799,6 +799,19 @@ the hosted reading surface over the same fixed words, and composition sees
 no API change. When the pipe layout exists the session words become
 composition owner supply like every other pipe store.
 
+NET-130 completes the pipe's memory ownership: `MpPipeLayout` measures one
+words buffer, one bytes buffer and typed coupled-path storage for ordered
+output, send and receive rings, scheduler indexes and flights, receive runs,
+session records, integrity registration, pending assignments, fact entries,
+control events and address echoes. The layout-taking `MpPipe` initializer
+formats every mechanism in those owner slices. The independent intermediate
+stores are gone; `MpPipeMemoryOwner` only backs the hosted convenience
+initializer by allocating exactly that measured image, while kernel
+composition can supply the image directly. The layout itself is in the
+kernel-profile compiled set, keeping its measurement and slicing contract
+allocation-free. The pipe value's array/Set control surface is still hosted,
+but no pipe wire state allocates behind the owner.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

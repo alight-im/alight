@@ -174,6 +174,149 @@ final class NinePVolumeTests: XCTestCase {
     XCTAssertEqual(count, 100)
   }
 
+  /// 9P2000.L symlink creation and reading are real wire transactions. The
+  /// target bytes are opaque: they are never resolved, opened or validated
+  /// as a path by the volume, exactly the A.5 confined-resolution rule.
+  func testLinuxSymlinkCreateReadAndEnumeration() throws {
+    let (volume, _) = try volume(linux: true)
+    let directory = try volume.create(parent: volume.root, name: Array("dir".utf8), directory: true)
+    let target = Array("../somewhere/else".utf8)
+    let link = try volume.symbolicLink(parent: directory, name: Array("link".utf8), target: target)
+
+    XCTAssertEqual(try volume.readLink(link), target)
+    XCTAssertEqual(try volume.attributes(link).type, .symlink)
+    let entry = try XCTUnwrap(try volume.entry(parent: directory, index: 0))
+    XCTAssertEqual(entry.type, .symlink)
+    XCTAssertEqual(entry.id, link)
+    // A lookup through the directory resolves to the same node identity and
+    // the same readable target; the link object is what is acted on.
+    XCTAssertEqual(try volume.lookup(parent: directory, name: Array("link".utf8)), link)
+
+    XCTAssertThrowsError(try volume.symbolicLink(parent: directory, name: Array("bad".utf8), target: [])) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
+    }
+    XCTAssertThrowsError(
+      try volume.symbolicLink(parent: directory, name: Array("link".utf8), target: target)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .exists)
+    }
+    // Renaming and removal act on the link, never its target. Replace mode
+    // with an absent destination is the 9P2000.L atomic rename; the Linux
+    // dialect truthfully refuses no-replace because renameat has no flag.
+    try volume.rename(
+      parent: directory, name: Array("link".utf8), to: directory, newName: Array("renamed".utf8),
+      mode: .replace)
+    XCTAssertEqual(try volume.readLink(link), target)
+    try volume.remove(parent: directory, name: Array("renamed".utf8))
+    XCTAssertThrowsError(try volume.readLink(link))
+  }
+
+  /// A 9P2000.L hard link is one server metadata transaction. Because qid
+  /// paths are stable object identities, the new name resolves to the same
+  /// A.5 node: writes through either name are one file.
+  func testLinuxHardLinkSharesNodeIdentity() throws {
+    let (volume, _) = try volume(linux: true)
+    let a = try volume.create(parent: volume.root, name: Array("a".utf8), directory: true)
+    let b = try volume.create(parent: volume.root, name: Array("b".utf8), directory: true)
+    let file = try volume.create(parent: a, name: Array("original".utf8), directory: false)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("shared".utf8)), 6)
+
+    try volume.link(file, into: b, name: Array("second".utf8))
+    let aliased = try volume.lookup(parent: b, name: Array("second".utf8))
+    XCTAssertEqual(aliased, file)
+    XCTAssertEqual(try volume.read(aliased, offset: 0, count: 16), Array("shared".utf8))
+    XCTAssertEqual(try volume.write(file, offset: 6, bytes: Array("!".utf8)), 1)
+    XCTAssertEqual(try volume.read(aliased, offset: 0, count: 16), Array("shared!".utf8))
+
+    XCTAssertThrowsError(try volume.link(file, into: b, name: Array("second".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .exists)
+    }
+    XCTAssertThrowsError(try volume.link(a, into: b, name: Array("dirlink".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .invalid)
+    }
+  }
+
+  /// Extended attributes cross the wire as xattrwalk reads and staged
+  /// xattrcreate write streams. Replacement is exact, a missing attribute is
+  /// notFound rather than an empty value, and removal is honestly
+  /// unsupported because 9P2000.L has no such transaction.
+  func testLinuxXattrsRoundTripExactly() throws {
+    let (volume, _) = try volume(maximumMessageBytes: 192, linux: true)
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+
+    XCTAssertEqual(try volume.listXattr(file), [])
+    XCTAssertThrowsError(try volume.getXattr(file, name: Array("user.missing".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
+
+    // A small negotiated message size forces multi-fragment staged writes,
+    // proving the exact-count clunk commit rather than a single-shot store.
+    let value = [UInt8](repeating: 0x5a, count: 200)
+    try volume.setXattr(file, name: Array("user.alpha".utf8), value: value)
+    try volume.setXattr(file, name: Array("user.beta".utf8), value: Array("short".utf8))
+    XCTAssertEqual(try volume.getXattr(file, name: Array("user.alpha".utf8)), value)
+    XCTAssertEqual(try volume.getXattr(file, name: Array("user.beta".utf8)), Array("short".utf8))
+
+    let names = try volume.listXattr(file)
+    XCTAssertEqual(names.count, 2)
+    XCTAssertTrue(names.contains(Array("user.alpha".utf8)))
+    XCTAssertTrue(names.contains(Array("user.beta".utf8)))
+
+    // Replacement is exact, not a merge or append.
+    try volume.setXattr(file, name: Array("user.beta".utf8), value: Array("x".utf8))
+    XCTAssertEqual(try volume.getXattr(file, name: Array("user.beta".utf8)), Array("x".utf8))
+
+    XCTAssertThrowsError(try volume.removeXattr(file, name: Array("user.alpha".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+  }
+
+  /// Base 9P2000 has no link, symlink, readlink or xattr transaction at
+  /// all. The volume answers unsupported rather than emulating any of them.
+  func testBaseDialectLinksAndXattrsUnsupported() throws {
+    let (volume, _) = try volume()
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+    XCTAssertThrowsError(try volume.link(file, into: volume.root, name: Array("hard".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(
+      try volume.symbolicLink(parent: volume.root, name: Array("sym".utf8), target: Array("t".utf8))
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(try volume.readLink(file)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(try volume.getXattr(file, name: Array("user.x".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(try volume.setXattr(file, name: Array("user.x".utf8), value: [1])) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(try volume.listXattr(file)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+  }
+
+  /// Rgetattr is a fixed 160-wire-byte reply, so a 9P2000.L connection
+  /// negotiated below that size could never answer a mandatory attribute
+  /// request. Negotiation refuses the floor rather than producing a volume
+  /// whose every operation fails after the fact. Base 9P has no such fixed
+  /// floor and still negotiates.
+  func testLinuxNegotiationEnforcesGetattrFloor() throws {
+    let transport = FakeNinePServerTransport()
+    transport.linux = true
+    let client = NinePClient(transport: transport)
+    XCTAssertThrowsError(
+      try NinePVolume(client: client, user: Array("tarwin".utf8), maximumMessageBytes: 128)
+    )
+    let baseTransport = FakeNinePServerTransport()
+    let baseClient = NinePClient(transport: baseTransport)
+    XCTAssertNoThrow(
+      try NinePVolume(client: baseClient, user: Array("tarwin".utf8), maximumMessageBytes: 128)
+    )
+  }
+
   func testTransportFailureIsTerminal() throws {
     let (volume, transport) = try volume()
     let file = try volume.create(parent: volume.root, name: Array("loss".utf8), directory: false)
@@ -241,5 +384,117 @@ final class NinePRingIntegrationTests: XCTestCase {
     XCTAssertEqual(entry.id, id)
     XCTAssertEqual(entry.type, .directory)
     XCTAssertEqual(entry.name, name)
+  }
+
+  private func unword(_ bytes: [UInt8]) -> UInt64 {
+    var id: UInt64 = 0
+    for index in 0..<8 { id |= UInt64(bytes[index]) << (UInt64(index) * 8) }
+    return id
+  }
+
+  /// Drives link, symlink, readlink and xattr operations through the generic
+  /// writable A.5 handler over exact input/output shares on a 9P2000.L
+  /// volume: the wire contract the kernel's server ring enforces, not the
+  /// volume's convenience methods.
+  func testWritableRingLinksAndXattrs() throws {
+    let transport = FakeNinePServerTransport()
+    transport.linux = true
+    let client = NinePClient(transport: transport)
+    let mounted = try NinePVolume(client: client, user: Array("tarwin".utf8))
+    var handler = NinePRequestHandler(mounted)
+    var shares = MemoryShares()
+    var request: UInt64 = 0
+
+    func serve(_ record: FsRecord) -> (FsStatus, UInt32) {
+      handler.handle(record, shares: &shares)
+    }
+    func makeFile(_ name: [UInt8], in parent: UInt64) -> UInt64 {
+      request += 1
+      shares.input[1] = name
+      let created = serve(
+        FsRecord(
+          op: .create, id: request, node: parent, other: 0, offset: 1, input: 1, output: 2,
+          inputBytes: UInt32(name.count), outputBytes: 8))
+      XCTAssertEqual(created.0, .ok)
+      return unword(shares.output[2]!)
+    }
+
+    let file = makeFile(Array("ring-file".utf8), in: mounted.root)
+
+    // symbolicLink: input `name 0x00 target`, output the new node id.
+    let target = Array("ring-file".utf8)
+    let linkInput = Array("sym".utf8) + [0] + target
+    request += 1
+    shares.input[1] = linkInput
+    let linked = serve(
+      FsRecord(
+        op: .symbolicLink, id: request, node: mounted.root, other: 0, offset: 0, input: 1,
+        output: 2, inputBytes: UInt32(linkInput.count), outputBytes: 8))
+    XCTAssertEqual(linked.0, .ok)
+    let link = unword(shares.output[2]!)
+    XCTAssertNotEqual(link, file)
+
+    // readLink: exact target bytes in the output share.
+    request += 1
+    let readTarget = serve(
+      FsRecord(
+        op: .readLink, id: request, node: link, other: 0, offset: 0, input: 0, output: 3,
+        inputBytes: 0, outputBytes: 4096))
+    XCTAssertEqual(readTarget.0, .ok)
+    XCTAssertEqual(shares.output[3], target)
+
+    // link: the new name as input, the destination directory in `other`.
+    let hardName = Array("hard".utf8)
+    request += 1
+    shares.input[1] = hardName
+    let hardlinked = serve(
+      FsRecord(
+        op: .link, id: request, node: file, other: mounted.root, offset: 0, input: 1, output: 0,
+        inputBytes: UInt32(hardName.count), outputBytes: 0))
+    XCTAssertEqual(hardlinked.0, .ok)
+    // The hard-linked name resolves to the same node identity.
+    request += 1
+    shares.input[1] = hardName
+    let lookedUp = serve(
+      FsRecord(
+        op: .lookup, id: request, node: mounted.root, other: 0, offset: 0, input: 1, output: 2,
+        inputBytes: UInt32(hardName.count), outputBytes: 8))
+    XCTAssertEqual(lookedUp.0, .ok)
+    XCTAssertEqual(unword(shares.output[2]!), file)
+
+    // setXattr as `name 0x00 value`, then getXattr and listXattr exactness.
+    let xattrInput = Array("user.ring".utf8) + [0] + [1, 0, 2]
+    request += 1
+    shares.input[1] = xattrInput
+    let set = serve(
+      FsRecord(
+        op: .setXattr, id: request, node: file, other: 0, offset: 0, input: 1, output: 0,
+        inputBytes: UInt32(xattrInput.count), outputBytes: 0))
+    XCTAssertEqual(set.0, .ok)
+    request += 1
+    shares.input[1] = Array("user.ring".utf8)
+    let got = serve(
+      FsRecord(
+        op: .getXattr, id: request, node: file, other: 0, offset: 0, input: 1, output: 3,
+        inputBytes: UInt32(Array("user.ring".utf8).count), outputBytes: 256))
+    XCTAssertEqual(got.0, .ok)
+    XCTAssertEqual(shares.output[3], [1, 0, 2])
+    request += 1
+    let listed = serve(
+      FsRecord(
+        op: .listXattr, id: request, node: file, other: 0, offset: 0, input: 0, output: 3,
+        inputBytes: 0, outputBytes: 256))
+    XCTAssertEqual(listed.0, .ok)
+    XCTAssertEqual(shares.output[3], Array("user.ring".utf8) + [0])
+
+    // removeXattr has no 9P2000.L transaction: the ring answer is the
+    // truthful unsupported, never a silent success.
+    request += 1
+    shares.input[1] = Array("user.ring".utf8)
+    let removed = serve(
+      FsRecord(
+        op: .removeXattr, id: request, node: file, other: 0, offset: 0, input: 1, output: 0,
+        inputBytes: UInt32(Array("user.ring".utf8).count), outputBytes: 0))
+    XCTAssertEqual(removed.0, .unsupported)
   }
 }

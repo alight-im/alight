@@ -337,6 +337,20 @@ private func tarbootReads(_ image: [UInt8], _ architecture: KernelImageArchitect
     }
   }
 
+  /// The production signing boundary uses the same role proof as the
+  /// consumer before note 2 exists. A driver may be signed as a driver, but
+  /// the same bytes are not a signable kernel merely because the caller named
+  /// the kernel role.
+  @Test func prepareRefusesRoleMismatchedImages() throws {
+    let chain = try testChain().chain
+    let driver = try bootSetImage(.driver)
+    _ = try prepareImageSignature(
+      driver, architecture: .aarch64, role: .driver, chain: chain)
+    #expect(throws: ImageSignatureError.notAnUnsignedImage) {
+      try prepareImageSignature(driver, architecture: .aarch64, role: .kernel, chain: chain)
+    }
+  }
+
   @Test func signingIsDeterministicAndRefusesWhatItCannotSign() throws {
     let chain = try testChain().chain
     let image = try unsigned(.aarch64)

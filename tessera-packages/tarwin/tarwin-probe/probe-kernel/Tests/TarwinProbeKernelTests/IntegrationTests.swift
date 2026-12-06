@@ -59,6 +59,66 @@ private struct IntegratedProbeClient {
   }
 }
 
+/// A client whose entire system-call surface is the reusable integration's
+/// one-call composition: Probe-aware machine, attach decoder, router and
+/// lifecycle wrapper. The test still uses the handle provider as the wrapped
+/// half because closing the object is the lifetime edge under test.
+private struct FullyComposedProbeClient {
+  typealias Machine = ProbeKernelMachine<Host.Machine>
+  typealias Calls = KernelCallContext<Machine>
+  typealias Handles = HandleCalls<Calls>
+  typealias Attach = ProbeAttachCalls<KernelProbeContext<Machine>>
+  typealias Provider = ProbeLifecycleProvider<CallProviderRouter<Attach, Handles>, Machine>
+
+  let host: Host
+  let process: UnsafeMutablePointer<ProcessCallState>
+  var setupCalls: Calls
+  var provider: Provider
+
+  init(_ host: Host, handles count: Int = 96) {
+    let processPointer = host.process(handles: count)
+    let space = UnsafePointer(host.space)
+    let probes = UnsafePointer(host.probes)
+    self.host = host
+    process = processPointer
+    let setupMachine = ProbeKernelMachine(
+      base: host.machine(routesProbes: false), probes: probes)
+    setupCalls = KernelCallContext(
+      space: space, process: processPointer, machine: setupMachine)
+    provider = ProbeKernelIntegration(probes: probes).callProvider(
+      base: host.machine(routesProbes: false)
+    ) { machine in
+      let calls = KernelCallContext(
+        space: space, process: processPointer, machine: machine)
+      return (calls, HandleCalls(context: calls))
+    }
+  }
+
+  mutating func install(_ header: UnsafePointer<ObjectHeader>, rights: UInt64) -> UInt64 {
+    setupCalls.withWriter { table, _ in
+      guard case .installed(let name) = table.install(header, rights: rights) else { return 0 }
+      return name
+    }
+  }
+
+  mutating func attachProbe(point: UInt64, image: [UInt8]) -> CallResult {
+    let imageAt = Host.userBase + 64 * 8
+    let user = UnsafeMutableRawPointer(host.words)
+    precondition(64 * 8 + image.count <= host.wordCount * 8)
+    image.withUnsafeBytes {
+      user.advanced(by: 64 * 8).copyMemory(from: $0.baseAddress!, byteCount: $0.count)
+    }
+    return provider.call(
+      TarwinCall.probeAttach,
+      [install(host.probe, rights: TarwinRights.transfer | TarwinRights.inspect), 1, point, imageAt,
+        UInt64(image.count), Host.userBase, 0])
+  }
+
+  mutating func close(_ name: UInt64) -> CallResult {
+    provider.call(TarwinCall.handleClose, [name])
+  }
+}
+
 final class ProbeKernelIntegrationTests: XCTestCase {
   func testMachineRoutesProbeDestructionAndProviderMaintenanceDetachesAfterClose() {
     let host = Host()
@@ -74,6 +134,32 @@ final class ProbeKernelIntegrationTests: XCTestCase {
     // The close destroyed the object through ProbeKernelMachine, and the
     // provider wrapper's post-call maintenance detached it before returning
     // control to the caller: no test-only tick is involved.
+    XCTAssertEqual(host.probes.pointee.pendingCount, 0)
+    XCTAssertEqual(host.probes.pointee.probeCount, 0)
+    XCTAssertTrue(host.sealed.isEmpty)
+    XCTAssertEqual(host.destroyedElsewhere, 0)
+  }
+
+  func testCompleteCallProviderRoutesAttachAndCloseThroughOneMachineGeneration() {
+    let host = Host()
+    let point = host.hooks.pointee.register(.tracepoint)!
+    var client = FullyComposedProbeClient(host)
+
+    XCTAssertEqual(client.provider.argumentCount(for: TarwinCall.probeAttach), 7)
+    XCTAssertEqual(client.provider.argumentCount(for: TarwinCall.handleClose), 1)
+    XCTAssertNil(client.provider.argumentCount(for: TarwinCall.processExit))
+
+    let made = client.attachProbe(
+      point: point, image: signedImage(host, hook: .tracepoint, point: point))
+    XCTAssertEqual(made.status, 0)
+    XCTAssertEqual(host.probes.pointee.probeCount, 1)
+    XCTAssertEqual(host.sealed.count, 1)
+
+    XCTAssertEqual(client.close(made.first).status, 0)
+    // The one provider decoded attach, routed close to the wrapped handle
+    // provider, ran destruction through the same Probe-aware machine and
+    // settled it after that invocation. No hand-assembled adapter or tick is
+    // involved in this client.
     XCTAssertEqual(host.probes.pointee.pendingCount, 0)
     XCTAssertEqual(host.probes.pointee.probeCount, 0)
     XCTAssertTrue(host.sealed.isEmpty)

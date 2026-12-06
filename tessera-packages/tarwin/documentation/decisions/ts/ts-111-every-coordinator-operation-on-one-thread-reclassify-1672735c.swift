@@ -12,7 +12,7 @@ enum DecisionTS111EveryCoordinatorOperationOnOneThread1672735C {
         Every coordinator operation on one thread (`reclassify`, `reclassifyDeadline`, `removeThread`, and each member in `applyWorkIntervalBoosts`) takes the thread's CPU from the caller, as wake does (TS-109): the thread's owner records the CPU at creation and at every migration the coordinator reports. The coordinator checks that the named queue holds the thread and answers `unknownThread` otherwise; it never searches the queues, so the cost does not grow with the CPU count (`SMPResidentTests.testThreadMutationCostIsIndependentOfCPUCount`). A thread resident on two queues can no longer be observed here, so the `ambiguousThread` rejection is gone; the queues themselves refuse to import a thread they already hold.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         12.4, 12.5, 12.8

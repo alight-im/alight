@@ -8,10 +8,13 @@ import DocKit
 enum Section21NetworkingAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 24823–25972. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "24823-25972")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -456,6 +459,9 @@ enum Section21NetworkingAudit {
 
         DocText(#"""
         • Re-read clause by clause at 2695, with the change of 2693 (NET-044).
+        """#)
+
+        DocText(#"""
           ◦ §21.5 ("Endpoint traffic carries the QoS of the thread that created
             it: `Background` traffic yields to other traffic on congested
             links"): `Endpoint.create` asks the composition once
@@ -474,6 +480,9 @@ enum Section21NetworkingAudit {
             (`tarwin-net/tests/TarwinNetTests/EndpointCalls.swift:76`); no
             composition reads a thread's QoS class (§12.1) for it, so outside the
             tests no endpoint is `Background`.
+        """#)
+
+        DocText(#"""
           ◦ §21.5 ("pacing from departure times set by congestion control,
             which QUIC in user space uses through a per-packet transmit time"):
             closed in the kernel by decision NET-047. A datagram send with flag
@@ -492,6 +501,9 @@ enum Section21NetworkingAudit {
             tests show the words of a timed send behind an entry that admits the
             flag (`libtessera/Tests/LibTesseraNativeTests/Support.swift`
             `SendGate`).
+        """#)
+
+        DocText(#"""
           ◦ §21.5 ("fair queuing per flow") against the workspace rule that no
             operation scans: each dispatch walks every flow slot of the queue to
             pick the packet with the least finish time
@@ -505,6 +517,9 @@ enum Section21NetworkingAudit {
             of the flows with a packet waiting.
             `tests/TarwinNetTests/InterfaceTxScale.swift` checks the order against
             the plain scan and measures the cost at 100,000 waiting flows.
+        """#)
+
+        DocText(#"""
           ◦ §21.1: TCP timestamps and window scaling are negotiated in
             `TcpListener.swift:402` and the option forms of
             `LegacyArrayForms.swift:174`; RACK-TLP is `TcpConnection.swift:327`,
@@ -512,17 +527,26 @@ enum Section21NetworkingAudit {
             of `AccEcn.swift:12`; multicast membership is `GroupMembership.swift`
             (IGMP and MLD, `GroupMembershipTable`, in the kernel-profile list). The option forms and the connection are in files
             outside the kernel-profile list.
+        """#)
+
+        DocText(#"""
           ◦ §21.3 rule 1: the bits are `NetWorker.networkClient`, `networkServer`
             (`NetWorker.swift:1321`, `:1322`), `networkRaw` (checked at
             `EndpointCalls.swift:202`) and `networkVpn` (`NetWorker.swift:674`).
             `tessera.network.local` is the literal `1 << 3` at
             `EndpointCalls.swift:204`, not a named constant.
+        """#)
+
+        DocText(#"""
           ◦ §21.3 rule 2 ("which interfaces an application may use"): a worker
             serves one interface, so the policy is a set of applications barred
             from it (`ApplicationPolicy.swift:21`, `denied`), installed with a
             `NetworkAuthority` made only from the registered `Network` resource
             (`:9`). The state is Swift sets and dictionaries, one of the three
             files that keep `TarwinNet` out of the kernel image (Overall 1).
+        """#)
+
+        DocText(#"""
           ◦ §21.4: `InterfaceKind` has two cases, `hardware` and `loopback`
             (`NetInterface.swift:27`); Ethernet, Wi-Fi, cellular, USB and
             virtio-net are not distinguished by the stack, which matches "the
@@ -530,8 +554,14 @@ enum Section21NetworkingAudit {
             "no cellular data" (§21.3 rule 2), therefore depends on the network
             service knowing which worker serves a cellular interface; the kernel
             holds no such fact.
+        """#)
+
+        DocText(#"""
           ◦ `check-kernel-profile.sh:13` names 33 of the module's 75 files at
             2695.
+        """#)
+
+        DocText(#"""
           ◦ §21.6: still unmeasured; the three targets need a kernel that runs
             the stack on the reference devices.
         """#)
@@ -708,6 +738,9 @@ enum Section21NetworkingAudit {
           module's 76 files. Outside `tarwin-net`, its tests, the fuzz target
           and the `BlockQTest` tool, the module is imported by
           `tarwin-device/restart-paths` and `tarwin-trace/observe` only.
+        """#)
+
+        DocText(#"""
           ◦ §21.1 "TCP (RFC 9293 with SACK, timestamps, window scaling,
             RACK-TLP, accurate ECN and L4S; BBRv3 by default, CUBIC
             selectable; Multipath TCP v1)". Gap, new: nothing selects a
@@ -722,6 +755,9 @@ enum Section21NetworkingAudit {
             the law is `.prague` (`TcpConnection.swift:563`, `:602`;
             `TcpListener.swift:540`), so a kernel reached through the calls
             negotiates neither accurate ECN nor L4S. Open question 38.
+        """#)
+
+        DocText(#"""
           ◦ §21.1 "UDP with segmentation and receive offload in both
             directions". Receive: a coalesced frame is expanded when the
             driver's completion reports it (`NetWorker.swift:3172`–`3179`).
@@ -743,12 +779,18 @@ enum Section21NetworkingAudit {
             not say what a send larger than the path allows does; "implements
             IPv6 and IPv4" and UDP leave two answers, fragment (IPv4, and IPv6
             at the source) or refuse, and this is neither.
+        """#)
+
+        DocText(#"""
           ◦ §21.1 last sentence, "DHCPv4 and DHCPv6 clients, DNS, TLS, QUIC and
             VPN protocols run in user space": holds. No source of `tarwin-net`
             names any of them; the one mention is the comment of
             `NetInterface.swift:43`, addresses "from the network service".
             That no such user-space program exists is a gap of Ember and
             LibTessera, not of this section.
+        """#)
+
+        DocText(#"""
           ◦ §21.2 "`Endpoint` objects (LibTessera.md section 15) are the
             kernel's sockets." `EndpointSyncCalls`
             (`EndpointCalls.swift:116`) now answers all fourteen endpoint
@@ -759,6 +801,9 @@ enum Section21NetworkingAudit {
             `callerIsBackground() -> false` (`EndpointCalls.swift:83`, `:86`),
             so every endpoint belongs to application 0 and none is ever
             background (§21.3 rule 2 and §21.5 have nothing to act on).
+        """#)
+
+        DocText(#"""
           ◦ §21.2 "Operations are submitted through port rings." Gap that
             stands. The ring's backend for "file, network, stream, GPU,
             fence and service-backed calls" is
@@ -779,6 +824,9 @@ enum Section21NetworkingAudit {
             `EndpointRingContext`, hands the backend to its ring work or gives
             it the port's parked work of kind 7, and `TarwinNet` is not in the
             kernel profile.)
+        """#)
+
+        DocText(#"""
           ◦ §21.2 "Sends of large buffers pin pages and transmit without
             copying". Gap that stands, narrower: the mechanism is there
             (NET-013, NET-029) and runs in tests. In the one composition, the
@@ -786,6 +834,9 @@ enum Section21NetworkingAudit {
             `canPinContiguousTransmit` and `canPinTransmit` are false
             (`EndpointZeroCopy.swift:70`, `:76`): every send of the hosted
             kernel copies.
+        """#)
+
+        DocText(#"""
           ◦ §21.2 "receives may use buffers registered in advance, which the
             network stack fills directly". Gap that stands, in the
             package's own words: "the registration model does not exist as
@@ -793,6 +844,9 @@ enum Section21NetworkingAudit {
             buffers of the operation that was posted; no call registers
             buffers ahead of operations, and LibTessera section 15 defines
             none.
+        """#)
+
+        DocText(#"""
           ◦ §21.3 rule 1. The four entitlement bits match
             `tarwin-security/Sources/TarwinSecurity/CodeImage.swift:73`–`81`.
             `NetWorker.networkLocal` exists (`NetWorker.swift:1323`) and
@@ -806,6 +860,9 @@ enum Section21NetworkingAudit {
             stands: the hosted context maps client, server and local only
             (`EndpointRegistration.swift:16`–`21`), so no process there holds
             raw or VPN.
+        """#)
+
+        DocText(#"""
           ◦ §21.3 rule 2 "The network service, holding the `Network` resource,
             installs per-application policy". Gap that stands.
             `setApplicationInterfaceAccess` (`ApplicationPolicy.swift:24`) and
@@ -817,6 +874,9 @@ enum Section21NetworkingAudit {
             `:111` and `:142`, a module that only the conformance registry
             names (`conformance/Sources/HostSuites/Registry.swift:608`). Open
             question 38.
+        """#)
+
+        DocText(#"""
           ◦ §21.3 rule 3 "VPN applications with `tessera.network.vpn` receive
             tunnel endpoints". Gap that stands. `activateTunnelEndpoint`,
             `configureTunnel`, `clearTunnelRoutes`, `drainTunnel` and
@@ -826,6 +886,9 @@ enum Section21NetworkingAudit {
             carries "the traffic the VPN configuration selects". There is no
             "tunnel ring": the two functions that move packets are calls on
             the worker. Open question 38.
+        """#)
+
+        DocText(#"""
           ◦ §21.4. No program registers an interface from a driver: no source
             outside `tarwin-net`, its hosted package, its benchmarks and tests
             constructs a `NetRxDriver` or a `NetTxBridge`, and
@@ -834,10 +897,16 @@ enum Section21NetworkingAudit {
             writes the checksum start at bytes 8 and 9 of the transmit header
             (`conformance/fuzz/README.md:77`,
             `transmit-header-differs-from-layout`, still open).
+        """#)
+
+        DocText(#"""
           ◦ §21.5. `EndpointIoCalls.swift:105` still refuses send flag bit 2
             (`flags & ~3 == 0`) where `EndpointSyncCalls` accepts it
             (`flags & ~7`), and `EndpointIoContext` has no conformer outside
             tests.
+        """#)
+
+        DocText(#"""
           ◦ §21.6. No target of the table is measured on a reference machine
             (`tarwin-net/AUDIT.md`: "remains unmeasured on reference
             hardware").
@@ -887,6 +956,9 @@ enum Section21NetworkingAudit {
           `TcpOutputRingTests` run here: 19 tests passed), §21.3 rule 3 ("the kernel routes the traffic
           the VPN configuration selects into the application's tunnel ring
           and accepts its decapsulated packets") and §21.1 with §8.1.
+        """#)
+
+        DocText(#"""
           ◦ The VPN mechanism has fixed forms in `Tunnel.swift`.
             `TunnelRouteTable`
             (`tarwin-net/Sources/TarwinNet/Tunnel.swift:71`): the selected
@@ -900,18 +972,27 @@ enum Section21NetworkingAudit {
             `:829`). This supersedes one sentence of the §21.3 rule 3 gap
             above, "There is no 'tunnel ring'": the ring's storage form now
             exists.
+        """#)
+
+        DocText(#"""
           ◦ A stream's untransmitted payload is `TcpOutputRing`
             (`tarwin-net/Sources/TarwinNet/TcpOutput.swift:30`): owned bytes
             and ranges of pinned sources (§21.2) in storage the owner
             supplies; `append` `:166` and `:183`, `headBytes` `:155`, and
             `adopt` (`:296`), which replaces one source's ranges with owned
             copies in place or leaves the queue as it was.
+        """#)
+
+        DocText(#"""
           ◦ `tarwin-net/check-kernel-profile.sh:14` now names 50 of the
             module's 79 files (it added `Tunnel` and `TcpOutput`), which
             supersedes the "48 of the module's 77 files" of the entry above.
             Tests: `tests/TarwinNetTests/TunnelRouteTable.swift` (7),
             `TunnelRing.swift` (7) and `TcpOutputRing.swift` (5), each
             with a model comparison and a cost test at growing sizes.
+        """#)
+
+        DocText(#"""
           ◦ Gaps that stand. The users of the three forms are unconverted
             and reach them through owners that allocate:
             `NetworkTunnelTable`, `NetworkTunnel` and `TcpOutputQueue`
@@ -942,10 +1023,16 @@ enum Section21NetworkingAudit {
           `markLost` `:515`, `firstLost` `:545`, `adopt` `:565`. The cost
           test `testAcknowledgmentCostDoesNotGrowWithFlights` compares 64
           with 32,768 flights.
+        """#)
+
+        DocText(#"""
           ◦ `tarwin-net/check-kernel-profile.sh:14` now names 51 of the
             module's 80 files (it added `TcpFlights`), which supersedes "50
             of the module's 79 files" above; 29 files are still outside the
             check.
+        """#)
+
+        DocText(#"""
           ◦ Standing: the connection does not use the ring.
             `TcpConnection` still holds `flights = TcpFlightQueue()`
             (`TcpConnection.swift:236`), the allocating form
@@ -967,7 +1054,13 @@ enum Section21NetworkingAudit {
           `TcpService` hold a path instead of two address arrays. The change
           also folds the pseudo-header seed fully, where one fold lost a carry
           (NET-064's own finding).
+        """#)
+
+        DocText(#"""
           ◦ Run here: `TcpPathTests` (12 passed).
+        """#)
+
+        DocText(#"""
           ◦ Standing: the array-returning `encode`, `tcpTimestamp` and
             `tcpSynOptions` remain in `LegacyArrayForms.swift` as wrappers
             "until the connection is converted" (NET-064), so a running
@@ -990,10 +1083,16 @@ enum Section21NetworkingAudit {
           find by bisection; `removeAcknowledged(through:each:)` (`:214`)
           drops from the head. The file is in the list
           `check-kernel-profile.sh` compiles (`:14`).
+        """#)
+
+        DocText(#"""
           ◦ Run here: `MpMappingRingTests` (11 passed, among them agreement
             with an array model across sequence wrap and the two cost tests:
             lookup, and binding with acknowledging, do not grow with the
             number of mappings). `check-kernel-profile.sh` was not run.
+        """#)
+
+        DocText(#"""
           ◦ Standing: the connection holds the ring through
             `MpMappingQueue` (`TcpConnection.swift:334`), the growing form of
             `LegacyArrayForms.swift:3763`, which allocates its words and
@@ -1016,6 +1115,9 @@ enum Section21NetworkingAudit {
           `TcpReferenceHolds` (`TcpReferenceHolds.swift:24`), the pinned
           sources a stream still holds, constant to give, acknowledge and
           withdraw.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands. `TcpConnection` still uses the growing forms
             (`TcpReferenceHoldQueue`, `TcpConnection.swift:125`;
             `MpSubflowEventQueue`, `:365`; both in `LegacyArrayForms.swift`),
@@ -1039,6 +1141,9 @@ enum Section21NetworkingAudit {
           replaces. It implements no rule of §21 that was missing; it removes
           an array per option and a copy per partial retransmission from the
           path.
+        """#)
+
+        DocText(#"""
           ◦ Gap that stands. `TcpOptionSpace` is compiled by
             `tarwin-net/check-kernel-profile.sh`; `TcpConnection` is not in
             that script's list, and NET-068 says why: `packet` "remains as the
@@ -1059,6 +1164,9 @@ enum Section21NetworkingAudit {
           forms remain as an extension in `LegacyArrayForms.swift`, and the
           view forms that share a name are `@_disfavoredOverload`, so every
           existing caller still binds to the array form.
+        """#)
+
+        DocText(#"""
           ◦ What stands, by the row's own words: `TcpSegmentScratch` is
             "the growing form in `LegacyArrayForms.swift` until the connection
             takes that room from its owner", and "The answer to a crossed SYN
@@ -1077,6 +1185,9 @@ enum Section21NetworkingAudit {
           (`TcpReceive.swift:281`, `TcpConnection.swift:1139`). The array forms
           stay, marked `@_disfavoredOverload` (17 uses in the module's
           sources). `TcpArrival` is named only inside `tarwin-net`.
+        """#)
+
+        DocText(#"""
           ◦ What stands, read here and in the row's words:
             `TcpReceiveWindow` (`LegacyArrayForms.swift:941`), "Receive half
             of a stream while its connection still allocates", still owns its

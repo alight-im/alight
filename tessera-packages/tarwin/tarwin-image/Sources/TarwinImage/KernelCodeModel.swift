@@ -60,6 +60,62 @@ public let kernelImagePositionCount: UInt64 = 1 << kernelImagePositionBits
 /// the 2^18 positions leaves room for an image of this size.
 public let kernelImageByteLimit: UInt64 = 1 << 30
 
+/// The exact measured load geometry of one kernel image.
+///
+/// `bytes` is the complete zero-based PT_LOAD extent rounded up to the
+/// architecture page, including the deliberately unmapped ELF-header page and
+/// every alignment gap between protection classes. `alignment` is the
+/// strictest alignment required by any load segment, never smaller than the
+/// architecture page. It constrains physical placement independently of the
+/// fixed virtual position lattice. Both values come from authenticated image
+/// bytes. They are the only correct inputs to physical placement, exact
+/// reservation and handoff-depth validation; the ELF file length is not the
+/// reservation size.
+public struct KernelImagePlacementGeometry: Equatable, Sendable {
+  public let architecture: KernelImageArchitecture
+  public let bytes: UInt64
+  public let alignment: UInt64
+
+  public init?(architecture: KernelImageArchitecture, bytes: UInt64, alignment: UInt64) {
+    guard bytes != 0, bytes <= kernelImageByteLimit,
+      bytes % architecture.pageBytes == 0,
+      alignment != 0, alignment & (alignment - 1) == 0,
+      alignment >= architecture.pageBytes
+    else { return nil }
+    self.architecture = architecture
+    self.bytes = bytes
+    self.alignment = alignment
+  }
+}
+
+/// The number of aligned starts inside one contiguous free physical range
+/// that can hold `geometry`.
+///
+/// The strictest authenticated load alignment determines both the first
+/// candidate after `range.lowerBound` and the stride between candidates.
+/// This is allocation-free architecture evidence shared by the boot-options
+/// memory-map placement proof and by flat staging images; neither consumer
+/// may reimplement the stride from the architecture page or ELF file length.
+public func kernelPhysicalPositionCount(
+  in range: Range<UInt64>, geometry: KernelImagePlacementGeometry
+) -> UInt64 {
+  let alignmentSkip = (0 &- range.lowerBound) & (geometry.alignment - 1)
+  guard range.lowerBound <= UInt64.max - alignmentSkip else { return 0 }
+  let first = range.lowerBound + alignmentSkip
+  guard first < range.upperBound, geometry.bytes <= range.upperBound - first else { return 0 }
+  return 1 + (range.upperBound - first - geometry.bytes) / geometry.alignment
+}
+
+/// The physical base of `rank` in the contiguous position set counted by
+/// `kernelPhysicalPositionCount`, or nil when the rank is outside that set.
+public func kernelPhysicalBase(
+  in range: Range<UInt64>, geometry: KernelImagePlacementGeometry, rank: UInt64
+) -> UInt64? {
+  guard rank < kernelPhysicalPositionCount(in: range, geometry: geometry) else { return nil }
+  let alignmentSkip = (0 &- range.lowerBound) & (geometry.alignment - 1)
+  return range.lowerBound + alignmentSkip + rank * geometry.alignment
+}
+
 /// The kernel image's region of the upper half: the highest two position
 /// spans of the address space. Positions fill the lower span; the upper
 /// span keeps every position's image below the top of the address space on

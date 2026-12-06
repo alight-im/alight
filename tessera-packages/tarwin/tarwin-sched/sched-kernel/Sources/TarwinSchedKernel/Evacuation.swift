@@ -88,6 +88,7 @@ extension KernelScheduler {
       cpu, now: monotonic(), environments: environmentBuffer, ledger: &ledger.pointee,
       threads: storage,
       placement: { thread, _ in Platform.placement(of: thread) },
+      energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) },
       didMigrate: { thread, _, to in
         setResident(thread, to)

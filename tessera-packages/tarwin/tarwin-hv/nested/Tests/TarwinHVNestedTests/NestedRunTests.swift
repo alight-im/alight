@@ -635,6 +635,37 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), 0)
   }
 
+
+  func testStageOneRootOutsidePhysicalWidthIsMalformedControlBeforeExecution() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(
+      memory, architecture: .aarch64, pc: 0x4000, translationMode: 1)
+    let stageOne = NestedStageOneDescription.arm(
+      configuration: ArmStageOneConfiguration(physicalBits: 48),
+      rootIntermediateAddress: 0)
+    _ = memory.store64(
+      0x1000 + NestedRegisterLayout.stage1Configuration * 8,
+      stageOne.packedConfiguration)
+    _ = memory.store64(
+      0x1000 + NestedRegisterLayout.stage1Root * 8, UInt64(1) << 48)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .aarch64, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .controlFailure(.control(let error)) = result else {
+      XCTFail("expected malformed control, got \(result)")
+      return
+    }
+    XCTAssertEqual(error.slot, NestedRegisterLayout.stage1Root)
+    XCTAssertEqual(error.reason, .badStageOneRoot)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4000)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
+  }
+
   func testUnadmittedInnerPortIOIsAFeatureFailureNotReservedControl() {
     var (memory, stage2) = makeIdentityMachine()
     memory.writeInstruction(0, .enterGuest)

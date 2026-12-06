@@ -18,7 +18,7 @@ enum DecisionNET084PerFlowDeparturePacingStateIs8EBC0512 {
         Tarwin §21.5 makes pacing part of the kernel transmit fast path, while the kernel profile (AC-008, NET-036) allows no dictionary or array. The pump keyed `FlowPacer` values in Swift dictionaries, so every paced packet depended on hosted allocation and hashing outside the owner's memory. A keyed open-addressed table costs one probe independently of unrelated flows; two value words suffice because pacing has no other per-flow state.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the dictionaries (not expressible in the profile). Size the table from the connection count alone (datagram, ICMP and multicast flows are paced too). Scan all pacers on every packet (cost grows with unrelated flows). Bank credit in the table (that would change the pacing law rather than only where its words live).

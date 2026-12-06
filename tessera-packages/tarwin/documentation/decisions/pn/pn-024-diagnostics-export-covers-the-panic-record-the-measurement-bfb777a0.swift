@@ -12,7 +12,7 @@ enum DecisionPN024DiagnosticsExportCoversThePanicRecordBFB777A0 {
         Diagnostics export covers the panic record, the measurement log, slot state and the recovery log on every image, and the kernel dump on debug images only. User data is never exported.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §30.3 with §28.4: recovery runs without the user's keys; only state readable without them is diagnostic.

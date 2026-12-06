@@ -18,7 +18,7 @@ enum DecisionNET078AMultiQueueReceiveBridgeIsEDFA5C94 {
         Section 21.4 requires one ring pair per hardware queue, and the kernel profile (AC-008, NET-036) allows no allocation. The bridge kept each queue in a class box and the pin owners in a dictionary, so constructing the bridge allocated per queue and every posting and delivery depended on dictionary storage. Exact total-slot capacity is sufficient because every live pin occupies one slot of one lane; it is necessary because a writable DMA buffer must never be live on two hardware queues.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the hosted class shape in the kernel image (not expressible in the profile). Store queue numbers in the pins themselves (the pin is a caller token, not a queue fact, and delivery still needs an index for duplicate detection). Serialize the per-lane objects in a byte format (their state is small but the queue already owns a typed slab; placement keeps one implementation rather than a second wire format).

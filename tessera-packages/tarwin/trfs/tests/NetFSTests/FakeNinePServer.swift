@@ -11,18 +11,28 @@ final class FakeNinePServerTransport: NinePByteTransport {
     var path: UInt64
     var name: [UInt8]
     var directory: Bool
+    var symlink: Bool
     var data: [UInt8] = []
+    var xattrs: [[UInt8]: [UInt8]] = [:]
     var children: [[UInt8]: Node] = [:]
     var order: [[UInt8]] = []
     weak var parent: Node?
 
-    init(path: UInt64, name: [UInt8], directory: Bool, parent: Node? = nil) {
+    init(path: UInt64, name: [UInt8], directory: Bool, symlink: Bool = false, parent: Node? = nil) {
       self.path = path
       self.name = name
       self.directory = directory
+      self.symlink = symlink
       self.parent = parent
     }
   }
+
+  /// An xattr fid produced by Txattrwalk: `name` empty is the list
+  /// pseudo-attribute, anything else one named attribute value.
+  private var xattrReadFids: [UInt32: (node: Node, name: [UInt8])] = [:]
+  /// An xattr write stream opened by Txattrcreate. The server applies the
+  /// attribute at clunk only when exactly the declared bytes arrived.
+  private var xattrWriteFids: [UInt32: (node: Node, name: [UInt8], size: UInt64, data: [UInt8])] = [:]
 
   private var output: [UInt8] = []
   private var fids: [UInt32: Node] = [:]
@@ -92,10 +102,12 @@ final class FakeNinePServerTransport: NinePByteTransport {
     return (Array(bytes[(at + 2)..<(at + 2 + count)]), at + 2 + count)
   }
   private func qid(_ node: Node) -> NinePQid {
-    NinePQid(type: node.directory ? 0x80 : 0, version: 0, path: node.path)
+    let type: UInt8 = node.directory ? 0x80 : node.symlink ? NinePL.qidSymlink : 0
+    return NinePQid(type: type, version: 0, path: node.path)
   }
   private func stat(_ node: Node) throws -> [UInt8] {
-    let mode: UInt32 = (node.directory ? NineP.dmDir | 0o755 : 0o644)
+    let mode: UInt32 = node.directory
+      ? NineP.dmDir | 0o755 : node.symlink ? NineP.dmSymlink | 0o777 : 0o644
     return try NinePWire.stat(
       NinePStat(
         qid: qid(node), mode: mode, length: UInt64(node.directory ? 0 : node.data.count),
@@ -103,7 +115,9 @@ final class FakeNinePServerTransport: NinePByteTransport {
   }
 
   private func linuxMode(_ node: Node) -> UInt32 {
-    node.directory ? NinePL.typeDirectory | 0o755 : 0o100000 | 0o644
+    if node.directory { return NinePL.typeDirectory | 0o755 }
+    if node.symlink { return NinePL.typeSymlink | 0o777 }
+    return 0o100000 | 0o644
   }
 
   private func getattrBytes(_ node: Node) -> [UInt8] {
@@ -143,7 +157,8 @@ final class FakeNinePServerTransport: NinePByteTransport {
     for name in node.order {
       if index >= offset, let child = node.children[name] {
         var entry = NinePWire.qid(qid(child)) + NinePWire.u64(index + 1)
-        entry.append(child.directory ? 4 : (child.data.isEmpty && name.first == 108 ? 10 : 8))
+        // Linux directory type bytes: 4 directory, 8 regular, 10 symlink.
+        entry.append(child.directory ? 4 : child.symlink ? 10 : 8)
         entry += try NinePWire.string(name)
         if data.count + entry.count <= count { data += entry }
       }
@@ -217,10 +232,27 @@ final class FakeNinePServerTransport: NinePByteTransport {
       openFids.insert(fid)
       return (.rCreate, NinePWire.qid(qid(node)) + NinePWire.u32(8192))
     case .tRead:
-      guard payload.count == 16, let node = fids[u32(payload, 0)], openFids.contains(u32(payload, 0))
-      else { throw FakeFailure.badFid }
+      guard payload.count == 16 else { throw FakeFailure.badFid }
+      let readFid = u32(payload, 0)
       let offset = u64(payload, 4)
       let count = Int(u32(payload, 12))
+      if let xattr = xattrReadFids[readFid] {
+        // Xattr fids are read without being opened. An empty name is the
+        // list pseudo-attribute: packed 9P strings of every name.
+        let value: [UInt8]
+        if xattr.name.isEmpty {
+          value = xattr.node.xattrs.keys.sorted { $0.lexicographicallyPrecedes($1) }
+            .flatMap { NinePWire.u16(UInt16($0.count)) + $0 }
+        } else {
+          guard let stored = xattr.node.xattrs[xattr.name] else { throw FakeFailure.notFound }
+          value = stored
+        }
+        let bytes = offset <= UInt64(value.count)
+          ? Array(value.dropFirst(Int(offset)).prefix(count)) : []
+        return (.rRead, NinePWire.u32(UInt32(bytes.count)) + bytes)
+      }
+      guard let node = fids[readFid], openFids.contains(readFid)
+      else { throw FakeFailure.badFid }
       let bytes: [UInt8]
       if node.directory {
         bytes = directoryBytes(node, offset: offset, count: count)
@@ -231,7 +263,24 @@ final class FakeNinePServerTransport: NinePByteTransport {
       }
       return (.rRead, NinePWire.u32(UInt32(bytes.count)) + bytes)
     case .tWrite:
-      guard payload.count >= 16, let node = fids[u32(payload, 0)], openFids.contains(u32(payload, 0)),
+      guard payload.count >= 16 else { throw FakeFailure.badFid }
+      let writeFid = u32(payload, 0)
+      if var stream = xattrWriteFids[writeFid] {
+        // Writes land at their offset in the staged value; nothing is
+        // visible on the node until the exact byte count is clunked.
+        let offset64 = u64(payload, 4), count = Int(u32(payload, 12))
+        guard payload.count == 16 + count, offset64 <= Int.max,
+          offset64 + UInt64(count) <= stream.size
+        else { throw FakeFailure.bad }
+        let offset = Int(offset64)
+        if stream.data.count < offset + count {
+          stream.data += [UInt8](repeating: 0, count: offset + count - stream.data.count)
+        }
+        stream.data.replaceSubrange(offset..<(offset + count), with: payload[16...])
+        xattrWriteFids[writeFid] = stream
+        return (.rWrite, NinePWire.u32(UInt32(count)))
+      }
+      guard let node = fids[writeFid], openFids.contains(writeFid),
         !node.directory
       else { throw FakeFailure.badFid }
       let offset64 = u64(payload, 4), count = Int(u32(payload, 12))
@@ -273,6 +322,66 @@ final class FakeNinePServerTransport: NinePByteTransport {
     case .tFsync:
       guard payload.count == 8, fids[u32(payload, 0)] != nil else { throw FakeFailure.badFid }
       return (.rFsync, [])
+    case .tSymlink:
+      // dfid[4] name[s] target[s] gid[4]; the target is opaque stored bytes.
+      guard payload.count >= 4 else { throw FakeFailure.bad }
+      let directoryFid = u32(payload, 0)
+      guard let parent = fids[directoryFid], parent.directory else { throw FakeFailure.badFid }
+      let (name, afterName) = try text(payload, 4)
+      let (target, afterTarget) = try text(payload, afterName)
+      guard payload.count == afterTarget + 4 else { throw FakeFailure.bad }
+      guard parent.children[name] == nil else { throw FakeFailure.exists }
+      let node = Node(path: nextPath, name: name, directory: false, symlink: true, parent: parent)
+      node.data = target
+      nextPath += 1
+      parent.children[name] = node
+      parent.order.append(name)
+      return (.rSymlink, NinePWire.qid(qid(node)))
+    case .tReadlink:
+      guard payload.count == 4, let node = fids[u32(payload, 0)], node.symlink,
+        !openFids.contains(u32(payload, 0))
+      else { throw FakeFailure.badFid }
+      return (.rReadlink, try NinePWire.string(node.data))
+    case .tLink:
+      // dfid[4] fid[4] name[s]: the same object gains a second name.
+      guard payload.count >= 8 else { throw FakeFailure.bad }
+      let directoryFid = u32(payload, 0), targetFid = u32(payload, 4)
+      guard let parent = fids[directoryFid], parent.directory,
+        let target = fids[targetFid], !target.directory, !target.symlink
+      else { throw FakeFailure.badFid }
+      let (name, end) = try text(payload, 8)
+      guard end == payload.count else { throw FakeFailure.bad }
+      guard parent.children[name] == nil else { throw FakeFailure.exists }
+      parent.children[name] = target
+      parent.order.append(name)
+      return (.rLink, [])
+    case .tXattrWalk:
+      // fid[4] newfid[4] name[s]; answers the exact byte size the new fid
+      // will produce. An empty name is the attribute-list pseudo-value.
+      guard payload.count >= 10 else { throw FakeFailure.bad }
+      let sourceFid = u32(payload, 0), newfid = u32(payload, 4)
+      guard let node = fids[sourceFid] else { throw FakeFailure.badFid }
+      let (name, end) = try text(payload, 8)
+      guard end == payload.count else { throw FakeFailure.bad }
+      let size: UInt64
+      if name.isEmpty {
+        size = UInt64(node.xattrs.keys.reduce(0) { $0 + $1.count + 2 })
+      } else {
+        guard let value = node.xattrs[name] else { throw FakeFailure.notFound }
+        size = UInt64(value.count)
+      }
+      xattrReadFids[newfid] = (node, name)
+      return (.rXattrWalk, NinePWire.u64(size))
+    case .tXattrCreate:
+      // fid[4] name[s] size[8] flags[4]: the fid becomes a staged write
+      // stream applied at clunk only when exactly size bytes arrived.
+      guard payload.count >= 4 else { throw FakeFailure.bad }
+      let fid = u32(payload, 0)
+      guard let node = fids[fid] else { throw FakeFailure.badFid }
+      let (name, afterName) = try text(payload, 4)
+      guard payload.count == afterName + 12 else { throw FakeFailure.bad }
+      xattrWriteFids[fid] = (node, name, u64(payload, afterName), [])
+      return (.rXattrCreate, [])
     case .tReaddir:
       guard payload.count == 16, let node = fids[u32(payload, 0)], node.directory,
         openFids.contains(u32(payload, 0))
@@ -309,6 +418,14 @@ final class FakeNinePServerTransport: NinePByteTransport {
     case .tClunk:
       guard payload.count == 4 else { throw FakeFailure.bad }
       let fid = u32(payload, 0)
+      if let stream = xattrWriteFids.removeValue(forKey: fid) {
+        // Exactly the declared byte count commits the attribute; a short or
+        // abandoned stream discards it, so a partial value is never visible.
+        if UInt64(stream.data.count) == stream.size {
+          stream.node.xattrs[stream.name] = stream.data
+        }
+      }
+      xattrReadFids.removeValue(forKey: fid)
       fids.removeValue(forKey: fid)
       openFids.remove(fid)
       return (.rClunk, [])

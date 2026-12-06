@@ -306,6 +306,18 @@ public func verifyBootSetArtifact<S: ByteSource>(
   }
 
   let inventory = bootSet.inventory
+
+  // BO-034's deterministic native-image admission order is init, the
+  // DeviceKit manager, LibTessera and then boot-device drivers in boot order.
+  // Verification preserves that order exactly so the first refusal is the
+  // same evidence tarboot would produce; the kernel follows because it is
+  // excluded there only to receive the stricter measured-kernel rules.
+  let initVerification = try image(inventory.initProcess, "tessera.init", role: .systemExecutable)
+  let deviceKitVerification = try image(
+    inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable)
+  let libTesseraVerification = try image(
+    inventory.libTessera, "LibTessera", role: .systemFramework)
+
   var drivers: [ImageVerification] = []
   drivers.reserveCapacity(inventory.driverCount)
   for index in 0..<inventory.driverCount {
@@ -314,6 +326,7 @@ public func verifyBootSetArtifact<S: ByteSource>(
     }
     drivers.append(try image(driver, driverNames[index], role: .driver))
   }
+  let kernelVerification = try image(inventory.kernel, "kernel", role: .kernel)
 
   var rootHash: [UInt8] = []
   rootHash.reserveCapacity(32)
@@ -329,11 +342,10 @@ public func verifyBootSetArtifact<S: ByteSource>(
     systemRootHash: rootHash,
     driverCount: inventory.driverCount,
     deviceTreeOverlayCount: inventory.deviceTreeOverlayCount,
-    kernel: try image(inventory.kernel, "kernel", role: .kernel),
-    initProcess: try image(inventory.initProcess, "tessera.init", role: .systemExecutable),
-    deviceKitManager: try image(
-      inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable),
-    libTessera: try image(inventory.libTessera, "LibTessera", role: .systemFramework),
+    kernel: kernelVerification,
+    initProcess: initVerification,
+    deviceKitManager: deviceKitVerification,
+    libTessera: libTesseraVerification,
     drivers: drivers,
     authenticatedImageSigners: authenticatedImageSigners)
 }

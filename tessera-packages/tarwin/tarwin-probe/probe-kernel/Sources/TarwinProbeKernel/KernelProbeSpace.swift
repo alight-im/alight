@@ -191,7 +191,8 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   ) {
     guard let records = unsafe ProbeSlab(records), let headers = unsafe ProbeSlab(headers),
       let loaded = unsafe ProbeSlab(loaded), let bindings = unsafe ProbeSlab(bindings),
-      let locks = unsafe ProbeSlab(locks), let cellBase = unsafe cells.baseAddress
+      let locks = unsafe ProbeSlab(locks), let cellBase = unsafe cells.baseAddress,
+      let imageBase = unsafe images.baseAddress
     else { return nil }
     let count = records.count
     guard headers.count == count, loaded.count == count, bindings.count == count * 64,

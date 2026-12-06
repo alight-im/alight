@@ -18,7 +18,7 @@ enum DecisionNET071WhatAListenerOrACrossedC8C71EC5 {
         The kernel profile (AC-008, NET-036) allows no array, and the SYN kept three and its answer was built as one. The array form added the AccECN option whenever it alone fitted and then appended the MPTCP option regardless, so a listener for Prague with MPTCP answering a SYN with timestamps, SACK and window scaling composed, by its arithmetic, 44 bytes of options, which the path's precondition refuses by stopping (found by reading the code; the new form's test covers the case). AccECN works without its option (RFC 9768 section 3.2.3: the ACE field carries the feedback, and the handshake is negotiated in the flags), and a server that sends no cookie leaves the client to a regular handshake (RFC 7413 section 4.1.2), while a SYN/ACK without MP_CAPABLE or MP_JOIN ends multipath for the connection or refuses the subflow.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Drop the MPTCP option when room runs out (the connection falls back for its whole life to save an optimization); drop the timestamp or SACK-permitted option (they cannot be negotiated later, and PAWS and loss recovery depend on them); keep the payload in `TcpPeerSyn` as a view (it would outlive the packet in a half-open entry).

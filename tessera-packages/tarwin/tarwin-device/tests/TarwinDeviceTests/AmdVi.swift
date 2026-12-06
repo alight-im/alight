@@ -258,7 +258,7 @@ private final class Machine {
   }
   /// Translation by PASID with user/supervisor protection, two-level PASID
   /// tables and 16-bit PASIDs.
-  func shareAddressSpaces() { features |= 1 << 1 | 1 << 4 | 1 << 37 | 1 << 48 | 1 << 14 | 15 << 32 }
+  func shareAddressSpaces() { features |= 1 << 1 | 1 << 4 | 1 << 37 | 1 << 48 | 1 << 50 | 1 << 14 | 15 << 32 }
 }
 private struct Memory: AmdViMemory {
   let m: Machine
@@ -635,6 +635,21 @@ final class AmdViTests: XCTestCase {
         _ = consume domain
         XCTFail("a shared domain on a unit that cannot isolate one")
       }
+    }
+    var (_, noPprUnit, noPprMemory, _) = started {
+      $0.shareAddressSpaces()
+      $0.features &= ~(1 << 1)
+    }
+    XCTAssertTrue(noPprUnit.pasidBits != 0)
+    XCTAssertFalse(noPprUnit.servicesPageRequests)
+    if let detached = AmdViSharedDomain(id: 4, pasidBits: 16, unit: noPprUnit, memory: &noPprMemory) {
+      if let forbidden = detached.bind(device: 0x30, ats: false, unit: noPprUnit, memory: &noPprMemory) {
+        _ = consume forbidden
+        XCTFail("a shared device without page-request service would wait forever")
+      }
+      _ = consume detached
+    } else {
+      XCTFail("PASID translation without PPR still forms a PASID-0 DMA domain")
     }
     var (_, unit, memory, _) = started { $0.shareAddressSpaces() }
     if let zero = AmdViSharedDomain(id: 0, pasidBits: 16, unit: unit, memory: &memory) {

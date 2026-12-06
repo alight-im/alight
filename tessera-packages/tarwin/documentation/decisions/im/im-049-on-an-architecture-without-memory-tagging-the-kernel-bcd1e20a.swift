@@ -18,7 +18,7 @@ enum DecisionIM049OnAnArchitectureWithoutMemoryTaggingBCD1E20A {
         Section 14.3 requires a tag platform only where the machine tags memory; section 8.3 requires every indirect call site in the image to have its targets bounded regardless of reachability, and the sites exist in the small arena's code whether or not the platform is ever constructed. Faulting entries keep both true without inventing tag behaviour on hardware that has none.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A literal nil (tried first: the sites then have no nameable target and the link-time check cannot pass); making the memory package's arena generic over the tag platform so a tag-less instantiation carries no indirect sites (rejected here: it is the memory package's structure to choose, and the composition must link against the package as it is).

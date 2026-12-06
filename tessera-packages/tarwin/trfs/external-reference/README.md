@@ -93,9 +93,34 @@ regeneration. This is a second writer and corpus inside
 the repository, not the third-party reference whose absence the first section
 records.
 
+## 9P network protocol diversity
+
+`tools/ninep_ref.py` is a dependency-free second implementation of the
+9P2000 and 9P2000.L server side, written from the protocol descriptions and
+sharing no code with the Swift client, wire codec or volume. It serves real
+frames on its standard input/output: version negotiation (including the
+`unknown` fallback to base 9P2000), fid walk/clone/open/clunk discipline,
+base create/read/write/wstat and stat-record enumeration, and the 9P2000.L
+getattr/setattr/readdir/mkdir/lcreate/symlink/readlink/link/rename/
+renameat/unlinkat/statfs/fsync/xattrwalk/xattrcreate operations with Linux
+errno replies.
+
+`NinePInteropTests` spawns it as a subprocess and mounts `NinePVolume`
+through the exact byte stream of its pipes; nothing in the client, volume
+or server is stubbed. Both dialects are exercised end to end: positional
+I/O, rename modes, hard-link qid identity, opaque symlink targets, exact
+xattr replacement, the truthful unsupported surface of base 9P2000 and the
+Linux-dialect statfs/fsync operations. As with the format writer above,
+this is implementation diversity inside the repository for wire
+interoperability evidence, not interoperability with a third-party 9P
+server implementation such as QEMU's virtio-9p or the Linux v9fs client,
+which remains missing evidence.
+
 ## Running
 
     sh run.sh
 
 Without `TRFS_XREF_PYTHON` (set by `run.sh`) the external-implementation
-tests skip; they never pass silently.
+tests skip; they never pass silently. The 9P server implementation uses
+only the Python standard library, so its interop tests also run with the
+system `/usr/bin/python3` when the variable is unset.

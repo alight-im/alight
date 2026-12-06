@@ -7,7 +7,7 @@
 /// - bit 16: hardware access-flag/accessed-and-dirty updates
 /// - bit 17: aarch64 dirty-bit management, x64 CR0.WP, rv64 SUM
 /// - bit 18: aarch64 WXN, x64 NXE, rv64 Zicfiss shadow-stack memory
-/// - bit 19: x64 SMEP, rv64 Svnapot, otherwise reserved-zero
+/// - bit 19: aarch64 FEAT_LPA2 output addresses, x64 SMEP, rv64 Svnapot
 /// - bit 20: x64 SMAP, rv64 Svpbmt, otherwise reserved-zero
 /// - bits 21...28: aarch64 translation-granule shift (12 or 14);
 ///   bit 21 is rv64 Svrsw60t59b, and all are reserved-zero on x64
@@ -40,6 +40,7 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       if configuration.accessFlagUpdate { value |= 1 << 16 }
       if configuration.dirtyBitManagement { value |= 1 << 17 }
       if configuration.writeExecuteNever { value |= 1 << 18 }
+      if configuration.largePhysicalAddresses { value |= 1 << 19 }
       value |= UInt64(configuration.granuleShift) << 21
       return value
     case .x64(let configuration, _):
@@ -62,7 +63,7 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     }
   }
 
-  static func hasAlignedRoot(
+  static func hasValidRoot(
     mode: UInt64, packedConfiguration: UInt64, rootIntermediateAddress: UInt64
   ) -> Bool {
     let rootAlignment: UInt64
@@ -73,18 +74,25 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     case 2, 3:
       rootAlignment = 4096
     default:
-      rootAlignment = 1
+      return false
     }
+    let physicalBits = UInt8(truncatingIfNeeded: packedConfiguration >> 8)
+    // This preflight runs before architecture configuration validation, so an
+    // out-of-range width must be refused here rather than becoming an invalid
+    // shift while malformed control is being classified.
+    guard physicalBits < 64 else { return false }
     return nestedAligned(rootIntermediateAddress, to: rootAlignment)
+      && rootIntermediateAddress >> UInt64(physicalBits) == 0
   }
 
   public init?(mode: UInt64, packedConfiguration: UInt64, rootIntermediateAddress: UInt64) {
     // A root table address is part of the control image, not a faulting
     // guest access: an address whose low bits cannot select a naturally
-    // aligned root table is malformed before an inner CPU is formed. Keep
-    // the walkers' own alignment guards as well because they are public
-    // walkers, but never let control reach them in that state.
-    guard Self.hasAlignedRoot(
+    // aligned root table or whose high bits exceed the admitted physical
+    // width is malformed before an inner CPU is formed. Keep the walkers'
+    // own guards as well because they are public walkers, but never let
+    // control reach them in that state.
+    guard Self.hasValidRoot(
       mode: mode, packedConfiguration: packedConfiguration,
       rootIntermediateAddress: rootIntermediateAddress)
     else { return nil }
@@ -93,17 +101,20 @@ public enum NestedStageOneDescription: Equatable, Sendable {
     let flag = { (bit: UInt64) in packedConfiguration & (1 << bit) != 0 }
     switch mode {
     case 1:
-      // Bits 19 and 20 are reserved on aarch64 and the granule shift alone
-      // owns bits 21...28; silently ignoring either reserved bit would admit
-      // malformed control that no architectural configuration encodes.
-      let armNamedBits = (UInt64(1) << 19) - 1 | UInt64(0xff) << 21
+      // Bit 19 is aarch64's FEAT_LPA2 evidence. Bit 20 remains reserved and
+      // the granule shift alone owns bits 21...28; silently ignoring either
+      // reserved bit would admit malformed control that no architectural
+      // configuration encodes.
+      let armNamedBits = (UInt64(1) << 20) - 1 | UInt64(0xff) << 21
       guard packedConfiguration & ~armNamedBits == 0 else { return nil }
       let configuration = ArmStageOneConfiguration(
         virtualBits: first, physicalBits: physical,
         granuleShift: UInt8(truncatingIfNeeded: packedConfiguration >> 21),
         accessFlagUpdate: flag(16), dirtyBitManagement: flag(17),
-        writeExecuteNever: flag(18))
-      guard configuration.valid else { return nil }
+        writeExecuteNever: flag(18), largePhysicalAddresses: flag(19))
+      guard configuration.valid,
+        rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0
+      else { return nil }
       self = .arm(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     case 2:
       guard packedConfiguration >> 21 == 0 else { return nil }
@@ -111,7 +122,9 @@ public enum NestedStageOneDescription: Equatable, Sendable {
         levels: first, physicalBits: physical, nxe: flag(18),
         writeProtect: flag(17), smep: flag(19), smap: flag(20),
         accessAndDirtyBits: flag(16))
-      guard configuration.valid else { return nil }
+      guard configuration.valid,
+        rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0
+      else { return nil }
       self = .x64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     case 3:
       // Bits 18...21 are the rv64 optional-memory exposures; every higher
@@ -123,7 +136,9 @@ public enum NestedStageOneDescription: Equatable, Sendable {
         supervisorUserMemoryAccess: flag(17), accessAndDirtyBits: flag(16),
         shadowStack: flag(18), svnapot: flag(19), svpbmt: flag(20),
         softwareBits60To59: flag(21))
-      guard configuration.valid else { return nil }
+      guard configuration.valid,
+        rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0
+      else { return nil }
       self = .rv64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     default:
       return nil

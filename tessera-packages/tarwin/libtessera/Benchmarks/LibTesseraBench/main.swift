@@ -1104,6 +1104,11 @@ do {
                 UInt64(i), ordering: .releasing)
               if ring.counter(category, name: name, value: Int64(i)) == .stored { decoded &+= 1 }
             }
+            measure("trace ring attach (\(capacity) slots)", iterations: iterations) { _ in
+              if let attached = ThreadTraceRing(attaching: region, enables: enables, clock: time) {
+                decoded &+= attached.produced
+              }
+            }
           }
           region.deallocate()
         }

@@ -138,6 +138,12 @@ public final class NinePClient {
       throw NinePClientError.versionMismatch
     }
     maximumMessageBytes = min(maximumBytes, serverMaximum)
+    // 9P2000.L's fixed reply shapes impose a dialect floor base 9P does not
+    // have: Rgetattr is always 160 bytes on the wire, so a smaller message
+    // size could never carry a mandatory attribute reply. Negotiating such
+    // a connection would produce a volume whose every operation fails after
+    // the fact, so the floor is enforced here instead.
+    if dialect == .linux, maximumMessageBytes < 160 { throw NinePClientError.invalid }
     nextTag = 0
   }
 

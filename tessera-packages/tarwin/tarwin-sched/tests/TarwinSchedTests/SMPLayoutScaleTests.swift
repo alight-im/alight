@@ -84,8 +84,11 @@ final class SMPLayoutScaleTests: XCTestCase {
   /// placement classes (efficiency and performance) alternating by cluster.
   func testMachineCompositionBenchmarkAtMaximumScale() {
     let count = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs
-    let topology = (0..<count).map { i in
-      SMPTopology(cluster: UInt32(i / 4), energy: 20, efficiency: (i / 4) % 2 == 0)
+    var topology: [SMPTopology] = []
+    topology.reserveCapacity(count)
+    for i in 0..<count {
+      topology.append(SMPTopology(
+        cluster: UInt32(i / 4), energy: 20, efficiency: (i / 4) % 2 == 0))
     }
     let fixture = SMPFixture(topology)
     let cpus = UnsafeBufferPointer(rebasing: fixture.references[..<count])

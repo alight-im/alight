@@ -269,7 +269,7 @@ public struct NestedControlState: Equatable, Sendable {
     if mode != 0 {
       let stage1Configuration = words[Int(NestedRegisterLayout.stage1Configuration)]
       let stage1Root = words[Int(NestedRegisterLayout.stage1Root)]
-      guard NestedStageOneDescription.hasAlignedRoot(
+      guard NestedStageOneDescription.hasValidRoot(
         mode: mode, packedConfiguration: stage1Configuration,
         rootIntermediateAddress: stage1Root)
       else {

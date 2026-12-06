@@ -121,7 +121,13 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64, role: Image
     return type == 1 && protection == allocated ? .readOnly : nil
   case ".rodata", ".tirtrap":
     return type == 1 && protection == allocated ? .readOnly : nil
-  case ".data.rel.ro", ".tirimport", ".tirfeat":
+  case ".data.rel.ro":
+    return type == 1 && protection & ~writable == allocated ? .relocated : nil
+  case ".tirimport", ".tirfeat":
+    // IM-002's kernel inventory ends at relocated read-only data, writable
+    // data and zero-fill. Native binding imports and feature records are
+    // RELRO machinery of the other boot-set roles, not of the kernel.
+    guard role != .kernel else { return nil }
     return type == 1 && protection & ~writable == allocated ? .relocated : nil
   case ".data":
     return type == 1 && protection == allocated | writable ? .data : nil
@@ -1062,7 +1068,8 @@ public func linkKernelImage(
       // The loader's general ELF proof intentionally leaves PT_TLS to the
       // consumer that reserves a thread block. This producer is that image's
       // first consumer: a malformed or duplicate template never leaves it.
-      validImageTLSHeaders(raw)
+      validImageTLSHeaders(raw),
+      metadata.role != .kernel || !kernelProfileFormatViolation(raw)
     else { return }
     var writeScratch = [LoaderWriteDestination](
       repeating: LoaderWriteDestination(start: 0, bytes: 0), count: writeCount)

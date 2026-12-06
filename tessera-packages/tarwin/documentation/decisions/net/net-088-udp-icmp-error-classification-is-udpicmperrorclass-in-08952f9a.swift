@@ -18,7 +18,7 @@ enum DecisionNET088UdpIcmpErrorClassificationIsUdpicmperrorclass08952F9A {
         Tarwin §21.1 requires ICMP errors to reach transport users, and the kernel profile (AC-008, NET-036) can compile this pure family-and-code decision even though the mailbox class is still hosted. Keeping the classification separate prevents the endpoint-completion surface from conflating PMTU evidence with a fatal or transient asynchronous error.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the classification beside the mailbox (not expressible in the profile). Treat every unreachable as fatal (would hide diagnostics behind a socket option the errors do not need) or every one as extended (would require an option for fatal socket behavior). Put the subcode table in the endpoint object (classification is wire semantics, not per-endpoint policy).

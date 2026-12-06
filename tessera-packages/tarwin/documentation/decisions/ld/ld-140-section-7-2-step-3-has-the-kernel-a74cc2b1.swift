@@ -18,7 +18,7 @@ enum DecisionLD140Section72Step3HasA74CC2B1 {
         The area costs its own pages: one object, one mapping and a copy of the templates, whatever the number of processes or areas that exist (benchmark `testMakingAMainThreadAreaCostDoesNotGrowWithTheAreasThatExist`). Reading the process's written copy avoids rerunning relocations per thread.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Specification references").docHeading(1).tocID("specification-references")
 
         DocText(#"""
         Section 7.2 step 3 and TVISA.md section 19 fix the layout and who creates threads; neither says who builds the first thread's area or from which bytes.

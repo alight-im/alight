@@ -12,7 +12,7 @@ enum DecisionPD068TheSensorsRingRecordSampleringSwift6A5F2C9E {
         The `Sensors` ring record (`SampleRing.swift`) is eight words in a ring record: timestamp ns (2 words), per-hub sequence, a packed word (hub index 12 bits, sensor index 8, kind 5, value count 3, loss flag), four IEEE single values. A full ring drops the newest sample and flags the next delivered one; `SensorSample.init?` refuses unknown kinds, wrong counts, non-finite values and non-zero reserved bits. A hub serves at most 64 sensors. Same loss policy as the Input ring (the interrupt path never blocks on the service); every field checked because the two ends are different trust domains.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         DeviceKit.md 13.3 item 2 says samples travel a ring and gives no record layout.

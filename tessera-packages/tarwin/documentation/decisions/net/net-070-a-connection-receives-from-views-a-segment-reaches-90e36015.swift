@@ -18,7 +18,7 @@ enum DecisionNET070AConnectionReceivesFromViewsA90E36015 {
         The kernel profile (AC-008, NET-036) allows no array. The array `TcpSegment` copied the payload and every option body out of the packet before the connection looked at them, and a spanning mapping's checksum copied the mapped bytes out of the ring; the bytes are already in the packet and in the ring. Keeping the packet beside the parsed segment makes the pairing a checked value instead of a convention each caller upholds.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Pass the segment and its packet as two parameters (nothing ties them, and every helper would take both); have the connection parse the packet itself (the pump and the listener already parse to find the connection, so the segment would be parsed twice); copy option bodies into inline storage in `TcpWireSegment` (forty more bytes copied per segment for bodies most segments never read).

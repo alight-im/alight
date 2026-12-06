@@ -555,14 +555,13 @@ private func nativeBindingInput(
     #expect(throws: KernelLinkError.self) { try linkNativeBindingInput(input) }
   }
 
-  /// Kernel-profile images retain the section 7.5 relative-only rule; a
-  /// non-kernel source binding fixup is still a non-relative relocation there.
+  /// Kernel-profile images retain the section 7.5 relative-only rule, and
+  /// the native-binding sections a source dispatch fixup needs are themselves
+  /// outside IM-002's kernel inventory. The producer fails that foreign
+  /// section evidence before it can treat the binding fixup as kernel data.
   @Test func kernelDispatchSourceFixupIsRefused() {
     let input = nativeBindingInput(inputDispatchFields: false, sourceDispatchFixups: true)
-    #expect(
-      throws: KernelLinkError.nonRelativeRelocation(
-        type: tarwinSourceDispatch64RelocationType, offset: input.relocatedAt + 8))
-    {
+    #expect(throws: KernelLinkError.foreignSection(".tirimport")) {
       try link(input)
     }
   }
@@ -815,6 +814,17 @@ private func nativeBindingInput(
     var input = StaticLink(architecture: architecture)
     input.tlsDataBytes = 16
     #expect(throws: KernelLinkError.foreignSection(".tdata")) {
+      try link(input)
+    }
+  }
+
+  /// IM-002's kernel inventory has no native binding storage: allocated
+  /// `.tirimport` input is foreign to the kernel even though drivers and
+  /// frameworks use it inside RELRO.
+  @Test func kernelImageRefusesNativeBindingStorage() {
+    var input = StaticLink(architecture: .aarch64)
+    input.tirImportContent = [UInt8](repeating: 0, count: 16)
+    #expect(throws: KernelLinkError.foreignSection(".tirimport")) {
       try link(input)
     }
   }

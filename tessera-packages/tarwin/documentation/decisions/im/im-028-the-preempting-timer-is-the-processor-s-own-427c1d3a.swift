@@ -12,13 +12,13 @@ enum DecisionIM028ThePreemptingTimerIsTheProcessor427C1D3A {
         The preempting timer is the processor's own comparator, programmed in counter units and disarmed while only the idle thread is left: the EL2 physical timer (PPI 26) through the GICv3 the device tree names on aarch64, the supervisor comparator of Sstc on rv64, the local APIC in x2APIC TSC-deadline mode (vector 32) on x64. The timer interrupt runs on the exception stack and only requests thread work; the trap exit runs the reschedule on the interrupted thread's stack. A processor without the named timer is refused, with no fallback to another timer.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         §12.7 asks for a tickless per-processor timer and §12.9 for preemption at interrupt exit; switching threads on the exception stack would leave it in use by a suspended thread.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         A periodic tick (rejected by §12.7); legacy PIT/HPET or the SBI timer call as fallbacks (rejected: outside the §5.1 baselines).

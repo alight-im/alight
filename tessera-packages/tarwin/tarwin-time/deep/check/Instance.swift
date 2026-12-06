@@ -16,6 +16,7 @@ struct DeepCheckHardware: DeepDeadlineTimerHardware {
   mutating func cancelDeadline() { deepCheckCancel() }
 }
 
+@safe
 struct DeepCheckParavirtualPort: DeepParavirtualX64Port {
   let clockRecord: UnsafeRawPointer
   let hypervisor: ParavirtualHypervisor
@@ -44,8 +45,8 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     counter: 1_100, systemTime: 5_100, machineStable: true)
   if snapshot.counterDeadline(systemTime: 5_300)?.counter == 1_300 { seen += 32 }
   if ParavirtualSystemClockBootstrap(snapshot: snapshot) != nil { seen += 64 }
-  if let record = UnsafeRawPointer(bitPattern: 4_096) {
-    let port = DeepCheckParavirtualPort(clockRecord: record, hypervisor: hypervisor)
+  if let record = unsafe UnsafeRawPointer(bitPattern: 4_096) {
+    let port = unsafe DeepCheckParavirtualPort(clockRecord: record, hypervisor: hypervisor)
     if var adapter = unsafe DeepParavirtualX64TimerHardware(
       port: port, architectural: DeepCheckHardware())
     {
@@ -93,6 +94,47 @@ public func checkParavirtualRegistrationInstance() -> UInt64 {
     address: 0x8000, physicalBits: 41, hypervisor: hypervisor
   ) { _, _, _, _, _ in (0, 0) }
   if rv == .completed { seen += 16 }
+  if let record = unsafe UnsafeRawPointer(bitPattern: 4_096) {
+    var stealReadback = UInt64(0)
+    let lane = unsafe ParavirtualStealLanes.x64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0xa000, physicalBits: 48, record: record,
+      hypervisor: hypervisor,
+      writeMSR: { _, value in
+        stealReadback = value
+        return true
+      },
+      readMSR: { _ in stealReadback })
+    if case .bound(let bound) = lane, bound.cpu == 0 { seen += 512 }
+    let rvLane = unsafe ParavirtualStealLanes.rv64ForCurrentCPU(
+      cpu: 0, cpuCount: 1, address: 0x8000, physicalBits: 41, record: record,
+      hypervisor: hypervisor
+    ) { _, _, _, _, _ in (0, 0) }
+    if case .bound = rvLane { seen += 1_024 }
+    let armLane = unsafe ParavirtualStealLanes.armForCurrentCPU(
+      cpu: 0, cpuCount: 1, intermediatePhysicalBits: 41, hypervisor: hypervisor,
+      hvc: { _, _ in [0x8000, 0, 0, 0] },
+      mapRecord: { _ in unsafe record })
+    if case .bound(let boundArm) = armLane, boundArm.cpu == 0 {
+      seen += 2_048
+    }
+    var disabled = UInt64(1)
+    if ParavirtualStealLanes.teardownX64ForCurrentCPU(
+      cpu: 0, cpuCount: 1,
+      writeMSR: { _, value in
+        disabled = value
+        return true
+      },
+      readMSR: { _ in disabled }) == .completed
+    {
+      seen += 4_096
+    }
+    let rvTeardown = ParavirtualStealLanes.teardownRv64ForCurrentCPU(
+      cpu: 0, cpuCount: 1
+    ) { _, _, _, _, _ in (0, 0) }
+    if rvTeardown == .completed {
+      seen += 8_192
+    }
+  }
   return seen
 }
 

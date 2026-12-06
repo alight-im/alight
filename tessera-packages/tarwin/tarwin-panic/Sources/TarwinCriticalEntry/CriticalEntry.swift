@@ -206,10 +206,10 @@ public func tarwinCriticalRegister(_ service: UInt64, _ process: UInt64, _ calle
 }
 
 /// A system-critical process exited, terminated or crashed. Returns 0 when
-/// the process was not supervised here or the entries are not installed, and
-/// 1 when the supervisor was told to restart the service. When the loss is
-/// the supervisor's, an unsupervised critical process or a crash loop this
-/// entry raises the §30.1 panic and does not return.
+/// the entries are not installed or the process number is zero, and 1 when
+/// the supervisor was told to restart the service. When the loss is the
+/// supervisor's, an unsupervised critical process or a crash loop this entry
+/// raises the §30.1 panic and does not return.
 @_cdecl("tarwin_critical_process_lost")
 @_semantics("tarwin.context.any")
 public func tarwinCriticalProcessLost(

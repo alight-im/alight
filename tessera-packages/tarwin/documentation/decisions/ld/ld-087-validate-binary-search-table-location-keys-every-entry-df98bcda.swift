@@ -12,7 +12,7 @@ enum DecisionLD087ValidateBinarySearchTableLocationKeysDF98BCDA {
         Validate binary-search-table location keys: every entry's first value, decoded under the table encoding with an absolute or pc-relative, non-indirect application, must lie inside an executable PT_LOAD memory extent of the image.
         """#)
 
-        DocText("Specification references").docHeading(1).tocID("specification-references")
+        DocText("Reason").docHeading(1).tocID("reason")
 
         DocText(#"""
         The location key is the indexed function's address (TVISA §14.6.1); a key outside executable memory indexes no function, so the entry is meaningless regardless of ordering.

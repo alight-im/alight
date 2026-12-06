@@ -6,27 +6,30 @@ import Testing
   /// aarch64 trampoline owns independently makes an entry non-neutral;
   /// unrelated implemented state does not.
   @Test func aarch64NeutralStateIsExact() {
-    #expect(SoftRebootTrampolineEntryControl.aarch64Neutral(sctlrEL2: 0, pan: 0, gcscrEL2: 0, gcscre0EL1: 0))
-    for bit in [0, 2, 26, 27, 30, 31, 36] {
+    #expect(SoftRebootTrampolineEntryControl.aarch64Neutral(sctlrEL2: 0, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 0))
+    for bit in [0, 2, 26, 27, 30, 31, 35, 36, 38, 39, 40, 41, 42, 43, 57] {
       #expect(
         !SoftRebootTrampolineEntryControl.aarch64Neutral(
-          sctlrEL2: UInt64(1) << bit, pan: 0, gcscrEL2: 0, gcscre0EL1: 0))
+          sctlrEL2: UInt64(1) << bit, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 0))
     }
     // The instruction-cache enable is not old control-flow state: section
     // 6.6 requires cache coherency, not that instruction caching be off.
     #expect(
       SoftRebootTrampolineEntryControl.aarch64Neutral(
-        sctlrEL2: 1 << 12, pan: 0, gcscrEL2: 0, gcscre0EL1: 0))
-    // PAN is security state the entered kernel installs for itself.
+        sctlrEL2: 1 << 12, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 0))
+    // PAN and TCO are security state the entered kernel installs for itself.
     #expect(
       !SoftRebootTrampolineEntryControl.aarch64Neutral(
-        sctlrEL2: 0, pan: 1, gcscrEL2: 0, gcscre0EL1: 0))
+        sctlrEL2: 0, pan: 1, tco: 0, gcscrEL2: 0, gcscre0EL1: 0))
     #expect(
       !SoftRebootTrampolineEntryControl.aarch64Neutral(
-        sctlrEL2: 0, pan: 0, gcscrEL2: 1, gcscre0EL1: 0))
+        sctlrEL2: 0, pan: 0, tco: 1, gcscrEL2: 0, gcscre0EL1: 0))
     #expect(
       !SoftRebootTrampolineEntryControl.aarch64Neutral(
-        sctlrEL2: 0, pan: 0, gcscrEL2: 0, gcscre0EL1: 1 << 63))
+        sctlrEL2: 0, pan: 0, tco: 0, gcscrEL2: 1, gcscre0EL1: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64Neutral(
+        sctlrEL2: 0, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 1 << 63))
   }
 
   /// Every one of the ten aarch64 PAC-key words is independently observable:
@@ -55,13 +58,14 @@ import Testing
     #expect(!neutral(apgaHigh: 1))
   }
 
-  /// CET, supervisor access protections, process-context identifiers and
-  /// global translations must not cross the x64 trampoline's root switch,
-  /// while the long-mode enables of the machine remain architectural state.
+  /// CET, address-space separation, supervisor and user protection keys,
+  /// supervisor access protections, process-context identifiers and global
+  /// translations must not cross the x64 trampoline's root switch, while the
+  /// long-mode enables of the machine remain architectural state.
   @Test func x64NeutralStateIsExact() {
     let architectural: UInt64 = 1 << 5  // PAE
     #expect(SoftRebootTrampolineEntryControl.x64Neutral(cr4: architectural))
-    for bit in [7, 11, 17, 20, 21, 23] {
+    for bit in [7, 11, 17, 20, 21, 22, 23, 24, 27] {
       #expect(!SoftRebootTrampolineEntryControl.x64Neutral(cr4: architectural | (UInt64(1) << bit)))
     }
   }

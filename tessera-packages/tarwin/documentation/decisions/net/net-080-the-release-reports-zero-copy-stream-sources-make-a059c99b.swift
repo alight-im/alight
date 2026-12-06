@@ -18,7 +18,7 @@ enum DecisionNET080TheReleaseReportsZeroCopyStreamA059C99B {
         Tarwin §21.2 requires pinned sender memory to remain owned by the caller until the stream no longer needs it, and the kernel profile (AC-008, NET-036) allows no array. The sink was a growing array, so its reports lived in hosted array storage rather than owner-supplied words, and a withdrawal scanned every unrelated report. Exact source lookup is required because cancellation names one source; reporting order is kept because releases are ownership events of the worker.
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         Keep the array behind the hosted sink (not expressible in the profile, with allocation as it grows). Scan all undrained reports for a withdrawal (cost grows with unrelated completions). Store the report inside the source hold (the hold is retired when the report is made, while the report must live until the worker drains it). Drop ordering (correctness does not depend on it, but changing the ownership release order would make host behavior needlessly divergent).

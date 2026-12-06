@@ -8,10 +8,13 @@ import DocKit
 enum Section25SecurityAudit {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Status: Partial")
+            .docAttribute("audit-status", "partial")
 
         DocText(#"""
-        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 28313–29104. The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end; this conversion does not delete or rewrite it.
         """#)
+            .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+            .docAttribute("audit-source-lines", "28313-29104")
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
 
@@ -413,6 +416,9 @@ enum Section25SecurityAudit {
           made in the sources (not the tests, the fuzz targets, the probes or
           `conformance/`) of every package and of `tessera/build`. Changes of
           fact against the entries above:
+        """#)
+
+        DocText(#"""
           ◦ §25.2, row "Heap and stack safety" ("stack protector"): the last
             entry above is out of date. The linked kernel's `__stack_chk_fail`
             (`tessera/build/tarwin-kernel/Sources/TarwinKernelAsm/Platform.S:84`,
@@ -429,6 +435,9 @@ enum Section25SecurityAudit {
             `conformance/e2e/build-guest.sh`, `conformance/guest/build.sh`,
             `tarboot/soc/build.sh` and `libtessera/Tests/embedded.sh`), so the
             conformance guest and tarboot's SoC stage run without it.
+        """#)
+
+        DocText(#"""
           ◦ §25.2.1 and §25.4: `KernelProtectedData` is still constructed only
             by `HostedProtectedData`
             (`tarwin-security/hosted/Sources/TarwinSecurityHosted/ProtectedData.swift`);
@@ -450,6 +459,9 @@ enum Section25SecurityAudit {
             (`tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageProcessLaunch.swift`,
             LD-137), which a `ProcessLaunchMachine` conformer would call; no
             conformer in a kernel composition does yet.
+        """#)
+
+        DocText(#"""
           ◦ §25.4, the decisions: `deadlineSchedulingPermitted`,
             `virtualMachineCreationPermitted`,
             `extendedMemoryFootprintLimitPermitted`,
@@ -460,6 +472,9 @@ enum Section25SecurityAudit {
             a flag from its own call context. The hosted kernel's wake
             entitlement is `process.hasPowerWakeGrant`
             (`tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:70`).
+        """#)
+
+        DocText(#"""
           ◦ §25.3 rule 3, the trust-store table, was not cited above: it is
             `signerPermitted`
             (`tarwin-security/Sources/TarwinSecurity/Trust.swift:21`), by role
@@ -473,6 +488,9 @@ enum Section25SecurityAudit {
             (`tarwin-loader/Sources/TarwinLoader/KernelImageTrust.swift`,
             LD-146), which also refuses a revocation member that forgets a
             revocation (rule 4); no kernel image owns one yet.
+        """#)
+
+        DocText(#"""
           ◦ §25.8 "without masking": `speculationSafeIndex` has a third user,
             the protected record tables
             (`tarwin-security/Sources/TarwinSecurity/ProtectedRecordTables.swift:140`,
@@ -480,6 +498,9 @@ enum Section25SecurityAudit {
             directory (`ProtectedRecords.swift:323`). No package outside
             `tarwin-security` calls it, as before. The three hosted speculation
             functions are still named only in `tarwin-arch-hosted`.
+        """#)
+
+        DocText(#"""
           ◦ Gap, §25.6 and §25.7, new in this reading. §25.7 has "Keys are
             kernel key objects that are never exported in clear" and
             "Cryptographic operations with key objects run in the kernel (or in
@@ -501,6 +522,9 @@ enum Section25SecurityAudit {
             attestation only as a field of the system diagnostics
             (`libtessera/Sources/LibTesseraNative/Diagnostics.swift:43`). The
             specification gives them no way either: open question 25.
+        """#)
+
+        DocText(#"""
           ◦ Everything else in the entries above was searched again and stands:
             no boot path admits a CPU against the mitigation table, no kernel
             runs core scheduling, x64 supervisor shadow stacks are not activated
@@ -516,6 +540,9 @@ enum Section25SecurityAudit {
           `tessera/build` outside tests, fuzz targets, probes, benchmarks and
           `conformance/`). The status stays Partial. What changed since 3633,
           what stands, and what is new:
+        """#)
+
+        DocText(#"""
           ◦ §25.8, changed: the statement of 3633 above that "no boot path
             admits a CPU against the mitigation table" no longer holds for two
             targets of the linked kernel. On aarch64 `archInstallTraps` admits
@@ -559,6 +586,9 @@ enum Section25SecurityAudit {
                TarwinArchRv64/Speculation.swift:179`, `:195`) have no caller
                outside their package. The rv64 kernel therefore comes up on
                any core.
+        """#)
+
+        DocText(#"""
           ◦ §25.8, stands: "Process to process: indirect-branch prediction
             barrier on context switch between different security domains" is
             still decided only inside the architecture packages
@@ -579,6 +609,9 @@ enum Section25SecurityAudit {
             the users it had (`speculationSafeIndex` in `Keyring.swift`,
             `ProtectedRecordTables.swift`, `ProtectedRecords.swift`), none
             outside `tarwin-security`.
+        """#)
+
+        DocText(#"""
           ◦ §25.2 and §25.2.1, stands with moved evidence: `KernelProtectedData`
             is constructed only inside `HostedProtectedData` (`tarwin-security/
             hosted/Sources/TarwinSecurityHosted/ProtectedData.swift:86`) and is
@@ -601,6 +634,9 @@ enum Section25SecurityAudit {
             `-disable-stack-protector` (64 at 3633); `build-kernel.sh` is not
             one of them, and `installKernelStackGuard` is named only by
             `tarwin-security/stack-protector/StackProtectorRuntime.swift`.
+        """#)
+
+        DocText(#"""
           ◦ Corrected: older text of this entry (the fold of LD-127) says the
             hosted kernel "still uses `HostedImageLoader(space:cache:)`". It no
             longer names `HostedImageLoader`. It admits an image with
@@ -612,6 +648,9 @@ enum Section25SecurityAudit {
             (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/
             Loader.swift:128`) and `HostedCodeSigning` (`CodeSigning.swift:13`)
             are constructed by no source.
+        """#)
+
+        DocText(#"""
           ◦ §25.3: rule 1 to 3's decision `signerPermitted`
             (`tarwin-security/Sources/TarwinSecurity/Trust.swift:21`) is called
             by the compile service (`CompileService.swift:64`, `:323`) and now
@@ -626,6 +665,9 @@ enum Section25SecurityAudit {
             composition verifies an image against the trust store of §25.3's
             table; the hosted kernel's one debug key is the "Developer |
             Images on devices in developer mode" row at most.
+        """#)
+
+        DocText(#"""
           ◦ §25.4, changed in three ways, none of which closes a gap:
             1. The enforcing packages now read the caller's entitlement word
                through a machine boundary instead of a stored constant:
@@ -675,6 +717,9 @@ enum Section25SecurityAudit {
             `emberEntitlementGranted`) are still named only by their defining
             files; the enforcing packages test the bit themselves. Gaps (1) to
             (3) of the entry read at 2494 stand.
+        """#)
+
+        DocText(#"""
           ◦ §25.4, new findings in the hosted kernel (the one composition where
             a process holds entitlements at all):
             1. `tessera.driver` grants every entitlement bit to the memory
@@ -704,11 +749,17 @@ enum Section25SecurityAudit {
                §25.4, and §25.4's last sentence ("LibTessera's services check
                further entitlements of their own") covers it since the hosted
                kernel plays the launcher.
+        """#)
+
+        DocText(#"""
           ◦ §25.4, `tessera.hypervisor`: `admitGuest` takes the answer as two
             flags (`tarwin-hv/Sources/TarwinHV/Guest.swift:80-102`,
             `hasEntitlement`, `hasResource`) and no source computes either from
             a process; with no `Hypervisor` resource created at boot (the
             section 9 entry) both are unreachable.
+        """#)
+
+        DocText(#"""
           ◦ §25.5 to §25.7, stands: the bootloader sets the boot information's
             security byte (debug image, developer mode, standard installation:
             `tarboot/.../KernelPlacement.swift:169`,
@@ -724,10 +775,16 @@ enum Section25SecurityAudit {
             still constructed by no source; the call table has no call for
             keys, attestation or sealing and the object layer no key kind (open
             question 25 stands).
+        """#)
+
+        DocText(#"""
           ◦ §25.1 and §25.9: no user or group identity and no superuser is
             named in `tarwin-object`, `tarwin-task` or `tarwin-syscall`, as
             §25.1 rule 1 requires; §25.9's sandbox is the resource set, whose
             state the section 9 entry of 10344 holds.
+        """#)
+
+        DocText(#"""
           ◦ Run for this entry (`nice -n 10 swift test -j 2 --filter
             'EntitlementParityTests|EntitlementOperation|SpeculationAdmission|
             Trust'` in `tarwin-security`): the five tests the filter selects

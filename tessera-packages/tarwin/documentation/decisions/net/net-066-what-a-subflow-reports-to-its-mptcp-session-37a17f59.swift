@@ -18,7 +18,7 @@ enum DecisionNET066WhatASubflowReportsToIts37A17F59 {
         Section 21 puts TCP, and with it MPTCP subflows, in the kernel, and the kernel profile (AC-008, NET-036) allows no allocation. The connection kept six arrays, one of them of arrays of bytes, appended per segment and replaced on every drain, so every multipath segment could allocate. Separate capacities keep a burst of one kind (acknowledgment facts arrive with every segment) from taking the room of a rare one (a reset).
         """#)
 
-        DocText("Additional ledger column 1").docHeading(1).tocID("additional-ledger-column-1")
+        DocText("Rejected alternatives").docHeading(1).tocID("rejected-alternatives")
 
         DocText(#"""
         One ring of tagged records (a drain of one kind would have to skip the others, and one kind could starve another). Keeping control options as slices of the received packet (the packet is gone before the session is served).

@@ -11,7 +11,7 @@ enum SignedProbePipeline {
         DocText("Pipeline").docHeading(1).tocID("pipeline")
 
         DocText(#"""
-        The pipeline begins with `probeCompilerArguments` and `ProbeKit.swift`. The author writes `probe(_:) -> ProbeVerdict`; the kit exposes only word-valued helper calls, so probe source never names a kernel pointer. The compiler is invoked under the target's kernel code model: no red zone, no floating-point or vector registers, strict concurrency checking and the architecture's forward-edge and backward-edge hardening flags.
+        The pipeline begins with `probeCompilerArguments` and `ProbeKit.swift`. The author writes `probe(_:) -> ProbeVerdict`; the kit exposes only word-valued helper calls, so probe source never names a kernel pointer. The compiler is invoked under the target's kernel code model: no red zone, no floating-point or vector registers, strict concurrency checking and the architecture's forward-edge and backward-edge hardening flags. Because the frontend verification and native-code generation are two driver invocations, the compile service first copies both Swift inputs exactly once into a private working folder and verifies those byte snapshots around the second compilation. A replaced or truncated input ends the build as `.compileInputChanged`; the service never verifies one module while signing text compiled from another.
         """#)
 
         DocText(#"""
@@ -29,7 +29,7 @@ enum SignedProbePipeline {
         DocText("Canonical image and signature").docHeading(1).tocID("canonical-image-and-signature")
 
         DocText(#"""
-        The canonical container is an ELF64 `ET_DYN` image with exactly one aligned read/execute text load, the `.text`, `.tarwin.probe` and `.shstrtab` sections in canonical order, canonical zero padding and no trailing bytes. There is no dynamic loader semantics, no writable probe state in the image and no executable zero-fill. The signed manifest carries the exact hook family and nonzero train-private hook-point identifier, target architecture, train, hardening word, worst-case cost and ordered fixed-capacity map shapes.
+        The canonical container is an ELF64 `ET_DYN` image with exactly one aligned read/execute text load, the `.text`, `.tarwin.probe` and `.shstrtab` sections in canonical order, canonical zero padding and no trailing bytes. There is no dynamic loader semantics, no writable probe state in the image and no executable zero-fill. The signed manifest carries the exact hook family and nonzero train-private hook-point identifier, target architecture, train, hardening word, worst-case cost and ordered fixed-capacity map shapes. The TPVF artifact is compile-service evidence beside the image, not a fourth signed section: the kernel-facing container carries only the bytes the kernel parses and executes, while verification evidence remains service input rather than run-time structure.
         """#)
 
         DocText(#"""
@@ -37,7 +37,7 @@ enum SignedProbePipeline {
         """#)
 
         DocText(#"""
-        `buildAndSignProbe` is the complete source-to-artifact operation: verify the module once, compile the same source to native code, link it, write canonical evidence, bind that evidence to the exact bytes and compile facts, emit the canonical ELF and invoke the two signing operations. No partial success is published if evidence production, binding, image emission or either key operation fails. `buildAndSignProbeWithKeyring` is the production-shaped key-custody adapter; `tarwin-probe-build --signed-output` is host and offline development evidence using a 32-byte seed moved into a temporary keyring.
+        `buildAndSignProbe` is the complete source-to-artifact operation: verify the module once, compile the same snapshotted source to native code, link it, write canonical evidence, bind that evidence to the exact bytes and compile facts, emit the canonical ELF and invoke the two signing operations. No partial success is published if evidence production, binding, image emission or either key operation fails. `buildAndSignProbeWithKeyring` is the production-shaped key-custody adapter; `tarwin-probe-build --signed-output` is host and offline development evidence using a 32-byte seed whose only file-backed staging bytes move directly into a temporary keyring and are erased by its import boundary. Command-line outputs are written atomically after the complete signed in-memory result exists, so an I/O failure does not publish a truncated canonical image or partial detached signature.
         """#)
 
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")

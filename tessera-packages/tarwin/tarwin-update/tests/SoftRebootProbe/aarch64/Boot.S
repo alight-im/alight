@@ -6,6 +6,8 @@
  * PL011 and semihosting are the harness's reporting path.
  */
 .arch armv8.5-a
+/* MTE encodings are conditional at execution time. */
+.arch_extension memtag
 
 .section .text.boot,"ax"
 .globl _start
@@ -18,6 +20,8 @@ _start:
     mrs x10, daif
     str x10, [x9, #16]
     str x0, [x9, #24]
+    mov x10, sp
+    str x10, [x9, #160]
     /* GCS is optional.  Record whether the machine implements it and, when
      * it does, the control state the entered kernel inherited: the reserved
      * trampoline must have left both controls clear before its first call. */
@@ -52,7 +56,15 @@ _start:
     str x10, [x9, #128]
     mrs x10, apgakeyhi_el1
     str x10, [x9, #136]
-    msr daifset, #0xf
+    /* MTE is optional. Record its feature field and, where the encoding
+     * exists, the checking override the entered kernel inherited. */
+    mrs x10, id_aa64pfr1_el1
+    ubfx x10, x10, #8, #4
+    str x10, [x9, #144]
+    cbz x10, 2f
+    mrs x10, tco
+    str x10, [x9, #152]
+2:  msr daifset, #0xf
 #ifdef PROBE_OLD
     /* Give the old kernel the section 6.7 state it owns so the probe proves
      * the reserved trampoline clears it before entry. */
@@ -68,6 +80,36 @@ _start:
     msr apdbkeyhi_el1, x10
     msr apgakeylo_el1, x10
     msr apgakeyhi_el1, x10
+    /* Add the optional composition controls the machine offers. BT0 is
+     * user forward-edge policy, the MTE modes/accesses and TCO are memory
+     * tagging policy, and EPAN extends privileged-access exclusion; all are
+     * the old kernel's residue across a soft reboot. */
+    mrs x10, id_aa64pfr1_el1
+    and x11, x10, #0xf              /* BT */
+    cbz x11, 2f
+    mrs x12, sctlr_el2
+    orr x12, x12, #(1 << 35)        /* BT0 */
+    msr sctlr_el2, x12
+2:  ubfx x11, x10, #8, #4           /* MTE */
+    cmp x11, #2
+    b.lo 3f
+    msr tco, #1                     /* suppress checking */
+    mrs x12, sctlr_el2
+    bic x12, x12, #(3 << 38)
+    bic x12, x12, #(3 << 40)
+    orr x12, x12, #(1 << 38)        /* TCF0 synchronous */
+    orr x12, x12, #(1 << 40)        /* TCF synchronous */
+    orr x12, x12, #(1 << 42)        /* ATA0 */
+    orr x12, x12, #(1 << 43)        /* ATA */
+    msr sctlr_el2, x12
+3:  mrs x11, id_aa64mmfr0_el1
+    ubfx x11, x11, #20, #4          /* PAN */
+    cmp x11, #3                     /* FEAT_PAN3: EPAN */
+    b.ne 4f
+    mrs x12, sctlr_el2
+    orr x12, x12, #(1 << 57)        /* EPAN */
+    msr sctlr_el2, x12
+4:
 #endif
     adrp x9, probe_stack_top
     add x9, x9, :lo12:probe_stack_top

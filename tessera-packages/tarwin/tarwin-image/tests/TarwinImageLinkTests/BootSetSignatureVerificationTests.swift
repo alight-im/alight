@@ -162,6 +162,20 @@ private func signedNativeBootSet() throws -> (archive: [UInt8], kernel: [UInt8])
     }
   }
 
+  /// The boot kernel boundary independently requires note 7's exact kernel
+  /// role before hybrid authentication. A correctly signed driver placed at
+  /// the kernel member path is malformed kernel-member evidence, not merely
+  /// a signature refusal.
+  @Test func signedNonKernelAtKernelPathIsMalformedKernelEvidence() throws {
+    let archive = try verificationBootSet(kernel: signedBootImage(.driver)).archive
+    #expect(throws: BootKernelSignatureVerificationRejection.malformedKernelImage) {
+      try verifyBootKernelImageSignature(
+        archive: archive, architecture: .aarch64,
+        revocations: emptyRevocations(), at: testChainValidAt,
+        enrolledRoots: enrolledFixtureRoot())
+    }
+  }
+
   /// An unsigned bring-up kernel may be artifact evidence, but it is not the
   /// production kernel signature tarboot requires before installation.
   @Test func unsignedKernelMemberIsNotProductionSignatureEvidence() throws {

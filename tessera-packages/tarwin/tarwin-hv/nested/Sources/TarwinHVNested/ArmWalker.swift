@@ -7,11 +7,16 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
   public var accessFlagUpdate: Bool
   public var dirtyBitManagement: Bool
   public var writeExecuteNever: Bool
+  /// Whether the guest hypervisor exposed FEAT_LPA2's 52-bit output-address
+  /// descriptor format (TCR.DS) for the 4/16 KiB granules. Without that
+  /// evidence descriptor bits 9:8 are not output bits and physical widths
+  /// beyond 48 bits are malformed control.
+  public var largePhysicalAddresses: Bool
 
   public init(
     virtualBits: UInt8 = 48, physicalBits: UInt8 = 48, granuleShift: UInt8 = 12,
     accessFlagUpdate: Bool = true, dirtyBitManagement: Bool = true,
-    writeExecuteNever: Bool = false
+    writeExecuteNever: Bool = false, largePhysicalAddresses: Bool = false
   ) {
     self.virtualBits = virtualBits
     self.physicalBits = physicalBits
@@ -19,15 +24,15 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
     self.accessFlagUpdate = accessFlagUpdate
     self.dirtyBitManagement = dirtyBitManagement
     self.writeExecuteNever = writeExecuteNever
+    self.largePhysicalAddresses = largePhysicalAddresses
   }
 
   public var valid: Bool {
-    // Without FEAT_LPA2 the output field starts at the granule bit inside
-    // bits 47:12 and descriptor bit 51 is DBM, not part of the address.
-    // LPA2's overlapping descriptor format is
-    // a separate admission contract, so this baseline walker refuses it rather
-    // than silently misreading bit 51.
-    virtualBits >= 25 && virtualBits <= 48 && physicalBits >= 32 && physicalBits <= 48
+    // The baseline output field ends at bit 47. FEAT_LPA2 moves output bits
+    // 51:50 into descriptor bits 9:8 and admits a 52-bit output width; it
+    // never makes descriptor bit 51 part of the address, where DBM remains.
+    virtualBits >= 25 && virtualBits <= 48 && physicalBits >= 32
+      && physicalBits <= (largePhysicalAddresses ? 52 : 48)
       && (granuleShift == 12 || granuleShift == 14)
   }
 }
@@ -38,7 +43,9 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
 /// descriptors, hierarchical APTable/UXNTable/PXNTable restrictions, leaf
 /// AP[2:1], UXN/PXN, WXN, access-flag faults or updates, and the Armv8.1
 /// dirty-bit update in which a writable fault on a read-only DBM leaf clears
-/// AP[2]. Memory type, shareability, contiguous hints, tags and granule
+/// AP[2]. With explicit FEAT_LPA2 evidence it implements the 52-bit output
+/// descriptor encoding, including the moved bits 51:50 and the unchanged DBM
+/// position. Memory type, shareability, contiguous hints, tags and granule
 /// protection do not alter the address or permission result reported here.
 ///
 /// This low-half walker is the nested contract's canonical form: addresses
@@ -82,25 +89,39 @@ public struct ArmStageOneWalker: Sendable {
     return 3
   }
 
-  private func physicalAddress(in entry: UInt64) -> UInt64 {
-    let physicalMask = (UInt64(1) << UInt64(configuration.physicalBits)) - 1
-    return entry & physicalMask & ~(granule - 1)
+  /// Decode the descriptor's output address into one canonical bit position
+  /// per intermediate-address bit. In the base format bits 12...49 are the
+  /// contiguous low output field. With FEAT_LPA2 descriptor bits 9:8 are
+  /// output bits 51:50; they are deliberately decoded separately because the
+  /// same positions are shareability metadata when that extension is absent.
+  private func encodedOutputAddress(in entry: UInt64) -> UInt64 {
+    var address = entry & ((UInt64(1) << 50) - 1) & ~(granule - 1)
+    if configuration.largePhysicalAddresses {
+      address |= ((entry >> 8) & 3) << 50
+    }
+    return address
   }
 
-  private func reservedPhysicalBits(in entry: UInt64, leaf: Bool) -> UInt64 {
-    // Bits 48...50 are outside every non-LPA2 output address. Bit 51 is DBM
-    // only on a leaf when DBM is admitted; otherwise it is reserved too. The
-    // descriptor output field starts at the granule bit, so with a 16 KiB
-    // granule bits 12 and 13 are outside both the attributes and the output
-    // address and are reserved rather than low address bits.
-    let belowDBM = (UInt64(1) << 51) - 1
-    let allowed = (UInt64(1) << UInt64(configuration.physicalBits)) - 1
-    var reserved = entry & (belowDBM ^ allowed) & ~UInt64(0xfff)
-    reserved |= entry & (granule - 1) & ~UInt64(0xfff)
-    if entry & Self.dirtyBitModifier != 0, !leaf || !configuration.dirtyBitManagement {
-      reserved |= Self.dirtyBitModifier
+  private func physicalAddress(in entry: UInt64) -> UInt64 {
+    let physicalMask = (UInt64(1) << UInt64(configuration.physicalBits)) - 1
+    return encodedOutputAddress(in: entry) & physicalMask
+  }
+
+  private func hasReservedPhysicalBits(in entry: UInt64, leaf: Bool) -> Bool {
+    // Output bits beyond the admitted width are address-size evidence and
+    // are fail-closed malformed translation state here. Bit 51 is DBM only
+    // on a leaf when DBM is admitted; otherwise it is reserved. With a 16 KiB
+    // granule bits 12 and 13 are holes in the descriptor, never low output
+    // bits. LPA2 does not use those holes: its high output bits are 9:8.
+    if encodedOutputAddress(in: entry) >> UInt64(configuration.physicalBits) != 0 {
+      return true
     }
-    return reserved
+    if entry & (granule - 1) & ~UInt64(0xfff) != 0 { return true }
+    // Descriptor bit 50 is guarded-page metadata, not an LPA2 output bit.
+    // The nested contract has no BTI/guarded-page evidence bit yet, so it
+    // remains fail-closed reserved state rather than silently ignored.
+    if entry & (UInt64(1) << 50) != 0 { return true }
+    return entry & Self.dirtyBitModifier != 0 && (!leaf || !configuration.dirtyBitManagement)
   }
 
   private func ap(_ entry: UInt64) -> UInt64 { (entry >> 6) & 3 }
@@ -141,6 +162,9 @@ public struct ArmStageOneWalker: Sendable {
     guard nestedAligned(rootIntermediateAddress, to: granule) else {
       return .fault(.unalignedAddress(rootIntermediateAddress))
     }
+    guard rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0 else {
+      return .fault(.stage1Reserved(rootIntermediateAddress))
+    }
     guard virtualAddress >> UInt64(configuration.virtualBits) == 0 else {
       return .fault(.nonCanonical(virtualAddress))
     }
@@ -174,7 +198,7 @@ public struct ArmStageOneWalker: Sendable {
       if level < 3, entry & Self.tableOrPage != 0 {
         // A table descriptor. Its output address is a next-level table; its
         // hierarchical permissions accumulate down the rest of the walk.
-        guard reservedPhysicalBits(in: entry, leaf: false) == 0 else {
+        guard !hasReservedPhysicalBits(in: entry, leaf: false) else {
           return .fault(.stage1Reserved(virtualAddress))
         }
         tableUserDenied = tableUserDenied || entry & Self.apTableUserDenied != 0
@@ -188,8 +212,13 @@ public struct ArmStageOneWalker: Sendable {
       }
 
       // A block at level 1 or 2, or a page at level 3. Level 0 has no block
-      // descriptor in VMSAv8-64.
-      guard level == 1 || level == 2 || level == 3 else {
+      // descriptor in VMSAv8-64. The sixteen-KiB granule's level-one
+      // sixty-four-GiB block exists only in the FEAT_LPA2 descriptor format;
+      // in the base format that encoding is reserved even when every output
+      // bit is otherwise aligned and inside the admitted physical width.
+      guard level == 1 || level == 2 || level == 3,
+        level != 1 || configuration.granuleShift != 14 || configuration.largePhysicalAddresses
+      else {
         return .fault(.stage1Reserved(virtualAddress))
       }
       if level == 3 {
@@ -201,7 +230,7 @@ public struct ArmStageOneWalker: Sendable {
           return .fault(.stage1Malformed(virtualAddress))
         }
       }
-      guard reservedPhysicalBits(in: entry, leaf: true) == 0 else {
+      guard !hasReservedPhysicalBits(in: entry, leaf: true) else {
         return .fault(.stage1Reserved(virtualAddress))
       }
       let lowMask = (UInt64(1) << shift) - 1

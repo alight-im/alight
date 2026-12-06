@@ -244,3 +244,73 @@ private final class ExportTestSampleRing {
     }) == .invalid)
   #expect(output.isEmpty && exported.consumed == 0)
 }
+
+@Test func performanceSampleRingExportReportsFullRingLossBeforeStoredEvidence() throws {
+  let ring = try #require(ExportTestSampleRing(capacity: 4096))
+  let frames = (0..<128).map { UInt64(0x1000 + $0 * 0x10) }
+  let shadows = (0..<128).map { UInt64(0x8200 + $0 * 0x10) }
+  let sample = try #require(makeSample(time: 100, target: 44, frames: frames, shadows: shadows))
+  #expect(sample.length == PerformanceSampleLayout.recordBytes)
+  #expect(ring.publish(sample) == .stored)
+  #expect(ring.publish(sample) == .full)
+
+  var allocator = try #require(PerfettoTrackAllocator(firstTrack: 20, counterCapacity: 2))
+  guard
+    var exported = PerfettoPerformanceSampleRing(
+      mapping: ring.buffer, allocator: &allocator, label: "session")
+  else {
+    Issue.record("sample ring export allocation failed")
+    return
+  }
+
+  // The loss is output evidence of its own. Refusing it leaves both that
+  // marker and the stored sample unconsumed; accepting it does not move the
+  // sample ring's byte tail and is not repeated on the following step.
+  #expect(exported.step(sink: { _ in false }) == .backpressure)
+  #expect(exported.consumed == 0)
+  var markers: [[UInt8]] = []
+  #expect(
+    exported.step(sink: {
+      markers.append($0)
+      return true
+    }) == .progress)
+  #expect(markers == [perfettoLossMarker()])
+  #expect(exported.consumed == 0)
+
+  var output: [[UInt8]] = []
+  #expect(
+    exported.step(sink: {
+      output.append($0)
+      return true
+    }) == .progress)
+  #expect(output.count == 2)
+  #expect(output[0] != perfettoLossMarker())
+  #expect(output[1] == exportedSamplePacket(track: exported.track, sample: sample))
+  #expect(exported.consumed == sample.length)
+  #expect(exported.step(sink: { _ in true }) == .empty)
+}
+
+@Test func lossExportStateIsMonotonicAndBackpressureExact() throws {
+  var state = PerfettoLossExportState()
+  #expect(state.step(current: 0, sink: { _ in true }) == .empty)
+
+  var calls = 0
+  #expect(
+    state.step(current: 7, sink: { _ in
+      calls += 1
+      return false
+    }) == .backpressure)
+  #expect(calls == 1)
+  #expect(state.exportedCount == 0)
+
+  var output: [[UInt8]] = []
+  #expect(
+    state.step(current: 9, sink: {
+      output.append($0)
+      return true
+    }) == .progress)
+  #expect(output == [perfettoLossMarker()])
+  #expect(state.exportedCount == 9)
+  #expect(state.step(current: 9, sink: { _ in true }) == .empty)
+  #expect(state.step(current: 8, sink: { _ in true }) == .invalid)
+}

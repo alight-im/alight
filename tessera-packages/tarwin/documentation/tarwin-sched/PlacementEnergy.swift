@@ -37,6 +37,10 @@ enum TarwinSchedulerPlacementEnergy {
         For a demand and thermal ceiling, the least-energy state that meets the demand wins. If no state meets it, the greatest capacity wins; ties use lower energy and then lower frequency. If every state is above the ceiling, the slowest state is the least damaging fallback because hardware cannot honor the ceiling exactly. An unmodelled CPU is explicitly marked unmodelled and uses its published static energy rather than a fabricated operating table.
         """#)
 
+        DocText(#"""
+        `EnergyWakeEvaluationTable` is the pinned machine-table form used by a kernel composition. It validates every flattened state range once at boot, then evaluates only the asked CPU's slice at a wake or balancing decision. The scheduler kernel passes the current cluster ceiling at the instant of placement, so thermal pressure changes the evidence without mutating boot tables. Internally inconsistent results fail their placement class closed; missing tables fall back to the static capacity and energy summaries already carried by the scheduler.
+        """#)
+
         DocText("Idle and thermal pressure").docHeading(1).tocID("idle-and-thermal-pressure")
 
         DocText(#"""

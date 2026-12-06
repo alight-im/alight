@@ -1751,4 +1751,231 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       installer.close(slot)
     }
   }
+
+  /// A process image set whose pinned backing storage remains alive for the
+  /// length of one publication test.
+  private final class PublicationProcess {
+    typealias Installer = ProcessImageMemoryInstaller<ArrayPort, ClosureProvider>
+
+    let entries: UnsafeMutableBufferPointer<ProcessImageEntry<Int>?>
+    let frames: UnsafeMutableBufferPointer<ProcessImageFrame<Int>?>
+    let moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>
+    let registrations: UnsafeMutableBufferPointer<ProcessImageRecord>
+    var process: ProcessImageSet<Installer>
+
+    init(images: Int, registrations registrationCount: Int) {
+      entries = .allocate(capacity: images)
+      frames = .allocate(capacity: images)
+      moduleRecords = .allocate(capacity: images)
+      moduleRecords.initialize(repeating: ImageModuleRecord())
+      registrations = .allocate(capacity: registrationCount)
+      registrations.initialize(repeating: ProcessImageRecord())
+      process = ProcessImageSet(
+        entries: entries, frames: frames, modules: moduleRecords,
+        registrations: registrations)
+    }
+
+    deinit {
+      registrations.deallocate()
+      moduleRecords.deallocate()
+      frames.deallocate()
+      entries.deallocate()
+    }
+
+    func moduleState(_ name: String) -> ImageModuleState {
+      Array(name.utf8).withUnsafeBytes { process.modules.state(of: $0) }
+    }
+  }
+
+  private func runPublication(
+    installer: inout PublicationProcess.Installer,
+    process: inout ProcessImageSet<PublicationProcess.Installer>,
+    closure: inout [LinkClosureImage], slots: [Int], order: [LoaderImageLoadStep],
+    starts: [UInt64], moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
+    context: ImageInitializerContext = .processMainThread
+  ) -> (ProcessImageClosurePublication, [ProcessImageInstalled?], [ImageModuleHandle?]) {
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+    words.initialize(repeating: 0)
+    defer { words.deallocate() }
+    let publicationRecords = UnsafeMutableBufferPointer<ProcessImageRecords>.allocate(
+      capacity: closure.count)
+    defer { publicationRecords.deallocate() }
+    var handles = [ImageModuleHandle?](repeating: nil, count: closure.count)
+    var marks = [UInt32](repeating: 0, count: closure.count)
+    var installed = [ProcessImageInstalled?](repeating: nil, count: closure.count)
+    var result: ProcessImageClosurePublication = .invalid
+    closure.withUnsafeMutableBufferPointer { imageBuffer in
+      slots.withUnsafeBufferPointer { slotBuffer in
+        order.withUnsafeBufferPointer { orderBuffer in
+          starts.withUnsafeBufferPointer { startBuffer in
+            handles.withUnsafeMutableBufferPointer { handleBuffer in
+              marks.withUnsafeMutableBufferPointer { markBuffer in
+                installed.withUnsafeMutableBufferPointer { installedBuffer in
+                  result = installer.installAndAdoptLinkClosure(
+                    process: &process, images: imageBuffer, slots: slotBuffer,
+                    order: orderBuffer,
+                    addresses: LinkClosureImportAddresses(
+                      words: UnsafeMutableBufferPointer(
+                        start: words.baseAddress, count: Int(starts.last ?? 0)),
+                      starts: startBuffer),
+                    handles: handleBuffer, orderMarks: markBuffer,
+                    moduleRecords: moduleRecords, installed: installedBuffer,
+                    closureRecords: publicationRecords, context: context)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return (result, installed, handles)
+  }
+
+  // The composed publication edge is the end of the batch form of section
+  // 7.2: memory installation alone is not process visibility. On success
+  // the same dependency order becomes process load order, both module
+  // bindings are owned by entries rather than caller handoff storage, and
+  // ordinary process teardown unloads them newest first.
+  func testASuccessfulBatchIsPublishedInProcessDependencyOrder() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let owner = PublicationProcess(images: 4, registrations: 2)
+
+    let (result, _, handles) = runPublication(
+      installer: &installer, process: &owner.process, closure: &closure,
+      slots: opened.slots, order: opened.order, starts: opened.starts,
+      moduleRecords: owner.moduleRecords)
+
+    XCTAssertEqual(result, .published(first: 0, count: 2))
+    XCTAssertEqual(owner.process.count, 2)
+    XCTAssertEqual(owner.process.image(at: 0), opened.slots[0])
+    XCTAssertEqual(owner.process.image(at: 1), opened.slots[1])
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    for name in ["aaa", "bbb"] {
+      guard case .loaded = owner.moduleState(name) else {
+        XCTFail("\(name) was not bound in the process")
+        return
+      }
+    }
+    XCTAssertEqual(installer.openCount, 2)
+    XCTAssertTrue(harness.layout.pointee.hasSurplus)
+    XCTAssertEqual(owner.process.nextInitializer(on: .processMainThread), .done)
+
+    owner.process.unloadAll(installer: &installer)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertEqual(installer.openCount, 0)
+    XCTAssertEqual(owner.moduleState("aaa"), .absent)
+    XCTAssertEqual(owner.moduleState("bbb"), .absent)
+  }
+
+  // Registration capacity is validated before publication mutates the
+  // process, but by then memory installation has succeeded. The composed
+  // edge therefore owes a complete rollback of that otherwise successful
+  // batch: mappings, placements, module bindings and image closes all leave
+  // before the refusal is returned.
+  func testAPublicationRefusalRollsBackTheSuccessfulMemoryBatch() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer, tls: true)
+    else { throw XCTSkip("TLS closure fixtures do not build") }
+    var closure = opened.closure
+    let owner = PublicationProcess(images: 4, registrations: 1)
+    let tlsBelowBefore = harness.layout.pointee.bytesBelowThreadPointer
+    let tlsAboveBefore = harness.layout.pointee.bytesAboveThreadPointer
+
+    let (result, installed, handles) = runPublication(
+      installer: &installer, process: &owner.process, closure: &closure,
+      slots: opened.slots, order: opened.order, starts: opened.starts,
+      moduleRecords: owner.moduleRecords)
+
+    XCTAssertEqual(result, .adoptionRefused(.full))
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    XCTAssertEqual(installer.openCount, 0)
+    XCTAssertFalse(harness.layout.pointee.hasSurplus)
+    XCTAssertEqual(harness.layout.pointee.bytesBelowThreadPointer, tlsBelowBefore)
+    XCTAssertEqual(harness.layout.pointee.bytesAboveThreadPointer, tlsAboveBefore)
+    XCTAssertEqual(owner.moduleState("aaa"), .absent)
+    XCTAssertEqual(owner.moduleState("bbb"), .absent)
+    let places = harness.provider.events.compactMap { event -> UInt64? in
+      if case .place(let base) = event { return base }
+      return nil
+    }
+    let unplaces = harness.provider.events.compactMap { event -> UInt64? in
+      if case .unplace(let base) = event { return base }
+      return nil
+    }
+    XCTAssertEqual(places.count, 2)
+    XCTAssertEqual(unplaces, Array(places.reversed()))
+    let giveBacks = harness.provider.events.compactMap { event -> UInt64? in
+      if case .giveBack(let token) = event { return token }
+      return nil
+    }
+    XCTAssertEqual(giveBacks.sorted(), [1, 2])
+  }
+
+  // The process's table is private state, so the pinned record witness the
+  // composed edge receives is not merely convention. A foreign buffer is
+  // malformed input before even publication scratch is written; because no
+  // ownership transferred, the caller's two opens remain its own to close.
+  func testAForeignModuleBackingWitnessIsInvalidBeforeAnyBatchWork() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let owner = PublicationProcess(images: 4, registrations: 2)
+    let foreignRecords = UnsafeMutableBufferPointer<ImageModuleRecord>.allocate(capacity: 2)
+    foreignRecords.initialize(repeating: ImageModuleRecord())
+    defer { foreignRecords.deallocate() }
+    let eventsBefore = harness.provider.events.count
+
+    let (result, installed, handles) = runPublication(
+      installer: &installer, process: &owner.process, closure: &closure,
+      slots: opened.slots, order: opened.order, starts: opened.starts,
+      moduleRecords: foreignRecords)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    XCTAssertEqual(harness.provider.events.count, eventsBefore)
+    XCTAssertEqual(installer.openCount, 2)
+    installer.close(opened.slots[0])
+    installer.close(opened.slots[1])
+  }
+
+  // The publication context is not an independent choice: binder evidence,
+  // TLS completion and adoption must all belong to the same thread edge.
+  func testAMismatchedInitializerContextIsInvalidBeforeAnyBatchWork() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let owner = PublicationProcess(images: 4, registrations: 2)
+    let eventsBefore = harness.provider.events.count
+
+    let (result, installed, handles) = runPublication(
+      installer: &installer, process: &owner.process, closure: &closure,
+      slots: opened.slots, order: opened.order, starts: opened.starts,
+      moduleRecords: owner.moduleRecords, context: .loadingThread)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    XCTAssertEqual(harness.provider.events.count, eventsBefore)
+    XCTAssertEqual(installer.openCount, 2)
+    installer.close(opened.slots[0])
+    installer.close(opened.slots[1])
+  }
 }

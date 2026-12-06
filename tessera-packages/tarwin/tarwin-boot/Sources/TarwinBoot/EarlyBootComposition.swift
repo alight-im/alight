@@ -507,6 +507,23 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// the machine is not a debug image: that negative answer is immutable
   /// machine evidence, not an invitation to ask again.
   case uartConsoleAlreadyAdmitted
+  /// ACPI serial-console discovery was requested on a handoff whose RSDP
+  /// root is absent. A device-tree or board-specific boot must use its own
+  /// hardware evidence rather than manufacturing ACPI evidence from nothing.
+  case acpiSerialConsoleAbsentInHandoff
+  /// The complete ACPI serial-console evidence answer already exists. This
+  /// includes a positive artifact and negative evidence that firmware
+  /// publishes no usable 16550 console; neither answer can be replaced by a
+  /// later reading of mutable table memory.
+  case acpiSerialConsoleAlreadyAdmitted
+  /// The unchanged failure evidence of checksum-valid ACPI root-chain and
+  /// SPCR validation.
+  case acpiSerialConsoleDiscovery(ACPISerial16550DiscoveryFailure)
+  /// The checksum-covered RSDP, XSDT and SPCR bytes of the serial-console
+  /// evidence are not owned the way the immutable handoff memory map
+  /// requires. Ownership is bound even for valid negative evidence because
+  /// deciding that no console exists is still a decision about the machine.
+  case acpiSerialConsoleOwnership(ACPISerialConsoleOwnershipFailure)
 }
 
 /// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
@@ -675,6 +692,15 @@ public struct EarlyBootComposition {
   /// The token itself is noncopyable and consumed by architecture code; this
   /// bit is the exact-once evidence for both positive and negative answers.
   public private(set) var uartConsoleAdmissionConsumed = false
+  /// Whether ACPI serial-console hardware evidence has been admitted. This
+  /// evidence bit is separate from `acpiSerialConsole` because a valid SPCR
+  /// that disables redirection or names another UART interface is a negative
+  /// machine answer, not absence of admission.
+  public private(set) var acpiSerialConsoleEvidenceAdmitted = false
+  /// The admitted ACPI 16550A register-window evidence, or nil when firmware
+  /// publishes no usable evidence. The artifact carries no mapping or port
+  /// authority and is independent of the debug-image console token.
+  public private(set) var acpiSerialConsole: ACPISerial16550Console?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The completion evidence of the composition's secondary-startup drive,
@@ -822,6 +848,54 @@ public struct EarlyBootComposition {
     uartConsoleAdmissionConsumed = true
     guard info.security & 2 != 0 else { return .success(nil) }
     return .success(UART16550ConsoleAdmission())
+  }
+
+  /// Admit ACPI's serial-console hardware evidence through the immutable
+  /// handoff RSDP root. `source` is stable caller-pinned memory indexed by
+  /// physical address and `map` must be the same pinned memory-map byte
+  /// extent handoff admission validated. The one-pass discovery validates
+  /// the complete RSDP and XSDT chain and any SPCR it names; the composition
+  /// then binds those checksum-covered bytes against immutable memory-map
+  /// ownership before recording either the positive register-window artifact
+  /// or the negative answer that ACPI publishes no usable 16550 console.
+  ///
+  /// This hardware evidence is deliberately separate from
+  /// `admitUART16550Console`: the token carries the signed debug-image
+  /// authority, while this artifact carries firmware's selection of the
+  /// register window. Architecture composition needs both before it maps a
+  /// memory window or claims an I/O port range. Discovery writes nothing,
+  /// reaches no device and is independent of the heap-ordering chain. A
+  /// validation or ownership refusal consumes nothing, so corrected pinned
+  /// memory can still be presented; a successful positive or negative answer
+  /// is exact-once because mutable firmware memory cannot replace it later.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitACPISerial16550Console<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<ACPISerial16550Console?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.rsdp != 0 else { return .failure(.acpiSerialConsoleAbsentInHandoff) }
+    guard !acpiSerialConsoleEvidenceAdmitted else {
+      return .failure(.acpiSerialConsoleAlreadyAdmitted)
+    }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    let evidence: ACPISerialConsoleDiscoveryEvidence
+    switch TarwinBoot.locateACPISerial16550Console(source, rsdp: info.rsdp) {
+    case .failure(let failure): return .failure(.acpiSerialConsoleDiscovery(failure))
+    case .success(let discovered): evidence = discovered
+    }
+    switch bindACPISerialConsoleOwnership(
+      location: evidence.location, console: evidence.console, map: map,
+      mapCount: info.mapCount)
+    {
+    case .failure(let failure): return .failure(.acpiSerialConsoleOwnership(failure))
+    case .success: break
+    }
+    acpiSerialConsoleEvidenceAdmitted = true
+    acpiSerialConsole = evidence.console
+    return .success(evidence.console)
   }
 
   /// Admit the runtime services of a UEFI handoff before any post-handoff

@@ -26,7 +26,7 @@ enum TarwinImplementationDecisionLedger {
         """#)
 
         DocText(#"""
-        The headed markdown columns are Id, Decision and Reason. Some source rows carry additional unheaded columns, including specification references, evidence references, rejected alternatives or ledger status; those cells are preserved as separate content on the affected decision pages. Test and evidence references embedded in reason cells remain verbatim in those cells.
+        The headed markdown columns are Id, Decision and Reason. Some source rows carry additional unheaded columns, including specification references, evidence references, rejected alternatives, ledger status or additional implementation rationale; those cells are preserved as separate content on the affected decision pages. Test and evidence references embedded in reason cells remain verbatim in those cells.
         """#)
 
         DocText(#"""
