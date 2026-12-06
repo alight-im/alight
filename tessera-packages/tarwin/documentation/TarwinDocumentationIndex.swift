@@ -51,43 +51,799 @@ enum TarwinDocumentationIndex {
         DocText("Pages").docHeading(1).tocID("pages")
 
         DocText(#"""
-        Tarwin validation, boot and hosted operation (`tarwin/validation`) — the operator guide: evidence classes, the boot matrix and platform integration gate, boot-chain interpretation, hosted user-mode Tarwin on macOS, macOS machine preparation, release packaging validation, minimum coherent validation for a change and the documentation update rules.
+        This catalogue is the central integration point for Tarwin DocKit pages landed in the shared documentation tree. It is grouped by shard so subsystem lanes can land independently without the index losing a page. Decision rows are represented by their additive shard structure because a row-by-row copy would duplicate the multi-thousand-row decision ledger rather than add navigation.
+        """#)
+
+        DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
+
+        DocText(#"""
+        Tarwin 26.11.1 coverage (`tarwin/coverage`) — `coverage/CoverageLedger.swift`.
         """#)
 
         DocText(#"""
-        End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — the section 6 boot harness contract: boot-matrix operation, what runs on each architecture, the stage ladder, recorded boundary interpretation, machine requirements and host-package evidence.
+        Tarwin coverage conversion integrity (`tarwin/coverage/conversion-integrity`) — `coverage/ConversionIntegrity.swift`.
         """#)
 
         DocText(#"""
-        Tarwin release packaging validation (`tarwin/release-packaging`) — the release-packaging contract: publication validation, train package archives, end-to-end archive authentication, carried and bootable recovery media, complete release layouts, macOS transport archives and disk images, release bundles, metadata, catalogs, mirror staging and validation, served-mirror distribution gates, package reconstruction, output durability and the library surface.
+        Tarwin evidence, open gates and test repetition (`tarwin/coverage/evidence-open-gates`) — `coverage/EvidenceAndOpenGates.swift`.
         """#)
 
         DocText(#"""
-        Tarwin 26.11.1 acceptance (`tarwin/validation/acceptance`) — the host-side lab controller and evidence-checker contract: reference inventory, collection and archive modes, exact machine-readable definitions, receipts, scoring, physical and QEMU evidence classes and the acceptance boundary.
+        Tarwin coverage sequences 17489–17542 (`tarwin/coverage/sequences-17489-17542`) — `coverage/Sequence17489To17542.swift`.
         """#)
 
         DocText(#"""
-        Tarwin malformed-input harnesses (`tarwin/validation/malformed-input-harnesses`) — the valid, tampered and arbitrary-byte input harnesses for loader, syscall, networking, file-system, update, boot and security surfaces, with the oracle each surface must satisfy.
+        Tarwin coverage sequences 17543–17592 (`tarwin/coverage/sequences-17543-17592`) — `coverage/Sequence17543To17592.swift`.
         """#)
 
         DocText(#"""
-        Conformance guest (`tarwin/validation/conformance-guest`) — the Embedded Swift QEMU-suite guest contract: firmware-configuration input, plan execution, framed serial transcript, power-off behavior, build commands and the per-suite guest checks.
+        Tarwin coverage sequences 17593–17644 (`tarwin/coverage/sequences-17593-17644`) — `coverage/Sequence17593To17644.swift`.
         """#)
 
         DocText(#"""
-        Hosted I/O acceptance: preflight and witnesses (`tarwin/validation/hosted-io-acceptance`) — the sandboxed hosted Tarwind preflight, ordered boot and measurement witnesses, media exclusion, authenticated data persistence and damaged-volume refusal evidence.
+        Tarwin coverage sequences 17645–17696 (`tarwin/coverage/sequences-17645-17696`) — `coverage/Sequence17645To17696.swift`.
         """#)
 
         DocText(#"""
-        Tarwin massive-scale conformance (`tarwin/validation/massive-scale-conformance`) — sustained-population conformance evidence for the section 32 limits across objects, handles, channels, rings, machine and hypervisor limits, ports, timers, threads, mappings, processes, memory objects, waits, connections, service calls, peer death and probes.
+        Tarwin coverage sequences 17697–17815 (`tarwin/coverage/sequences-17697-17815`) — `coverage/Sequence17697To17815.swift`.
         """#)
 
         DocText(#"""
-        HOSTED composition checks (`tarwin/validation/hosted-composition-checks`) — the hosted Tarwind composition suites and their evidence boundaries, with the explicit warning that hosted runs are not native acceptance.
+        Tarwin coverage sequences 17816–17836 (`tarwin/coverage/sequences-17816-17836`) — `coverage/Sequence17816To17836.swift`.
         """#)
 
         DocText(#"""
-        Hosted conformance execution (`tarwin/validation/hosted-conformance-execution`) — section 34.1 kernel conformance suites executed on fresh hosted machines, the evidence envelope that cannot be upgraded into native acceptance, capture layout, runner options, outcome vocabulary and host requirements.
+        Tarwin coverage sequences 17837–17864 (`tarwin/coverage/sequences-17837-17864`) — `coverage/Sequence17837To17864.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 17865–17879 (`tarwin/coverage/sequences-17865-17879`) — `coverage/Sequence17865To17879.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 17880–17899 (`tarwin/coverage/sequences-17880-17899`) — `coverage/Sequence17880To17899.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 17900–17942 (`tarwin/coverage/sequences-17900-17942`) — `coverage/Sequence17900To17942.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 17943–17965 (`tarwin/coverage/sequences-17943-17965`) — `coverage/Sequence17943To17965.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 17966–17985 (`tarwin/coverage/sequences-17966-17985`) — `coverage/Sequence17966To17985.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 17986–18014 (`tarwin/coverage/sequences-17986-18014`) — `coverage/Sequence17986To18014.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18015–18031 (`tarwin/coverage/sequences-18015-18031`) — `coverage/Sequence18015To18031.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18032–18101 (`tarwin/coverage/sequences-18032-18101`) — `coverage/Sequence18032To18101.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18102–18264 (`tarwin/coverage/sequences-18102-18264`) — `coverage/Sequence18102To18264.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18265–18292 (`tarwin/coverage/sequences-18265-18292`) — `coverage/Sequence18265To18292.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18293–18364 (`tarwin/coverage/sequences-18293-18364`) — `coverage/Sequence18293To18364.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18365–18471 (`tarwin/coverage/sequences-18365-18471`) — `coverage/Sequence18365To18471.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18472–18486 (`tarwin/coverage/sequences-18472-18486`) — `coverage/Sequence18472To18486.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18487–18509 (`tarwin/coverage/sequences-18487-18509`) — `coverage/Sequence18487To18509.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18510–18539 (`tarwin/coverage/sequences-18510-18539`) — `coverage/Sequence18510To18539.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18540–18572 (`tarwin/coverage/sequences-18540-18572`) — `coverage/Sequence18540To18572.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18573–18648 (`tarwin/coverage/sequences-18573-18648`) — `coverage/Sequence18573To18648.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18649–18715 (`tarwin/coverage/sequences-18649-18715`) — `coverage/Sequence18649To18715.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18716–18788 (`tarwin/coverage/sequences-18716-18788`) — `coverage/Sequence18716To18788.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18789–18819 (`tarwin/coverage/sequences-18789-18819`) — `coverage/Sequence18789To18819.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18820–18862 (`tarwin/coverage/sequences-18820-18862`) — `coverage/Sequence18820To18862.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18863–18946 (`tarwin/coverage/sequences-18863-18946`) — `coverage/Sequence18863To18946.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18947–18995 (`tarwin/coverage/sequences-18947-18995`) — `coverage/Sequence18947To18995.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 18996–19021 (`tarwin/coverage/sequences-18996-19021`) — `coverage/Sequence18996To19021.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 19022–19034 (`tarwin/coverage/sequences-19022-19034`) — `coverage/Sequence19022To19034.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 19035–19052 (`tarwin/coverage/sequences-19035-19052`) — `coverage/Sequence19035To19052.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 19053–19104 (`tarwin/coverage/sequences-19053-19104`) — `coverage/Sequence19053To19104.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin coverage sequences 19105–19160 (`tarwin/coverage/sequences-19105-19160`) — `coverage/Sequence19105To19160.swift`.
+        """#)
+
+        DocText("Implementation decision ledgers").docHeading(2).tocID("catalogue-decisions")
+
+        DocText(#"""
+        Tarwin implementation decision ledger (`tarwin/decisions/ledger`) — `decisions/TarwinImplementationDecisionLedger.swift`.
+        """#)
+
+        DocText(#"""
+        Tessera implementation decision log (`tarwin/decisions/tessera-log`) — `decisions/TesseraImplementationDecisionLog.swift`.
+        """#)
+
+        DocText(#"""
+        Additive row shards: `decisions/aa` (76 pages); `decisions/ac` (45 pages); `decisions/ah` (86 pages); `decisions/ar` (78 pages); `decisions/ax` (73 pages); `decisions/bo` (148 pages); `decisions/br` (1 page); `decisions/dg` (1 page); `decisions/dv` (162 pages); `decisions/e2e` (4 pages); `decisions/en` (2 pages); `decisions/ev` (1 page); `decisions/ex` (217 pages); `decisions/fz` (47 pages); `decisions/gp` (84 pages); `decisions/hk` (24 pages); `decisions/hs` (17 pages); `decisions/hv` (37 pages); `decisions/im` (59 pages); `decisions/ip` (101 pages); `decisions/jt` (7 pages); `decisions/kc` (28 pages); `decisions/ld` (156 pages); `decisions/lt` (69 pages); `decisions/mm` (242 pages); `decisions/net` (127 pages); `decisions/ob` (128 pages); `decisions/oh` (1 page); `decisions/pd` (134 pages); `decisions/pn` (73 pages); `decisions/po` (1 page); `decisions/pr` (62 pages); `decisions/pt` (3 pages); `decisions/pw` (151 pages); `decisions/qe` (21 pages); `decisions/rc` (28 pages); `decisions/rv` (5 pages); `decisions/se` (87 pages); `decisions/st` (87 pages); `decisions/sw` (1 page); `decisions/sy` (30 pages); `decisions/ta` (24 pages); `decisions/tcp` (1 page); `decisions/th` (5 pages); `decisions/tj` (9 pages); `decisions/tl` (5 pages); `decisions/ts` (194 pages); `decisions/up` (79 pages); `decisions/vm` (79 pages).
+        """#)
+
+        DocText("Specification audit — foundation sections").docHeading(2).tocID("catalogue-spec-audit-foundation")
+
+        DocText(#"""
+        Tarwin specification audit — foundation (`tarwin/spec-audit/foundation`) — `spec-audit/foundation/FoundationSpecAuditIndex.swift`.
+        """#)
+
+        DocText(#"""
+        §1 Status, scope and rules for implementers — Partial (`tarwin/spec-audit/foundation/01-status-scope-and-rules`) — `spec-audit/foundation/SpecAudit01StatusScopeAndRules.swift`.
+        """#)
+
+        DocText(#"""
+        §2 Terminology — Informative (`tarwin/spec-audit/foundation/02-terminology`) — `spec-audit/foundation/SpecAudit02Terminology.swift`.
+        """#)
+
+        DocText(#"""
+        §3 Goals, non-goals and related work — Informative (`tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work`) — `spec-audit/foundation/SpecAudit03GoalsNonGoalsAndRelatedWork.swift`.
+        """#)
+
+        DocText(#"""
+        §4 Architecture — Mechanism (`tarwin/spec-audit/foundation/04-architecture`) — `spec-audit/foundation/SpecAudit04Architecture.swift`.
+        """#)
+
+        DocText(#"""
+        §5 Hardware requirements — Partial (`tarwin/spec-audit/foundation/05-hardware-requirements`) — `spec-audit/foundation/SpecAudit05HardwareRequirements.swift`.
+        """#)
+
+        DocText(#"""
+        §6 Boot — Partial (`tarwin/spec-audit/foundation/06-boot`) — `spec-audit/foundation/SpecAudit06Boot.swift`.
+        """#)
+
+        DocText(#"""
+        §7 Images and the loader — Mechanism (`tarwin/spec-audit/foundation/07-images-and-the-loader`) — `spec-audit/foundation/SpecAudit07ImagesAndTheLoader.swift`.
+        """#)
+
+        DocText(#"""
+        §8 The Swift kernel profile — Partial (`tarwin/spec-audit/foundation/08-the-swift-kernel-profile`) — `spec-audit/foundation/SpecAudit08TheSwiftKernelProfile.swift`.
+        """#)
+
+        DocText(#"""
+        §9 Objects, handles and rights — Mechanism (`tarwin/spec-audit/foundation/09-objects-handles-and-rights`) — `spec-audit/foundation/SpecAudit09ObjectsHandlesAndRights.swift`.
+        """#)
+
+        DocText(#"""
+        §10 System calls — Mechanism (`tarwin/spec-audit/foundation/10-system-calls`) — `spec-audit/foundation/SpecAudit10SystemCalls.swift`.
+        """#)
+
+        DocText(#"""
+        §11 Processes, jobs and threads — Mechanism (`tarwin/spec-audit/foundation/11-processes-jobs-and-threads`) — `spec-audit/foundation/SpecAudit11ProcessesJobsAndThreads.swift`.
+        """#)
+
+        DocText(#"""
+        §12 Scheduling — Mechanism (`tarwin/spec-audit/foundation/12-scheduling`) — `spec-audit/foundation/SpecAudit12Scheduling.swift`.
+        """#)
+
+        DocText(#"""
+        §13 Virtual memory — Mechanism (`tarwin/spec-audit/foundation/13-virtual-memory`) — `spec-audit/foundation/SpecAudit13VirtualMemory.swift`.
+        """#)
+
+        DocText(#"""
+        §14 Kernel memory allocation — Partial (`tarwin/spec-audit/foundation/14-kernel-memory-allocation`) — `spec-audit/foundation/SpecAudit14KernelMemoryAllocation.swift`.
+        """#)
+
+        DocText(#"""
+        §15 Synchronization — Mechanism (`tarwin/spec-audit/foundation/15-synchronization`) — `spec-audit/foundation/SpecAudit15Synchronization.swift`.
+        """#)
+
+        DocText(#"""
+        §16 Inter-process communication — Mechanism (`tarwin/spec-audit/foundation/16-inter-process-communication`) — `spec-audit/foundation/SpecAudit16InterProcessCommunication.swift`.
+        """#)
+
+        DocText(#"""
+        §17 Time and timers — Partial (`tarwin/spec-audit/foundation/17-time-and-timers`) — `spec-audit/foundation/SpecAudit17TimeAndTimers.swift`.
+        """#)
+
+        DocText(#"""
+        §18 Interrupts, exceptions and traps — Partial (`tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps`) — `spec-audit/foundation/SpecAudit18InterruptsExceptionsAndTraps.swift`.
+        """#)
+
+        DocText("Specification audit — systems sections").docHeading(2).tocID("catalogue-spec-audit-systems")
+
+        DocText(#"""
+        Tarwin specification audit — systems (`tarwin/spec-audit/systems`) — `spec-audit/systems/SystemsSpecAuditIndex.swift`.
+        """#)
+
+        DocText(#"""
+        §19 Device access and the kernel side of DeviceKit — Partial (`tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`) — `spec-audit/systems/Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §20 Storage — Partial (`tarwin/spec-audit/systems/20-storage`) — `spec-audit/systems/Section20StorageAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §21 Networking — Partial (`tarwin/spec-audit/systems/21-networking`) — `spec-audit/systems/Section21NetworkingAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §22 GPU and accelerator support — Partial (`tarwin/spec-audit/systems/22-gpu-and-accelerator-support`) — `spec-audit/systems/Section22GPUAndAcceleratorSupportAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §23 The hypervisor — Partial (`tarwin/spec-audit/systems/23-the-hypervisor`) — `spec-audit/systems/Section23HypervisorAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §24 The reference virtual machine monitor — Partial (`tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor`) — `spec-audit/systems/Section24ReferenceVirtualMachineMonitorAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §25 Security — Partial (`tarwin/spec-audit/systems/25-security`) — `spec-audit/systems/Section25SecurityAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §26 Power and thermal management — Mechanism (`tarwin/spec-audit/systems/26-power-and-thermal-management`) — `spec-audit/systems/Section26PowerAndThermalManagementAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §27 Probes — Partial (`tarwin/spec-audit/systems/27-probes`) — `spec-audit/systems/Section27ProbesAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §28 Observability and debugging — Partial (`tarwin/spec-audit/systems/28-observability-and-debugging`) — `spec-audit/systems/Section28ObservabilityAndDebuggingAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §29 Updates and soft reboot — Mechanism (`tarwin/spec-audit/systems/29-updates-and-soft-reboot`) — `spec-audit/systems/Section29UpdatesAndSoftRebootAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §30 Panics, watchdogs and recovery — Partial (`tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery`) — `spec-audit/systems/Section30PanicsWatchdogsAndRecoveryAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §31 LibTessera on Tarwin — Partial (`tarwin/spec-audit/systems/31-libtessera-on-tarwin`) — `spec-audit/systems/Section31LibTesseraOnTarwinAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §32 Limits — Partial (`tarwin/spec-audit/systems/32-limits`) — `spec-audit/systems/Section32LimitsAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §33 Versioning — Mechanism (`tarwin/spec-audit/systems/33-versioning`) — `spec-audit/systems/Section33VersioningAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §34 Conformance and performance — Gap (`tarwin/spec-audit/systems/34-conformance-and-performance`) — `spec-audit/systems/Section34ConformanceAndPerformanceAudit.swift`.
+        """#)
+
+        DocText(#"""
+        §35 Diagnostics — Partial (`tarwin/spec-audit/systems/35-diagnostics`) — `spec-audit/systems/Section35DiagnosticsAudit.swift`.
+        """#)
+
+        DocText("Validation and operator guides").docHeading(2).tocID("catalogue-validation")
+
+        DocText(#"""
+        Tarwin validation, boot and hosted operation (`tarwin/validation`) — `validation/ValidationGuide.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin 26.11.1 acceptance (`tarwin/validation/acceptance`) — `validation/AcceptanceConformance.swift`.
+        """#)
+
+        DocText(#"""
+        Conformance guest (`tarwin/validation/conformance-guest`) — `validation/ConformanceGuest.swift`.
+        """#)
+
+        DocText(#"""
+        HOSTED composition checks (`tarwin/validation/hosted-composition-checks`) — `validation/HostedCompositionChecks.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted conformance execution (`tarwin/validation/hosted-conformance-execution`) — `validation/HostedConformanceExecution.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted I/O acceptance: preflight and witnesses (`tarwin/validation/hosted-io-acceptance`) — `validation/HostedIOAcceptance.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin malformed-input harnesses (`tarwin/validation/malformed-input-harnesses`) — `validation/MalformedInputHarnesses.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin massive-scale conformance (`tarwin/validation/massive-scale-conformance`) — `validation/MassiveScaleConformance.swift`.
+        """#)
+
+        DocText("Boot and release-packaging operator contracts").docHeading(2).tocID("catalogue-package-owned")
+
+        DocText(#"""
+        End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin release packaging validation (`tarwin/release-packaging`) — `package-owned/ReleasePackaging.swift`.
+        """#)
+
+        DocText("libtessera pages").docHeading(2).tocID("catalogue-libtessera")
+
+        DocText(#"""
+        LibTessera native architecture (`tarwin/libtessera/architecture`) — `libtessera/Architecture.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera channel wire format (`tarwin/libtessera/wire-format`) — `libtessera/WireFormat.swift`.
+        """#)
+
+        DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
+
+        DocText(#"""
+        Tarwin release packaging (`tarwin/packaging`) — `packaging/PackagingGuide.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin mirror distribution (`tarwin/packaging/mirror-distribution`) — `packaging/MirrorDistribution.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin packaging operations (`tarwin/packaging/operations`) — `packaging/PackagingOperations.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin release artifacts (`tarwin/packaging/release-artifacts`) — `packaging/ReleaseArtifacts.swift`.
+        """#)
+
+        DocText("tarboot boot chain").docHeading(2).tocID("catalogue-tarboot")
+
+        DocText(#"""
+        tarboot boot-chain architecture (`tarwin/tarboot/architecture`) — `tarboot/Architecture.swift`.
+        """#)
+
+        DocText(#"""
+        tarboot measured boot and handoff (`tarwin/tarboot/measured-boot-handoff`) — `tarboot/MeasuredBootHandoff.swift`.
+        """#)
+
+        DocText(#"""
+        tarboot platform admission (`tarwin/tarboot/platform-admission`) — `tarboot/PlatformAdmission.swift`.
+        """#)
+
+        DocText("Driver contracts").docHeading(2).tocID("catalogue-drivers")
+
+        DocText(#"""
+        Driver evidence and ownership (`tarwin/drivers/evidence-ownership`) — `drivers/DriverEvidenceModel.swift`.
+        """#)
+
+        DocText(#"""
+        Zoned storage drivers (`tarwin/drivers/zoned-storage`) — `drivers/ZonedStorage.swift`.
+        """#)
+
+        DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
+
+        DocText(#"""
+        Tarwin aarch64 architecture (`tarwin/arch-aarch64`) — `tarwin-arch-aarch64/ArchitectureOverview.swift`.
+        """#)
+
+        DocText(#"""
+        aarch64 execution protection (`tarwin/arch-aarch64/execution-protection`) — `tarwin-arch-aarch64/ExecutionProtection.swift`.
+        """#)
+
+        DocText(#"""
+        aarch64 firmware, power and hypervisor boundary (`tarwin/arch-aarch64/firmware-power-hypervisor`) — `tarwin-arch-aarch64/FirmwarePowerHypervisor.swift`.
+        """#)
+
+        DocText(#"""
+        aarch64 interrupts and time (`tarwin/arch-aarch64/interrupts-time`) — `tarwin-arch-aarch64/InterruptsAndTime.swift`.
+        """#)
+
+        DocText(#"""
+        aarch64 memory and translation (`tarwin/arch-aarch64/memory-translation`) — `tarwin-arch-aarch64/MemoryAndTranslation.swift`.
+        """#)
+
+        DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
+
+        DocText(#"""
+        Hosted translation-cache validation (`tarwin/arch-hosted/memory-validation`) — `tarwin-arch-hosted/HostedMemoryValidation.swift`.
+        """#)
+
+        DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
+
+        DocText(#"""
+        Tarwin rv64 architecture port (`tarwin/arch/rv64`) — `tarwin-arch-rv64/ArchitecturePort.swift`.
+        """#)
+
+        DocText(#"""
+        rv64 control flow and hypervisor boundary (`tarwin/arch/rv64/control-flow-hypervisor`) — `tarwin-arch-rv64/ControlFlowHypervisor.swift`.
+        """#)
+
+        DocText(#"""
+        rv64 interrupts, time and power (`tarwin/arch/rv64/interrupts-time-power`) — `tarwin-arch-rv64/InterruptsTimePower.swift`.
+        """#)
+
+        DocText(#"""
+        rv64 translation and memory ownership (`tarwin/arch/rv64/translation`) — `tarwin-arch-rv64/TranslationMemory.swift`.
+        """#)
+
+        DocText("x64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-x64")
+
+        DocText(#"""
+        Tarwin x64 architecture port (`tarwin/arch-x64`) — `tarwin-arch-x64/X64ArchitectureOverview.swift`.
+        """#)
+
+        DocText(#"""
+        x64 instruction-cache publication (`tarwin/arch-x64/instruction-cache`) — `tarwin-arch-x64/X64InstructionCacheGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 retired-instruction meter (`tarwin/arch-x64/instruction-meter`) — `tarwin-arch-x64/X64InstructionMeterGuide.swift`.
+        """#)
+
+        DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
+
+        DocText(#"""
+        Tarwin block storage architecture (`tarwin/block/architecture`) — `tarwin-block/Architecture.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin block QoS and kernel ports (`tarwin/block/qos-kernel-ports`) — `tarwin-block/QosAndKernelPorts.swift`.
+        """#)
+
+        DocText("DeviceKit and device access").docHeading(2).tocID("catalogue-tarwin-device")
+
+        DocText(#"""
+        Tarwin device subsystem (`tarwin/device`) — `tarwin-device/Index.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin device access (`tarwin/device/access`) — `tarwin-device/DeviceAccess.swift`.
+        """#)
+
+        DocText(#"""
+        Device hot-plug reconciliation (`tarwin/device/hotplug`) — `tarwin-device/Hotplug.swift`.
+        """#)
+
+        DocText(#"""
+        DeviceKit kernel side (`tarwin/device/kernel`) — `tarwin-device/KernelSide.swift`.
+        """#)
+
+        DocText(#"""
+        Transparent driver restart (`tarwin/device/restart`) — `tarwin-device/Restart.swift`.
+        """#)
+
+        DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
+
+        DocText(#"""
+        Tarwin hypervisor object and admission model (`tarwin/hv/model`) — `tarwin-hv/HypervisorModel.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin nested virtualization architecture (`tarwin/hv/nested`) — `tarwin-hv/NestedVirtualization.swift`.
+        """#)
+
+        DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
+
+        DocText(#"""
+        Tarwin image and boot artifacts (`tarwin/image`) — `tarwin-image/TarwinImageDocumentation.swift`.
+        """#)
+
+        DocText(#"""
+        Boot options and kernel handoff (`tarwin/image/boot-options`) — `tarwin-image/BootOptionsHandoff.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin native image format (`tarwin/image/format`) — `tarwin-image/NativeImageFormat.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin artifact verification pipeline (`tarwin/image/verification`) — `tarwin-image/ArtifactVerification.swift`.
+        """#)
+
+        DocText("Inter-process communication").docHeading(2).tocID("catalogue-tarwin-ipc")
+
+        DocText(#"""
+        Tarwin IPC (`tarwin/ipc`) — `tarwin-ipc/IPCOverview.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin IPC channels (`tarwin/ipc/channels`) — `tarwin-ipc/IPCChannels.swift`.
+        """#)
+
+        DocText(#"""
+        The Tarwin IPC kernel composition (`tarwin/ipc/kernel`) — `tarwin-ipc/IPCKernelComposition.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin IPC large messages (`tarwin/ipc/large-messages`) — `tarwin-ipc/IPCLargeMessages.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin IPC observers and timers (`tarwin/ipc/observers`) — `tarwin-ipc/IPCObserversAndTimers.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin IPC ports and rings (`tarwin/ipc/ports-and-rings`) — `tarwin-ipc/IPCPortsAndRings.swift`.
+        """#)
+
+        DocText(#"""
+        The Tarwin IPC round-trip gate (`tarwin/ipc/round-trip`) — `tarwin-ipc/IPCRoundTrip.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin kernel-started services (`tarwin/ipc/services`) — `tarwin-ipc/IPCServices.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin synchronous IPC (`tarwin/ipc/synchronous-calls`) — `tarwin-ipc/IPCSynchronousCalls.swift`.
+        """#)
+
+        DocText("Tarwin loader pages").docHeading(2).tocID("catalogue-tarwin-loader")
+
+        DocText(#"""
+        Tarwin native image wire format (`tarwin/loader/image-wire`) — `tarwin-loader/ImageWireFormat.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin image integrity and paging proofs (`tarwin/loader/integrity`) — `tarwin-loader/ImageIntegrity.swift`.
+        """#)
+
+        DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")
+
+        DocText(#"""
+        Tarwin memory management (`tarwin/memory`) — `tarwin-mm/MemoryManagement.swift`.
+        """#)
+
+        DocText("Networking").docHeading(2).tocID("catalogue-tarwin-net")
+
+        DocText(#"""
+        Tarwin network architecture (`tarwin/net/architecture`) — `tarwin-net/NetworkingArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted Tarwin networking (`tarwin/net/hosted`) — `tarwin-net/HostedComposition.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin transport protocols (`tarwin/net/transport`) — `tarwin-net/TransportProtocols.swift`.
+        """#)
+
+        DocText("Objects, handles and rights").docHeading(2).tocID("catalogue-tarwin-object")
+
+        DocText(#"""
+        Tarwin handles and rights (`tarwin/object-handles`) — `tarwin-object/HandlesAndRights.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin objects, signals and lifetime (`tarwin/object-model`) — `tarwin-object/ObjectModel.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.
+        """#)
+
+        DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
+
+        DocText(#"""
+        Tarwin power architecture (`tarwin/power/architecture`) — `tarwin-power/PowerArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Energy, clocks and firmware power (`tarwin/power/energy-clocks`) — `tarwin-power/EnergyClocks.swift`.
+        """#)
+
+        DocText(#"""
+        Suspend and wake (`tarwin/power/suspend-wake`) — `tarwin-power/SuspendWake.swift`.
+        """#)
+
+        DocText(#"""
+        Thermal zones and frequency (`tarwin/power/thermal-frequency`) — `tarwin-power/ThermalFrequency.swift`.
+        """#)
+
+        DocText("Probes").docHeading(2).tocID("catalogue-tarwin-probe")
+
+        DocText(#"""
+        Tarwin probe kernel integration (`tarwin/probes/kernel-integration`) — `tarwin-probe/KernelIntegration.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin signed probe pipeline (`tarwin/probes/signed-pipeline`) — `tarwin-probe/SignedProbePipeline.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin probe verification and trust (`tarwin/probes/verification-trust`) — `tarwin-probe/VerificationAndTrust.swift`.
+        """#)
+
+        DocText("Scheduling").docHeading(2).tocID("catalogue-tarwin-sched")
+
+        DocText(#"""
+        Tarwin scheduler architecture (`tarwin/sched`) — `tarwin-sched/SchedulerArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin scheduler kernel composition (`tarwin/sched/kernel`) — `tarwin-sched/KernelComposition.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin scheduling placement and energy (`tarwin/sched/placement-energy`) — `tarwin-sched/PlacementEnergy.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin scheduler ports and validation (`tarwin/sched/ports-validation`) — `tarwin-sched/PortsValidation.swift`.
+        """#)
+
+        DocText("Security").docHeading(2).tocID("catalogue-tarwin-security")
+
+        DocText(#"""
+        Tarwin security architecture (`tarwin/security`) — `tarwin-security/SecurityArchitecture.swift`.
+        """#)
+
+        DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
+
+        DocText(#"""
+        Tarwin channel system calls (`tarwin/syscall/channels`) — `tarwin-syscall/ChannelCallsGuide.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin system-call dispatch (`tarwin/syscall/dispatch`) — `tarwin-syscall/SyscallDispatchGuide.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin launch and diagnostics (`tarwin/syscall/launch-diagnostics`) — `tarwin-syscall/LaunchDiagnosticsGuide.swift`.
+        """#)
+
+        DocText("Tasks and threads").docHeading(2).tocID("catalogue-tarwin-task")
+
+        DocText(#"""
+        Job policy lifecycle (`tarwin/task/job-policy-lifecycle`) — `tarwin-task/JobPolicyLifecycle.swift`.
+        """#)
+
+        DocText(#"""
+        Thread execution registry (`tarwin/task/thread-execution-registry`) — `tarwin-task/ThreadExecutionRegistry.swift`.
+        """#)
+
+        DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
+
+        DocText(#"""
+        Tarwin time architecture (`tarwin/time/architecture`) — `tarwin-time/TimeArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin deep timers (`tarwin/time/deep-timers`) — `tarwin-time/DeepTimerArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin paravirtual timekeeping (`tarwin/time/paravirtual`) — `tarwin-time/ParavirtualTimekeeping.swift`.
+        """#)
+
+        DocText("Observability and tracing").docHeading(2).tocID("catalogue-tarwin-trace")
+
+        DocText(#"""
+        Tarwin observability and tracing (`tarwin/trace`) — `tarwin-trace/TraceIndex.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin observability architecture (`tarwin/trace/architecture`) — `tarwin-trace/TraceArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        Counters, sampling and Perfetto export (`tarwin/trace/counters-export`) — `tarwin-trace/TraceCountersExport.swift`.
+        """#)
+
+        DocText(#"""
+        Panic recovery, dumps and remote debugging (`tarwin/trace/debug-recovery`) — `tarwin-trace/TraceDebugRecovery.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin trace wire formats (`tarwin/trace/wire-formats`) — `tarwin-trace/TraceWireFormats.swift`.
+        """#)
+
+        DocText("Updates and soft reboot").docHeading(2).tocID("catalogue-tarwin-update")
+
+        DocText(#"""
+        Tarwin live activation (`tarwin/update/live-activation`) — `tarwin-update/LiveActivation.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin soft reboot and trampoline (`tarwin/update/soft-reboot`) — `tarwin-update/SoftReboot.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin update trains (`tarwin/update/trains`) — `tarwin-update/UpdateTrains.swift`.
+        """#)
+
+        DocText("TRFS storage").docHeading(2).tocID("catalogue-trfs")
+
+        DocText(#"""
+        TRFS storage (`tarwin/trfs`) — `trfs/TrfsDocumentationIndex.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS architecture (`tarwin/trfs/architecture`) — `trfs/Architecture.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS encryption and block devices (`tarwin/trfs/block-encryption`) — `trfs/BlockEncryption.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS on-disk format and recovery (`tarwin/trfs/format`) — `trfs/Format.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS kernel objects and memory (`tarwin/trfs/kernel-objects`) — `trfs/KernelObjects.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS server volumes and removable media (`tarwin/trfs/server-volumes`) — `trfs/ServerVolumes.swift`.
+        """#)
+
+        DocText(#"""
+        TRFS validation and scale evidence (`tarwin/trfs/validation`) — `trfs/Validation.swift`.
+        """#)
+
+        DocText("Reference virtual machine monitor").docHeading(2).tocID("catalogue-tvmm")
+
+        DocText(#"""
+        TVMM architecture (`tarwin/tvmm/architecture`) — `tvmm/TVMMArchitecture.swift`.
+        """#)
+
+        DocText(#"""
+        TVMM measured boot (`tarwin/tvmm/measured-boot`) — `tvmm/TVMMMeasuredBoot.swift`.
+        """#)
+
+        DocText(#"""
+        TVMM snapshots and migration state (`tarwin/tvmm/snapshots`) — `tvmm/TVMMSnapshots.swift`.
         """#)
 
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
@@ -101,11 +857,11 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        `docs/validation.md` — converted to `validation/ValidationGuide.swift` as page `tarwin/validation`. Conversion note: markdown tables are unfolded into per-row labelled text nodes because the DocKit core table surface is not yet landed; markdown links keep their visible labels in prose because the flat surface does not yet carry inline links.
+        `docs/validation.md` — converted to `validation/ValidationGuide.swift` as page `tarwin/validation`. Conversion note: markdown tables are unfolded into per-row labelled text nodes because the DocKit core table surface is not yet landed; markdown links keep their visible labels and parenthesized targets in prose because the flat surface does not yet carry inline links.
         """#)
 
         DocText(#"""
-        `conformance/README.md` — converted to `validation/AcceptanceConformance.swift` as page `tarwin/validation/acceptance`. Conversion note: command examples and machine-readable row formats are code nodes, tables are unfolded into labelled rows and the visible text of links is preserved without markdown target syntax.
+        `conformance/README.md` — converted to `validation/AcceptanceConformance.swift` as page `tarwin/validation/acceptance`. Conversion note: command examples and machine-readable row formats are code nodes, tables are unfolded into labelled rows and the visible text of links is preserved with parenthesized targets.
         """#)
 
         DocText(#"""
@@ -137,19 +893,19 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — converted to `package-owned/ReleasePackaging.swift` as page `tarwin/release-packaging`. Conversion note: command blocks are code nodes, bullets remain explicit flat text and the library inventory is preserved in full rather than compressed into a summary.
+        `packaging/README.md` — converted twice and intentionally reconciled rather than deduplicated by dropping either lane. `package-owned/ReleasePackaging.swift` is this lane's exact full-fidelity operator conversion at page `tarwin/release-packaging`; the landed `packaging` shard presents the same source as the subsystem-oriented pages `tarwin/packaging`, `tarwin/packaging/mirror-distribution`, `tarwin/packaging/release-artifacts` and `tarwin/packaging/operations`. Conversion note: in the exact operator conversion command blocks are code nodes, bullets remain explicit flat text and the library inventory is preserved in full rather than compressed into a summary.
         """#)
 
         DocText(#"""
-        `docs/coverage.md` — pending. The requirement-by-requirement evidence ledger.
+        `docs/coverage.md` — converted into the `coverage` shard. `CoverageLedger.swift` carries the opening ledger, `EvidenceAndOpenGates.swift` the closing evidence caveats and open gates, and the sequence shards carry the intermediate requirement-by-requirement rows contiguously through the source file; tables and source links remain flattened under the current DocKit core surface.
         """#)
 
         DocText(#"""
-        `docs/decisions.md` — pending. The implementation decision ledger.
+        `docs/decisions.md` — converted into the `decisions` shard. `TarwinImplementationDecisionLedger.swift` and `TesseraImplementationDecisionLog.swift` carry the ledger context and conversion shape; every row is an additive page below an identifier-prefix shard so later ledger additions do not rewrite a monolithic index.
         """#)
 
         DocText(#"""
-        `docs/spec-audit.md` — pending. The rolling audit of landed implementation evidence against the specification.
+        `docs/spec-audit.md` — in progress. The foundation and systems shards cover the normative ledger sections §1–§35; the historical fold narrative before the ledger and the trailing boundary-protocol, specification-correction and open-question appendices are not yet fully represented in the shard, so the source is not marked converted.
         """#)
 
         DocText(#"""

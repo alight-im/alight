@@ -22,14 +22,14 @@
  * tarboot admits, has it.
  *
  * The machine is QEMU's q35: low physical memory and device windows inside
- * RECOVERY_PHYSICAL_GIGS GiB (16 unless the build says otherwise), the ISA
+ * RECOVERY_PHYSICAL_GIGS GiB (32 unless the build says otherwise), the ISA
  * serial port at 0x3f8, and the chipset reset-control port for restart.
  */
 
 .equ PAGE, 0x1000
 .equ PAGE_SHIFT, 12
 #ifndef RECOVERY_PHYSICAL_GIGS
-#define RECOVERY_PHYSICAL_GIGS 16
+#define RECOVERY_PHYSICAL_GIGS 32
 #endif
 
 .equ PTE_PRESENT, 0x01

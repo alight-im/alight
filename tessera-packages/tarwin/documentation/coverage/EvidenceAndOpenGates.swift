@@ -26,10 +26,10 @@ enum TarwinCoverageEvidenceAndOpenGates {
         `sh conformance/check-gpu-guest.sh` boots the conformance guest on the aarch64, x64 and rv64 QEMU machines and runs the §22 GPU cases there (memory charging, the device-local aperture, fences, address spaces, the user-mode queue pair, presentation deadlines) and the KMetal driver contract presenting through the paravirtual GPU, with waiters, the queue's device end and the paravirtual GPU's device model on processors of their own. This is emulator evidence with no address space and no GPU hardware. The same script then runs `gpu.doorbell-revocation` on all three machines: the image (at EL2, in HS-mode on a hart whose hypervisor extension the plan turns on, or as the host of an SVM guest on an emulated processor with nested paging) runs a kernel (EL1, VS-mode, CPL 0) and a client (EL0, VU-mode, CPL 3) under a second-stage translation that leaves the doorbell page unbacked and gives each access to the paravirtual GPU's doorbell model. The client's stores complete as one coalesced edge, its load and its fetch come back to the kernel as faults, and after the slot's grant record revokes the mapping a store faults in the client's own translation and reaches no device (decisions GP-046, GP-057, GP-058). The x64 run is QEMU's emulation of SVM, not a hardware one, and there is no Intel VMX case.
         """#)
 
-        DocText("Hosted QEMU evidence matrix").docHeading(2).tocID("hosted-qemu-evidence-matrix")
+        DocText("Hosted QEMU (arm64, x64, rv64)").docHeading(2).tocID("hosted-qemu-arm64-x64-rv64")
 
         DocText(#"""
-        The source table is unfolded below. Each row preserves its device cell and the two source columns exactly as the labelled fields `Demonstrated` and `Still unverified`.
+        The source table is unfolded below. Its columns are `Hosted QEMU (arm64, x64, rv64)`, `Demonstrated` and `Still unverified`. Each device cell is a heading and preserves the two evidence columns exactly as labelled fields.
         """#)
 
         DocText("[virtio-net](../drivers/virtio/README.md)").docHeading(3).tocID("hosted-qemu-virtio-net")

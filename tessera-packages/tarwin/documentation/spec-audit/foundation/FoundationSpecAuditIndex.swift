@@ -10,6 +10,20 @@ enum FoundationSpecAuditIndex {
         This index covers the foundation sections of the rolling specification audit: implementation rules and terminology, architecture, hardware admission, boot and image loading, the Swift kernel profile, objects and system calls, processes and scheduling, memory, synchronisation, inter-process communication, time, interrupts, exceptions and traps. Each page preserves the source ledger entry order, hard-wrapped evidence lines, list nesting, mechanism or partial-mechanism status, evidence citations and every unresolved gap.
         """#)
 
+        DocText("Conversion contract").docHeading(1).tocID("conversion-contract")
+
+        DocText(#"""
+        Each of §1–§18 is one page. The page title carries the source section title and status; a separate leading status node keeps that state visible before the fidelity note. The ledger body then follows in source order. No requirement audit, mechanism assessment, partial-mechanism assessment, evidence citation or unresolved gap is summarised, reordered or omitted.
+        """#)
+
+        DocText(#"""
+        The conversion invariant is line exact after the flat-DocKit transformations documented on every page: markdown emphasis delimiters are removed, markdown links are flattened to their visible label and target in prose, top-level dash list markers become `•`, first-level nested markers become `◦` and deeper nested markers become `▪`. Hard-wrapped evidence lines and indentation are retained inside the nodes; blank markdown lines remain layout separators rather than content.
+        """#)
+
+        DocText(#"""
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all eighteen pages, and every page parses as Swift. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        """#)
+
         DocText("Audit pages").docHeading(1).tocID("audit-pages")
 
         DocText(#"""

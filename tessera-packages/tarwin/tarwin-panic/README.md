@@ -23,7 +23,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts with panic records gated by `validatePanicRecordEvidence`, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
 | Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64, x64 and rv64 machines against `tarwin-recover` (PN-057, PN-066). |
-| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64, x64 and rv64, the boot information decoded and the recovery slot required, the runs that have `tarboot` verify the set and enter it on emulated aarch64 and rv64 machines (PN-059, PN-060), and the x64 entry's kernel-image build (PN-067). |
+| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64, x64 and rv64, the boot information decoded and the recovery slot required, the runs that have `tarboot` verify the set and enter it on emulated aarch64 and rv64 machines (PN-059, PN-060), the x64 kernel-image build and entry (PN-067) and the q35 UEFI recovery-chain harness (PN-076). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
 
 ## Boundaries
@@ -413,12 +413,14 @@ element and, on the host, model diagnostic sources. In the probe the slots
 are ranges of the machine's RAM, not a storage device. The recovery boot
 set (`recovery/RecoveryBootSet`, PN-059) has been verified and entered by
 `tarboot` on emulated aarch64 and rv64 only, from memory the harness loaded
-it into, not from a recovery partition; there is no x64 entry for it (x64
-boots through UEFI, and `tarboot`'s SoC payload has no x64 build), and its
-device parts are the probe's models. `tarboot` hands over no panic record
-address (boot information offset 208 is zero and no map entry has the
-panic-record type), so on that path the previous kernel's record is found
-only by the bare probe, whose harness states it. `RecoveryLink` is implemented for a serial port only
+it into, not from a recovery partition; the x64 chain now has its kernel entry and a q35 UEFI harness
+(`run-uefi.sh`, PN-076), but that harness still needs a host with the EDK
+II/Secure Boot/QEMU equipment named below and its evidence is emulator
+evidence. Its device parts remain the probe's models. On the aarch64 and
+rv64 SoC boot-set path `tarboot` hands over no panic record address (boot
+information offset 208 is zero and no map entry has the panic-record type);
+the x64 UEFI harness seeds canonical evidence at the region tarboot itself
+reserves, while the bare probe's harness states one directly. `RecoveryLink` is implemented for a serial port only
 (`SerialRecoveryLink`, PN-056), polled, on QEMU's PL011 and 16550, whose
 lines lose and damage nothing and have no speed: damage, overrun and a
 real baud rate have been met only by the host tests' models. There is no
@@ -488,7 +490,8 @@ hosted machine.
 `record/` for the record module.
 `swift test --filter TarwinPanicFaultsTests`, `check-embedded.sh` and
 `check-kernel-profile.sh` in `faults/` for the kernel-fault module.
-`swift test --filter TarwinPanicRecoveryTests` and
+`swift test --filter TarwinPanicRecoveryTests` (including
+`RecoveryMemoryDeviceTests` for the memory-map device acceptance rule) and
 `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
 operations; `recovery/check-kernel-profile.sh` runs the §8.1 kernel-profile
 checker over the recovery program and every kernel module it joins (the
@@ -508,3 +511,28 @@ through `tarboot` on `aarch64` (the default) or `rv64` (it needs
 with SBI firmware `tarboot` accepts, `TARBOOT_SBI` naming another; `swtpm`,
 `python3` and an OpenSSL that signs ML-DSA-65; `QEMU` and `OPENSSL` name
 other binaries, `RECOVERY_SET_WORK` a directory to build in and keep).
+
+`recovery/RecoveryBootSet/run-uefi.sh` is the x64 UEFI chain (PN-076). It
+builds the same recovery kernel for x64, signs it both as the negative
+slot-A set and as `BOOT-RECOVERY`, puts the latter on a second NVMe recovery
+volume, and boots QEMU q35 through EDK II secure pflash, Secure Boot, the
+platform stand-in, tarboot and TPM state. The machine's serial port is a
+Unix stream socket with a QEMU logfile, the recovery device is a 1 GiB
+NVDIMM memory-backend file and tarboot's recovery decision is produced by
+monitor-injected Ctrl-R rather than by editing the boot chain. A separate
+seeding boot of the ordinary test kernel establishes the UEFI panic-record
+region; because guest RAM is itself a memory-backend file, the harness can
+write canonical `tarwin-recovery-bench` panic evidence at that exact region
+while the machine is off and reboot with the same variable store. The
+positive phase then checks status, byte-for-byte panic export, slot repair
+and restoration, credentialed erase, reinstall of the erased device, restart and the
+post-mortem device contents; the negative phase checks that the same kernel as slot A never
+serves. x64 `Entry.S` maps 32 GiB of physical address space because q35
+places high RAM and the NVDIMM above the low-memory hole; `x64/Machine.swift`
+discovers the NVDIMM as reserved write-back memory anywhere in that mapped
+span rather than assuming it lies below 4 GiB. The UEFI run needs
+`EDK2_CODE`, `EDK2_VARS`, `SECURE_BOOT_KEY` and `SECURE_BOOT_CERT` in the
+environment in addition to qemu-system-x86_64, swtpm, mtools, python3 and
+sbsign. It is harness evidence on an emulator, not physical-hardware
+acceptance, and the seeded record is not proof that a production kernel
+wrote one.

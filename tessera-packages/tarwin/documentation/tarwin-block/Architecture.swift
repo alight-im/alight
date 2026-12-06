@@ -17,7 +17,7 @@ enum TarwinBlockArchitecture {
         """#)
 
         DocText(#"""
-        `TarwinBlock` is the kernel composition surface. `BlockQueue` accepts validated commands into caller-pinned pending-operation storage, publishes them into a caller-pinned data ring, orders them by urgency and device constraints, validates exact completions and survives driver restart by replaying still-outstanding operations in their original acceptance order. `BlockPortQueue` is the same scheduler contract with completion delivery through IPC ports. `BlockDeviceControl` is the control-plane projection of registered devices: it authenticates the serving driver instance, stores exact registration and health evidence, rejects replacement shape changes and removes the device identity when media leaves.
+        `TarwinBlock` is the kernel composition surface. `BlockQueue` accepts validated commands into caller-pinned pending-operation storage, publishes them into a caller-pinned data ring, orders them by urgency and device constraints, validates exact completions and survives driver restart by replaying still-outstanding operations in their original acceptance order. `PortBlockQueue` is the same scheduler contract with completion delivery through IPC ports. `BlockDeviceControl` is the control-plane projection of registered devices: it binds the serving driver instance, stores exact registration and health evidence, rejects replacement shape changes and removes the device identity when media leaves.
         """#)
 
         DocText(#"""

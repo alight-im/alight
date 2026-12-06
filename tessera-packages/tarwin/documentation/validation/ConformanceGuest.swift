@@ -9,7 +9,7 @@ import DocKit
 enum ConformanceGuest {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        The image the QEMU-suite executor (`tarwin-qemu-suite-adapter`) boots with `-kernel`. It is Embedded Swift linked with the kernel packages themselves, for aarch64, x64 and rv64, and it implements the guest half of the `tarwin-qemu-suite` contract described in the conformance README: it reads the collection, plan and definitions from firmware configuration, runs the planned cases it implements in plan order, writes the framed transcript to the first serial port and powers the machine off.
+        The image the QEMU-suite executor (`tarwin-qemu-suite-adapter`) boots with `-kernel`. It is Embedded Swift linked with the kernel packages themselves, for aarch64, x64 and rv64, and it implements the guest half of the `tarwin-qemu-suite` contract described in the conformance README (`../README.md`): it reads the collection, plan and definitions from firmware configuration, runs the planned cases it implements in plan order, writes the framed transcript to the first serial port and powers the machine off.
         """#)
 
         DocCode(#"""

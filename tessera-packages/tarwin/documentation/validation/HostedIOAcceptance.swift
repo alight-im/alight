@@ -23,7 +23,7 @@ enum HostedIOAcceptance {
         DocText("Signed application trial").docHeading(1).tocID("signed-application-trial")
 
         DocText(#"""
-        Use the real Tarwin-target LibTessera image and H1's verified launch path; do not relink as Mach-O, use a test kernel or pass an always-allow verifier. Build the real LibTessera client as a finalized `aarch64.base` ET_DYN with compiler note 6 and the wire format's note 7 app/executable bytes `00 00`. Its entry is `_tarwin_process_start` with one bootstrap-channel handle. From this directory:
+        Use the real Tarwin-target LibTessera image and H1's verified launch path; do not relink as Mach-O, use a test kernel or pass an always-allow verifier. Build the real LibTessera client as a finalized `aarch64.base` ET_DYN with compiler note 6 and the wire format (`../../tarwin-loader/IMAGE-WIRE.md`)'s note 7 app/executable bytes `00 00`. Its entry is `_tarwin_process_start` with one bootstrap-channel handle. From this directory:
         """#)
 
         DocCode(#"""

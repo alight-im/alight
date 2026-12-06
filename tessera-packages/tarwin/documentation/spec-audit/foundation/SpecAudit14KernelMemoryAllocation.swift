@@ -7,8 +7,10 @@ import DocKit
 @DocPage(title: "§14 Kernel memory allocation — Partial", path: "tarwin/spec-audit/foundation/14-kernel-memory-allocation")
 enum SpecAudit14KernelMemoryAllocation {
     static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Status: Partial")
+
         DocText(#"""
-        Status: Partial. This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
         """#)
 
         DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")

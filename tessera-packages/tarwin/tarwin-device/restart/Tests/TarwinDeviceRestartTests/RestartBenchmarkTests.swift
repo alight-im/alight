@@ -1,5 +1,6 @@
 import Foundation
 import TarwinDevice
+import TarwinDeviceKit
 import TarwinDeviceRestart
 import XCTest
 
@@ -130,6 +131,58 @@ final class RestartBenchmarkTests: XCTestCase {
     print("DriverRestartOrchestratorTable process event: \(small) ns beside 16, \(large) ns beside 8192")
     XCTAssertLessThan(large, small * 4)
   }
+
+  private func measureShellBatch(stepCount: Int) -> Double {
+    let capabilities = RestartShellBenchmarkCapabilities()
+    let executor = DriverRestartShellExecutor(capabilities: capabilities)
+    var batch = DriverRestartShellBatch()
+    batch.timerUpdate.scheduled.reserveCapacity(stepCount)
+    batch.steps.reserveCapacity(stepCount)
+    for index in 0..<stepCount {
+      let node = UInt64(index + 1)
+      batch.timerUpdate.scheduled.append(
+        DriverRestartTimer(node: node, deadline: 1_000, generation: node))
+      batch.steps.append(.immediate(.scheduleReplacement(node: node, afterMilliseconds: 10)))
+    }
+    // Keep the total number of executed steps similar across populations, so
+    // the comparison is cost per step rather than machine noise dominated by
+    // batch construction or test harness scaling.
+    let rounds = max(1, 16_384 / stepCount)
+    let batches = 12
+    var best = UInt64.max
+    for _ in 0..<batches {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds { executor.execute(batch) }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    return Double(best) / Double(rounds) / Double(stepCount)
+  }
+
+  func testShellBatchExecutionIsLinearInFanOut() {
+    _ = measureShellBatch(stepCount: 64)
+    let small = measureShellBatch(stepCount: 64)
+    let large = measureShellBatch(stepCount: 8_192)
+    print("DriverRestartShellExecutor batch step: \(small) ns at 64, \(large) ns at 8192")
+    XCTAssertLessThan(large, small * 4)
+  }
+}
+
+private final class RestartShellBenchmarkCapabilities: RestartShellCapabilities, @unchecked Sendable {
+  func declareKernelFailure(group: UInt64, lease: GroupLease, failure: DriverFailure) {}
+  func terminateProcess(_ lease: GroupLease) {}
+  func withdrawLease(_ lease: GroupLease) {}
+  func invokeContainment(
+    token: RestartContainmentToken, lease: GroupLease, cause: DriverRestartTrigger
+  ) {}
+  func replacementScheduled(node: UInt64, afterMilliseconds: UInt64) {}
+  func abandonKernelRestart(group: UInt64) {}
+  func markFailed(node: UInt64, group: UInt64) {}
+  func completeOperationsDeviceRemoved(group: UInt64) {}
+  func serviceRestored(_ completion: DriverRestartCompletion) {}
+  func zeroRestartState(token: RestartZeroingToken, memory: MemoryObjectHandle) {}
+  func startReplacement(_ request: RestartReplacementRequest) {}
+  func armReplacementTimer(_ timer: DriverRestartTimer) {}
+  func disarmReplacementTimer(node: UInt64) {}
 }
 
 private extension Result {

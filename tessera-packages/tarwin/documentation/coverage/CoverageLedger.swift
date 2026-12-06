@@ -17,7 +17,7 @@ enum TarwinCoverageLedger {
         DocText("Requirement-by-requirement status").docHeading(1).tocID("requirements")
 
         DocText(#"""
-        The source milestone table is unfolded below. Each requirement preserves its two source columns exactly as the labelled fields `Available evidence` and `Required before marking implemented`; no row is marked implemented by this conversion.
+        The source milestone table is unfolded below. Its columns are `Requirement`, `Available evidence` and `Required before marking implemented`. Each requirement cell is a heading and preserves the two evidence columns exactly as labelled fields; no row is marked implemented by this conversion.
         """#)
 
         DocText("§§1–4 scope, goals and trust boundaries").docHeading(2).tocID("1-4-scope-goals-and-trust-boundaries")
@@ -194,6 +194,10 @@ enum TarwinCoverageLedger {
 
         DocText(#"""
         Each landed evidence supplement is a separate DocKit page so sequence updates remain small and parallel lanes do not rewrite one large ledger. The supplement pages appear below in the same newest-first order as the markdown source.
+        """#)
+
+        DocText(#"""
+        `tarwin/coverage/conversion-integrity` records the transformation contract, exactness invariants and source-line provenance for auditing this conversion when later evidence lands.
         """#)
 
         DocText(#"""

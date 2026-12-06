@@ -1,4 +1,5 @@
 import TarwinBlockWire
+import TarwinIPC
 
 /// One caller-pinned slot of the block device control directory. A slot with
 /// `device == 0` is empty; its `next` link is then the empty-slot chain.
@@ -37,6 +38,10 @@ public enum BlockDeviceControlRejection: Equatable {
   /// generation. Reports of a new instance are admitted once because the
   /// instance itself authenticates the generation boundary.
   case staleHealth
+  /// A control ring record was not a strictly valid record of the kind the
+  /// operation requires. The directory never coerces a data-ring operation or
+  /// a partially valid control record into device evidence.
+  case malformedRecord
 }
 
 /// Fixed-capacity kernel control-plane projection of registered block
@@ -164,6 +169,20 @@ public struct BlockDeviceControl: ~Copyable {
     return nil
   }
 
+  /// Strictly decode and admit one registration control record. This is the
+  /// wire boundary of `register`; a record that is valid health, a data-ring
+  /// operation or malformed control evidence is refused rather than being
+  /// interpreted through the wrong shape.
+  @discardableResult
+  public mutating func register(
+    device: UInt64, driver: UInt64, record: borrowing RingRecord
+  ) -> BlockDeviceControlRejection? {
+    guard let control = BlockControlRecord(record: record),
+      case .registration(let registration) = control
+    else { return .malformedRecord }
+    return register(device: device, driver: driver, registration: registration)
+  }
+
   /// Replace the serving instance after a driver restart. The device must be
   /// live, the replacement must be a different nonzero instance, and the
   /// declared registration must equal the shape the outstanding scheduler
@@ -180,6 +199,18 @@ public struct BlockDeviceControl: ~Copyable {
     slots[index].driver = driver
     slots[index].healthDriver = 0
     return nil
+  }
+
+  /// Strictly decode and admit a replacement registration control record.
+  /// The same exact-shape rule applies as to the typed `replace` operation.
+  @discardableResult
+  public mutating func replace(
+    device: UInt64, driver: UInt64, record: borrowing RingRecord
+  ) -> BlockDeviceControlRejection? {
+    guard let control = BlockControlRecord(record: record),
+      case .registration(let registration) = control
+    else { return .malformedRecord }
+    return replace(device: device, driver: driver, registration: registration)
   }
 
   /// Admit one health report from the current driver instance. Reports from
@@ -199,6 +230,39 @@ public struct BlockDeviceControl: ~Copyable {
     slots[index].health = health
     slots[index].healthDriver = driver
     return nil
+  }
+
+  /// Strictly decode and admit one health control record. A registration on
+  /// this path is malformed use of the control plane, not evidence of current
+  /// health merely because both records share the family endpoint.
+  @discardableResult
+  public mutating func reportHealth(
+    device: UInt64, driver: UInt64, record: borrowing RingRecord
+  ) -> BlockDeviceControlRejection? {
+    guard let control = BlockControlRecord(record: record),
+      case .health(let health) = control
+    else { return .malformedRecord }
+    return reportHealth(device: device, driver: driver, health: health)
+  }
+
+  /// Construct a scheduler directly from the live registration of `device`.
+  /// This keeps queue count, per-queue depth and immutable media geometry on
+  /// one control-plane fact rather than letting the scheduler composition
+  /// transcribe them. The caller still owns the fixed pending-operation slab.
+  public func makeQueue(
+    for device: UInt64, pendingLimit: Int, slots: UnsafeMutableBufferPointer<BlockSlot>
+  ) -> BlockQueue? {
+    guard let registration = self.registration(for: device) else { return nil }
+    return registration.makeQueue(pendingLimit: pendingLimit, slots: slots)
+  }
+
+  /// Construct a port-backed scheduler directly from the live registration
+  /// of `device`, under the same no-transcription rule as `makeQueue`.
+  public func makePortQueue(
+    for device: UInt64, slots: UnsafeMutableBufferPointer<BlockSlot>
+  ) -> PortBlockQueue? {
+    guard let registration = self.registration(for: device) else { return nil }
+    return registration.makePortQueue(slots: slots)
   }
 
   /// Remove exactly the live device registration. Scheduler terminal removal
