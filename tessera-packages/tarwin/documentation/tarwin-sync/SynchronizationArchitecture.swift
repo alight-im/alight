@@ -33,6 +33,10 @@ enum SynchronizationArchitecture {
         """#)
 
         DocText(#"""
+        `KernelRwLock.downgradeWrite` is the atomic write-to-read conversion edge. It never passes through an unlocked state in which another writer can overtake the converting thread: writer ownership becomes active reader ownership inside the same state gate and the thread later releases with `unlockRead`. If no writer is queued, already queued readers that fit in fixed owner storage join the same batch in FIFO order. If a writer is queued, writer preference still blocks those readers until the downgraded owner and every other active reader release. Inheritance publication is recomputed and emitted inside the conversion gate before any wake evidence, so the scheduler never has to infer which owners a waiting thread now blocks.
+        """#)
+
+        DocText(#"""
         `KernelSeqLock` is the publication primitive for read-mostly data. Writers hold the write side exclusively and bracket publication with odd/even sequence values. Readers copy payload between two sequence samples and retry if the sequence changed or was odd. `KernelBoundedSeqLock` in the advanced package adds the caller-selected retry bound and locked fallback so a reader cannot starve indefinitely behind a stream of writers.
         """#)
 

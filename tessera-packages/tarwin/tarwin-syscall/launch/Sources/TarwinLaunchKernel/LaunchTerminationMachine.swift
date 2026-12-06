@@ -17,7 +17,7 @@ import TarwinSyncCalls
 ///
 /// Every other operation is the base machine's operation, unchanged. When
 /// the task space reports that a process has terminated, the wrapper first
-/// runs the launch space's ownership-arbitrated cancellation scan. Queued
+/// runs the launch space's ownership-arbitrated cancellation walk. Queued
 /// startup capabilities close, outstanding completions receive `Cancelled`
 /// when the port can still take them, and the records' parent references go
 /// back before the base machine releases the process's address space. A
@@ -79,13 +79,13 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
   public func park(_ ticket: SleepTicket) -> WaitEnd { base.park(ticket) }
 
   @_semantics("tarwin.context.any")
-  public func destroy(_ header: UnsafePointer<ObjectHeader>) { base.destroy(header) }
+  public func destroy(_ header: UnsafePointer<ObjectHeader>) { unsafe base.destroy(header) }
 
   public func objectInfo(
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
   ) -> ObjectInfoOutcome {
-    base.objectInfo(object, version: version, address: address, bytesAvailable: bytesAvailable)
+    unsafe base.objectInfo(object, version: version, address: address, bytesAvailable: bytesAvailable)
   }
 
   @_semantics("tarwin.context.any")
@@ -100,22 +100,24 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
 
   @_semantics("tarwin.context.any")
   public func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
-    base.signalsChanged(object)
+    unsafe base.signalsChanged(object)
   }
 
   @_semantics("tarwin.context.any")
-  public func kick(process: UnsafeMutablePointer<ProcessCallState>) { base.kick(process: process) }
+  public func kick(process: UnsafeMutablePointer<ProcessCallState>) {
+    unsafe base.kick(process: process)
+  }
 
   @_semantics("tarwin.context.any")
   public func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-    base.stop(thread: thread, of: process)
+    unsafe base.stop(thread: thread, of: process)
   }
 
   public func exitCurrentThread(code: Int64) { base.exitCurrentThread(code: code) }
 
   /// Settle the process's unanswered launches before the base machine tears
   /// down what the process owned. `terminated` is called once, after handle
-  /// draining and outside the process and job-tree locks, so the scan can
+  /// draining and outside the process and job-tree locks, so the walk can
   /// retire object references and finish port reservations through the same
   /// kernel interfaces a system call uses. It still must not sleep.
   // Invariant: The launch context is made over this machine value itself, so
@@ -127,24 +129,24 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
     var launch = unsafe KernelLaunchContext(
       calls: KernelCallContext(space: space, process: process, machine: self),
       tasks: tasks, launches: launches)
-    _ = unsafe launch.cancelLaunches(ofParent: process.pointee.header)
-    base.terminated(process: process)
+    _ = unsafe launch.cancelLaunches(of: process)
+    unsafe base.terminated(process: process)
   }
 
   public func prepareThread(
     _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadPreparation {
-    base.prepareThread(thread, launch: launch, of: process)
+    unsafe base.prepareThread(thread, launch: launch, of: process)
   }
 
   public func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-    base.discardThread(thread, of: process)
+    unsafe base.discardThread(thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
   public func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-    base.started(thread: thread, of: process)
+    unsafe base.started(thread: thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
@@ -152,14 +154,14 @@ public struct LaunchTerminationMachine<Base: LaunchCallMachine>: LaunchCallMachi
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult {
-    base.apply(policy, toThread: thread, of: process)
+    unsafe base.apply(policy, toThread: thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
   public func ports() -> Ports { base.ports() }
 
   public func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
-    base.permitsLaunch(of: process)
+    unsafe base.permitsLaunch(of: process)
   }
 
   public func launchRequested() { base.launchRequested() }

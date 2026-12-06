@@ -60,6 +60,20 @@ public struct ProcessCallState: ~Copyable {
   /// The `Process.launch` requests of this process the Launcher has not
   /// answered yet (the launch space bounds them per process).
   public let pendingLaunches = Atomic<UInt32>(0)
+  /// Nonzero once process termination has claimed the right to win every
+  /// unanswered-launch publication race. The launch package writes it once
+  /// before walking `launchChainHead`; a concurrent `Launch.next` checks it
+  /// while publishing a requeue or taken transition, so a record that was
+  /// momentarily being delivered cannot re-enter a state nobody will cancel.
+  public let launchTermination = Atomic<UInt32>(0)
+  /// Head of the launch space's intrusive chain of this process's
+  /// unanswered launch records, or -1. The launch package owns the value;
+  /// it is read and written only under `KernelLaunchSpace.lock`, and the
+  /// process state is pinned task-space storage for as long as any record
+  /// can reference it. Keeping the head beside the process makes termination
+  /// a direct walk of this process's records, with no table sized by the
+  /// process pool and no scan of other parents' launches.
+  public var launchChainHead = -1
 
   // Invariant: `tasks` is the pinned task space that makes this process and
   // outlives it; the header is the pinned one the execution was made for.

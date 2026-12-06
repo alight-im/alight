@@ -33,6 +33,11 @@ final class Host {
   var unentitled: Set<UInt64> = []
   var requestsAnnounced = 0
   var clock: UInt64 = 1000
+  /// Test-only concurrency edge: terminate this process from inside the
+  /// next user-memory store, reproducing the interleaving in which the
+  /// termination walk passes a launch record while `Launch.next` owns it in
+  /// the delivering state.
+  var terminateOnWrite: UnsafeMutablePointer<ProcessCallState>?
   private var storage: [UnsafeMutableRawPointer] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -173,6 +178,10 @@ final class Host {
     func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
       guard let at = index(address, 1) else { return false }
       host.user.storeBytes(of: value, toByteOffset: at, as: UInt8.self)
+      if let process = host.terminateOnWrite {
+        host.terminateOnWrite = nil
+        host.end(process)
+      }
       return true
     }
     func loadUserWord(from address: UInt64) -> UInt64? {
@@ -181,6 +190,10 @@ final class Host {
     func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool {
       guard let at = index(address, 8) else { return false }
       host.user.storeBytes(of: value, toByteOffset: at, as: UInt64.self)
+      if let process = host.terminateOnWrite {
+        host.terminateOnWrite = nil
+        host.end(process)
+      }
       return true
     }
   }

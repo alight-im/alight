@@ -58,6 +58,12 @@ enum AdvancedBlocking {
         The full wait outcome is deliberately two-dimensional. `.complete` means the condition wait was resolved and the caller owns the mutex again, whether the wait outcome was signal, timeout or cancellation. `.reacquireFailed` means the condition ticket was already resolved exactly once but mutex reacquisition did not produce ownership; the carried acquisition evidence distinguishes timeout, cancellation, full fixed storage and invalid use. This prevents a convenience composition from silently converting a lockless thread into one that believes it owns the mutex. `waitBlockingUntil` evaluates its predicate only with mutex ownership: before release, or after each successful reacquisition.
         """#)
 
+        DocText("Continuous ownership conversion").docHeading(1).tocID("ownership-conversion")
+
+        DocText(#"""
+        `downgradeWriteBlocking` is deliberately not a parking operation. The converting owner remains continuously owned while `KernelRwLock` changes exclusive ownership into shared ownership inside one gate; the adapter only forwards recomputed inheritance publications and same-edge reader wake evidence. A queued writer keeps writer preference across that conversion, so readers behind it do not receive an unfair early batch merely because the converting owner became shared.
+        """#)
+
         DocText("Frozen wake snapshots").docHeading(1).tocID("frozen-wake-snapshots")
 
         DocText(#"""

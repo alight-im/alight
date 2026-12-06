@@ -68,7 +68,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 254 non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, and the additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 257 non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, and the additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -745,6 +745,14 @@ enum TarwinDocumentationIndex {
         x64 counters, stop stacks and translation evidence (`tarwin/arch-x64/counters-stacks-evidence`) — `tarwin-arch-x64/X64CounterStacksEvidenceGuide.swift`.
         """#)
 
+        DocText(#"""
+        x64 confidential computing evidence (`tarwin/arch-x64/confidential-computing`) — `tarwin-arch-x64/X64ConfidentialComputingGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 virtualization activation (`tarwin/arch-x64/virtualization-activation`) — `tarwin-arch-x64/X64VirtualizationActivationGuide.swift`.
+        """#)
+
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
         DocText(#"""
@@ -1163,6 +1171,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         TVMM snapshots and migration state (`tarwin/tvmm/snapshots`) — `tvmm/TVMMSnapshots.swift`.
+        """#)
+
+        DocText(#"""
+        TVMM migration security (`tarwin/tvmm/migration-security`) — `tvmm/TVMMMigrationSecurity.swift`.
         """#)
 
         DocText(#"""

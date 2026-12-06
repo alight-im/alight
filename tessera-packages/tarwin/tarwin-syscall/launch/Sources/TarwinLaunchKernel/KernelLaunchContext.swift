@@ -108,20 +108,22 @@ public struct KernelLaunchContext<M: LaunchCallMachine> {
   /// End a record whose cells are empty and whose completion is settled:
   /// the parent may launch again and the record is free.
   // Invariant: The caller holds `record`. The parent's header carries the
-  // record's reference until it is released here, which keeps the process's
-  // state in place while its counter is written.
+  // record's reference until it is released here; `discard` therefore runs
+  // first, so unlinking the record cannot touch a process state whose last
+  // reference has already gone.
   mutating func finish(_ record: Int) {
-    if let parent = unsafe launches.pointee.records[record].parent {
-      if let state = unsafe tasks.pointee.process(of: parent) {
-        unsafe state.pointee.pendingLaunches.subtract(1, ordering: .relaxed)
-      }
-      unsafe launches.pointee.records[record].parent = nil
+    let parent = unsafe launches.pointee.records[record].parent
+    if let parent = unsafe parent, let state = unsafe tasks.pointee.process(of: parent) {
+      unsafe state.pointee.pendingLaunches.subtract(1, ordering: .relaxed)
+    }
+    unsafe launches.pointee.records[record].parent = nil
+    unsafe launches.pointee.records[record].count = 0
+    unsafe launches.pointee.discard(record)
+    if let parent = unsafe parent {
       calls.withRead { _, lifecycle in
         if unsafe parent.pointee.release() == .destroy { unsafe lifecycle.retire(parent) }
       }
     }
-    unsafe launches.pointee.records[record].count = 0
-    unsafe launches.pointee.discard(record)
   }
 
   /// Nil when `name` is a handle of the caller to an object of `kind` with
@@ -265,6 +267,7 @@ extension KernelLaunchContext: ProcessLaunchContext {
       return .outOfMemory
     }
     unsafe launches.pointee.records[record].parent = parent
+    unsafe launches.pointee.records[record].parentState = process
 
     let base = unsafe launches.pointee.base(record)
     var count = 0
@@ -356,35 +359,57 @@ extension KernelLaunchContext: ProcessLaunchContext {
       unsafe launches.pointee.records[record].name[index] = name[index]
     }
     unsafe launches.pointee.records[record].count = count + entries
-    unsafe launches.pointee.enqueue(record)
+    guard unsafe launches.pointee.enqueue(record) else {
+      // Termination claimed the parent while this submission was being
+      // built. Nothing was published to the Launcher, but the completion
+      // reservation still receives the operation's terminal cancellation.
+      dropCells(base, count + entries)
+      _ = answer(record, error: 26)
+      finish(record)
+      return .submitted
+    }
     machine.launchRequested()
     return .submitted
   }
 }
 
 extension KernelLaunchContext {
-  /// Cancel every unanswered launch whose parent object is `parent`, which
-  /// is terminating. Each request receives `Cancelled` when its completion
-  /// can still be delivered, its startup capabilities close as handles that
+  /// Cancel every unanswered launch of the terminating `process`. Each
+  /// request receives `Cancelled` when its completion can still be
+  /// delivered, its startup capabilities close as handles that
   /// never reached a child, its pending-launch count is repaid and its
   /// parent reference is released. Requests the Launcher has already taken
   /// carry no startup capabilities, but their reservations and parent
   /// references are settled the same way; a later `Launch.complete` for one
   /// of them is `NotFound` because cancellation won the ownership race.
   ///
-  /// The scan repeats because a record being delivered or answered is not
-  /// cancellation's to touch. Such a record is finished by the call that
-  /// owns it; every record cancellation can own is finished here before the
-  /// scan continues. The return is how many records this call itself
-  /// settled.
+  /// The walk visits only the terminating process's own unanswered chain.
+  /// A record being delivered or answered is not cancellation's to touch;
+  /// such a record is finished by the call that owns it. Every record
+  /// cancellation can own is finished here before the walk continues, so the
+  /// cost is the parent's unanswered operations and never grows with launch
+  /// traffic belonging to other processes. The return is how many records
+  /// this call itself settled.
   // Invariant: `cancelOne` makes this call the record's sole owner. A queued
   // record still owns `count` grants, moved out and dropped exactly once; a
   // taken record's grants already moved to the Launcher. `answer` consumes
   // the reservation at most once and `finish` releases the parent reference
   // exactly once.
-  public mutating func cancelLaunches(ofParent parent: UnsafePointer<ObjectHeader>) -> Int {
+  public mutating func cancelLaunches(
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> Int {
+    let parent = unsafe process.pointee.header
+    // Publish termination before the walk. A record momentarily owned by
+    // `Launch.next` checks this bit when it tries to re-enter the queue or
+    // the taken list, so the walk cannot pass it and then leave it published
+    // behind a dead parent. The termination edge already holds the pinned
+    // process state, so cancellation does not rediscover it through an object
+    // lookup that could only fail by violating the task space's invariant.
+    unsafe process.pointee.launchTermination.store(1, ordering: .releasing)
     var settled = 0
-    while let cancelled = unsafe launches.pointee.cancelOne(parent: parent) {
+    while let cancelled = unsafe launches.pointee.cancelOne(
+      parent: parent, state: process
+    ) {
       let record = cancelled.record
       if cancelled.queued {
         let base = unsafe launches.pointee.base(record)
@@ -437,7 +462,15 @@ extension KernelLaunchContext {
       return true
     }
     guard room else {
-      unsafe launches.pointee.enqueue(record, first: true)
+      if unsafe launches.pointee.enqueue(record, first: true) {
+        return failure(.tooManyHandles)
+      }
+      // Termination won while the request was being delivered. The grants
+      // never moved into the Launcher's full table, so close them with the
+      // rest of the cancelled launch instead of requeueing them forever.
+      dropCells(base, count)
+      _ = answer(record, error: 26)
+      finish(record)
       return failure(.tooManyHandles)
     }
 
@@ -479,7 +512,15 @@ extension KernelLaunchContext {
       finish(record)
       return failure(.invalidArgument)
     }
-    unsafe launches.pointee.delivered(record)
+    if unsafe !launches.pointee.delivered(record) {
+      // The bytes reached the Launcher but termination won the state
+      // publication race. The request's completion is therefore Cancelled
+      // and a later answer to its id is NotFound; the handle grants are
+      // already the Launcher's table entries and were closed above if the
+      // bytes could not be written.
+      _ = answer(record, error: 26)
+      finish(record)
+    }
     return CallResult(first: UInt64(128 + count * 16))
   }
 
@@ -550,8 +591,13 @@ extension KernelLaunchContext {
       }
     }
     guard case .allowed = moved else {
-      // Nothing moved: the request is still the Launcher's to answer.
-      unsafe launches.pointee.delivered(record)
+      // Nothing moved. Normally the request is still the Launcher's to
+      // answer; if termination won the publication race, settle it instead
+      // of putting it back into the taken list behind a dead parent.
+      if unsafe !launches.pointee.delivered(record) {
+        _ = answer(record, error: 26)
+        finish(record)
+      }
       if case .accessDenied = moved { return failure(.accessDenied) }
       return failure(.invalidHandle)
     }
@@ -563,7 +609,10 @@ extension KernelLaunchContext {
       unsafe grants[base + 1].header.pointee.kind == TarwinKind.channel
     else {
       dropCells(base, 2)
-      unsafe launches.pointee.delivered(record)
+      if unsafe !launches.pointee.delivered(record) {
+        _ = answer(record, error: 26)
+        finish(record)
+      }
       return failure(.wrongType)
     }
     let child = unsafe grants[base].header.pointee.koid

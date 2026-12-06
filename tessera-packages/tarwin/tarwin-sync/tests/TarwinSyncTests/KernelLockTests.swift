@@ -632,6 +632,193 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  /// Downgrade is an ownership conversion rather than an unlock/relock pair:
+  /// a waiting writer still has preference, the converting thread becomes
+  /// directly unreadable as a writer and readable as a shared owner, and the
+  /// highest queued donation is republished against that exact owner shape.
+  func testRwDowngradePreservesOwnershipAndWriterPreference() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
+      var writerTicket: RwTicket?
+      var readerTicket: RwTicket?
+      guard case .queued(let queuedWriter) = lock.writeLock(
+        thread: 2, context: 202, precedence: 7),
+        case .queued(let queuedReader) = lock.readLock(
+          thread: 3, context: 303, precedence: 9)
+      else { return XCTFail("waiters did not queue") }
+      writerTicket = queuedWriter
+      readerTicket = queuedReader
+
+      var wakes: [RwWake] = []
+      var publications: [RwOwnerState] = []
+      XCTAssertEqual(
+        lock.downgradeWrite(
+          thread: 1,
+          wake: { wakes.append($0) },
+          publishInheritance: { publications.append($0) }),
+        .downgraded)
+      XCTAssertTrue(wakes.isEmpty)
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 303, inheritedPrecedence: 9)
+      ])
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .invalid)
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .invalid)
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .invalid)
+      XCTAssertEqual(
+        lock.ownerState(thread: 1),
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 303, inheritedPrecedence: 9))
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(
+          kind: .write, thread: 2, context: 202,
+          inheritedContext: 303, inheritedPrecedence: 9)
+      ])
+      XCTAssertFalse(lock.cancel(writerTicket!))
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockWrite(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(
+          kind: .read, thread: 3, context: 303,
+          inheritedContext: 303, inheritedPrecedence: 9)
+      ])
+      XCTAssertFalse(lock.cancel(readerTicket!))
+      XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
+    }
+  }
+
+  /// With no writer waiting, downgrade atomically admits the existing reader
+  /// batch. Fixed active-owner storage is exact: the downgraded owner consumes
+  /// one slot, so only the readers that fit become owners and the remaining
+  /// head of the reader FIFO keeps donating to the whole active batch.
+  func testRwDowngradeActivatesReaderBatchWithinFixedCapacity() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
+      guard case .queued = lock.readLock(thread: 2, context: 202, precedence: 5),
+        case .queued = lock.readLock(thread: 3, context: 303, precedence: 6),
+        case .queued = lock.readLock(thread: 4, context: 404, precedence: 8)
+      else { return XCTFail("readers did not queue behind writer") }
+
+      var events: [String] = []
+      var wakes: [RwWake] = []
+      var publications: [RwOwnerState] = []
+      XCTAssertEqual(
+        lock.downgradeWrite(
+          thread: 1,
+          wake: {
+            wakes.append($0)
+            events.append("wake\($0.thread)")
+          },
+          publishInheritance: {
+            publications.append($0)
+            events.append("publish\($0.thread)")
+          }),
+        .downgradedWithGrants)
+      XCTAssertEqual(events, ["publish1", "publish2", "wake2"])
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 404, inheritedPrecedence: 8),
+        RwOwnerState(
+          thread: 2, context: 202, basePrecedence: 5,
+          inheritedContext: 404, inheritedPrecedence: 8),
+      ])
+      XCTAssertEqual(wakes, [
+        RwWake(
+          kind: .read, thread: 2, context: 202,
+          inheritedContext: 404, inheritedPrecedence: 8)
+      ])
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes.map(\.thread), [3])
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes.map(\.thread), [4])
+      XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
+    }
+  }
+
+  /// Failed downgrades are non-destructive: a non-owner changes no writer
+  /// state, while the interrupt form restores the exact caller token around
+  /// the whole conversion edge.
+  func testRwDowngradeValidationAndInterruptToken() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.downgradeWrite(thread: 1), .invalid)
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.downgradeWrite(thread: 2), .invalid)
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
+      var events: [String] = []
+      XCTAssertEqual(
+        lock.downgradeWriteInterrupts(
+          thread: 1,
+          mask: {
+            events.append("mask")
+            return 77
+          },
+          restore: { events.append("restore:\($0)") }),
+        .downgraded)
+      XCTAssertEqual(events, ["mask", "restore:77"])
+      XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+    }
+  }
+
+  /// Scale evidence for the atomic conversion edge: a large reader batch is
+  /// activated in FIFO order in the same downgrade, with no allocation and no
+  /// resampling of owner shape after the gate.
+  func testRwDowngradeActivatesLargeReaderBatchInFIFOOrder() {
+    let readerCapacity = 128
+    let queuedReaders = 64
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: readerCapacity)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: queuedReaders)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("large rwlock setup")
+    }
+
+    XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 4), .acquired)
+    for thread in 2...UInt64(queuedReaders + 1) {
+      guard case .queued = lock.readLock(
+        thread: thread, context: thread + 1000, precedence: UInt32(thread + 10))
+      else { return XCTFail("reader \(thread) did not queue") }
+    }
+
+    var wakes: [RwWake] = []
+    XCTAssertEqual(
+      lock.downgradeWrite(thread: 1, wake: { wakes.append($0) }),
+      .downgradedWithGrants)
+    XCTAssertEqual(wakes.count, queuedReaders)
+    XCTAssertEqual(wakes.map(\.kind), Array(repeating: .read, count: queuedReaders))
+    XCTAssertEqual(wakes.map(\.thread), Array(2...UInt64(queuedReaders + 1)))
+    XCTAssertEqual(
+      wakes.map(\.inheritedPrecedence),
+      (2...UInt64(queuedReaders + 1)).map { UInt32($0 + 10) })
+
+    for thread in 1...UInt64(queuedReaders + 1) {
+      XCTAssertEqual(lock.unlockRead(thread: thread), .unlocked)
+    }
+  }
+
   private func withWaitQueue(_ body: (borrowing KernelWaitQueue) -> Void) {
     let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: 3)
     let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)

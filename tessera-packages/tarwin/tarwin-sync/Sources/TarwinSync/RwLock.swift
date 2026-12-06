@@ -132,6 +132,19 @@ public enum RwUnlockResult: Equatable {
   case invalid
 }
 
+/// Result of an atomic write-to-read downgrade.
+///
+/// `.downgraded` and `.downgradedWithGrants` both mean the calling thread
+/// remained an owner without any intervening unlocked edge: it is now an
+/// active reader. The second form means already queued readers were activated
+/// in the same serialized edge because no writer was waiting. `.invalid`
+/// means the caller was not the writer and no ownership state changed.
+public enum RwDowngradeResult: Equatable, Sendable {
+  case downgraded
+  case downgradedWithGrants
+  case invalid
+}
+
 /// Snapshot of one owner's base and inherited scheduling state. Cancellation
 /// or timeout of a waiter changes the maximum donation; the scheduler uses
 /// these snapshots to restore or replace inheritance without allocation.
@@ -933,6 +946,96 @@ public struct KernelRwLock: ~Copyable {
   ) -> RwUnlockResult {
     let ticket = gate.lockInterrupts(mask: mask)
     let result = unlockWriteCritical(thread: thread, wake: wake)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the gate. A downgrade is ownership conversion, not release
+  // followed by acquisition: no other writer or reader admission can slip
+  // between those edges because the state gate remains held throughout.
+  @_semantics("tarwin.context.any")
+  private borrowing func downgradeWriteCritical(
+    thread: UInt64,
+    wake: (RwWake) -> Void,
+    publishInheritance: (RwOwnerState) -> Void
+  ) -> RwDowngradeResult {
+    guard state.pointee.writerThread == thread, thread != 0 else { return .invalid }
+    // Exclusive ownership proves activeReaders is zero, so every initialized
+    // reader slot is on the free chain. A missing slot is therefore fixed
+    // storage corruption rather than a capacity outcome callers must handle.
+    guard let slot = takeFreeReaderSlot() else { preconditionFailure() }
+
+    let context = state.pointee.writerContext
+    let precedence = state.pointee.writerPrecedence
+    let inheritedContext = state.pointee.writerInheritedContext
+    let inheritedPrecedence = state.pointee.writerInheritedPrecedence
+    state.pointee.writerThread = 0
+    state.pointee.writerContext = 0
+    state.pointee.writerPrecedence = 0
+    state.pointee.writerInheritedContext = 0
+    state.pointee.writerInheritedPrecedence = 0
+    activateReader(
+      slot, thread: thread, context: context, precedence: precedence,
+      inheritedContext: inheritedContext, inheritedPrecedence: inheritedPrecedence)
+
+    // The downgraded owner is a reader now, so readers already queued behind
+    // no writer can join it in the same edge. A queued writer keeps writer
+    // preference: those readers remain asleep until the downgraded owner and
+    // every other active reader release and the writer receives its handoff.
+    var granted = false
+    if !writerQueued() {
+      granted = grantReaders(wake: wake, publishInheritance: publishInheritance)
+    }
+    if !granted {
+      refreshInheritanceLocked(publishInheritance: publishInheritance)
+    }
+    return granted ? .downgradedWithGrants : .downgraded
+  }
+
+  /// Atomically convert write ownership into shared read ownership.
+  ///
+  /// The caller must be the current writer. Success never passes through an
+  /// unlocked state: another writer cannot be admitted before the caller's
+  /// read ownership, and the caller must eventually use `unlockRead`, not
+  /// `unlockWrite`. When no writer is queued, already queued readers are
+  /// activated in FIFO order up to fixed owner-slot capacity in the same
+  /// edge. Their wake evidence carries inheritance recomputed after the whole
+  /// batch is active. When a writer is queued, writer preference is unchanged
+  /// and no reader is activated.
+  ///
+  /// `publishInheritance` runs inside the state gate and receives the exact
+  /// post-downgrade state of every active owner, including the downgraded
+  /// caller, before any wake evidence is emitted. The publisher must not
+  /// re-enter this lock, sleep, fault or allocate in the kernel path. In a
+  /// debug lock-order image the held class remains held continuously: this
+  /// conversion is neither a release nor a new acquisition edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func downgradeWrite(
+    thread: UInt64,
+    wake: (RwWake) -> Void = { _ in },
+    publishInheritance: (RwOwnerState) -> Void = { _ in }
+  ) -> RwDowngradeResult {
+    gate.lock()
+    let result = downgradeWriteCritical(
+      thread: thread, wake: wake, publishInheritance: publishInheritance)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `downgradeWrite`. Ownership conversion,
+  /// inheritance recomputation/publication, batched reader activation and
+  /// wake evidence keep the unmasked operation's exact order inside the
+  /// caller-supplied architecture mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func downgradeWriteInterrupts(
+    thread: UInt64,
+    wake: (RwWake) -> Void = { _ in },
+    publishInheritance: (RwOwnerState) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwDowngradeResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = downgradeWriteCritical(
+      thread: thread, wake: wake, publishInheritance: publishInheritance)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
   }
