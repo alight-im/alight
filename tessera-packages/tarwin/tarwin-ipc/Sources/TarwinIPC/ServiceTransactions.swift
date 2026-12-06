@@ -2,12 +2,18 @@
 /// response memory and handle-table side effects; this table is the bounded,
 /// transaction-indexed matcher that decides which response belongs to it.
 public struct PendingServiceCall: Equatable {
+  /// The service-wire transaction identifier of the removed call.
   public let transaction: UInt64
+  /// The call's absolute deadline.
   public let deadline: UInt64
+  /// KOID of the completion port reserved for the call.
   public let port: UInt64
+  /// The caller's completion key.
   public let key: UInt64
+  /// Provider-owned context attached when the transaction was opened.
   public let context: UInt64
 
+  /// Assemble the state yielded when a transaction is consumed.
   public init(transaction: UInt64, deadline: UInt64, port: UInt64, key: UInt64, context: UInt64) {
     self.transaction = transaction
     self.deadline = deadline
@@ -41,6 +47,7 @@ public struct ServiceTransactionSlot {
   var activePrev = -1, activeNext = -1
   var nextFree = -1
 
+  /// Create zeroed fixed storage for a freshly allocated transaction slab.
   public init() {}
 }
 
@@ -49,10 +56,15 @@ public struct ServiceTransactionSlot {
 /// pairs with its completion reservation; `invalidTransaction` is a zero
 /// id, which the wire format reserves for unsolicited events.
 public enum ServiceOpenResult: Equatable {
+  /// The transaction opened; the value is its generation-checked cancellation token.
   case opened(UInt64)
+  /// The transaction id is zero, which the wire reserves for unsolicited events.
   case invalidTransaction
+  /// The transaction id is already live on this endpoint.
   case duplicate
+  /// No fixed transaction slot is free.
   case noSpace
+  /// The deadline had already passed when the transaction was opened.
   case expired
 }
 
@@ -62,8 +74,12 @@ public enum ServiceOpenResult: Equatable {
 /// the reply is discarded and the call ends as Timeout; `none` means the
 /// response is ordinary channel input, not a reply this table owes anyone.
 public enum ServiceMatch: Equatable {
+  /// The response transaction does not name an outstanding call.
   case none
+  /// The response consumed its live call exactly once.
   case matched(PendingServiceCall)
+  /// The response named a call whose deadline had already passed; it is
+  /// discarded while the call completes as a timeout.
   case expired(PendingServiceCall)
 }
 
@@ -94,6 +110,7 @@ public struct ServiceTransactionTable: ~Copyable {
     freeHead = 0
   }
 
+  /// The fixed maximum number of transactions live on this endpoint.
   public var capacity: Int { slots.count }
 
   private func token(_ index: Int, generation: UInt32) -> UInt64 {

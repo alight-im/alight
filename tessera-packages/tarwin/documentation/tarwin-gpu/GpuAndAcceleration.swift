@@ -1,0 +1,238 @@
+import DocKit
+
+/// Conceptual and wire-contract documentation for Tarwin's GPU and
+/// accelerator subsystem, including the KMetal driver boundary and the
+/// MosaicDisplay version 1 paravirtual presentation profile.
+///
+/// Converted and expanded from `tarwin-gpu/MosaicDisplay.md` and the package's
+/// inline contract documentation. The markdown original remains canonical
+/// until the DocKit pipeline renders this tree end-to-end; do not delete it
+/// yet.
+@DocPage(title: "Tarwin GPU and acceleration", path: "tarwin/gpu")
+enum GpuAndAccelerationGuide {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Tarwin section 22 is the normative GPU and accelerator contract. KMetal is the graphics and accelerator API, and KMetal's `MTL4Driver` protocols are the only driver contract: a hardware family reaches the Tarwin kernel through its KMetal Tarwin adapter. The host's Metal implementation is only a hosted rendering backend used for development evidence; it is not the device contract, and no Ember contract participates in this boundary.
+        """#)
+
+        DocText(#"""
+        The subsystem has three separable layers. The kernel-facing `TarwinGPU` module owns memory charging, aperture validation, context/resource/program admission, fences, doorbells, address-space proofs, user-queue composition evidence, timelines, recovery, output protection, observability, sharing, sparse residency and video-session admission. The `TarwinKMetal` module is the family-independent driver side of KMetal's contract: object tables, command recording and validation, pipelines, textures, events, presentation, capture, counters, logging and user-mode queue transports. Family backends such as `TarwinKMetalTvGpu` encode a negotiated device profile without weakening either boundary.
+        """#)
+
+        DocText("Objects, authority and memory").docHeading(1).tocID("objects-authority-memory")
+
+        DocText(#"""
+        GPU memory is charged before admission, not after use. System-backed allocations validate the exact Memory object, DMA buffer, IOMMU domain, direction, byte count, device and slot epoch as one composition. Device-local memory is physical memory over a trusted aperture and is validated before a Memory object or kernel object identity is published. Aliases and CPU mappings share the original charge; neither a dropped handle nor a failed retirement acknowledgement refunds it early. CPU-visible device memory is never executable and is drained before unbinding, footprint release or aperture removal.
+        """#)
+
+        DocText(#"""
+        Contexts are epoch-bound admissions of operation classes. Render, compute, video decode, video encode, protected operations, low-latency presentation and performance access are independent authority bits in the process's current signed-executable and job-ceiling intersection. A context proof is identity for one composition step, never continuing authority after a job ceiling tightens. Reset and device loss end an epoch permanently; stale generation tickets fail rather than being reinterpreted under a replacement context.
+        """#)
+
+        DocText(#"""
+        Objects have explicit usage capabilities. Scanout, sharing, rendering, blit source, blit destination, video reference and protected usage are admitted separately. Export and import create aliases to one charged allocation only through explicit rights, exact shape and live epoch evidence. Protected memory never enters capture, ordinary readback or an unprotected copy destination.
+        """#)
+
+        DocText("Programs, pipelines and accelerators").docHeading(1).tocID("programs-pipelines-accelerators")
+
+        DocText(#"""
+        A driver holds no compiler. Source text, intermediate code and unverified machine code are refused by form. Device programs exist only as verified frozen binaries whose nonzero verifier identity and digest match the adapter family, revision and one supported engine. The evidence bytes must resolve as executable, device-readable memory of the admitting context. Program and pipeline slots close to new work at once while their memory, translation and execution uses drain behind exact completion evidence.
+        """#)
+
+        DocText(#"""
+        Compute is the generic accelerator execution surface: GPUs, NPUs and other accelerator engines admit verified programs through the same boundary, with family-private command encoding and hardware-limit validation remaining in the family backend. Video is different because bitstream state, reference frames, reconstruction images and entropy state have object lifetime and protection rules of their own; decode and encode therefore use explicit session admission rather than ambient commands. Generic matrix, neural-network or media fast paths may be family commands only when they resolve the same validated memory, program, context, epoch and lifetime evidence; they may not bypass verification or infer authority from a hardware queue.
+        """#)
+
+        DocText("User-mode queue transport").docHeading(1).tocID("user-mode-queue-transport")
+
+        DocText(#"""
+        Commands and completions travel on two separate single-producer/single-consumer shared-memory rings. The command ring's only producer is the guest endpoint and its only consumer the device endpoint; the completion ring runs in the opposite direction. The binding that creates each shared-memory object zeroes and initializes it exactly once before publishing either endpoint and owns its lifetime and cache-coherence policy. Each ring has a cache-line-separated monotonic producer position at byte 0, a cache-line-separated monotonic consumer position at byte 64, and fixed slots beginning at byte 128. Capacity is a power of two from 64 through 65,536. KMetal family profiles use exact 64-byte or 128-byte slots. Positions never wrap; the slot index is position modulo capacity.
+        """#)
+
+        DocCode(#"""
+        ring layout:
+          byte 0    u64 monotonic producer position
+          byte 64   u64 monotonic consumer position
+          byte 128  capacity fixed-size slots
+        valid positions:
+          consumer <= producer
+          producer - consumer <= capacity
+        """#, language: "text")
+
+        DocText(#"""
+        The producer copies the complete slot before a release store of the next producer position. The consumer acquires that position, copies the slot into private memory, validates only that private copy and then release-publishes the next consumer position. A regression, capacity-window violation, external rewrite or position wrap is transport corruption. The lane is quarantined and drained; later shared-memory bytes cannot rehabilitate the lost ordering evidence.
+        """#)
+
+        DocText(#"""
+        Ring notification is outside ring bytes. A client may write its designated doorbell only after release publication of command positions. A device may raise the bound interrupt only after release publication of completion positions. Edges coalesce because positions are authoritative. The rings themselves allocate nothing, call no kernel service and perform no doorbell or interrupt.
+        """#)
+
+        DocText(#"""
+        `KMetalUserRing` is the byte-exact endpoint primitive. `KMetalUserQueueClient` and `KMetalUserQueueDevice` are the serialized lane composition above it. The client half publishes at most one command per submission and invokes its doorbell hook only after publication; a full valid command ring is definite non-submission and raises no edge. The device half consumes a command only when a bounded ownership record exists for its terminal evidence. That record carries the command through execution ownership and then carries the exact private completion bytes until they can be published. Completion evidence therefore has FIFO retention with no loss and no newer-evidence bypass when the completion ring is full. Interrupts are emitted only after at least one completion position is actually release-published.
+        """#)
+
+        DocText(#"""
+        This ownership rule is the important difference between a ring and a queue. Copying a command out of the ring is acceptance into driver ownership, and every accepted command must receive success or failure exactly once. The fixed record capacity is a negotiated admission bound: when every record is active or retaining completion evidence, the next command stays ringed as honest backpressure. It is not consumed, dropped or completed speculatively.
+        """#)
+
+        DocText("Presentation and compositor ownership").docHeading(1).tocID("presentation")
+
+        DocText(#"""
+        A display output is compositor-owned: a mode and a pool of private backbuffers. Output configuration, z-order, focus, rotation and mode selection are not application GPU commands. A mode change, hot unplug or compositor restart retires the old output generation and input map. Scanout never rewrites a backbuffer still being scanned, and hardware that cannot supply the required isolation refuses the operation.
+        """#)
+
+        DocText(#"""
+        A surface grant binds one process, one authenticated GPU context, one compositor, a nonzero context-local surface identity, a non-repeating slot epoch, format and dimensions. Wire identities are local names, not capabilities or addresses. System or device-local backing is charged once before admission; mappings drain before refund. A blit source must be separately retained readable image memory in the same context, disjoint from the writable destination, with exact size and format. Authority is never inferred from a guessed ID, an untrusted process number or a visible window.
+        """#)
+
+        DocText(#"""
+        A VM scanout, or each individual guest window including an Android window, is a separate surface. MosaicDisplay can place those surfaces beside native windows, but the VM receives no physical connector, global input stream or another application's pixels. TVMM owns guest-agent mapping and injection. Input reaches a surface only with a live input grant, using the topmost hit surface in the latched layout and that surface's local pixel coordinates. Revoking a surface or output, or changing focus, invalidates pending routing; keyboard input additionally requires the seat's current focus grant. Clipboard, camera, audio and file-picker grants are independent and are not encoded in this interface.
+        """#)
+
+        DocText(#"""
+        Presentation has two distinct completion facts. GPU completion means the device finished rendering and ownership passes to the compositor. Compositor release means the compositor no longer samples the source. A copy into private scanout storage releases inputs only after the copy itself completes on the GPU. Queueing, dispatch, a deadline's arrival or a host command-buffer callback is never a substitute for those exact ownership transitions.
+        """#)
+
+        DocText("MosaicDisplay profile 1").docHeading(1).tocID("mosaicdisplay-profile-1")
+
+        DocText(#"""
+        MosaicDisplay version 1 is a deliberately limited real presentation profile, not a complete KMetal API or host firmware ABI. It is negotiated at context setup with no silent fallback. The profile carries single-sample linear BGRA8 two-dimensional images, no scaling, dimensions from 1 through 16,384 pixels on each axis and one outstanding frame per surface. A clear fills the destination with one pixel value; a blit copies the complete image. A hosted Metal provider implements those semantics with a render pass or blit encoder. The portable software provider implements exact memory fills and copies as the reference backend on every architecture. Neither provider makes queueing itself completion, and neither executes user shader code on this path. Unsupported formats, shader features and opcodes fail rather than executing user code or bypassing verification.
+        """#)
+
+        DocText(#"""
+        Work is submitted only on a prebound queue with monotonic nonzero 64-bit serials. Gaps are allowed; wrap is not. A trusted presentation work interval supplies a monotonic nonzero deadline and aligns scheduler donation with the driver's workers. Work for a retired epoch is rejected. The exported fence is signaled only for a frame the device actually completed.
+        """#)
+
+        DocText("MosaicDisplay command record").docHeading(2).tocID("mosaic-command")
+
+        DocCode(#"""
+        64-byte little-endian TMS1 command:
+          offset 0   4 bytes   ASCII TMS1
+          offset 4   u16       version 1
+          offset 6   u16       opcode: 1 clear+present, 2 blit+present
+          offset 8   u64       slot epoch
+          offset 16  u64       serial
+          offset 24  u64       surface
+          offset 32  u64       local source image for blit; zero for clear
+          offset 40  u64       nonzero work-interval deadline
+          offset 48  u32       linear BGRA8 pixel for clear; zero for blit
+          offset 52  u32       exact grant width
+          offset 56  u32       exact grant height
+          offset 60  u32       reserved zero
+        """#, language: "text")
+
+        DocText("MosaicDisplay completion record").docHeading(2).tocID("mosaic-completion")
+
+        DocCode(#"""
+        32-byte little-endian TMC1 record, carried in a zero-padded 64-byte slot:
+          offset 0   4 bytes   ASCII TMC1
+          offset 4   u16       version 1
+          offset 6   u16       phase
+          offset 8   u64       epoch
+          offset 16  u64       serial
+          offset 24  u64       surface
+          bytes 32…63           reserved zero, validated before interpretation
+        """#, language: "text")
+
+        DocText(#"""
+        No unbound mailbox may supply a completion. Phase 1 is exact successful GPU completion. Phase 2 is compositor release, only after phase 1 and only once. Phase 3 is terminal failure: retained mappings are quarantined, outstanding tickets are discarded, waiters are told of loss and GPU, CPU and scanout access drain before storage leaves. A provably unsubmitted command may return without an outstanding frame, but an indeterminate submission is never retried in place. A stale, reordered or duplicate receipt never frees another frame.
+        """#)
+
+        DocText("Doorbell page").docHeading(1).tocID("doorbell-page")
+
+        DocText(#"""
+        Each negotiated queue pair has one doorbell page in the device aperture. The page is never backed by memory: every access reaches the device model. Exactly one aligned 32-bit store at offset 0 is the notification edge and its value is not interpreted. Any other store faults and quarantines the lane. Every load or instruction fetch faults, returns no data and changes no device state. Every access after the page is stopped or closed faults. Stopping the page is the first teardown step and discards an unconsumed edge.
+        """#)
+
+        DocText(#"""
+        This trapped-doorbell contract is what permits the guest mapping: no supported instruction set gives the kernel a store-only user leaf, so ordinary device memory is never exposed as a user doorbell. The device-model guarantee that loads and fetches fault beneath the page supplies the missing enforcement. The guest leaf remains uncached and never executable.
+        """#)
+
+        DocText("tessera.tvgpu device interface").docHeading(1).tocID("tvgpu-device-interface")
+
+        DocText(#"""
+        `tessera.tvgpu` is a memory-mapped platform device, never virtio and never a PCI function. Firmware describes one contiguous uncached MMIO region plus one interrupt per lane. Page 0 is the control page. Lane i occupies a 64 KiB slot beginning at byte `65536 * (i + 1)`; its doorbell page is at the slot base and the rest of the slot is not present. The fixed stride supports guest page sizes through 64 KiB.
+        """#)
+
+        DocText(#"""
+        Every MMIO access is exact-width and naturally aligned. Narrow, wide, misaligned or out-of-range accesses fault and change nothing, apart from the doorbell rules above. Loads and stores to unlisted control-page offsets fault. Values are little-endian. The device model mediates every access; none of these bytes are backed by memory the guest can read or write underneath it.
+        """#)
+
+        DocCode(#"""
+        control page identity:
+          offset 0   u32  ASCII TVG1
+          offset 4   u32  interface version 1
+          offset 8   u64  feature bits; mosaicDisplay1, userModeQueue and trappedDoorbell set
+          offset 16  u32  maximum command-ring capacity
+          offset 20  u32  maximum receipt-ring capacity
+          offset 24  u32  lane count, 1…64
+          offset 28  u32  reserved zero
+          offset 32  u64  nonzero live device epoch, advancing on reset or power loss
+        """#, language: "text")
+
+        DocCode(#"""
+        per-lane negotiation registers:
+          offset 64   u32  LANE_SELECT
+          offset 68   u32  LANE_STATUS: 0 idle, 1 live, 2 quarantined
+          offset 72   u64  LANE_EPOCH, nonzero exactly while live
+          offset 80   u64  REQ_FEATURES
+          offset 88   u32  REQ_COMMAND_CAPACITY
+          offset 92   u32  REQ_RECEIPT_CAPACITY
+          offset 96   u64  REQ_CLIENT
+          offset 104  u64  REQ_CONTEXT
+          offset 112  u64  COMMAND_RING_BASE
+          offset 120  u64  RECEIPT_RING_BASE
+          offset 128  u32  NEGOTIATE; store 1 to evaluate atomically
+          offset 132  u32  NEGOTIATE_RESULT: 0 unevaluated, 1 accepted, 2 refused
+          offset 136  u32  LANE_RESET; store 1 for terminal teardown
+          offset 140  u32  reserved zero
+        """#, language: "text")
+
+        DocText(#"""
+        `LANE_SELECT` chooses the lane addressed by offsets 72…192; storing a value outside the lane count faults. Negotiation registers are writable only while the selected lane is idle; a store on a live or quarantined lane faults and changes nothing. Evaluation is atomic: exact version 1, no unknown feature bits, capacities within advertised maxima, nonzero identities, 128-aligned ring bases of exactly the required byte count, disjoint rings, no overlap with another lane's rings or backing and every byte inside memory the machine gives the device. The ownership evaluation completes before any ring byte is written. Refusal changes nothing and may be rewritten; acceptance zeroes the rings, publishes a fresh nonzero lane epoch bound to the current device epoch and binds the lane's doorbell page.
+        """#)
+
+        DocText(#"""
+        `LANE_RESET` is terminal teardown. The doorbell closes first; a valid published but unconsumed command and every uncompleted frame receive exact failure ownership; the lane returns to idle only after GPU and scanout access drains. A lane that misuses its doorbell or corrupts its rings is quarantined, and reset is what returns it to idle. A lane epoch never survives device reset or power loss.
+        """#)
+
+        DocCode(#"""
+        per-lane image registration:
+          offset 144  u64  REG_ID
+          offset 152  u64  REG_BASE, page-aligned guest-physical backing
+          offset 160  u64  REG_BYTES
+          offset 168  u32  REG_WIDTH
+          offset 172  u32  REG_HEIGHT
+          offset 176  u32  REG_SUBMIT: 1 image, 2 retire, 3 lane surface
+          offset 180  u32  REG_RESULT: 0 unevaluated, 1 accepted, 2 refused
+        """#, language: "text")
+
+        DocText(#"""
+        Registration is the only resolution mechanism for surface and blit-source identities. Its registers are writable only while the lane is live because registration binds that lane's context; a store on an idle, quarantined or tearing-down lane faults and changes nothing. An image is exact linear BGRA8 with dimensions in range, tightly packed leading pixels inside the registered byte count and backing wholly inside machine memory. Duplicate live identities, foreign memory, unaligned bases, short backing, overlap with ring memory or overlap with another lane's backing refuse. Aliases inside the owning lane may register and are charged once, but overlapping source and destination of one blit remain invalid.
+        """#)
+
+        DocText(#"""
+        A lane has exactly one live presentation surface. Registering a surface also registers it as an image for blit-source resolution, and a second live surface registration refuses. A first command before surface registration receives exact failure rather than presenting to a guessed target. Retirement is refused while a frame sampling or presenting the image is outstanding; afterwards the identity resolves nothing and re-registration is a fresh registration, never continuation. Lane teardown or a device epoch change retires every registration after the same drain.
+        """#)
+
+        DocText("Interrupts and compositing").docHeading(1).tocID("interrupts-compositing")
+
+        DocText(#"""
+        Lane i's completion interrupt is interrupt i of the firmware description. It is raised only after release publication of that lane's receipt-ring position, never for command consumption, negotiation or a doorbell edge, and never when the position did not advance. Interrupt edges coalesce exactly as doorbell edges do.
+        """#)
+
+        DocText(#"""
+        The opaque baseline compositor clears the private target to black and copies ready surfaces back to front, clipping in widened signed coordinates at output boundaries. The whole frame is admitted before work is submitted. A duplicate surface in one transaction, an unready surface or early source release is invalid. Hit testing uses the same placements in reverse order. Blending, HDR, transforms, cursor planes and overlays are absent from the baseline and are not advertised; future profiles require negotiated versions.
+        """#)
+
+        DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
+
+        DocText(#"""
+        Profile conformance tests command bytes and zero-padded completion slots independently across guest and TVMM, reads back actual host-rendered pixels, verifies source grants, stale completions and separate render/release ownership, and compares composed pixels with input geometry. The portable software provider additionally executes those bytes through the ring transport into readable pixels and through a completed compositor copy before release.
+        """#)
+
+        DocText(#"""
+        Hosted tests prove wire bytes, object lifetime, ordering, refusal behavior, memory fills/copies and host-rendered pixels. They do not prove a booted Tarwin kernel, physical display control, native interrupt-driven fences, authenticated seat routing or deadline performance. QEMU conformance can prove the paravirtual guest path on the machine it executes, but hardware-family acceleration still requires a real KMetal family adapter beneath `MTL4Driver` and a kernel composition that registers the queue, doorbell, fence, memory and address-reservation providers.
+        """#)
+    }
+}

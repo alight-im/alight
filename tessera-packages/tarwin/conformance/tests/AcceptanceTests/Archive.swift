@@ -7,7 +7,7 @@ import Testing
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
   defer { try? FileManager.default.removeItem(at: root) }
-  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tyes\tno"))
+  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tyes\tno\tvmx"))
   let id = try #require(archiveID(root.path, [ref], create: true))
   #expect(!collect(try acceptanceTool("true"), root.path, ref, id))
   for sample in samples(ref) {
@@ -21,6 +21,7 @@ import Testing
   }
   #expect(!collect(try acceptanceTool("false"), root.path, ref, id))
   #expect(!completedCollection(root.path, ref, id))
+  try writeReferenceEvidence(root: root, ref: ref, collection: id)
   try #require(collect(try acceptanceTool("true"), root.path, ref, id))
   #expect(completedCollection(root.path, ref, id))
   #expect(!completedCollection(root.path, ref, UUID()))
@@ -50,7 +51,7 @@ import Testing
     .write(to: adapter)
   try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: adapter.path)
 
-  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tyes\tno"))
+  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tyes\tno\tvmx"))
   let id = try #require(archiveID(root.path, [ref], create: true))
   #expect(!collect(adapter.path, root.path, ref, id))
   let logURL = root.appendingPathComponent("board.adapter.log")
@@ -67,6 +68,7 @@ import Testing
     }
   }
   try Data("#!/bin/sh\necho second-run\nexit 0\n".utf8).write(to: adapter)
+  try writeReferenceEvidence(root: root, ref: ref, collection: id)
   #expect(collect(adapter.path, root.path, ref, id))
   let successfulLog = try String(contentsOf: logURL, encoding: .utf8)
   #expect(successfulLog.contains("second-run"))
@@ -121,34 +123,31 @@ import Testing
   let b = try #require(budgets(false).first { $0.name == "metadata.lookup" })
   let dir = root.appendingPathComponent("board/metadata.lookup")
   try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  let collection = UUID()
   func write(_ system: String, _ i: Int, _ n: Int) throws {
-    let stem = dir.appendingPathComponent("\(system)-\(i)")
-    let row = [
-      "26.11.1", "physical", "x64", "board", b.name, system,
-      system == "tarwin" ? "t1" : "l1", String(i), String(n), b.unit,
-    ]
-    try Data(row.joined(separator: "\t").utf8).write(to: stem.appendingPathExtension("tsv"))
-    try Data("fixture only".utf8).write(to: stem.appendingPathExtension("log"))
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: b, system: system, trial: i, value: n,
+      collection: collection)
   }
   for i in 1...10 {
     try write("linux-ext4", i, 100)
     try write("tarwin", i, 95)
     if i < 10 { try write("linux-btrfs", i, 101) }
   }
-  #expect(budgetVerdict(root.path, ref, b) == .missing)
+  #expect(budgetVerdict(root.path, ref, b, collection: collection) == .missing)
   try write("linux-btrfs", 10, 101)
-  #expect(budgetVerdict(root.path, ref, b) == .missed)
+  #expect(budgetVerdict(root.path, ref, b, collection: collection) == .missed)
   for i in 1...10 { try write("tarwin", i, 96) }
-  #expect(budgetVerdict(root.path, ref, b) == .passed)
+  #expect(budgetVerdict(root.path, ref, b, collection: collection) == .passed)
 
   let first = dir.appendingPathComponent("tarwin-1.tsv")
   let correct = try Data(contentsOf: first)
   let withoutUnit = correct.dropLast(b.unit.utf8.count + 1)
   try withoutUnit.write(to: first)
-  #expect(budgetVerdict(root.path, ref, b) == .missing)
+  #expect(budgetVerdict(root.path, ref, b, collection: collection) == .missing)
   try Data(String(data: correct, encoding: .utf8)!.replacingOccurrences(
     of: b.unit, with: "seconds-per-operation").utf8).write(to: first)
-  #expect(budgetVerdict(root.path, ref, b) == .missing)
+  #expect(budgetVerdict(root.path, ref, b, collection: collection) == .missing)
   try correct.write(to: first)
-  #expect(budgetVerdict(root.path, ref, b) == .passed)
+  #expect(budgetVerdict(root.path, ref, b, collection: collection) == .passed)
 }

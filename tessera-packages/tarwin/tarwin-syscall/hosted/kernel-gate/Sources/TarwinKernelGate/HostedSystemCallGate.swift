@@ -1,5 +1,6 @@
 import Darwin
 import Dispatch
+import Foundation
 import Synchronization
 import TarwinABI
 import TarwinArchHosted
@@ -101,9 +102,19 @@ private final class GateServerCore: @unchecked Sendable {
   private let wakePort: GateWakePort
   private let exitQueue = DispatchQueue(label: "tarwin.hosted-gate.process-exit")
   private let state = Mutex(State())
-  private let stopped = DispatchSemaphore(value: 0)
+  private let stopped = DispatchGroup()
+  private let completionWake = DispatchSemaphore(value: 0)
+  private let runningWorkers = Mutex(0)
+  let workerCount: Int
 
-  init() throws {
+  init(workerCount: Int = ProcessInfo.processInfo.activeProcessorCount) throws {
+    // The hosted gate is the machine boundary for every task. One worker is
+    // correct for a uniprocessor host, but on a multiprocessor it would make
+    // independent immediate calls queue behind each other even though no
+    // blocked Tarwin thread retains a worker. Bound only the pathological
+    // zero answer; the hardware's core count is the scale the protocol asks
+    // for and all dispatch state is already serialized exactly.
+    self.workerCount = max(1, workerCount)
     ports = try GatePortSet()
     wakePort = try GateWakePort()
     let inserted = ports.insert(wakePort.receive)
@@ -111,10 +122,29 @@ private final class GateServerCore: @unchecked Sendable {
   }
 
   func start() {
-    DispatchQueue.global(qos: .userInitiated).async {
-      self.runLoop()
-      self.stopped.signal()
+    for _ in 0..<workerCount {
+      stopped.enter()
+      // These are long-lived blocking Mach receivers, not units of GCD work.
+      // Detached host threads make the pool size exact instead of depending
+      // on the global executor's willingness to overcommit blocked workers.
+      Thread.detachNewThread {
+        self.runningWorkers.withLock { $0 += 1 }
+        defer {
+          self.runningWorkers.withLock { $0 -= 1 }
+          self.stopped.leave()
+        }
+        self.runLoop()
+      }
     }
+    stopped.enter()
+    Thread.detachNewThread {
+      defer { self.stopped.leave() }
+      self.completionPumpLoop()
+    }
+  }
+
+  var runningWorkerCount: Int {
+    runningWorkers.withLock { $0 }
   }
 
   private var closed: Bool {
@@ -127,16 +157,28 @@ private final class GateServerCore: @unchecked Sendable {
 
   private func runLoop() {
     while !closed {
-      // While a continuation is outstanding the poll is the only hosted-kernel
-      // completion edge currently available; one millisecond keeps timer and
-      // object waits at the kernel tick's scale. With no continuation there is
-      // no reply that can become ready, so the worker sleeps until a request or
-      // the control port wakes it.
-      let timeout: mach_msg_timeout_t? = hasWaitingCalls ? 1 : nil
-      if case .success(let call) = ports.receive(timeout: timeout) {
+      if case .success(let call) = ports.receive() {
         dispatch(call)
       }
-      pumpReady()
+    }
+  }
+
+  private func completionPumpLoop() {
+    while !closed {
+      if hasWaitingCalls {
+        pumpReady()
+        // While a continuation is outstanding the poll is the only hosted-kernel
+        // completion edge currently available; one millisecond keeps timer and
+        // object waits at the kernel tick's scale. This duty belongs to one
+        // thread rather than every receiver, so scaling the request pool does
+        // multiply neither host wakeups nor competing `completeReady` passes.
+        _ = completionWake.wait(timeout: .now() + .milliseconds(1))
+      } else {
+        // An idle service sleeps rather than polling. A transition to waiting
+        // and shutdown both signal this semaphore; the loop re-checks state
+        // after either edge, so a spurious wakeup costs no correctness.
+        _ = completionWake.wait(timeout: .distantFuture)
+      }
     }
   }
 
@@ -146,11 +188,14 @@ private final class GateServerCore: @unchecked Sendable {
       return
     }
     if registration.dispatch.dispatch(call) == .blocked {
-      state.withLock { state in
+      let becameWaiting = state.withLock { state -> Bool in
         guard let current = state.registrations[registration.process],
-          current.dispatch === registration.dispatch else { return }
+          current.dispatch === registration.dispatch else { return false }
+        let wasIdle = state.waitingProcesses.isEmpty
         state.waitingProcesses.insert(registration.process)
+        return wasIdle
       }
+      if becameWaiting { completionWake.signal() }
     }
   }
 
@@ -250,9 +295,9 @@ private final class GateServerCore: @unchecked Sendable {
     return true
   }
 
-  /// Closes every dispatcher and stops the worker. The answer is the process
-  /// registrations this close owned, so the caller can remove their verified
-  /// trap enrollments exactly once.
+  /// Closes every dispatcher and stops the worker pool. The answer is the
+  /// process registrations this close owned, so the caller can remove their
+  /// verified trap enrollments exactly once.
   @discardableResult
   func close() -> [TarwindProcessID] {
     let (processes, registrations) = state.withLock { state -> ([TarwindProcessID], [ProcessGateRegistration]) in
@@ -270,7 +315,11 @@ private final class GateServerCore: @unchecked Sendable {
       _ = ports.remove(registration.gatePort)
       registration.dispatch.close()
     }
-    wakePort.wake()
+    // Every worker may be asleep in the port set. One wake message is one
+    // edge, so shutdown publishes exactly as many as the pool can consume;
+    // workers that never entered the receive exit on their next loop test.
+    for _ in 0..<workerCount { wakePort.wake() }
+    completionWake.signal()
     _ = stopped.wait(timeout: .now() + .seconds(2))
     return processes
   }
@@ -290,6 +339,16 @@ public final class HostedSystemCallGate: @unchecked Sendable {
   private let server: GateServerCore
 
   public var hooks: TarwindLaunchHooks { launchHooks.hooks }
+
+  /// The number of host workers receiving from the shared gate port set.
+  /// This is scale evidence for the composition, not authority: every
+  /// request is still admitted only through its per-process dispatcher.
+  public var workerCount: Int { server.workerCount }
+
+  /// The workers that have entered their receive loops. A healthy service
+  /// reaches `workerCount` shortly after boot and falls back to zero during
+  /// shutdown; callers use this as liveness evidence, never as authority.
+  public var runningWorkerCount: Int { server.runningWorkerCount }
 
   public init(kernel: Tarwind, launchHooks: HostedKernelLaunchHooks) throws {
     self.kernel = kernel

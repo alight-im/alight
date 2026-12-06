@@ -41,7 +41,11 @@ enum TarwinAarch64FirmwarePowerHypervisorGuide {
         DocText("RAS and machine check").docHeading(1).tocID("ras-machine-check")
 
         DocText(#"""
-        Reliability, availability and serviceability records are architectural evidence about memory and system errors. Error-record selection, status decoding, address validity, correctedness and syndrome interpretation preserve implementation-defined bits as unknown evidence rather than forcing them into a small legacy enumeration. A machine-check event joins exception evidence with memory-error action classification; ownership lookup, retirement, counting and process termination remain memory and panic composition.
+        Reliability, availability and serviceability records are architectural evidence about memory and system errors. Error-record selection, status decoding, address validity, correctedness and syndrome interpretation preserve implementation-defined bits as unknown evidence rather than forcing them into a small legacy enumeration. Scanning is bounded in ERRIDR.NUM order. Feature, status and address are read as one stable record generation, the composition observes and applies every valid record before acknowledgement, and the acknowledgement is an exact compare-and-clear of the status that was read. A record that cannot be selected, keeps changing, or does not become invalid makes the scan incomplete rather than falsely complete.
+        """#)
+
+        DocText(#"""
+        A machine-check event joins exception evidence with memory-error action classification. It may decide that an uncorrected error is survivable only after a complete scan has produced user-only containment evidence; a partial scan is fatal even when one contained record was already observed, because another unread record may still name kernel or unknown memory. Ownership lookup, retirement, counting and process termination remain memory and panic composition.
         """#)
 
         DocText(#"""

@@ -1,7 +1,7 @@
 import Tarboot
 import XCTest
 
-private struct ImageFixture {
+struct ImageFixture {
   var bytes = [UInt8](repeating: 0, count: 1024)
   mutating func put(_ value: UInt64, at: Int, width: Int) {
     for i in 0..<width { bytes[at + i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }

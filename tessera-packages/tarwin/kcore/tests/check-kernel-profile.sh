@@ -55,6 +55,9 @@ refused closure TARWIN-K0001 "'closure #1 in breaksInClosure(_:)' runs in @AnyCo
 fixture passed -DPASSED_CLOSURE
 refused passed TARWIN-K0001 "'closure #1 in breaksPassedClosure(_:)' runs in @AnyContext but calls 'sleeps()'"
 
+fixture storedclosure -DSTORED_CLOSURE
+refused storedclosure TARWIN-K0001 "runs in @AnyContext but calls 'sleeps()'"
+
 fixture flags -DSLEEPING_FLAGS
 refused flags TARWIN-K0001 "'breaksFlags()' runs in @AnyContext but allocates with sleeping flags"
 
@@ -68,6 +71,12 @@ refused witness TARWIN-K0001 "'Spin.lockSleeping()' runs in @AnyContext but call
 
 fixture value -DFUNCTION_VALUE
 refused value TARWIN-K0001 "calls a function value whose context is not declared"
+
+# A property accessor is not its own sleepable root: reaching it from
+# @AnyContext code holds the accessor body to that context even when the
+# compiler does not mark the accessor transparent.
+fixture accessor -DACCESSOR
+refused accessor TARWIN-K0001 "'Trap.value.getter' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
 
 # A C or assembly routine is @AnyContext only when an annotation says so.
 fixture c -DC_SYMBOL

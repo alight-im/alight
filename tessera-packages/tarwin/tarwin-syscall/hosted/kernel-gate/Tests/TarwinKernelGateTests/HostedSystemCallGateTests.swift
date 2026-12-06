@@ -23,6 +23,12 @@ private final class RegistrationTestHost: TarwindHost {
   defer { kernel.shutdown() }
   let service = try HostedSystemCallGate(kernel: kernel, launchHooks: HostedKernelLaunchHooks())
   defer { service.close() }
+  #expect(service.workerCount == max(1, ProcessInfo.processInfo.activeProcessorCount))
+  let workerDeadline = Date().addingTimeInterval(5)
+  while service.runningWorkerCount < service.workerCount && Date() < workerDeadline {
+    Thread.sleep(forTimeInterval: 0.001)
+  }
+  #expect(service.runningWorkerCount == service.workerCount)
   let process = kernel.createKernelProcess(name: "registration-test")
   let otherProcess = kernel.createKernelProcess(name: "registration-other")
 
@@ -51,6 +57,10 @@ private final class RegistrationTestHost: TarwindHost {
     try service.register(process: otherProcess, gateReceive: otherGate, pid: getpid())
   }
   #expect(!service.isRegistered(process: otherProcess))
+
+  service.close()
+  #expect(service.runningWorkerCount == 0)
+  #expect(!service.isRegistered(process: process))
 }
 
 private func expectRegistrationFailure(

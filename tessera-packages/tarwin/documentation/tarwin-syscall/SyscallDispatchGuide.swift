@@ -53,6 +53,10 @@ enum SyscallDispatchGuide {
         Successful `Process.exit` and `Thread.exit` are terminal dispatch. The dispatcher returns `stopCaller` rather than treating success as an ordinary register result, because the calling context must never resume. Refused exits are ordinary results and do return. The coverage-guided fuzzer seeds both terminal paths and refusal paths so a provider cannot accidentally make termination observable as a user result.
         """#)
 
+        DocText(#"""
+        Result write-back is exact rather than maximal preservation. On x64 the architectural `syscall` instruction uses `rcx` for the return program counter and `r11` for flags, so those two frame fields are trap-control values, not ordinary user registers whose before-and-after equality proves correctness. LibTessera's stubs carry that control meaning around the instruction; the kernel still preserves the general register contract and writes only the ABI's result registers. The coverage oracle therefore excludes `rcx` and `r11` from x64 user-register preservation evidence while continuing to check the preserved integer set and private dispatcher scratch.
+        """#)
+
         DocText("First entry").docHeading(1).tocID("first-entry")
 
         DocText(#"""

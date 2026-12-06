@@ -1,0 +1,39 @@
+import DocKit
+
+/// Conceptual documentation for section 34.2 performance evidence: geometric
+/// means are necessary but insufficient unless the measurement method itself
+/// is bound, consistent and archived.
+@DocPage(title: "Tarwin performance evidence", path: "tarwin/conformance/performance")
+enum PerformanceEvidence {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText(#"""
+        Section 34.2 compares Tarwin with the latest stable mainline Linux on the same reference hardware, normally as the geometric mean of ten independent runs. The numeric comparison is only valid when both sides execute the same workload version under the same pinned configuration, in isolation, with consistent units and archived raw evidence. A positive number in a result row is therefore not performance evidence by itself.
+        """#)
+
+        DocText("Method binding").docHeading(1).tocID("method-binding")
+
+        DocText(#"""
+        Every performance capture begins with a strict `tarwin-performance-health` prefix. The prefix binds the collection, reference serial, architecture, budget key, comparator system, build and trial. It also records workload identity and version, a digest of the canonical workload configuration, compiler identity and compiler-options digest, the statistic represented by the row, its unit, sample count, independence, machine isolation and whether the raw evidence is complete. The checker requires the exact unit from the sealed budget definition before using the number.
+        """#)
+
+        DocText(#"""
+        Workload, version, configuration and compiler binding must remain identical across every system and all ten trials of one budget on one reference. The controller does not decide which compiler or configuration is correct; it rejects series whose inputs changed beneath the comparison. SPEC CPU and the build benchmarks are compiler-bound because a different compiler or option set is a different workload, not a performance comparison.
+        """#)
+
+        DocText("Statistics and comparators").docHeading(1).tocID("statistics-comparators")
+
+        DocText(#"""
+        Ordinary benchmark rows carry the `measurement` statistic. Interactive wake latency must be the measured 99th percentile under load and deadline release jitter the measured 99.9th percentile under load; an idle mean cannot satisfy either row. Latency uses microseconds except probe overhead, which uses nanoseconds. Throughput uses operations, bytes, packets, transactions or builds per unit time as the sealed definition states. Power rows use watts. Values are positive, finite and unrounded.
+        """#)
+
+        DocText(#"""
+        Comparative baselines are part of the definition: direct Linux, Linux with io_uring, the better of independently measured ext4 and btrfs for each metadata operation, KVM for the guest kernel build and bare-metal Linux for guest CPU-bound work. Absolute interactive and hypervisor targets have no comparator rows. Missing comparator samples make the budget unverified; they cannot be treated as a zero or infinity baseline.
+        """#)
+
+        DocText("Failure discipline").docHeading(1).tocID("failure-discipline")
+
+        DocText(#"""
+        A missing, malformed, stale, wrong-unit or wrong-build health prefix is `NOT VERIFIED`. Explicit dependence on another run, shared interference, incomplete raw evidence, zero samples, the wrong statistic, missing compiler binding or inconsistent series inputs are `FAIL`, because the measurement method contradicts the requirement even when the numbers look favorable. This keeps a laboratory equipment outage distinct from evidence that Tarwin missed a train-blocking gate.
+        """#)
+    }
+}

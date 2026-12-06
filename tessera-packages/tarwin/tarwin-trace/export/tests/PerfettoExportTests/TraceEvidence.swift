@@ -135,6 +135,7 @@ private final class TraceEvidenceBox {
   }
   var logTrack: UInt64 { evidence.logTrack }
   var activeUserCount: Int { evidence.activeUserCount }
+  var malformedUserDetachments: UInt64 { evidence.malformedUserDetachments }
   var logConsumed: UInt64 { evidence.logConsumed }
   var kernelTraceConsumed: UInt64 { evidence.kernelTraceConsumed }
   func track(cpu: UInt64) -> UInt64? { evidence.track(cpu: cpu) }
@@ -252,7 +253,7 @@ private final class TraceEvidenceBox {
   #expect(box.drainOne() == .empty)
 }
 
-@Test func traceEvidenceInvalidUserEvidenceStopsBeforeLaterKernelWork() throws {
+@Test func traceEvidenceMalformedUserEvidenceIsMarkedAndDetachedWithoutHidingKernelWork() throws {
   let box = try #require(TraceEvidenceBox())
   #expect(box.enable(.contextSwitch))
   let first = KernelEvent.contextSwitch(previousThread: 4, nextThread: 9)
@@ -260,22 +261,41 @@ private final class TraceEvidenceBox {
   #expect(box.drainOne() == .progress)
   #expect(box.kernelTraceConsumed == 1)
 
-  // The fair cursor is now the user ring. Corrupt that ring's next record:
-  // the step must fail closed there rather than skip ahead to later kernel
-  // evidence and present a partial stream as complete.
+  // The fair cursor is now the user ring. Corrupt that ring's next record. A
+  // writable user producer must not poison kernel evidence or every other
+  // thread, but the loss is still output evidence: first backpressure retains
+  // the ring and retries the same marker, and only acceptance detaches it.
   #expect(box.user.produce(monotonic: 21) == .stored)
   box.user.storage[Int(UserTraceRingLayout.recordsOffset) + 1] = 255
   let second = KernelEvent.contextSwitch(previousThread: 9, nextThread: 11)
   #expect(box.emit(.contextSwitch, cpu: 0, at: 22, event: second) == .stored)
-  var sinkRan = false
+
+  var refusedCalls = 0
   #expect(
     box.step { _ in
-      sinkRan = true
+      refusedCalls += 1
+      return false
+    } == .backpressure)
+  #expect(refusedCalls == 1)
+  #expect(box.activeUserCount == 1)
+  #expect(box.malformedUserDetachments == 0)
+
+  var lossPackets: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      lossPackets.append(packet)
       return true
-    } == .invalid)
-  #expect(!sinkRan)
-  #expect(box.userConsumed(box.userToken) == 0)
-  #expect(box.kernelTraceConsumed == 1)
+    } == .progress)
+  #expect(lossPackets == [perfettoLossMarker()])
+  #expect(box.activeUserCount == 0)
+  #expect(box.malformedUserDetachments == 1)
+  #expect(box.userTrack(box.userToken) == nil)
+  #expect(box.userConsumed(box.userToken) == nil)
+
+  // The marker is the only evidence dropped: the later kernel record remains
+  // behind the detached user source in the same fair export stream.
+  #expect(box.drainOne() == .progress)
+  #expect(box.kernelTraceConsumed == 2)
 }
 
 @Test func traceEvidenceCounterDeclarationBackpressureKeepsTheUserCursor() throws {

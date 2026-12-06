@@ -62,12 +62,13 @@ import Testing
     return
   }
   var record = [UInt8](repeating: 0, count: 256)
-  #expect(encodeUserTraceRecord(
+  let flowEncoded = encodeUserTraceRecord(
     9, .flow, 77, 1,
     3, { UInt8(97 + Int($0)) },
     4, { UInt8(110 + Int($0)) },
     0, { _ in 0 },
-    { record[Int($0)] = $1 }))
+    { record[Int($0)] = $1 })
+  #expect(flowEncoded)
   var tail: UInt64 = 0
   let expected = perfettoEvent(
     4, 9, .instant, "abc", "nopq", 77, flow: 77, terminateFlow: false)
@@ -77,12 +78,13 @@ import Testing
   #expect(first == .progress && tail == 1)
 
   var instant = [UInt8](repeating: 0, count: 256)
-  #expect(encodeUserTraceRecord(
+  let instantEncoded = encodeUserTraceRecord(
     10, .instant, 0, 0,
     3, { UInt8(97 + Int($0)) },
     4, { UInt8(110 + Int($0)) },
     2, { UInt8(1 + Int($0)) },
-    { instant[Int($0)] = $1 }))
+    { instant[Int($0)] = $1 })
+  #expect(instantEncoded)
   let expectedInstant = perfettoEvent(
     4, 10, .instant, "abc", "nopq", 0, argsHex: "0102")
   #expect(drain.stepUser(
@@ -102,12 +104,13 @@ import Testing
     return
   }
   var record = [UInt8](repeating: 0, count: 256)
-  #expect(encodeUserTraceRecord(
+  let counterEncoded = encodeUserTraceRecord(
     3, .counter, 44, 0,
     3, { UInt8(97 + Int($0)) },
     4, { UInt8(110 + Int($0)) },
     0, { _ in 0 },
-    { record[Int($0)] = $1 }))
+    { record[Int($0)] = $1 })
+  #expect(counterEncoded)
   var tail: UInt64 = 0
   var seenCategory = ""
   var seenName = ""

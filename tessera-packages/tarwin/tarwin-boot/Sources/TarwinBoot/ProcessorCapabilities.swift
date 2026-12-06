@@ -131,6 +131,15 @@ public enum ProcessorCapabilityReductionFailure: Error, Equatable {
   case incompleteEvidence(firstMissingInventoryIndex: Int, remaining: Int)
 }
 
+/// Identity of the mutable state memory and population backing one capability
+/// reduction inside a boot composition. As with processor startup state,
+/// callers may copy a reduction value and share the proof, but constructing
+/// a replacement over the same or different memory never manufactures it.
+struct ProcessorCapabilityCompositionMemoryIdentity: Equatable {
+  var stateMemory: Range<UInt>?
+  var population: Int
+}
+
 /// Machine-wide capability reduction with one-shot completion evidence.
 ///
 /// Each processor decodes and publishes its own optional-feature and
@@ -149,10 +158,28 @@ public struct ProcessorCapabilityReduction<Evidence: MachineCapabilityEvidence> 
   /// Number of entries whose evidence has been published so far.
   public private(set) var reportedCount = 0
   private var accumulated: Evidence?
+  /// Proof that the reduction was admitted through the boot composition
+  /// after the composition proved its mutable state memory disjoint from
+  /// the immutable boot artifacts admission's zeroing could otherwise
+  /// destroy. Only composition admission writes this proof.
+  var compositionAdmissionIdentity: ProcessorCapabilityCompositionMemoryIdentity?
 
   /// Whether every inventory entry has reported. Only then may
   /// `machineEvidence` answer.
   public var complete: Bool { reportedCount == population }
+
+  /// The virtual-memory extent of the mutable per-entry state scratch, or
+  /// nothing when its pointer arithmetic is not representable. Admission
+  /// already proves representability, so an admitted reduction always
+  /// answers; the optional form keeps the evidence total rather than
+  /// trapping. These addresses are used only for overlap refusal; they
+  /// never confer ownership.
+  public var stateMemory: Range<UInt>? {
+    guard let base = states.baseAddress else { return nil }
+    let start = UInt(bitPattern: base)
+    guard UInt(states.count) <= UInt.max - start else { return nil }
+    return start..<(start + UInt(states.count))
+  }
 
   private init(population: Int, states: UnsafeMutableBufferPointer<UInt8>) {
     for i in 0..<population { states[i] = 0 }
@@ -163,7 +190,10 @@ public struct ProcessorCapabilityReduction<Evidence: MachineCapabilityEvidence> 
   /// Admit a reduction for one firmware-inventory population with exact
   /// failure evidence. The population is the count of the inventory the
   /// kernel already admitted; it is not re-decoded here because the inventory
-  /// proof owns that validation.
+  /// proof owns that validation. Direct admission initializes caller state
+  /// without the composition's immutable boot-artifact overlap proof;
+  /// reductions used for machine-security activation must therefore come from
+  /// `EarlyBootComposition.admitCapabilityReduction`.
   public static func admit(
     population: Int, states: UnsafeMutableBufferPointer<UInt8>
   ) -> Result<Self, ProcessorCapabilityAdmissionFailure> {

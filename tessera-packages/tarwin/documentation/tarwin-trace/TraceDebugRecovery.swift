@@ -21,7 +21,11 @@ enum TraceDebugRecovery {
     DocText("Kernel dumps").docHeading(1).tocID("kernel-dumps")
 
     DocText(#"""
-    A kernel dump uses a commit-last container and a physical memory map. Writers are bounded and polled: USB mass storage and network dump writers consume fixed work areas, validate geometry before writing, and fail closed if a device or medium cannot accept the complete evidence. `tarwin-dump-inspect` independently validates and summarizes dump images so inspection does not depend on the writer's private assumptions.
+    A kernel dump uses a commit-last container and a physical memory map. Writers are bounded and polled: NVMe, UFS, virtio-blk and directly attached USB mass-storage boot devices consume fixed work areas, validate geometry before writing, and fail closed if a device or medium cannot accept the complete evidence; network dump writers carry the same bounded fail-closed evidence over their transport rather than becoming a second format. `tarwin-dump-inspect` independently validates and summarizes dump images so inspection does not depend on the writer's private assumptions.
+    """#)
+
+    DocText(#"""
+    Device-specific stopped-machine state machines stay below the debug image's layering boundary. `TarwinDebugImage` composes them through one `PolledBlockDevice` contract: NVMe, UFS, virtio-blk and USB mass storage are panic-path writers beside the dump planner rather than dependencies on their running user-space driver services. That boundary carries register access, the reserved work area, partition geometry and bounded waits exactly. USB support is deliberately the direct root-port Bulk-Only boot-device case; hubs, UAS and multi-device topology stay out of the panic path, and the debug image does not create a second runtime USB enumeration or storage policy.
     """#)
 
     DocText("Remote debugging").docHeading(1).tocID("remote-debugging")

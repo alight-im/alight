@@ -37,7 +37,7 @@ enum TraceCountersExport {
     DocText("Loss semantics").docHeading(1).tocID("loss-semantics")
 
     DocText(#"""
-    Loss is surfaced in the same stream as the evidence it affected. Attended producer rings count records that could not enter a full ring; consumer-side malformed user evidence counts as detached input; export state reports when previous data loss must be cleared. These counters are monotonic evidence, not resettable debugging conveniences, and they survive fair fan-in so the final trace does not look cleaner than the machine actually was.
+    Loss is surfaced in the same stream as the evidence it affected. Attended producer rings count records that could not enter a full ring. Malformed user evidence emits a Perfetto sequence-level loss marker and detaches only after that marker is accepted: output backpressure retries the marker rather than silently discarding the loss, while kernel-owned malformed evidence remains fail-closed. Export state reports when previous data loss must be cleared. These counters are monotonic evidence, not resettable debugging conveniences, and they survive fair fan-in so the final trace does not look cleaner than the machine actually was.
     """#)
   }
 }

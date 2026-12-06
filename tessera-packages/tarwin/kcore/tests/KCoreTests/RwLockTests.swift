@@ -201,20 +201,20 @@ private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Send
   func wait64(wordAddress: UInt, expected: UInt64) -> Bool { false }
 
   func wake(wordAddress: UInt, count: UInt32) -> UInt32 {
-    let condition = locked { condition(for: wordAddress) }
-    condition.lock()
+    let queueCondition: NSCondition = locked { condition(for: wordAddress) }
+    queueCondition.lock()
     let queued = locked { queuedPerWord[wordAddress] ?? 0 }
     var woken: UInt32 = 0
     if count == UInt32.max {
-      condition.broadcast()
+      queueCondition.broadcast()
       woken = UInt32(queued)
     } else {
       while woken < count && woken < queued {
-        condition.signal()
+        queueCondition.signal()
         woken += 1
       }
     }
-    condition.unlock()
+    queueCondition.unlock()
     return woken
   }
 
@@ -266,21 +266,21 @@ private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Send
   }
 
   func waitRW(lockAddress: UInt, wordAddress: UInt, expected: UInt64) -> Bool {
-    let condition = locked { condition(for: wordAddress) }
+    let queueCondition: NSCondition = locked { condition(for: wordAddress) }
     let word = UnsafeMutablePointer<UInt64>(bitPattern: wordAddress)!
-    condition.lock()
+    queueCondition.lock()
     guard word.pointee == expected else {
-      condition.unlock()
+      queueCondition.unlock()
       return false
     }
     locked { queuedPerWord[wordAddress, default: 0] += 1 }
-    let signalled = condition.wait(until: Date().addingTimeInterval(2))
+    let signalled = queueCondition.wait(until: Date().addingTimeInterval(2))
     locked { queuedPerWord[wordAddress, default: 1] -= 1 }
     if !signalled {
       locked { timeouts += 1 }
-      condition.broadcast()
+      queueCondition.broadcast()
     }
-    condition.unlock()
+    queueCondition.unlock()
     return true
   }
 

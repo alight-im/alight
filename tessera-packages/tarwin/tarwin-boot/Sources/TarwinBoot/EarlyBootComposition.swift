@@ -132,6 +132,66 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The startup controller's mutable state scratch overlaps the pinned
   /// boot-set bytes of the admitted measured-boot evidence.
   case startupStateOverlapsBootSet
+  /// The startup controller's mutable state scratch overlaps the admitted
+  /// capability-reduction state scratch. Neither fixed state owner may
+  /// corrupt the other's one-shot transition evidence.
+  case startupStateOverlapsCapabilityState
+  /// The unchanged failure evidence of startup-controller validation after
+  /// the composition has proved the controller's state memory safe to write.
+  case startupControllerAdmission(CPUStartupAdmissionFailure)
+  /// The startup controller presented for a composition transition was not
+  /// admitted through the composition. Direct construction zeroes its state
+  /// scratch before the composition can prove that scratch disjoint from the
+  /// immutable handoff, memory-map, inventory and measurement evidence, so
+  /// it is never write-nothing boot evidence.
+  case startupControllerNotAdmitted
+  /// The composition's one startup-controller artifact already exists. A
+  /// replacement cannot inherit or erase the first controller's admission
+  /// and drive evidence.
+  case startupControllerAlreadyAdmitted
+  /// The controller presented for a composition transition no longer carries
+  /// the exact memory identity admission proved. Copying an admitted
+  /// controller value preserves the same backing evidence; reconstructing
+  /// one over even the same memory does not.
+  case startupControllerEvidenceMismatch(
+    inventoryMemoryMatches: Bool, stateMemoryMatches: Bool)
+  /// The capability reduction's mutable state scratch overlaps the immutable
+  /// boot-information block.
+  case capabilityStateOverlapsBootBlock
+  /// The capability reduction's mutable state scratch overlaps the immutable
+  /// memory-map bytes.
+  case capabilityStateOverlapsMap
+  /// The capability reduction's mutable state scratch overlaps the admitted
+  /// usable-memory inventory artifact.
+  case capabilityStateOverlapsMemoryInventory
+  /// The capability reduction's mutable state scratch overlaps an admitted
+  /// processor-inventory artifact.
+  case capabilityStateOverlapsProcessorInventory
+  /// The capability reduction's mutable state scratch overlaps the pinned
+  /// event-log bytes of the admitted measured-boot evidence.
+  case capabilityStateOverlapsEventLog
+  /// The capability reduction's mutable state scratch overlaps the pinned
+  /// boot-set bytes of the admitted measured-boot evidence.
+  case capabilityStateOverlapsBootSet
+  /// The capability reduction's mutable state scratch overlaps the admitted
+  /// startup-controller state scratch.
+  case capabilityStateOverlapsStartupState
+  /// The unchanged failure evidence of capability-reduction validation after
+  /// the composition has proved its state memory safe to write.
+  case capabilityReductionAdmission(ProcessorCapabilityAdmissionFailure)
+  /// The capability reduction presented for machine-security activation was
+  /// not admitted through the composition. Direct construction zeroes its
+  /// state scratch before the composition can prove that scratch disjoint
+  /// from immutable boot evidence, so it is never write-nothing evidence.
+  case capabilityReductionNotAdmitted
+  /// The composition's one capability-reduction artifact already exists.
+  /// Machine security has one machine-wide answer; a replacement cannot
+  /// become a second opinion about it.
+  case capabilityReductionAlreadyAdmitted
+  /// The capability reduction presented for activation no longer carries the
+  /// exact memory identity admission proved.
+  case capabilityReductionEvidenceMismatch(
+    stateMemoryMatches: Bool, populationMatches: Bool)
   /// The capability reduction's population is not the published processor
   /// population. Machine security cannot activate over a different machine
   /// than the one whose processors were published.
@@ -603,12 +663,33 @@ public struct EarlyBootComposition {
   /// the first doorbell the drive issues and never cleared, so a terminal
   /// drive failure cannot be retried into a double processor start.
   private var startupDriveConsumed = false
+  /// Identity of the controller evidence the composition admitted before any
+  /// startup-state byte was zeroed. Admission is exact-once for a distinct
+  /// backing artifact because the boot has one firmware processor inventory
+  /// and one startup state machine.
+  private var admittedStartupControllerIdentity: CPUStartupCompositionMemoryIdentity?
+  /// Identity of the capability-reduction evidence the composition admitted
+  /// before any reduction-state byte was zeroed. Admission is exact-once for
+  /// a distinct backing artifact because machine security has one
+  /// machine-wide capability answer.
+  private var admittedCapabilityReductionIdentity: ProcessorCapabilityCompositionMemoryIdentity?
   /// Identity of the controller evidence whose startup drive the composition
   /// consumed: the immutable inventory and mutable startup-state backing
   /// extents. The driven controller carries the same identity internally, so
   /// publication can distinguish a post-drive value copy from a replacement
   /// constructed over even exactly the same memory.
-  private var drivenStartupControllerIdentity: CPUStartupCompositionDriveIdentity?
+  private var drivenStartupControllerIdentity: CPUStartupCompositionMemoryIdentity?
+  /// Whether the composition's one write-safe startup controller artifact
+  /// exists. The controller value itself remains caller-owned fixed memory.
+  public var startupControllerAdmitted: Bool { admittedStartupControllerIdentity != nil }
+  /// Whether the composition's one write-safe capability-reduction artifact
+  /// exists. The reduction value itself remains caller-owned fixed memory.
+  public var capabilityReductionAdmitted: Bool { admittedCapabilityReductionIdentity != nil }
+  /// Whether machine security has consumed its one activation. The evidence
+  /// value itself is returned to the caller; this bit only prevents mediated
+  /// re-admission from erasing the mutable reduction states that evidence
+  /// was reduced over.
+  private var machineSecurityActivated = false
   /// The established heap layout, present once the heap is established.
   public private(set) var heapLayout: KernelHeapLayout?
   /// The verified measured-boot evidence, present once the handed-off
@@ -1415,6 +1496,9 @@ public struct EarlyBootComposition {
             compositionDriveEvidenceMatches: compositionDriveEvidenceMatches))
       }
     }
+    if let refusal = startupControllerAdmissionFailure(controller) {
+      return .failure(refusal)
+    }
     switch controller.publishKernelEnteredCPUs(into: publication) {
     case .failure(let failure):
       return .failure(.processorPublication(failure))
@@ -1425,6 +1509,192 @@ public struct EarlyBootComposition {
       publishedProcessorCount = count
       return .success(count)
     }
+  }
+
+  /// The firmware processor inventory artifact selected by the immutable
+  /// handoff for one processor family, together with the family the firmware
+  /// records were parsed for. This is evidence selection only; it performs
+  /// no writes and admits nothing.
+  private struct CompositionProcessorInventory {
+    var entries: UnsafeBufferPointer<FirmwareProcessor>
+    var family: ProcessorFamily
+  }
+
+  private func admittedProcessorInventory(
+    for family: ProcessorFamily
+  ) -> Result<CompositionProcessorInventory, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    switch family {
+    case .x64:
+      guard info.rsdp != 0 else { return .failure(.processorInventoryAbsentInHandoff) }
+      guard let inventory = acpiProcessorInventory, let inventoryFamily = acpiProcessorInventoryFamily
+      else { return .failure(.processorInventoryNotAdmitted) }
+      return .success(CompositionProcessorInventory(entries: inventory, family: inventoryFamily))
+    case .arm64, .rv64:
+      if info.deviceTree != 0 {
+        guard let inventory = deviceTreeProcessorInventory,
+          let inventoryFamily = deviceTreeProcessorInventoryFamily
+        else { return .failure(.processorInventoryNotAdmitted) }
+        return .success(CompositionProcessorInventory(entries: inventory, family: inventoryFamily))
+      }
+      if info.rsdp != 0 {
+        guard let inventory = acpiProcessorInventory, let inventoryFamily = acpiProcessorInventoryFamily
+        else { return .failure(.processorInventoryNotAdmitted) }
+        return .success(CompositionProcessorInventory(entries: inventory, family: inventoryFamily))
+      }
+      return .failure(.processorInventoryAbsentInHandoff)
+    }
+  }
+
+  /// Admit the composition's one startup controller with write-nothing
+  /// scratch ownership. Unlike direct `CPUStartupController` construction,
+  /// this transition first proves the whole mutable state buffer disjoint
+  /// from the immutable handoff, memory-map, memory-inventory,
+  /// processor-inventory and measured-boot artifacts and from the admitted
+  /// capability-reduction state. Only after that proof may controller
+  /// admission zero the state bytes. The processor inventory is compared
+  /// before construction as well, so a wrong-family, wrong-population or
+  /// substituted inventory neither reaches the machine nor manufactures a
+  /// half-valid controller artifact. Admission is exact-once for a distinct
+  /// backing artifact. Re-admitting the same state memory and startup shape
+  /// before the startup drive is consumed is idempotent because it is the
+  /// same artifact, while copying the returned controller value shares that
+  /// backing evidence; a replacement constructed outside this transition
+  /// never carries the internal admission proof required by drive and
+  /// publication.
+  @unsafe public mutating func admitStartupController(
+    family: ProcessorFamily, transport: CPUStartupTransport,
+    processors: UnsafeBufferPointer<FirmwareProcessor>,
+    states: UnsafeMutableBufferPointer<UInt8>, bootHardwareID: UInt64
+  ) -> Result<CPUStartupController, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard usableMemoryBytes != nil else {
+      return .failure(.ordering(.memoryInventoryNotEstablished))
+    }
+    let inventory: CompositionProcessorInventory
+    switch admittedProcessorInventory(for: family) {
+    case .failure(let failure): return .failure(failure)
+    case .success(let selected): inventory = selected
+    }
+    guard inventory.family == family else {
+      return .failure(.processorInventoryFamilyMismatch(admitted: inventory.family, startup: family))
+    }
+    guard inventory.entries.count == processors.count else {
+      return .failure(
+        .processorInventoryPopulationMismatch(
+          admittedProcessors: inventory.entries.count, startupProcessors: processors.count))
+    }
+    for index in inventory.entries.indices {
+      let admitted = inventory.entries[index]
+      let presented = processors[index]
+      guard admitted.hardwareID == presented.hardwareID && admitted.acpiUID == presented.acpiUID
+      else { return .failure(.processorInventoryIdentityMismatch(inventoryIndex: index)) }
+    }
+    guard let stateMemory = compositionElementExtent(
+      UnsafeRawPointer(states.baseAddress), count: states.count,
+      stride: MemoryLayout<UInt8>.stride)
+    else { return .failure(.startupControllerAdmission(.invalidStateMemory)) }
+    let inventoryMemory = compositionElementExtent(
+      UnsafeRawPointer(processors.baseAddress), count: processors.count,
+      stride: MemoryLayout<FirmwareProcessor>.stride)
+    let candidateIdentity = CPUStartupCompositionMemoryIdentity(
+      inventoryMemory: inventoryMemory, stateMemory: stateMemory,
+      family: family, transport: transport, bootHardwareID: bootHardwareID)
+    if let admitted = admittedStartupControllerIdentity,
+      admitted.stateMemory != candidateIdentity.stateMemory
+        || admitted.family != candidateIdentity.family
+        || admitted.transport != candidateIdentity.transport
+        || admitted.bootHardwareID != candidateIdentity.bootHardwareID
+        || startupDriveConsumed
+    {
+      return .failure(.startupControllerAlreadyAdmitted)
+    }
+    if let refusal = startupStateOverlapFailure(memory: stateMemory) { return .failure(refusal) }
+
+    switch CPUStartupController.admit(
+      family: family, transport: transport, processors: processors,
+      states: states, bootHardwareID: bootHardwareID)
+    {
+    case .failure(let failure):
+      return .failure(.startupControllerAdmission(failure))
+    case .success(var controller):
+      let identity = CPUStartupCompositionMemoryIdentity(
+        inventoryMemory: controller.inventoryMemory, stateMemory: controller.stateMemory,
+        family: controller.family, transport: controller.transport,
+        bootHardwareID: controller.bootHardwareID)
+      controller.compositionAdmissionIdentity = identity
+      admittedStartupControllerIdentity = identity
+      return .success(controller)
+    }
+  }
+
+  /// Admit the composition's one machine-capability reduction with the same
+  /// write-nothing scratch ownership rule. Direct reduction construction
+  /// zeroes caller state before the composition can know whether those bytes
+  /// are the immutable handoff, memory map, inventory evidence, measured-boot
+  /// evidence or startup state. This admission performs the overlap proof
+  /// first and only then invokes the reduction's own validating constructor.
+  /// It is exact-once for a distinct backing artifact because machine
+  /// security has one machine-wide answer. Re-admitting the same state memory
+  /// and population before machine-security activation is idempotent because
+  /// it is the same artifact, while copying the returned reduction value
+  /// shares that backing evidence.
+  @unsafe public mutating func admitCapabilityReduction<Evidence: MachineCapabilityEvidence>(
+    population: Int, states: UnsafeMutableBufferPointer<UInt8>
+  ) -> Result<ProcessorCapabilityReduction<Evidence>, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard usableMemoryBytes != nil else {
+      return .failure(.ordering(.memoryInventoryNotEstablished))
+    }
+    guard let stateMemory = compositionElementExtent(
+      UnsafeRawPointer(states.baseAddress), count: states.count,
+      stride: MemoryLayout<UInt8>.stride)
+    else { return .failure(.capabilityReductionAdmission(.invalidStateMemory)) }
+    let candidateIdentity = ProcessorCapabilityCompositionMemoryIdentity(
+      stateMemory: stateMemory, population: population)
+    if let admitted = admittedCapabilityReductionIdentity,
+      admitted != candidateIdentity || machineSecurityActivated
+    {
+      return .failure(.capabilityReductionAlreadyAdmitted)
+    }
+    if let refusal = capabilityStateOverlapFailure(memory: stateMemory) { return .failure(refusal) }
+
+    switch ProcessorCapabilityReduction<Evidence>.admit(population: population, states: states) {
+    case .failure(let failure):
+      return .failure(.capabilityReductionAdmission(failure))
+    case .success(var reduction):
+      let identity = ProcessorCapabilityCompositionMemoryIdentity(
+        stateMemory: reduction.stateMemory, population: reduction.population)
+      reduction.compositionAdmissionIdentity = identity
+      admittedCapabilityReductionIdentity = identity
+      return .success(reduction)
+    }
+  }
+
+  /// Validate the composition-mediated admission artifact after every more
+  /// specific memory, inventory, mechanism and corruption proof. The marker
+  /// is internal proof that overlap validation preceded the constructor's
+  /// state initialization; it is deliberately late in the evidence order so
+  /// publication-overlap and driven-controller substitution failures keep
+  /// their exact names rather than collapsing into missing admission proof.
+  private func startupControllerAdmissionFailure(
+    _ controller: CPUStartupController
+  ) -> EarlyBootCompositionFailure? {
+    guard controller.compositionAdmissionIdentity != nil else {
+      return .startupControllerNotAdmitted
+    }
+    let inventoryMemoryMatches =
+      controller.inventoryMemory == admittedStartupControllerIdentity?.inventoryMemory
+    let stateMemoryMatches =
+      controller.stateMemory == admittedStartupControllerIdentity?.stateMemory
+    let admissionEvidenceMatches =
+      controller.compositionAdmissionIdentity == admittedStartupControllerIdentity
+    guard inventoryMemoryMatches && stateMemoryMatches && admissionEvidenceMatches else {
+      return .startupControllerEvidenceMismatch(
+        inventoryMemoryMatches: inventoryMemoryMatches,
+        stateMemoryMatches: stateMemoryMatches)
+    }
+    return nil
   }
 
   /// Compare a startup controller against the composition's admitted
@@ -1519,9 +1789,8 @@ public struct EarlyBootComposition {
   /// the composition can name. The proof is pre-write for every transition
   /// the composition itself drives and changes no machine or ordering state.
   private func startupStateOverlapFailure(
-    _ controller: CPUStartupController
+    memory stateMemory: Range<UInt>
   ) -> EarlyBootCompositionFailure? {
-    guard let stateMemory = controller.stateMemory else { return nil }
     if let bootBlockMemory, stateMemory.overlaps(bootBlockMemory) {
       return .startupStateOverlapsBootBlock
     }
@@ -1545,6 +1814,56 @@ public struct EarlyBootComposition {
     if let measuredBootSetMemory, stateMemory.overlaps(measuredBootSetMemory) {
       return .startupStateOverlapsBootSet
     }
+    if let capabilityMemory = admittedCapabilityReductionIdentity?.stateMemory,
+      stateMemory.overlaps(capabilityMemory)
+    {
+      return .startupStateOverlapsCapabilityState
+    }
+    return nil
+  }
+
+  private func startupStateOverlapFailure(
+    _ controller: CPUStartupController
+  ) -> EarlyBootCompositionFailure? {
+    guard let stateMemory = controller.stateMemory else { return nil }
+    return startupStateOverlapFailure(memory: stateMemory)
+  }
+
+  /// Bind capability-reduction mutable state against the same immutable boot
+  /// evidence before admission zeroes it. The overlap cases are distinct
+  /// from startup's so the caller can identify which fixed state owner is
+  /// being admitted, while the ownership rule is exactly the same.
+  private func capabilityStateOverlapFailure(
+    memory stateMemory: Range<UInt>
+  ) -> EarlyBootCompositionFailure? {
+    if let bootBlockMemory, stateMemory.overlaps(bootBlockMemory) {
+      return .capabilityStateOverlapsBootBlock
+    }
+    if let bootMapMemory, stateMemory.overlaps(bootMapMemory) {
+      return .capabilityStateOverlapsMap
+    }
+    if let regions = usableMemoryRegions,
+      let inventoryMemory = compositionElementExtent(
+        UnsafeRawPointer(regions.baseAddress), count: regions.count,
+        stride: MemoryLayout<PhysicalRegion>.stride),
+      stateMemory.overlaps(inventoryMemory)
+    {
+      return .capabilityStateOverlapsMemoryInventory
+    }
+    if processorInventoryArtifactsOverlap(stateMemory) {
+      return .capabilityStateOverlapsProcessorInventory
+    }
+    if let measuredLogMemory, stateMemory.overlaps(measuredLogMemory) {
+      return .capabilityStateOverlapsEventLog
+    }
+    if let measuredBootSetMemory, stateMemory.overlaps(measuredBootSetMemory) {
+      return .capabilityStateOverlapsBootSet
+    }
+    if let startupMemory = admittedStartupControllerIdentity?.stateMemory,
+      stateMemory.overlaps(startupMemory)
+    {
+      return .capabilityStateOverlapsStartupState
+    }
     return nil
   }
 
@@ -1560,7 +1879,8 @@ public struct EarlyBootComposition {
     guard bootInfo != nil else { return .ordering(.handoffNotAdmitted) }
     guard usableMemoryBytes != nil else { return .ordering(.memoryInventoryNotEstablished) }
     guard !startupDriveConsumed else { return .secondaryStartupAlreadyDriven }
-    return validateStartupControllerAgainstInventory(controller)
+    if let refusal = validateStartupControllerAgainstInventory(controller) { return refusal }
+    return startupControllerAdmissionFailure(controller)
   }
 
   /// The composition refusal when a direct kernel-memory entry point is
@@ -1605,9 +1925,11 @@ public struct EarlyBootComposition {
     now: () -> UInt64
   ) -> Result<SecondaryCPUStartupDriveReport, SecondaryStartupCompositionFailure<IssueFailure>> {
     startupDriveConsumed = true
-    let identity = CPUStartupCompositionDriveIdentity(
+    let identity = CPUStartupCompositionMemoryIdentity(
       inventoryMemory: controller.inventoryMemory,
-      stateMemory: controller.stateMemory)
+      stateMemory: controller.stateMemory,
+      family: controller.family, transport: controller.transport,
+      bootHardwareID: controller.bootHardwareID)
     controller.compositionDriveIdentity = identity
     drivenStartupControllerIdentity = identity
     switch driveSecondaryCPUStartup(
@@ -1899,20 +2221,40 @@ public struct EarlyBootComposition {
     guard let published = publishedProcessorCount else {
       return .failure(.ordering(.processorPopulationNotPublished))
     }
+    if let stateMemory = reduction.stateMemory,
+      let refusal = capabilityStateOverlapFailure(memory: stateMemory)
+    { return .failure(refusal) }
     guard reduction.population == published else {
       return .failure(
         .capabilityPopulationMismatch(
           publishedProcessors: published, capabilityPopulation: reduction.population))
     }
+    let evidence: Evidence
     switch reduction.machineEvidence() {
     case .failure(let failure):
       return .failure(.capabilityEvidence(failure))
-    case .success(let evidence):
-      guard case .success = ordering.activateMachineSecurity() else {
-        return .failure(.ordering(.machineSecurityAlreadyActivated))
-      }
-      return .success(evidence)
+    case .success(let reduced):
+      evidence = reduced
     }
+    guard reduction.compositionAdmissionIdentity != nil else {
+      return .failure(.capabilityReductionNotAdmitted)
+    }
+    let stateMemoryMatches =
+      reduction.stateMemory == admittedCapabilityReductionIdentity?.stateMemory
+    let populationMatches =
+      reduction.population == admittedCapabilityReductionIdentity?.population
+    let admissionEvidenceMatches =
+      reduction.compositionAdmissionIdentity == admittedCapabilityReductionIdentity
+    guard stateMemoryMatches && populationMatches && admissionEvidenceMatches else {
+      return .failure(
+        .capabilityReductionEvidenceMismatch(
+          stateMemoryMatches: stateMemoryMatches, populationMatches: populationMatches))
+    }
+    guard case .success = ordering.activateMachineSecurity() else {
+      return .failure(.ordering(.machineSecurityAlreadyActivated))
+    }
+    machineSecurityActivated = true
+    return .success(evidence)
   }
 
   /// Establish the kernel heap as the composition's terminal transition.

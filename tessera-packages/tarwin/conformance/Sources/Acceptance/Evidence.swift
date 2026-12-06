@@ -196,21 +196,46 @@ enum Verdict: String {
   case missing = "NOT VERIFIED"
 }
 
-func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget) -> Verdict {
-  func mean(_ system: String) -> Double? {
-    geometricMean(
-      (1...10).compactMap {
-        measurementEvidence(root, ref, budget.name, system, $0, unit: budget.unit)
-          .flatMap(positive)
-      })
+func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collection: UUID) -> Verdict {
+  let comparators =
+    budget.baseline == "best-fs"
+    ? ["linux-ext4", "linux-btrfs"]
+    : budget.baseline == "absolute" ? [] : [budget.baseline]
+  let systems = ["tarwin"] + comparators
+  var values: [String: [Double]] = [:]
+  var healths: [PerformanceHealth] = []
+  var missing = false
+  var methodFailed = false
+  for system in systems {
+    var measurements: [Double] = []
+    for trial in 1...10 {
+      guard
+        let text = measurementEvidence(root, ref, budget.name, system, trial, unit: budget.unit),
+        let value = positive(text),
+        let health = performanceHealth(
+          root: root, ref: ref, key: budget.name, system: system, trial: trial,
+          unit: budget.unit, collection: collection)
+      else {
+        missing = true
+        continue
+      }
+      if !health.healthy(key: budget.name) { methodFailed = true }
+      healths.append(health)
+      measurements.append(value)
+    }
+    values[system] = measurements
   }
-  guard let measured = mean("tarwin") else { return .missing }
+  guard !missing else { return .missing }
+  guard !methodFailed, performanceSeriesConsistent(healths) else { return .missed }
+  guard let measured = geometricMean(values["tarwin"] ?? []) else { return .missing }
   var baseline = 1.0
   if budget.baseline == "best-fs" {
-    guard let ext = mean("linux-ext4"), let btrfs = mean("linux-btrfs") else { return .missing }
+    guard let ext = geometricMean(values["linux-ext4"] ?? []),
+      let btrfs = geometricMean(values["linux-btrfs"] ?? [])
+    else { return .missing }
     baseline = max(ext, btrfs)
   } else if budget.baseline != "absolute" {
-    guard let value = mean(budget.baseline) else { return .missing }
+    guard let value = geometricMean(values[budget.baseline] ?? []) else { return .missing }
     baseline = value
   }
   print("  geometric mean \(measured); baseline \(baseline)")
