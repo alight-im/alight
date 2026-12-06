@@ -141,9 +141,12 @@ private func validateCompleteInputs(
   else { throw .archive(.invalidConfiguration) }
   let configurationBytes = try readSmallMember(inputs[configurationIndex], maximumBytes: 4096)
   let validConfiguration = configurationBytes.withUnsafeBytes {
-    parseBootConfiguration(
+    guard let parsed = parseBootConfiguration(
       $0, allowedKernelOptions: bootCommandOptionAssignmentMask,
-      flagBit: constructionFlagBit) != nil
+      flagBit: constructionFlagBit)
+    else { return false }
+    return validBootCommandOptionSecurityRelation(
+      flags: parsed.flags, kernelOptions: parsed.kernelOptions)
   }
   guard validConfiguration else { throw .archive(.invalidConfiguration) }
   inputs[configurationIndex].validatedBytes = configurationBytes

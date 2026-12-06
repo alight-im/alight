@@ -23,6 +23,8 @@ func admitInventory(
   recoveryRequested: Bool = false,
   securityFloor: UInt64? = 7,
   signatureValid: Bool = true,
+  allowedKernelOptions: UInt64 = 0,
+  flagBit: @escaping (UnsafeRawBufferPointer) -> UInt8? = inventoryFlagBit,
   digestCount: inout Int
 ) -> ProtectedBootSetAdmission {
   let nvme = Array("drivers/nvme".utf8)
@@ -39,8 +41,8 @@ func admitInventory(
             securityFloor: securityFloor,
             driverNames: drivers,
             scratch: scratchBytes,
-            allowedKernelOptions: { 0 },
-            flagBit: inventoryFlagBit,
+            allowedKernelOptions: { allowedKernelOptions },
+            flagBit: flagBit,
             archiveSignature: { source in
               signatureValid && source.byteCount() == archive.byteCount()
             },
@@ -194,6 +196,53 @@ func admissionDrivers() -> [InventoryMember] {
     if case .securityFloorUnavailable = result { return true }
     return false
   }())
+}
+
+@Test func protectedAdmissionRefusesDebugOnlyOptionsOnANonDebugImage() {
+  func configuration(_ flags: String, _ options: String) -> InventoryMember {
+    InventoryMember(
+      path: "boot.json",
+      payload: Array(
+        "{\"flags\":[\(flags)],\"kernelOptions\":[\(options)],\"securityVersion\":7,\"slot\":\"A\"}".utf8))
+  }
+  func freshStore() -> TestSlotStore {
+    TestSlotStore(state: ProtectedSlotConfiguration(
+      active: 0,
+      a: SlotState(tries: 3, confirmed: false),
+      b: SlotState(tries: 0, confirmed: true)))
+  }
+  func debugFlagBit(_ bytes: UnsafeRawBufferPointer) -> UInt8? {
+    guard bytes.count == 5 else { return nil }
+    let debug: [UInt8] = [100, 101, 98, 117, 103]
+    for index in 0..<5 where bytes[index] != debug[index] { return nil }
+    return 0
+  }
+
+  var digestCount = 0
+  var store = freshStore()
+  let nonDebug = inventoryArchive(extraMembers: admissionDrivers() + [configuration("", "2")])
+  let refused = admitInventory(
+    archive: nonDebug, store: &store, allowedKernelOptions: 4,
+    flagBit: debugFlagBit, digestCount: &digestCount)
+  guard case .authenticationRefused(.debugOnlyKernelOptionsOnNonDebugImage) = refused else {
+    Issue.record("expected exact debug-only-option refusal")
+    return
+  }
+  #expect(store.state?.a.tries == 2)
+  #expect(digestCount == 8)
+
+  store = freshStore()
+  digestCount = 0
+  let debug = inventoryArchive(extraMembers: admissionDrivers() + [configuration("\"debug\"", "2,3")])
+  let admitted = admitInventory(
+    archive: debug, store: &store, allowedKernelOptions: 0xc,
+    flagBit: debugFlagBit, digestCount: &digestCount)
+  guard case .normal(.a, let bootSet) = admitted else {
+    Issue.record("expected debug image with debug-only options to admit")
+    return
+  }
+  #expect(bootSet.configuration.flags == debugImageBootFlag)
+  #expect(bootSet.configuration.kernelOptions == 0xc)
 }
 
 @Test func recoveryAdmissionUsesRecoveryConfigurationWithoutTouchingCounters() {

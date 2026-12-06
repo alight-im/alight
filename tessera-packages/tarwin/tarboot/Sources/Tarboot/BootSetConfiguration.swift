@@ -14,6 +14,9 @@ public enum BootSetConfigurationRefusal: Equatable, Sendable {
   case missingConfiguration
   case compressedConfiguration
   case malformedConfiguration
+  /// The parsed configuration requests a debug-only kernel option without
+  /// the authenticated debug-image flag (decision BO-095).
+  case debugOnlyKernelOptionsOnNonDebugImage
   case configurationDigestInvalid
   case scratchUnavailable
 }
@@ -58,7 +61,9 @@ private struct BootConfigurationMemberName: ByteSource {
 ///
 /// `scratch` is private, exclusive loader storage of at least 4,096 bytes and
 /// must be disjoint from the archive. It is not zeroed or retained by this
-/// function; only the parsed value is used.
+/// function; only the parsed value is used. A parsed configuration whose
+/// debug-only kernel options contradict its debug-image flag is exact
+/// refusal evidence, not input tarboot may mask into a valid handoff.
 /// A successful result still must be admitted with `admitBootConfiguration`
 /// against the protected slot selection and monotonic security floor.
 public func authenticateBootSetConfiguration<S: ByteSource>(
@@ -98,5 +103,8 @@ public func authenticateBootSetConfiguration<S: ByteSource>(
   guard let configuration = parseBootConfiguration(
     bytes, allowedKernelOptions: allowedKernelOptions(), flagBit: flagBit)
   else { return .refused(.malformedConfiguration) }
+  guard validBootCommandOptionSecurityRelation(
+    flags: configuration.flags, kernelOptions: configuration.kernelOptions)
+  else { return .refused(.debugOnlyKernelOptionsOnNonDebugImage) }
   return .authenticated(configuration)
 }

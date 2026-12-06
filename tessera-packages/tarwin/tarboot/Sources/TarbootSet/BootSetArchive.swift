@@ -149,7 +149,8 @@ func validDriverPolicy(_ driverNames: [String]) -> Bool {
 /// The packer proves the six fixed members, a nonzero 32-byte system-image
 /// root hash, every policy-selected driver, the bounded overlay inventory and
 /// a canonical `boot.json` whose flags and options are inside this train's
-/// assignments before writing archive bytes. Signature-class policy is still
+/// assignments and whose debug-only options are consistent with the debug
+/// flag before writing archive bytes. Signature-class policy is still
 /// enforced by tarboot when the detached signature is verified; packing uses
 /// the train-wide maxima here because the signer is chosen after packing.
 /// Unknown additional members remain permitted signed payload.
@@ -171,9 +172,12 @@ public func packCompleteBootSetArchive(
   }
   guard let configuration = member("boot.json"), configuration.bytes.count <= 4096,
     configuration.bytes.withUnsafeBytes({
-      parseBootConfiguration(
+      guard let parsed = parseBootConfiguration(
         $0, allowedKernelOptions: bootCommandOptionAssignmentMask,
-        flagBit: constructionFlagBit) != nil
+        flagBit: constructionFlagBit)
+      else { return false }
+      return validBootCommandOptionSecurityRelation(
+        flags: parsed.flags, kernelOptions: parsed.kernelOptions)
     })
   else { throw .invalidConfiguration }
   let overlayCount = members.reduce(0) { $0 + (pathHasPrefix($1.path, "dtoverlays/") ? 1 : 0) }

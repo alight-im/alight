@@ -63,7 +63,7 @@ private func flagBit(_ bytes: UnsafeRawBufferPointer) -> UInt8? {
   guard bytes.count == 5 else { return nil }
   let debug: [UInt8] = [100, 101, 98, 117, 103]
   for i in 0..<5 where bytes[i] != debug[i] { return nil }
-  return 3
+  return 0
 }
 
 private func authenticate(
@@ -97,7 +97,7 @@ private func authenticate(
   let result = authenticate(archive, scratch: &scratch, events: &events)
 
   #expect(result == .authenticated(BootConfiguration(
-    slot: 1, flags: 8, kernelOptions: 4, securityVersion: 7)))
+    slot: 1, flags: debugImageBootFlag, kernelOptions: 4, securityVersion: 7)))
   #expect(events == ["archive-signature", "member-digest"])
 
   guard case .authenticated(let configuration) = result else {
@@ -107,6 +107,16 @@ private func authenticate(
   #expect(admitBootConfiguration(configuration, selection: .slot(.b), securityFloor: 7) == .normal(.b))
   #expect(admitBootConfiguration(configuration, selection: .slot(.a), securityFloor: 7) == .slotMismatch)
   #expect(admitBootConfiguration(configuration, selection: .slot(.b), securityFloor: 8) == .rollback)
+}
+
+@Test func bootSetConfigurationRefusesDebugOnlyOptionsWithoutDebugFlag() {
+  let text = #"{"flags":[],"kernelOptions":[2],"securityVersion":7,"slot":"B"}"#
+  let archive = bootSetArchive(configuration: Array(text.utf8))
+  var scratch = Array(repeating: UInt8(0), count: 4096)
+  var events: [String] = []
+  #expect(authenticate(archive, scratch: &scratch, events: &events)
+    == .refused(.debugOnlyKernelOptionsOnNonDebugImage))
+  #expect(events == ["archive-signature", "member-digest"])
 }
 
 @Test func bootSetConfigurationFailureCannotReachMemberDigestOrParser() {

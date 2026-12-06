@@ -50,8 +50,13 @@ struct Test: AsyncParsableCommand {
     request.resultBundle = resultBundle.map(URL.init(fileURLWithPath:))
     if options.dryRun {
       let modules = try await driver.resolvableKiosModules(for: request)
-      print(try driver.testCommand(
-        for: request, filter: filter, skip: skip, kiosModules: modules).display)
+      if request.destination?.platform == .iOSSimulator {
+        print(try driver.testBuildCommand(for: request, kiosModules: modules).display)
+        print("# then boot the matching iOS simulator and spawn the XCTest/Swift Testing harnesses there")
+      } else {
+        print(try driver.testCommand(
+          for: request, filter: filter, skip: skip, kiosModules: modules).display)
+      }
       return
     }
     try await driver.test(request, filter: filter, skip: skip)

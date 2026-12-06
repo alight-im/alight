@@ -50,18 +50,44 @@ public enum BootCommandOptionBit: UInt8 {
 /// sides are held equal as they are for the section 7.6 position set.
 public let bootCommandOptionAssignmentMask: UInt64 = (1 << 5) - 1
 
+/// Mask of the assigned command options valid only on a debug image: keep
+/// the early console past display handoff and record verbose bootstrap
+/// detail. Suppressing the early console is not in this mask because it only
+/// removes output and is meaningful as a serial-console selection on a debug
+/// image; the kernel-side mirror of this exact mask is
+/// `kernelCommandOptionDebugOnlyMask` in `tarwin-image/bootopts`.
+public let bootCommandOptionDebugOnlyMask: UInt64 =
+  (UInt64(1) << BootCommandOptionBit.keepEarlyConsole.rawValue)
+  | (UInt64(1) << BootCommandOptionBit.verboseBootstrapLog.rawValue)
+
+/// Whether the authenticated flag and command-option bitsets can appear in
+/// one valid handoff for this train.
+///
+/// Decision BO-095 makes the disclosure-bearing console and verbose-log
+/// options valid only when the same authenticated configuration is a debug
+/// image. This relation is checked in addition to the signature allowance:
+/// the release and platform keys may sign either image kind, so the allowance
+/// mask alone cannot prove that bits 2 or 3 belong to the security state the
+/// handoff will carry. Tarwin never masks the offending bits away; an
+/// inconsistent configuration is malformed boot authority and the set is
+/// refused before measurement or installation.
+public func validBootCommandOptionSecurityRelation(flags: UInt64, kernelOptions: UInt64) -> Bool {
+  flags & debugImageBootFlag != 0 || kernelOptions & bootCommandOptionDebugOnlyMask == 0
+}
+
 /// The kernel command options a boot set's signature allows (section 6.3,
 /// Appendix A.1 offset 200), as the `allowedKernelOptions` mask of
 /// `parseBootConfiguration`.
 ///
 /// The two classes that sign boot sets (release key, user-enrolled platform
 /// key, as with the `debug` flag of `bootFlagBit`) allow every assigned
-/// option: the effects that expose kernel internals are valid only with the
-/// debug-image security bit, which the same classes' debug flag alone can
-/// produce and the kernel re-proves from the handoff. A signature of any
-/// other class, or no verified signature, allows no option, and no signature
-/// can allow a bit the train does not assign (decision BO-095, superseding
-/// the zero-option placeholder of BO-077).
+/// option as their maximum mask. That mask is not the whole validity rule:
+/// bits 2 and 3 additionally require the authenticated debug-image flag,
+/// which `validBootCommandOptionSecurityRelation` proves after parsing and
+/// which the kernel independently re-proves from the handoff. A signature of
+/// any other class, or no verified signature, allows no option, and no
+/// signature can allow a bit the train does not assign (decision BO-095,
+/// superseding the zero-option placeholder of BO-077).
 public func allowedBootKernelOptions(signer: BootSignerClass?) -> UInt64 {
   switch signer {
   case .tesseraRelease?, .userPlatform?: return bootCommandOptionAssignmentMask

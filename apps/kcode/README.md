@@ -53,6 +53,24 @@ same triple when no compatible library is already present. It starts the
 program with `KIOS_HOST_BRIDGE` naming that library. Explicit environment
 variables with those names always win.
 
+An iOS Simulator test uses the destination runtime rather than the macOS
+host. KCode first cross-compiles the package with SwiftPM's
+`swift build --build-tests`, then chooses the destination's available iOS
+simulator (preferring one already booted), boots it with CoreSimulator, and
+spawns the test harnesses there. XCTest bundles run through the simulator
+runtime's `xctest`; Swift Testing bundles run through a small
+destination-built launcher which dlopens the `.xctest` binary and enters the
+testing library's SwiftPM entry point after the image is loaded. Unlike a
+macOS test bundle, an iOS `.xctest` bundle is a loadable bundle with no
+generated executable `main` for a host-style helper to call.
+`--filter` and `--skip` are forwarded to Swift Testing, which applies them at
+runtime. XCTest test enumeration is not yet available inside the simulator,
+so a filtered simulator run skips the XCTest harness rather than running the
+wrong tests; an unfiltered run executes it. Simulator coverage collection is
+not yet supported and is rejected explicitly. `kcode test --dry-run` for this
+destination prints the cross-compile command and states that simulator boot
+and harness spawning follow; it is never treated as a build.
+
 `swift run` itself needs an executable target, while a package can keep an
 app entry point in a library target for a bundling tool. `kcode run`
 therefore resolves the selection through the manifest before invoking

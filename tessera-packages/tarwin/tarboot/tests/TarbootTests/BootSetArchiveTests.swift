@@ -128,6 +128,8 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
 
     for configuration in [
       "{\"flags\":[],\"kernelOptions\":[5],\"securityVersion\":3,\"slot\":\"A\"}",
+      "{\"flags\":[],\"kernelOptions\":[2],\"securityVersion\":3,\"slot\":\"A\"}",
+      "{\"flags\":[],\"kernelOptions\":[3],\"securityVersion\":3,\"slot\":\"A\"}",
       "{\"flags\":[\"other\"],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"A\"}",
       "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":03,\"slot\":\"A\"}",
     ] {
@@ -152,6 +154,10 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
     members[1].bytes = Array(
       "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,2,3,4],\"securityVersion\":3,\"slot\":\"A\"}"
         .utf8)
+    _ = try packCompleteBootSetArchive(members, driverNames: ["drivers/nvme"])
+
+    members[1].bytes = Array(
+      "{\"flags\":[],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}".utf8)
     _ = try packCompleteBootSetArchive(members, driverNames: ["drivers/nvme"])
   }
 
@@ -218,6 +224,22 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
     let output = directory.appendingPathComponent("BOOT.TIR")
     #expect(throws: BootSetArchiveFileError.archive(.invalidPath("../kernel"))) {
       try packBootSetArchiveFiles(files, to: output.path)
+    }
+    #expect(!FileManager.default.fileExists(atPath: output.path))
+  }
+
+  @Test func filePackingRefusesDebugOnlyOptionsOnANonDebugImageBeforeWriting() throws {
+    var members = fullSet()
+    members[1].bytes = Array(
+      "{\"flags\":[],\"kernelOptions\":[2],\"securityVersion\":3,\"slot\":\"A\"}".utf8)
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = try writeMemberFiles(members, in: directory)
+    let output = directory.appendingPathComponent("BOOT.TIR")
+    #expect(throws: BootSetArchiveFileError.archive(.invalidConfiguration)) {
+      try packCompleteBootSetArchiveFiles(
+        files, driverNames: ["drivers/nvme"], to: output.path)
     }
     #expect(!FileManager.default.fileExists(atPath: output.path))
   }

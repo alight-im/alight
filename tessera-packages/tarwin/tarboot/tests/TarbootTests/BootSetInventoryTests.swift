@@ -111,7 +111,8 @@ private func authenticateInventory<S: ByteSource>(
   driverA: inout [UInt8],
   driverB: inout [UInt8],
   digestCount: inout Int,
-  signatureValid: Bool = true
+  signatureValid: Bool = true,
+  allowedKernelOptions: UInt64 = 0
 ) -> BootSetAuthentication {
   return driverA.withUnsafeBytes { first in
     return driverB.withUnsafeBytes { second in
@@ -123,7 +124,7 @@ private func authenticateInventory<S: ByteSource>(
             archive: archive,
             driverNames: drivers,
             scratch: scratchBytes,
-            allowedKernelOptions: { 0 },
+            allowedKernelOptions: { allowedKernelOptions },
             flagBit: inventoryFlagBit,
             archiveSignature: { source in
               signatureValid && source.byteCount() == archive.byteCount()
@@ -172,6 +173,26 @@ func validInventoryDrivers() -> (nvme: [UInt8], ufs: [UInt8], members: [Inventor
   #expect(bootSet.inventory.bootDriver(0)?.size == 2)
   #expect(bootSet.inventory.bootDriver(1)?.size == 3)
   #expect(bootSet.inventory.bootDriver(2) == nil)
+}
+
+@Test func bootSetInventoryRefusesDebugOnlyOptionsOnANonDebugImageExactly() {
+  let fixture = validInventoryDrivers()
+  var driverA = fixture.nvme
+  var driverB = fixture.ufs
+  let configuration = Array(
+    "{\"flags\":[],\"kernelOptions\":[2],\"securityVersion\":7,\"slot\":\"A\"}".utf8)
+  let archive = inventoryArchive(
+    extraMembers: fixture.members + [InventoryMember(path: "boot.json", payload: configuration)])
+  var digestCount = 0
+  let result = authenticateInventory(
+    archive, driverA: &driverA, driverB: &driverB, digestCount: &digestCount,
+    allowedKernelOptions: 4)
+  guard case .refused(let refusal) = result else {
+    Issue.record("expected debug-only kernel-option refusal")
+    return
+  }
+  #expect(refusal == .debugOnlyKernelOptionsOnNonDebugImage)
+  #expect(digestCount == 8)
 }
 
 @Test func bootSetInventoryRefusesMissingRequiredMembersBeforeDigests() {
