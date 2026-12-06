@@ -64,13 +64,13 @@ final class ServiceEventTests: XCTestCase {
     XCTAssertEqual(outcome, .written)
     XCTAssertEqual(channel.written.count, 1)
     guard let event = channel.written.first else { return }
-    XCTAssertEqual(event.0.count, 27)
+    XCTAssertEqual(event.0.count, 32)
     XCTAssertEqual(Array(event.0[0..<8]), [UInt8](repeating: 0, count: 8))
     XCTAssertEqual(
       Array(event.0[8..<16]), [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
     XCTAssertEqual(Array(event.0[16..<20]), [4, 0, 0, 0])
     XCTAssertEqual(Array(event.0[20..<24]), [4, 3, 2, 1])
-    XCTAssertEqual(Array(event.0[24..<27]), [7, 8, 9])
+    XCTAssertEqual(Array(event.0[24..<32]), [7, 8, 9, 0, 0, 0, 0, 0])
     XCTAssertEqual(event.1, [0x900, 0x901])
   }
 
@@ -141,5 +141,45 @@ final class ServiceEventTests: XCTestCase {
         message: message, handles: handles),
       .transportFailed)
     XCTAssertEqual(channel.written.count, 1)
+  }
+
+  func testPublishedEventParsesBackToItsIdentityAndBody() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    var encoder = CopyBody(bytes: [7, 8, 9], handleCount: 0)
+    XCTAssertEqual(
+      ServiceEventWriter.write(
+        channel: &channel, ordinal: 91, version: 2, encoder: &encoder,
+        message: message, handles: handles),
+      .written)
+    guard let written = channel.written.first else { return XCTFail("missing event") }
+    let parsed = written.0.withUnsafeBytes { unsafe ServiceEventMessage(parsing: $0) }
+    XCTAssertEqual(parsed?.ordinal, 91)
+    XCTAssertEqual(parsed?.version, 2)
+    XCTAssertEqual(parsed.map { Array($0.body) }, [7, 8, 9, 0, 0, 0, 0, 0])
+  }
+
+  func testEventParserRefusesRepliesErrorsTransactionsAndTruncation() {
+    func parse(transaction: UInt64, flags: UInt32, count: Int = 24) -> ServiceEventMessage? {
+      var bytes = [UInt8](repeating: 0, count: count)
+      for index in 0..<min(8, count) {
+        bytes[index] = UInt8(truncatingIfNeeded: transaction >> UInt64(index * 8))
+      }
+      for index in 0..<4 where 16 + index < count {
+        bytes[16 + index] = UInt8(truncatingIfNeeded: flags >> UInt32(index * 8))
+      }
+      return bytes.withUnsafeBytes { unsafe ServiceEventMessage(parsing: $0) }
+    }
+    XCTAssertNotNil(parse(transaction: 0, flags: 4))
+    XCTAssertNil(parse(transaction: 0, flags: 4, count: 23))
+    XCTAssertNil(parse(transaction: 1, flags: 4))
+    XCTAssertNil(parse(transaction: 0, flags: 5))
+    XCTAssertNil(parse(transaction: 0, flags: 6))
+    XCTAssertNil(parse(transaction: 1, flags: 1))
+    XCTAssertNil(parse(transaction: 1, flags: 3))
   }
 }

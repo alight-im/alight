@@ -263,11 +263,12 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
   // count. Every position read is below that count after the base check.
   @_semantics("tarwin.context.any")
   @unsafe private borrowing func explicitTargetsValid(_ indexes: UnsafeBufferPointer<Int>) -> Bool {
-    guard indexes.count <= cpus.count else { return false }
+    let cpuCount = unsafe cpus.count
+    guard indexes.count <= cpuCount else { return false }
     guard let base = indexes.baseAddress else { return indexes.isEmpty }
     for position in 0..<indexes.count {
       let cpu = unsafe base[position]
-      guard cpu >= 0, cpu < cpus.count else { return false }
+      guard cpu >= 0, cpu < cpuCount else { return false }
     }
     return true
   }
@@ -305,7 +306,7 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     mask: borrowing Mask, _ body: () -> R
   ) -> R {
     let token = mask.maskInterrupts()
-    gate.lock(pause: { mask.pauseWhileInterruptsMasked() })
+    gate.lockWhileInterruptsMasked(mask: mask)
     let result = body()
     gate.unlock()
     mask.restoreInterrupts(token)
@@ -389,18 +390,13 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
   }
 
   @_semantics("tarwin.context.any")
-  private borrowing func finishPrepared(
-    _ prepared: PreparedStart,
-    completionPoll: () -> KernelTranslationShootdownCompletion
+  private static func finishPublished(
+    ticket: UInt64, completion: KernelTranslationShootdownCompletion
   ) -> KernelTranslationShootdownStart {
-    switch prepared {
-    case .finished(let result): return result
-    case .published(let ticket):
-      switch completionPoll() {
-      case .complete: return .complete(ticket)
-      case .pending: return .pending(ticket)
-      case .idle: return .failed
-      }
+    switch completion {
+    case .complete: return .complete(ticket)
+    case .pending: return .pending(ticket)
+    case .idle: return .failed
     }
   }
 
@@ -424,7 +420,8 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     sendIpi: (Int, UInt64) -> Bool,
     pause: () -> Void
   ) -> KernelTranslationShootdownStart {
-    guard initiatingCpu >= 0, initiatingCpu < cpus.count,
+    let cpuCount = unsafe cpus.count
+    guard initiatingCpu >= 0, initiatingCpu < cpuCount,
       unsafe explicitTargetsValid(targets)
     else { return .invalid }
     let ticket: UInt64
@@ -443,7 +440,11 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
-    return finishPrepared(prepared) { completion(pause: pause) }
+    switch prepared {
+    case .finished(let result): return result
+    case .published(let ticket):
+      return Self.finishPublished(ticket: ticket, completion: completion(pause: pause))
+    }
   }
 
   /// Interrupt-safe explicit-target start. The architecture mask covers every
@@ -463,7 +464,8 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     sendIpi: (Int, UInt64) -> Bool,
     interruptMask: borrowing Mask
   ) -> KernelTranslationShootdownStart {
-    guard initiatingCpu >= 0, initiatingCpu < cpus.count,
+    let cpuCount = unsafe cpus.count
+    guard initiatingCpu >= 0, initiatingCpu < cpuCount,
       unsafe explicitTargetsValid(targets)
     else { return .invalid }
     let ticket: UInt64
@@ -482,8 +484,11 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
-    return finishPrepared(prepared) {
-      completionInterrupts(interruptMask: interruptMask)
+    switch prepared {
+    case .finished(let result): return result
+    case .published(let ticket):
+      let completionState = completionInterrupts(interruptMask: interruptMask)
+      return Self.finishPublished(ticket: ticket, completion: completionState)
     }
   }
 
@@ -507,7 +512,8 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     sendIpi: (Int, UInt64) -> Bool,
     pause: () -> Void
   ) -> KernelTranslationShootdownStart {
-    guard initiatingCpu >= 0, initiatingCpu < cpus.count else { return .invalid }
+    let cpuCount = unsafe cpus.count
+    guard initiatingCpu >= 0, initiatingCpu < cpuCount else { return .invalid }
     let ticket: UInt64
     switch reserveTicket() {
     case .reserved(let reserved): ticket = reserved
@@ -516,7 +522,7 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     }
 
     var targetCount = 0
-    for cpu in cpus.indices where isTarget(cpu) {
+    for cpu in unsafe cpus.indices where isTarget(cpu) {
       withGate(pause: pause) {
         unsafe targetScratch[targetCount] = cpu
       }
@@ -528,7 +534,11 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
-    return finishPrepared(prepared) { completion(pause: pause) }
+    switch prepared {
+    case .finished(let result): return result
+    case .published(let ticket):
+      return Self.finishPublished(ticket: ticket, completion: completion(pause: pause))
+    }
   }
 
   /// Interrupt-safe predicate target capture. The memory-management residency
@@ -547,7 +557,8 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     sendIpi: (Int, UInt64) -> Bool,
     interruptMask: borrowing Mask
   ) -> KernelTranslationShootdownStart {
-    guard initiatingCpu >= 0, initiatingCpu < cpus.count else { return .invalid }
+    let cpuCount = unsafe cpus.count
+    guard initiatingCpu >= 0, initiatingCpu < cpuCount else { return .invalid }
     let ticket: UInt64
     switch reserveTicket() {
     case .reserved(let reserved): ticket = reserved
@@ -556,7 +567,7 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     }
 
     var targetCount = 0
-    for cpu in cpus.indices where isTarget(cpu) {
+    for cpu in unsafe cpus.indices where isTarget(cpu) {
       withGateInterrupts(mask: interruptMask) {
         unsafe targetScratch[targetCount] = cpu
       }
@@ -568,8 +579,11 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
-    return finishPrepared(prepared) {
-      completionInterrupts(interruptMask: interruptMask)
+    switch prepared {
+    case .finished(let result): return result
+    case .published(let ticket):
+      let completionState = completionInterrupts(interruptMask: interruptMask)
+      return Self.finishPublished(ticket: ticket, completion: completionState)
     }
   }
 
@@ -586,7 +600,8 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     on cpu: Int,
     invalidate: (UInt64) -> Bool
   ) -> KernelTranslationShootdownTargetOutcome {
-    guard cpu >= 0, cpu < cpus.count else { return .invalid }
+    let cpuCount = unsafe cpus.count
+    guard cpu >= 0, cpu < cpuCount else { return .invalid }
     let ticket = unsafe cpus[cpu].state.pointee.requestedTicket()
     guard ticket & 1 == 1,
       unsafe cpus[cpu].state.pointee.completedTicket() < ticket

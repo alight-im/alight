@@ -19,8 +19,10 @@ public protocol ServiceEventChannel: ~Copyable {
 
 /// The body encoding edge of one service event. Generated RIDL event
 /// encoders implement this directly: write only the event body after the
-/// shared header and return the exact counts written. Nil means the input or
-/// output shape was invalid. Entries already placed in `handles` remain the
+/// shared header and return the exact counts written. The writer supplies
+/// canonical zero final padding whether or not the encoder already finished
+/// on that boundary. Nil means the input or output shape was invalid. Entries
+/// already placed in `handles` remain the
 /// encoder's responsibility until a write is entered, because they have not
 /// moved into a channel yet.
 public protocol ServiceEventBodyEncoder {
@@ -39,21 +41,28 @@ public enum ServiceEventWrite: Equatable, Sendable {
   case transportFailed
 }
 
-@inline(__always)
-private func serviceEventPutUInt64(
-  _ value: UInt64, into bytes: UnsafeMutableRawBufferPointer, at offset: Int
-) {
-  for index in 0..<8 {
-    unsafe bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8))
-  }
-}
+/// One validated service event. The body slice shares the input message's
+/// lifetime; handle validation remains the transport receiver's because the
+/// handle array is not part of these bytes.
+@safe
+public struct ServiceEventMessage {
+  public let ordinal: UInt64
+  public let version: UInt32
+  public let body: UnsafeRawBufferPointer
 
-@inline(__always)
-private func serviceEventPutUInt32(
-  _ value: UInt32, into bytes: UnsafeMutableRawBufferPointer, at offset: Int
-) {
-  for index in 0..<4 {
-    unsafe bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt32(index * 8))
+  /// Parse exactly one wire event. Nil means too short, nonzero transaction,
+  /// RESPONSE or ERROR contamination in the low transport bits, or any other
+  /// shape that is not the one-way EVENT form; receivers must not dispatch
+  /// such a message by guessing at partial header fields.
+  @_semantics("tarwin.context.any")
+  public init?(parsing message: UnsafeRawBufferPointer) {
+    guard let header = unsafe ServiceWireHeader(parsing: message), header.kind == .event
+    else { return nil }
+    self.ordinal = header.ordinal
+    self.version = header.version
+    unsafe self.body = unsafe UnsafeRawBufferPointer(
+      start: message.baseAddress?.advanced(by: ServiceWireFormat.headerBytes),
+      count: message.count - ServiceWireFormat.headerBytes)
   }
 }
 
@@ -90,10 +99,10 @@ public enum ServiceEventWriter {
     precondition(message.count >= 24 && message.count <= 65_536)
     precondition(handles.count <= 64)
 
-    unsafe serviceEventPutUInt64(0, into: message, at: 0)
-    unsafe serviceEventPutUInt64(ordinal, into: message, at: 8)
-    unsafe serviceEventPutUInt32(4, into: message, at: 16)
-    unsafe serviceEventPutUInt32(version, into: message, at: 20)
+    let header = ServiceWireHeader(
+      transaction: 0, ordinal: ordinal,
+      flags: ServiceWireFormat.eventFlag, version: version)
+    precondition(unsafe header.write(into: message))
 
     let bodyCapacity = message.count - 24
     guard let encoded = unsafe encoder.encodeEventBody(
@@ -102,10 +111,17 @@ public enum ServiceEventWriter {
       handles: handles)
     else { return .malformedBody }
     guard encoded.bytes >= 0, encoded.bytes <= bodyCapacity,
-      encoded.handles >= 0, encoded.handles <= handles.count
+      encoded.handles >= 0, encoded.handles <= handles.count,
+      let padding = ServiceWireFormat.padding(before: encoded.bytes, alignment: 8),
+      encoded.bytes + padding <= bodyCapacity
     else { return .malformedBody }
+    // A one-way event is a whole wire message too: pad its final block once
+    // here so every generated event encoder has the same canonical spelling.
+    for index in encoded.bytes..<(encoded.bytes + padding) {
+      unsafe message[24 + index] = 0
+    }
 
-    let byteCount = 24 + encoded.bytes
+    let byteCount = 24 + encoded.bytes + padding
     let written = unsafe channel.writeEvent(
       UnsafeRawBufferPointer(start: message.baseAddress, count: byteCount),
       handles: UnsafeBufferPointer(start: handles.baseAddress, count: encoded.handles))

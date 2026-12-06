@@ -50,6 +50,19 @@ public struct TicketSpinLock: ~Copyable, Sendable {
     while owner.loadAcquire() != ticket { pause() }
   }
 
+  /// Acquire the FIFO ticket while spinning with interrupts already masked,
+  /// using the architecture object's machine relaxation hint. This form keeps
+  /// the borrowed architecture value out of a closure so noncopyable masks
+  /// retain exact ownership while the wait remains the same atomic ticket
+  /// discipline as `lock(pause:)`.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockWhileInterruptsMasked<Mask: KernelInterruptMask>(
+    mask: borrowing Mask
+  ) {
+    let ticket = next.wrappingAddAcquire(1).oldValue
+    while owner.loadAcquire() != ticket { mask.pauseWhileInterruptsMasked() }
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func unlock() {
     _ = owner.wrappingAddRelease(1)

@@ -48,7 +48,7 @@ enum TarwinLibtesseraOperatorContract {
         | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
         | `SystemChannel.swift` | The `tessera.system` protocol: service discovery, event attachment, lifecycle acknowledgement and events, with strict UTF-8 String fields (LT-067); canonical producers for every defined event, including handle-carrying grant and entitlement events, fixed PowerInfo and RealtimeDetails records and raw network summaries |
         | `Namespace.swift`, `Files.swift` | Nodes, watches, files and caller-owned canonical wire storage for namespace ring records; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
-        | `Grants.swift` | Grants, picker, authorization, settings; `GrantRecord` and its strict borrowing vector walk (LT-062) |
+        | `Grants.swift` | Grants, picker, authorization, settings; exact picker text/right shape validation, `GrantRecord` and its strict borrowing vector walk (LT-062) |
         | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
         | `Streams.swift` | Devices and streams; `SensorKind`, typed canonical packed stream-format views, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061), and caller-owned canonical wire storage for stream ring records |
         | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
@@ -76,7 +76,7 @@ enum TarwinLibtesseraOperatorContract {
         wait-on-address: the handle table, event pool and wait tables are the
         kernel's (`TarwinCallKernel`), with host threads standing in for the
         scheduler, so a contended `OwnerLock` really sleeps and is really woken.
-        `PresenceKernelTests` drives the grant calls through `PresenceCalls`.
+        `PresenceKernelTests` drives the grant calls through `PresenceCalls`, including local reserved-right/text/save-name and exact authorization transport-bound refusals that never enter the kernel.
         `ChannelKernelTests` sends wire-format messages and handles through the
         kernel's channel pair and its write, read and peek handlers
         (`TarwinChannelCalls`), and reads the kernel-built startup message from a

@@ -184,7 +184,7 @@ private func deallocateRetirementNodes(
     let advancedBeforeConsumption = domain.advanceEpoch()
     #expect(advancedBeforeConsumption)
     var destroyed = 0
-    let report = queue.reclaimReady(domain: domain, maximumScan: 1) { callbackNode, _ in
+    let report = queue.reclaimReady(domain: domain, maximumScan: 2) { callbackNode, _ in
       if callbackNode == node { destroyed += 1 }
       // Ownership transfer is real here: the object allocation is ended inside
       // the callback. The queue must already have unlinked the node completely.

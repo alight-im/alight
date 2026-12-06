@@ -58,7 +58,10 @@ public protocol ServiceLoopChannel: ~Copyable {
 /// error encoding; method implementations own only their body and handles.
 public enum ServiceLoopAnswer {
   /// Reply successfully with this many body bytes after the 24-byte header
-  /// and this many handles at the start of the response-handle buffer.
+  /// and this many handles at the start of the response-handle buffer. The
+  /// loop supplies canonical zero padding through the body's final eight-byte
+  /// block; a generated encoder that already included that padding therefore
+  /// publishes the same bytes as one that did not.
   case reply(bodyBytes: Int, handles: Int)
   /// Reply with exactly one 16-byte Error body. The response keeps the
   /// request's transaction, ordinal and protocol version and has RESPONSE
@@ -103,41 +106,6 @@ public struct ServiceLoopReport: Equatable, Sendable {
   public init() {}
 }
 
-@inline(__always)
-private func serviceLoopUInt64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
-  var value: UInt64 = 0
-  for index in 0..<8 { value |= unsafe UInt64(bytes[offset + index]) << UInt64(index * 8) }
-  return value
-}
-
-@inline(__always)
-private func serviceLoopUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
-  unsafe UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
-    | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
-}
-
-@inline(__always)
-private func serviceLoopPutUInt64(
-  _ value: UInt64, into bytes: UnsafeMutableRawBufferPointer, at offset: Int
-) {
-  for index in 0..<8 { unsafe bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8)) }
-}
-
-@inline(__always)
-private func serviceLoopPutUInt32(
-  _ value: UInt32, into bytes: UnsafeMutableRawBufferPointer, at offset: Int
-) {
-  for index in 0..<4 { unsafe bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt32(index * 8)) }
-}
-
-@inline(__always)
-private func serviceLoopPutUInt16(
-  _ value: UInt16, into bytes: UnsafeMutableRawBufferPointer, at offset: Int
-) {
-  unsafe bytes[offset] = UInt8(truncatingIfNeeded: value)
-  unsafe bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
-}
-
 /// The production request loop for services implemented over a synchronous
 /// channel (Tarwin §16.4 rules 1, 2 and 5). It is deliberately small and
 /// fixed-storage: validate the Tessera wire header, dispatch the body to the
@@ -161,10 +129,15 @@ public enum ServiceLoop {
     into message: UnsafeMutableRawBufferPointer,
     transaction: UInt64, ordinal: UInt64, version: UInt32, error: Bool
   ) {
-    unsafe serviceLoopPutUInt64(transaction, into: message, at: 0)
-    unsafe serviceLoopPutUInt64(ordinal, into: message, at: 8)
-    unsafe serviceLoopPutUInt32(error ? 3 : 1, into: message, at: 16)
-    unsafe serviceLoopPutUInt32(version, into: message, at: 20)
+    let header = ServiceWireHeader(
+      transaction: transaction, ordinal: ordinal,
+      flags: error
+        ? ServiceWireFormat.responseFlag | ServiceWireFormat.errorFlag
+        : ServiceWireFormat.responseFlag,
+      version: version)
+    // The caller proved a nonzero transaction and the loop's fixed 40-byte
+    // storage, so this exact legal response header cannot fail to write.
+    precondition(unsafe header.write(into: message))
   }
 
   /// Encode the strict one-error response body of LibTessera §10.3.
@@ -175,10 +148,10 @@ public enum ServiceLoop {
     transaction: UInt64, ordinal: UInt64, version: UInt32
   ) {
     unsafe writeHeader(into: message, transaction: transaction, ordinal: ordinal, version: version, error: true)
-    unsafe serviceLoopPutUInt32(error.code, into: message, at: 24)
-    unsafe serviceLoopPutUInt16(error.subsystem, into: message, at: 28)
-    unsafe serviceLoopPutUInt16(error.flags, into: message, at: 30)
-    unsafe serviceLoopPutUInt64(error.detail, into: message, at: 32)
+    var bodyWriter = unsafe ServiceWireWriter(
+      into: unsafe UnsafeMutableRawBufferPointer(
+        start: message.baseAddress?.advanced(by: ServiceWireFormat.headerBytes), count: 16))
+    precondition(bodyWriter.writeError(error) && bodyWriter.position == 16)
   }
 
   /// Run a service until its channel stops yielding requests. `message` is
@@ -244,12 +217,9 @@ public enum ServiceLoop {
         continue
       }
 
-      let wireTransaction = unsafe serviceLoopUInt64(requestBytes, at: 0)
-      let transaction = request.transaction
-      let ordinal = unsafe serviceLoopUInt64(requestBytes, at: 8)
-      let flags = unsafe serviceLoopUInt32(requestBytes, at: 16)
-      let version = unsafe serviceLoopUInt32(requestBytes, at: 20)
-      guard transaction != 0, wireTransaction == transaction, flags & 7 == 0 else {
+      guard let header = unsafe ServiceWireHeader(parsing: requestBytes),
+        header.kind == .request, header.transaction == request.transaction
+      else {
         report.malformed &+= 1
         unsafe channel.closeUndispatchedHandles(handles, count: request.handles)
         guard let next = unsafe channel.receive(into: message, handles: handles) else {
@@ -258,6 +228,9 @@ public enum ServiceLoop {
         pending = next
         continue
       }
+      let transaction = header.transaction
+      let ordinal = header.ordinal
+      let version = header.version
 
       let bodyCapacity = message.count - 24
       let answer = unsafe handler.handle(
@@ -274,9 +247,23 @@ public enum ServiceLoop {
       let responseHandles: Int
       switch answer {
       case .reply(let bodyBytes, let handleCount):
-        guard bodyBytes >= 0, bodyBytes <= bodyCapacity,
-          handleCount >= 0, handleCount <= handles.count
-        else {
+        let validCounts = bodyBytes >= 0 && bodyBytes <= bodyCapacity
+          && handleCount >= 0 && handleCount <= handles.count
+        var paddedBodyBytes: Int?
+        if validCounts, let padding = ServiceWireFormat.padding(before: bodyBytes, alignment: 8),
+          bodyBytes + padding <= bodyCapacity
+        { paddedBodyBytes = bodyBytes + padding }
+        if let paddedBodyBytes {
+          // Final padding is part of the canonical wire spelling, not data
+          // owned by the method encoder. The loop supplies it once here; an
+          // encoder that already finished on the boundary needs no more.
+          for index in bodyBytes..<paddedBodyBytes { unsafe message[24 + index] = 0 }
+          unsafe writeHeader(
+            into: message, transaction: transaction, ordinal: ordinal, version: version,
+            error: false)
+          responseBytes = 24 + paddedBodyBytes
+          responseHandles = handleCount
+        } else {
           // A service implementation that violates its own answer contract
           // cannot be allowed to publish a malformed response. Unsupported is
           // the exact service-visible refusal, while the report's error edge
@@ -287,13 +274,7 @@ public enum ServiceLoop {
           responseBytes = 40
           responseHandles = 0
           report.errors &+= 1
-          break
         }
-        unsafe writeHeader(
-          into: message, transaction: transaction, ordinal: ordinal, version: version,
-          error: false)
-        responseBytes = 24 + bodyBytes
-        responseHandles = handleCount
       case .error(let error):
         // A handler's error is untrusted wire data like its byte count. A
         // malformed structured error cannot be published merely because it

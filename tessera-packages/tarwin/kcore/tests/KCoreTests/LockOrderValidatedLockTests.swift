@@ -66,19 +66,29 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
   let mask = OrderTestInterruptMask()
   let serialization = KernelLockOrderInterruptSerialization(mask: mask)
 
-  #expect(
-    serialization.lockOrderAcquire(domain: &domain, classID: 5, context: &context) == nil)
+  do {
+    let observed = serialization.lockOrderAcquire(domain: &domain, classID: 5, context: &context) == nil
+    #expect(observed)
+  }
   #expect(mask.maskCount == 1)
   #expect(mask.restoreCount == 1)
   #expect(mask.state == 0)
-  #expect(context.heldClass(at: 0) == 5)
+  do {
+    let observed = context.heldClass(at: 0) == 5
+    #expect(observed)
+  }
 
-  #expect(
-    serialization.lockOrderRelease(domain: &domain, classID: 5, context: &context) == nil)
+  do {
+    let observed = serialization.lockOrderRelease(domain: &domain, classID: 5, context: &context) == nil
+    #expect(observed)
+  }
   #expect(mask.maskCount == 2)
   #expect(mask.restoreCount == 2)
   #expect(mask.state == 0)
-  #expect(context.isEmpty)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
 }
 
 @Test func orderValidatedRawSpinLockRecordsNestedOrderAndExactReleases() {
@@ -91,20 +101,50 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
   outer.lock(pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context)
   inner.lock(pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context)
 
-  #expect(context.count == 2)
-  #expect(context.heldClass(at: 0) == 11)
-  #expect(context.heldClass(at: 1) == 12)
-  #expect(domain.hasEdge(outer: 11, inner: 12))
-  #expect(domain.edgeCount == 1)
+  do {
+    let observed = context.count == 2
+    #expect(observed)
+  }
+  do {
+    let observed = context.heldClass(at: 0) == 11
+    #expect(observed)
+  }
+  do {
+    let observed = context.heldClass(at: 1) == 12
+    #expect(observed)
+  }
+  do {
+    let observed = domain.hasEdge(outer: 11, inner: 12) == true
+    #expect(observed)
+  }
+  do {
+    let observed = domain.edgeCount == 1
+    #expect(observed)
+  }
 
-  #expect(!inner.tryLock(orderSerialization: order, orderDomain: &domain, orderContext: &context))
-  #expect(context.count == 2)
-  #expect(domain.edgeCount == 1)
+  do {
+    let observed = !inner.tryLock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
+    #expect(observed)
+  }
+  do {
+    let observed = context.count == 2
+    #expect(observed)
+  }
+  do {
+    let observed = domain.edgeCount == 1
+    #expect(observed)
+  }
 
   inner.unlock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
   outer.unlock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
-  #expect(context.isEmpty)
-  #expect(domain.hasEdge(outer: 11, inner: 12))
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
+  do {
+    let observed = domain.hasEdge(outer: 11, inner: 12) == true
+    #expect(observed)
+  }
 }
 
 @Test func orderValidatedTicketSpinLockPreservesFIFOBehaviorThroughValidation() {
@@ -114,18 +154,27 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
   let first = KernelOrderValidatedTicketSpinLock(lockClass: 21)
   let second = KernelOrderValidatedTicketSpinLock(lockClass: 22)
 
-  let value = first.withCritical(
+  first.lock(pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context)
+  let value = second.withCritical(
     pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context
   ) {
-    second.withCritical(pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context) {
-      40 + 2
-    }
+    40 + 2
   }
+  first.unlock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
 
   #expect(value == 42)
-  #expect(context.isEmpty)
-  #expect(domain.hasEdge(outer: 21, inner: 22))
-  #expect(domain.classCount == 2)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
+  do {
+    let observed = domain.hasEdge(outer: 21, inner: 22) == true
+    #expect(observed)
+  }
+  do {
+    let observed = domain.classCount == 2
+    #expect(observed)
+  }
 }
 
 @Test func orderValidatedInterruptSpinLocksKeepTokenDisciplineAndOrderEvidence() {
@@ -143,16 +192,25 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
   }
   #expect(rawToken == 0)
   #expect(rawMask.state == 1)
-  #expect(context.heldClass(at: 0) == 31)
+  do {
+    let observed = context.heldClass(at: 0) == 31
+    #expect(observed)
+  }
 
   let ticketToken = ticket.lock(pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context)
   #expect(ticketToken == 0)
   #expect(ticketMask.state == 1)
-  #expect(domain.hasEdge(outer: 31, inner: 32))
+  do {
+    let observed = domain.hasEdge(outer: 31, inner: 32) == true
+    #expect(observed)
+  }
 
   ticket.unlock(ticketToken, orderSerialization: order, orderDomain: &domain, orderContext: &context)
   raw.unlock(rawToken, orderSerialization: order, orderDomain: &domain, orderContext: &context)
-  #expect(context.isEmpty)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
   #expect(rawMask.state == 0)
   #expect(ticketMask.state == 0)
   #expect(rawMask.restoreCount == 1)
@@ -168,19 +226,43 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
 
   let read = lock.withRead(pause: {}) { protected + 1 }
   #expect(read == 11)
-  #expect(context.isEmpty)
-  #expect(domain.classCount == 0)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
+  do {
+    let observed = domain.classCount == 0
+    #expect(observed)
+  }
 
   lock.writeLock(pause: {}, orderSerialization: order, orderDomain: &domain, orderContext: &context)
   protected = 42
-  #expect(lock.isWriteLocked())
-  #expect(context.heldClass(at: 0) == 41)
+  do {
+    let observed = lock.isWriteLocked()
+    #expect(observed)
+  }
+  do {
+    let observed = context.heldClass(at: 0) == 41
+    #expect(observed)
+  }
   lock.writeUnlock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
 
-  #expect(lock.withRead(pause: {}) { protected } == 42)
-  #expect(context.isEmpty)
-  #expect(domain.classCount == 1)
-  #expect(domain.edgeCount == 0)
+  do {
+    let observed = lock.withRead(pause: {}) { protected } == 42
+    #expect(observed)
+  }
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
+  do {
+    let observed = domain.classCount == 1
+    #expect(observed)
+  }
+  do {
+    let observed = domain.edgeCount == 0
+    #expect(observed)
+  }
 }
 
 @Test func orderValidatedMutexRecordsSuccessfulOwnershipAndBacksOutRefusal() {
@@ -190,16 +272,37 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
   let order = KernelLockOrderDirectSerialization()
   let lock = KernelOrderValidatedMutex(backend: backend, lockClass: 51)
 
-  #expect(lock.lock(orderSerialization: order, orderDomain: &domain, orderContext: &context))
-  #expect(lock.isHeldByCurrentThread())
-  #expect(context.heldClass(at: 0) == 51)
+  do {
+    let observed = lock.lock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
+    #expect(observed)
+  }
+  do {
+    let observed = lock.isHeldByCurrentThread()
+    #expect(observed)
+  }
+  do {
+    let observed = context.heldClass(at: 0) == 51
+    #expect(observed)
+  }
   lock.unlock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
-  #expect(context.isEmpty)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
 
   backend.token = nil
-  #expect(!lock.lock(orderSerialization: order, orderDomain: &domain, orderContext: &context))
-  #expect(context.isEmpty)
-  #expect(domain.classCount == 1)
+  do {
+    let observed = !lock.lock(orderSerialization: order, orderDomain: &domain, orderContext: &context)
+    #expect(observed)
+  }
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
+  do {
+    let observed = domain.classCount == 1
+    #expect(observed)
+  }
 }
 
 @Test func orderValidatedRwLockTracksSharedAndExclusiveOwnershipAsOneClass() {
@@ -209,23 +312,53 @@ private final class OrderTestInterruptMask: KernelInterruptMask {
   let order = KernelLockOrderDirectSerialization()
   let lock = KernelOrderValidatedRwLock(backend: backend, lockClass: 61)
 
-  #expect(lock.lockShared(orderSerialization: order, orderDomain: &domain, orderContext: &context))
-  #expect(context.heldClass(at: 0) == 61)
+  do {
+    let observed = lock.lockShared(orderSerialization: order, orderDomain: &domain, orderContext: &context)
+    #expect(observed)
+  }
+  do {
+    let observed = context.heldClass(at: 0) == 61
+    #expect(observed)
+  }
   lock.unlockShared(orderSerialization: order, orderDomain: &domain, orderContext: &context)
-  #expect(context.isEmpty)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
 
-  #expect(lock.lockExclusive(orderSerialization: order, orderDomain: &domain, orderContext: &context))
-  #expect(context.heldClass(at: 0) == 61)
+  do {
+    let observed = lock.lockExclusive(orderSerialization: order, orderDomain: &domain, orderContext: &context)
+    #expect(observed)
+  }
+  do {
+    let observed = context.heldClass(at: 0) == 61
+    #expect(observed)
+  }
   lock.unlockExclusive(orderSerialization: order, orderDomain: &domain, orderContext: &context)
-  #expect(context.isEmpty)
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
   #expect(backend.sharedAcquisitions == 1)
   #expect(backend.exclusiveAcquisitions == 1)
   #expect(backend.sharedReleases == 1)
   #expect(backend.exclusiveReleases == 1)
-  #expect(domain.classCount == 1)
-  #expect(domain.edgeCount == 0)
+  do {
+    let observed = domain.classCount == 1
+    #expect(observed)
+  }
+  do {
+    let observed = domain.edgeCount == 0
+    #expect(observed)
+  }
 
   backend.token = nil
-  #expect(!lock.lockShared(orderSerialization: order, orderDomain: &domain, orderContext: &context))
-  #expect(context.isEmpty)
+  do {
+    let observed = !lock.lockShared(orderSerialization: order, orderDomain: &domain, orderContext: &context)
+    #expect(observed)
+  }
+  do {
+    let observed = context.isEmpty
+    #expect(observed)
+  }
 }

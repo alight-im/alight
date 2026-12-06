@@ -11,7 +11,7 @@ import DocKit
 enum TarwinPowerOperatorContract {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-        Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree regulator links and operating constraints, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+        Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree regulator links and operating constraints, exact devicetree/ACPI wake-capability firmware evidence, exact ACPI device power-resource, control-method battery and power-source firmware evidence, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
         Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
         """#)
@@ -87,7 +87,20 @@ enum TarwinPowerOperatorContract {
         a new binding. Never feed a shared whole-device meter into a per-process
         binding. Export the final summary before recycling the process slot. The
         power-service view and scheduler/driver hooks must use the same serialized
-        book and clock. Intrusive inverse CPU lists and reference counts keep a
+        book and clock. ACPI control-method batteries are firmware evidence, not a
+        percentage: `acpiBatteryInformation` prefers a valid `_BIX` while validating
+        any overlapping `_BIF` agreement, requires `_BST`, preserves exact capacity
+        units, design warning/low values, measurement limits, cycle count, swapping
+        capability and unterminated identifying strings in fixed output, and refuses
+        contradictory or incomplete battery objects (PW-177). `acpiBatteryStatus` is
+        the separate runtime `_BST` read: exact state bits and DWORD rate, capacity
+        and voltage, with ACPI's `0xffffffff` unknown marker preserved rather than
+        converted into a false zero. AC adapters and other ACPI power sources are
+        likewise exact topology: `acpiPowerSources` validates `_PIF` ratings and
+        state bits, `_PCL` powered-consumer references and `_PRL` redundancy groups
+        into fixed rows, strings and reference tables, while `acpiPowerSourceOnline`
+        is the separate mutable `_PSR` zero/one read (PW-178). Intrusive inverse CPU
+        lists and reference counts keep a
         per-process sample or close proportional to that process's active accounting
         state rather than to the machine's CPU and driver-counter capacity. Battery
         usage reporting samples every open account at one Boot-time instant through
@@ -223,8 +236,17 @@ enum TarwinPowerOperatorContract {
         `AcpiThrottlingEventTable` consumes processor Notify 0x82 through fixed
         node/CPU/domain chains. Coordinated domains aggregate their lowest valid
         member ceiling and fail closed when replacement firmware input is unreadable
-        (PW-166).
-        Malformed objects refuse the read with an `AcpiPerformanceFailure` (PW-079).
+        (PW-166). Device wake evidence is likewise decoded exactly rather than as the
+        inventory's boolean: `acpiDeviceWakeResources` walks every namespace device,
+        evaluates `_PRW` and `_S0W` at most once each, preserves fixed-GPE and
+        GPE-block forms, validates the deepest sleep and S0 device state numbers and
+        writes each device's ordered `PowerResource` references into flat
+        caller-pinned storage only after the whole namespace validates (PW-175).
+        `acpiDevicePowerResources` separately decodes `_PR0`…`_PR3` into exact
+        D-state rows and flat power-resource references, preserving empty packages
+        and firmware order without executing `_PSn` state-control methods (PW-176).
+        Malformed performance objects refuse the read with an
+        `AcpiPerformanceFailure` (PW-079).
         A processor with `_CPC` alone has no energy model: CPPC states no power.
         The board's part stays what only it knows: what a register's address means
         on its processor (a model-specific register, a platform channel), telling
@@ -649,6 +671,21 @@ enum TarwinPowerOperatorContract {
         decoder deliberately does not invent that registry mapping or treat a clock
         index or supply name as a power edge of its own.
 
+        `deviceTreeAssignedClocks` reads the separate boot-time clock configuration
+        namespace over the validated clock providers of the same tree. Each
+        `assigned-clocks` tuple resolves through its provider's `#clock-cells` width;
+        parallel `assigned-clock-parents` tuples have exactly one entry per assigned
+        clock, with a single zero cell preserved as the binding's explicit
+        no-reparenting marker, and parallel `assigned-clock-rates` cells preserve
+        zero as no rate change. Rows are in tree and tuple order in caller-pinned
+        fixed storage. Validation and counting complete before the first output byte
+        is written, disabled consumers produce no rows, malformed references,
+        duplicate properties or cardinality mismatches fail the whole read, and the
+        decoder only reports firmware's requested initial parent/rate facts — it
+        never reparents or programs a clock controller itself (PW-173). The tests
+        check exact endpoint widths, zero markers, failure atomicity and 64/4,096-row
+        scaling.
+
         `deviceTreeRegulatorConstraints` reads the operating envelope of the same
         regulator namespace in two allocation-free linear passes: the first validates
         and counts the whole table before any output write, the second writes it.
@@ -684,6 +721,23 @@ enum TarwinPowerOperatorContract {
         remains the separate supply-link surface: whether a coupling is also a
         prohibited supplier relationship is decided by joining the two exact firmware
         graphs, not by embedding supply decoding in coupling rows.
+
+        `deviceTreeWakeSources` reads the standard `wakeup-source` boolean in the
+        same atomic two-pass style (PW-174). Rows are exact node identity, phandle
+        and enabled-bit evidence in tree order; disabled nodes remain visible rather
+        than being confused with absent capability. The decoder validates the empty
+        boolean shape and duplication but does not infer which interrupt or network
+        filter the device uses. A board composition joins that evidence with
+        DeviceKit's device and interrupt inventory before
+        `WakeSourceRegistry.registerDeviceSource` can arm the source. On ACPI machines
+        `acpiDeviceWakeResources` is the corresponding exact `_PRW`/`_S0W` reader
+        (PW-175): it preserves fixed or GPE-block-device event forms, the deepest
+        system sleep state, ordered power-resource references and the supplementary
+        S0 device-state bound in fixed output after whole-namespace validation. The
+        same ACPI boot pass can use `acpiDevicePowerResources` for `_PR0`…`_PR3`:
+        exact D-state resource lists, empty packages and firmware order are retained
+        so the power plane can order the rails a transition must keep or release
+        (PW-176).
 
         `DeviceSleepDriver` asks the manager to suspend or resume one node and waits
         for the answer. A board's `SuspendPlatform` forwards `suspendDevice` and

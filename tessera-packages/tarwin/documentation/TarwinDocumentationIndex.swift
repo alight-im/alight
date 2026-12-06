@@ -69,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 365 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 379 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -625,6 +625,18 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        LibTessera grants and presence (`tarwin/libtessera/grants-presence`) — `libtessera/GrantsAndPresence.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera network endpoints (`tarwin/libtessera/network-endpoints`) — `libtessera/NetworkEndpoints.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera stream formats (`tarwin/libtessera/stream-formats`) — `libtessera/StreamFormats.swift`.
+        """#)
+
+        DocText(#"""
         LibTessera performance sessions (`tarwin/libtessera/performance-sessions`) — `libtessera/PerformanceSessions.swift`.
         """#)
 
@@ -699,6 +711,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        DesignWare I2C high-speed mode (`tarwin/drivers/designware-i2c-high-speed`) — `drivers/DesignWareI2CHighSpeed.swift`.
+        """#)
+
+        DocText(#"""
         GPIO-controlled SPI chip selects (`tarwin/drivers/spi-gpio-chip-selects`) — `drivers/GPIOSPIChipSelects.swift`.
         """#)
 
@@ -736,10 +752,22 @@ enum TarwinDocumentationIndex {
         aarch64 nested virtualization (`tarwin/arch-aarch64/nested-virtualization`) — `tarwin-arch-aarch64/NestedVirtualization.swift`.
         """#)
 
+        DocText(#"""
+        aarch64 Arm CCA realms (`tarwin/arch-aarch64/arm-cca-realms`) — `tarwin-arch-aarch64/ConfidentialComputing.swift`.
+        """#)
+
         DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
 
         DocText(#"""
         Hosted translation-cache validation (`tarwin/arch-hosted/memory-validation`) — `tarwin-arch-hosted/HostedMemoryValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted protected-memory validation (`tarwin/arch-hosted/protected-memory`) — `tarwin-arch-hosted/HostedProtectedMemoryValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted TPM protected-state validation (`tarwin/arch-hosted/tpm-protected-state`) — `tarwin-arch-hosted/HostedTPMProtectedStateValidation.swift`.
         """#)
 
         DocText(#"""
@@ -884,6 +912,22 @@ enum TarwinDocumentationIndex {
         Tarwin GPU and acceleration (`tarwin/gpu`) — `tarwin-gpu/GpuAndAcceleration.swift`.
         """#)
 
+        DocText(#"""
+        GPU contexts, resources and programs (`tarwin/gpu/contexts-objects`) — `tarwin-gpu/ContextsResourcesPrograms.swift`.
+        """#)
+
+        DocText(#"""
+        GPU fences and doorbells (`tarwin/gpu/fences-doorbells`) — `tarwin-gpu/FencesAndDoorbells.swift`.
+        """#)
+
+        DocText(#"""
+        GPU memory charging and apertures (`tarwin/gpu/memory`) — `tarwin-gpu/MemoryChargingAndApertures.swift`.
+        """#)
+
+        DocText(#"""
+        GPU submission and queues (`tarwin/gpu/queues`) — `tarwin-gpu/QueuesAndSubmission.swift`.
+        """#)
+
         DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
 
         DocText(#"""
@@ -906,6 +950,14 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin image and boot artifacts (`tarwin/image`) — `tarwin-image/TarwinImageDocumentation.swift`.
+        """#)
+
+        DocText(#"""
+        Boot-set composition and signing (`tarwin/image/composition`) — `tarwin-image/BootSetComposition.swift`.
+        """#)
+
+        DocText(#"""
+        Kernel image memory model (`tarwin/image/kernel-memory-model`) — `tarwin-image/KernelMemoryModel.swift`.
         """#)
 
         DocText(#"""
@@ -1146,6 +1198,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         Tarwin lock-free word rings (`tarwin/sync/lock-free-rings`) — `tarwin-sync/LockFreeRings.swift`.
+        """#)
+
+        DocText(#"""
+        Tarwin queued spinlocks (`tarwin/sync/queued-spinlocks`) — `tarwin-sync/QueuedSpinLocks.swift`.
         """#)
 
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
@@ -1633,7 +1689,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,386 ordered nonheading content lines, 119 exact first-heading page titles and 347 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,518 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,661 ordered nonheading content lines, 119 exact first-heading page titles and 349 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,532 page units with zero diagnostics.
         """#)
 
         DocText(#"""
