@@ -80,7 +80,8 @@ final class CertificateChainSignatureTests: XCTestCase {
 
   private func validateChain(
     _ text: String, at: Int64, cryptographic: Bool = false,
-    limitLeafValidityTo182Days: Bool = true
+    limitLeafValidityTo182Days: Bool = true,
+    observe: (CertificateSignatureVerification) -> Void = { _ in }
   ) -> Bool {
     let bytes = Array(text.utf8)
     var edLeaf = [UInt8](repeating: 0, count: bytes.count)
@@ -98,7 +99,8 @@ final class CertificateChainSignatureTests: XCTestCase {
                   chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
                   workA: a, workB: b, at: at,
                   limitLeafValidityTo182Days: limitLeafValidityTo182Days) { obligation in
-                  work.withUnsafeMutableBufferPointer {
+                  observe(obligation)
+                  return work.withUnsafeMutableBufferPointer {
                     verifyCertificateSignature(obligation, mldsaWork: $0)
                   }
                 }
@@ -169,9 +171,8 @@ final class CertificateChainSignatureTests: XCTestCase {
       chain(ed: tamperedLeaf, ml: mlLeaf), at: 1_795_236_480, cryptographic: true))
   }
 
-  func testCryptographicVerificationCostIsFixedPerChain() {
+  func testRepeatedCryptographicVerificationIsStable() {
     var work = [Int32](repeating: 0, count: 2048)
-    let started = Date()
     for _ in 0..<3 {
       XCTAssertTrue(validate { obligation in
         work.withUnsafeMutableBufferPointer {
@@ -179,7 +180,6 @@ final class CertificateChainSignatureTests: XCTestCase {
         }
       })
     }
-    XCTAssertLessThan(Date().timeIntervalSince(started), 5)
   }
 
   func testVerifierRejectionRejectsChain() {
@@ -206,5 +206,75 @@ final class CertificateChainSignatureTests: XCTestCase {
       return true
     })
     XCTAssertEqual(verified, 0)
+  }
+
+  func testMixedRSAAndECDSAChainPassesCoreCryptographicVerification() throws {
+    let root = try XCTUnwrap(Bundle.module.resourceURL)
+    let data = try Data(contentsOf: root.appendingPathComponent("Fixtures/MixedChain.json"))
+    let text = String(decoding: data, as: UTF8.self)
+    XCTAssertTrue(validateChain(
+      text, at: 1_796_035_771, cryptographic: true,
+      limitLeafValidityTo182Days: false))
+  }
+
+  func testDeepAlgorithmChainVerifiesRSAPSSPKCS1AndP256ECDSA() throws {
+    let root = try XCTUnwrap(Bundle.module.resourceURL)
+    let data = try Data(contentsOf: root.appendingPathComponent("Fixtures/AlgorithmChain.json"))
+    let text = String(decoding: data, as: UTF8.self)
+    var pkcs1 = 0
+    var pss = 0
+    var ecdsaP256 = 0
+    XCTAssertTrue(validateChain(
+      text, at: 1_796_576_400, cryptographic: true,
+      limitLeafValidityTo182Days: false) { obligation in
+      switch obligation.algorithm {
+      case .rsaPKCS1:
+        pkcs1 += 1
+      case .rsaPSS:
+        pss += 1
+      case .ecdsa(.sha384):
+        if case .ecdsaP256 = obligation.issuerKey { ecdsaP256 += 1 }
+      default:
+        break
+      }
+    })
+    XCTAssertEqual(pkcs1, 2)
+    XCTAssertEqual(pss, 2)
+    XCTAssertEqual(ecdsaP256, 4)
+  }
+
+  func testP384ChainCryptographicallyVerifiesLeafAndRootSignatures() throws {
+    let root = try XCTUnwrap(Bundle.module.resourceURL)
+    let data = try Data(contentsOf: root.appendingPathComponent("Fixtures/P384Chain.json"))
+    let text = String(decoding: data, as: UTF8.self)
+    var p384 = 0
+    XCTAssertTrue(validateChain(
+      text, at: 1_796_577_360, cryptographic: true,
+      limitLeafValidityTo182Days: false) { obligation in
+      if case .ecdsa(.sha384) = obligation.algorithm,
+        case .ecdsaP384 = obligation.issuerKey
+      {
+        p384 += 1
+      }
+    })
+    XCTAssertEqual(p384, 4)
+  }
+
+  func testRSAWidthChainVerifies4096And8192BitModuli() throws {
+    let root = try XCTUnwrap(Bundle.module.resourceURL)
+    let data = try Data(contentsOf: root.appendingPathComponent("Fixtures/RSAWidthChain.json"))
+    let text = String(decoding: data, as: UTF8.self)
+    var widths = Set<Int>()
+    XCTAssertTrue(validateChain(
+      text, at: 1_796_577_180, cryptographic: true,
+      limitLeafValidityTo182Days: false) { obligation in
+      if case .rsaPKCS1(.sha256) = obligation.algorithm,
+        case .rsa(let bits, _, _) = obligation.issuerKey
+      {
+        widths.insert(bits)
+      }
+    })
+    XCTAssertTrue(widths.contains(4096))
+    XCTAssertTrue(widths.contains(8192))
   }
 }

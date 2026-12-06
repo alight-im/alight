@@ -12,7 +12,7 @@ import XCTest
 /// uses the production bounded queue rather than recording bytes in a mock:
 /// the transport test proves encoding, endpoint selection, backpressure and
 /// exact decode together.
-private final class ExceptionPairFixture {
+final class ExceptionPairFixture {
   let koids = KoidSource()
   let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 3)
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 8)
@@ -107,14 +107,14 @@ private final class ExceptionPairFixture {
 }
 
 
-private struct DeadCopy: UserCopyPrimitive {
+struct DeadCopy: UserCopyPrimitive {
   func loadUserByte(from address: UInt64) -> UInt8? { fatalError() }
   func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool { fatalError() }
   func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool { fatalError() }
   func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool { fatalError() }
 }
 
-private struct DeadWord: PinnedWaitWord {
+struct DeadWord: PinnedWaitWord {
   var physical: WaitAddress { fatalError() }
   func load() -> UInt64? { fatalError() }
 }
@@ -123,7 +123,7 @@ private struct DeadWord: PinnedWaitWord {
 /// `ExceptionChannelMachine` receives the production `offerException` witness
 /// rather than having to restate it. Every unrelated machine hook fatal-errors:
 /// the test exercises only exception transport.
-private final class OfferMachine: ExceptionChannelMachine {
+final class OfferMachine: ExceptionChannelMachine {
   typealias Copy = DeadCopy
   typealias Word = DeadWord
 
@@ -145,10 +145,6 @@ private final class OfferMachine: ExceptionChannelMachine {
   }
 
   func recordCrash(_ message: borrowing ExceptionMessage) { fatalError() }
-  func sendCrashReport(
-    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
-  ) -> Bool { fatalError() }
-
   func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (DeadWord) -> R) -> R? { fatalError() }
   func critical<R>(_ body: () -> R) -> R { body() }
   func monotonic() -> UInt64 { fatalError() }

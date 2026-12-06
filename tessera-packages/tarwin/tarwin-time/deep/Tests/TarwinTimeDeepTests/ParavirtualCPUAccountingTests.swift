@@ -372,20 +372,26 @@ final class DeepParavirtualCPUAccountingTests: XCTestCase {
       var hardware = DeepParavirtualAccountingBenchmarkHardware()
       var tick = UInt64(0)
       var observed = UInt64(0)
-      withUnsafeMutablePointer(to: &lane) { lanePointer in
-        withUnsafeMutablePointer(to: &machine) { machinePointer in
-          measure {
-            for _ in 0..<64 {
-              tick &+= 1
-              hardware.counter = tick
-              let now = SystemTime(monotonic: tick, boot: tick, utc: nil)
-              let result = deepPublishParavirtualThreadCPUAccountingAndReplan(
-                lane: &lanePointer.pointee, source: source, queue: queue,
-                chargeMachine: &machinePointer.pointee,
-                process: process, thread: thread, at: now, clock: clock,
-                hardware: &hardware, barrier: {})
-              if case .armed(let counter, _, _)? = result.replan.comparator {
-                observed &+= counter
+      withUnsafePointer(to: process) { processPointer in
+        withUnsafePointer(to: thread) { threadPointer in
+          withUnsafePointer(to: queue) { queuePointer in
+            withUnsafeMutablePointer(to: &lane) { lanePointer in
+              withUnsafeMutablePointer(to: &machine) { machinePointer in
+                measure {
+                  for _ in 0..<64 {
+                    tick &+= 1
+                    hardware.counter = tick
+                    let now = SystemTime(monotonic: tick, boot: tick, utc: nil)
+                    let result = deepPublishParavirtualThreadCPUAccountingAndReplan(
+                      lane: &lanePointer.pointee, source: source, queue: queuePointer.pointee,
+                      chargeMachine: &machinePointer.pointee,
+                      process: processPointer.pointee, thread: threadPointer.pointee,
+                      at: now, clock: clock, hardware: &hardware, barrier: {})
+                    if case .armed(let counter, _, _)? = result.replan.comparator {
+                      observed &+= counter
+                    }
+                  }
+                }
               }
             }
           }

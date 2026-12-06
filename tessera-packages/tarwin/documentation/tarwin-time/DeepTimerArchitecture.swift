@@ -76,7 +76,7 @@ enum TarwinDeepTimerArchitecture {
         DocText("Machine clock transitions").docHeading(1).tocID("machine-transitions")
 
         DocText(#"""
-        A UTC correction, suspend or resume is machine-wide even though comparators are CPU-local. The clock-refresh rendezvous captures the exact target CPU set, publishes the clock first, refreshes the initiating lane before accepting delivery, and completes only when every target acknowledges the exact generation after republishing projections and repairing its own comparator. A missing acknowledgement is uncertainty, never assumed success.
+        A UTC correction, suspend or resume is machine-wide even though comparators are CPU-local. The clock-refresh rendezvous captures the exact target CPU set, publishes the clock first, refreshes the initiating lane before accepting delivery, and completes only when every target acknowledges the exact generation after republishing projections and repairing its own comparator. A missing acknowledgement is uncertainty, never assumed success. In the admission-owned form that set is not a parallel caller-maintained list: it is exactly the CPUs proven into the current counter epoch, captured only after the generation reservation so a busy attempt cannot damage the active generation's evidence.
         """#)
 
         DocText(#"""

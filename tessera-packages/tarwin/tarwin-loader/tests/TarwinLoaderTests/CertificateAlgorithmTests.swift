@@ -1,3 +1,4 @@
+import Foundation
 import TarwinLoader
 import XCTest
 
@@ -18,6 +19,22 @@ final class CertificateAlgorithmTests: XCTestCase {
       }
     }
     return Array(output.prefix(used))
+  }
+
+
+  private func algorithmChainCertificates() -> [[UInt8]]? {
+    guard let root = Bundle.module.resourceURL,
+      let data = try? Data(contentsOf: root.appendingPathComponent("Fixtures/AlgorithmChain.json")),
+      let object = try? JSONSerialization.jsonObject(with: data),
+      let dictionary = object as? [String: Any],
+      let encoded = dictionary["ed25519"] as? [String]
+    else { return nil }
+    var certificates = [[UInt8]]()
+    for item in encoded {
+      guard let der = Data(base64Encoded: item) else { return nil }
+      certificates.append(Array(der))
+    }
+    return certificates
   }
 
   private func certificate(_ text: String) -> ([UInt8], X509Certificate?) {
@@ -121,6 +138,34 @@ final class CertificateAlgorithmTests: XCTestCase {
     mldsa += [0x05, 0x00]
     mldsa.withUnsafeBytes {
       XCTAssertNil(chainSignatureAlgorithm($0, encoded: 0..<$0.count))
+    }
+  }
+
+  func testDeepAlgorithmChainParsesRSAPSSSHA512PKCS1SHA256AndP256ECDSA() throws {
+    let certificates = try XCTUnwrap(algorithmChainCertificates())
+    XCTAssertEqual(certificates.count, 4)
+    try certificates.enumerated().forEach { index, bytes in
+      let certificate = try XCTUnwrap(bytes.withUnsafeBytes { X509Certificate($0) })
+      bytes.withUnsafeBytes { raw in
+        let signature = chainSignatureAlgorithm(raw, encoded: certificate.signatureAlgorithm)
+        let key = chainPublicKey(raw, certificate: certificate)
+        switch index {
+        case 0:
+          guard case .rsaPKCS1(.sha256)? = signature else { return XCTFail("leaf signature algorithm") }
+          guard case .ed25519? = key else { return XCTFail("leaf public key") }
+        case 1:
+          guard case .rsaPSS(.sha512)? = signature else { return XCTFail("rsa2 signature algorithm") }
+          guard case .rsa? = key else { return XCTFail("rsa2 public key") }
+        case 2:
+          guard case .ecdsa(.sha384)? = signature else { return XCTFail("rsa1 signature algorithm") }
+          guard case .rsa? = key else { return XCTFail("rsa1 public key") }
+        case 3:
+          guard case .ecdsa(.sha384)? = signature else { return XCTFail("root signature algorithm") }
+          guard case .ecdsaP256? = key else { return XCTFail("root public key") }
+        default:
+          XCTFail("unexpected certificate")
+        }
+      }
     }
   }
 }

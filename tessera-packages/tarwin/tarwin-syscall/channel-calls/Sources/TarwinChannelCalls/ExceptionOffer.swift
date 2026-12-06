@@ -2,7 +2,8 @@ import TarwinCallKernel
 import TarwinIPCChannels
 import TarwinObject
 
-/// Channel-pair access needed by the production exception-offer encoder.
+/// Channel-pair access needed by the production kernel exception-event
+/// transports: the exception-offer encoder and the crash-report encoder.
 ///
 /// The implementation is the kernel composition's channel owner. For one
 /// offer it resolves the exact handler object to the pair that object is an
@@ -16,8 +17,8 @@ import TarwinObject
 /// is not in the composition's channel space.
 ///
 /// `exceptionScratch` is pinned kernel storage exclusive to the faulting
-/// thread for the duration of the offer, normally indexed by the thread's
-/// wait-slot number. It is needed only until the bytes are copied into the
+/// thread for the duration of one offer or report, normally indexed by the
+/// thread's wait-slot number. It is needed only until the bytes are copied into the
 /// bounded channel queue: delivery may sleep afterwards without retaining
 /// the scratch. Its size bounds the register and backtrace vectors the
 /// composition can transport; a message that does not fit is not offered and
@@ -54,11 +55,28 @@ public func writeExceptionOffer(
   table: inout HandleTable, scratch: UnsafeMutableRawBufferPointer,
   notify: (UnsafePointer<ObjectHeader>) -> Void
 ) -> Bool {
-  guard let end = unsafe pair.end(of: handler),
-    let count = unsafe encodeExceptionMessage(message, exchange: exchange, lane: lane, into: scratch),
-    let base = unsafe scratch.baseAddress
+  guard let count = unsafe encodeExceptionMessage(message, exchange: exchange, lane: lane, into: scratch),
+    let base = scratch.baseAddress
   else { return false }
   let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
+  return writeKernelChannelEvent(
+    bytes, to: handler, pair: &pair, table: &table, notify: notify)
+}
+
+/// Write one already encoded kernel event message into the endpoint opposite
+/// `handler`, so the owner of `handler` reads it on the exact endpoint its
+/// handle names. Kernel event messages carry no handles. False is endpoint
+/// mismatch, definite queue backpressure or peer close; in every false case
+/// the bounded queue is unchanged.
+// Invariant: the pair/queue storage is pinned as `ChannelPair` requires, the
+// pair lock is held by the caller and every byte is inside `bytes`.
+@_semantics("tarwin.context.any")
+func writeKernelChannelEvent(
+  _ bytes: UnsafeRawBufferPointer, to handler: UnsafePointer<ObjectHeader>,
+  pair: inout ChannelPair, table: inout HandleTable,
+  notify: (UnsafePointer<ObjectHeader>) -> Void
+) -> Bool {
+  guard let end = unsafe pair.end(of: handler) else { return false }
   let names = unsafe UnsafeBufferPointer<UInt64>(start: nil, count: 0)
   pair.setWriter(0)
   let source: ChannelEnd
@@ -68,8 +86,8 @@ public func writeExceptionOffer(
   }
   let status = unsafe pair.send(
     from: source, bytes, names: names, table: &table,
-    invalidate: { _ in preconditionFailure("exception offer carried a handle name") },
-    retire: { _ in preconditionFailure("exception offer moved a handle") },
+    invalidate: { _ in preconditionFailure("kernel event carried a handle name") },
+    retire: { _ in preconditionFailure("kernel event moved a handle") },
     notify: notify)
   return status == .ok
 }
@@ -88,10 +106,13 @@ extension ExceptionMachine where Self: ExceptionChannelMachine {
     _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
     to handler: UnsafePointer<ObjectHeader>
   ) -> Bool {
-    unsafe withExceptionChannel(handler) { pair, table, notify in
-      unsafe writeExceptionOffer(
-        message, exchange: exchange, lane: lane, to: handler, pair: &pair,
-        table: &table, scratch: exceptionScratch, notify: notify)
+    guard let count = unsafe encodeExceptionMessage(
+      message, exchange: exchange, lane: lane, into: exceptionScratch),
+      let base = exceptionScratch.baseAddress
+    else { return false }
+    let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
+    return unsafe withExceptionChannel(handler) { pair, table, notify in
+      writeKernelChannelEvent(bytes, to: handler, pair: &pair, table: &table, notify: notify)
     } ?? false
   }
 }

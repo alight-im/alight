@@ -1,5 +1,3 @@
-import TarwinLoader
-
 private let sha256RoundConstants: InlineArray<64, UInt32> = [
   0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
   0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
@@ -15,7 +13,7 @@ private func rotate32(_ word: UInt32, _ count: Int) -> UInt32 {
   (word >> count) | (word << (32 - count))
 }
 
-struct SHA256 {
+private struct CertificateSHA256 {
   private var state: InlineArray<8, UInt32> = [
     0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
     0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
@@ -68,20 +66,36 @@ struct SHA256 {
   }
 }
 
-struct RSADigestValue {
-  var bytes = InlineArray<64, UInt8>(repeating: 0)
-  var count: Int
+/// The fixed-size result of one certificate transcript digest.
+///
+/// `bytes` always has 64 inline bytes so SHA-256, SHA-384 and SHA-512 share
+/// one allocation-free representation; only the first `count` bytes are the
+/// digest. The type carries public verification evidence, never secret key
+/// material.
+public struct RSADigestValue {
+  public var bytes = InlineArray<64, UInt8>(repeating: 0)
+  public var count: Int
+
+  init(count: Int) { self.count = count }
 }
 
-struct RSADigestStream {
-  private var sha256 = SHA256()
-  private var sha512 = SHA512()
-  private var sha384 = SHA512(sha384: true)
+/// Byte-at-a-time or strand streaming digest state for RSA and ECDSA
+/// certificate-signature verification.
+///
+/// The implementation is allocation-free and uses the exact FIPS 180-4
+/// variant selected at initialization. `finish()` is terminal for this
+/// value; create another stream for another transcript.
+public struct RSADigestStream {
+  private var sha256 = CertificateSHA256()
+  private var sha512 = CertificateSHA512()
+  private var sha384 = CertificateSHA512(sha384: true)
   private let kind: ChainDigest
 
-  init(_ kind: ChainDigest) { self.kind = kind }
+  /// Make empty digest state for `kind`.
+  public init(_ kind: ChainDigest) { self.kind = kind }
 
-  mutating func put(_ byte: UInt8) {
+  /// Append one transcript byte.
+  public mutating func put(_ byte: UInt8) {
     switch kind {
     case .sha256: sha256.put(byte)
     case .sha384: sha384.put(byte)
@@ -89,11 +103,13 @@ struct RSADigestStream {
     }
   }
 
-  mutating func put(_ bytes: UnsafeRawBufferPointer) {
+  /// Append every byte of `bytes` in order.
+  public mutating func put(_ bytes: UnsafeRawBufferPointer) {
     for i in 0..<bytes.count { put(bytes[i]) }
   }
 
-  mutating func finish() -> RSADigestValue {
+  /// Finish the stream and return the exact digest length for `kind`.
+  public mutating func finish() -> RSADigestValue {
     var result = RSADigestValue(count: kind.byteCount)
     switch kind {
     case .sha256:

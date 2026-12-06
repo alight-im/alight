@@ -594,3 +594,55 @@ public func checkDeepClockRefreshRendezvousInstance(
   }
   return seen &+ kicks
 }
+
+// Invariant: `slotMemory` is pinned backing for `slotCount` admission slots,
+// exclusively held for the machine admission table this compile-time
+// instance represents.
+
+// Instantiate the bare-metal machine clock-epoch admission composition in
+// the same no-allocation profile: sequencer ownership, the rendezvous
+// outcome mapping, table recording and proof reconstruction must compile
+// without heap traffic because CPU-online runs before the allocator and in
+// the kernel composition's fixed storage.
+public func checkClockAdmissionInstance(
+  slotMemory: UnsafeMutablePointer<DeepClockAdmissionSlot>, slotCount: Int
+) -> UInt64 {
+  var seen = UInt64(1)
+  let slots = unsafe UnsafeMutableBufferPointer(start: slotMemory, count: slotCount)
+  for index in slots.indices {
+    unsafe slots.initializeElement(at: index, to: DeepClockAdmissionSlot())
+  }
+  guard slotCount > 1,
+    let table = unsafe DeepMachineClockAdmission(
+      storage: slots, frequency: 1_000_000_000, bootCPU: 0),
+    var sequencer = DeepCounterRoundSequencer()
+  else { return 0 }
+  let bootProof = deepBootClockCPUProof(cpu: 0, frequency: 1_000_000_000)
+  if bootProof.evidence == .clockDefinition { seen &+= 2 }
+  let exchange = CounterExchange()
+  // The compile-time instance never runs the rendezvous; a zero-frequency
+  // outcome exercises the outcome mapping without needing a peer.
+  let refused = deepAdmitSecondaryClockCPU(
+    cpu: 1, frequency: 0, exchange: exchange, sequencer: &sequencer,
+    counter: { 1_250 }, waiting: { false })
+  if refused == .invalidFrequency { seen &+= 4 }
+  if sequencer.nextFirstRound == 1 { seen &+= 8 }
+  if table.record(cpu: 1, outcome: .outsideBracket) == nil { seen &+= 16 }
+  if table.state(forCPU: 1) == DeepClockAdmissionSlot.refusedOutsideBracket { seen &+= 32 }
+  if table.proof(forCPU: 0)?.evidence == .clockDefinition { seen &+= 64 }
+  if table.record(cpu: 1, outcome: .noAnswer) == nil { seen &+= 128 }
+  var selection = DeepClockAdmissionSelection(written: 0, admitted: 0)
+  var output = -1
+  withUnsafeMutablePointer(to: &output) { pointer in
+    // One-element output exercises exact selection evidence without heap
+    // traffic: the boot CPU fills it and the complete admitted count agrees.
+    let buffer = unsafe UnsafeMutableBufferPointer(start: pointer, count: 1)
+    selection = table.admittedCPUs(into: buffer)
+  }
+  if selection.written == 1 && selection.admitted == 1 && !selection.truncated && output == 0 {
+    seen &+= 1_024
+  }
+  if sequencer.allocate() == 1 { seen &+= 256 }
+  if sequencer.allocate() == 3 { seen &+= 512 }
+  return seen
+}

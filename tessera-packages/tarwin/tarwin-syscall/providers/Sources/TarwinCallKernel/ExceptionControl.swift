@@ -29,6 +29,40 @@ private func exceptionLane(of header: UnsafePointer<ObjectHeader>) -> ExceptionL
   }
 }
 
+
+extension KernelTaskContext {
+  /// Resolve one handle publication inside the object space's read epoch,
+  /// requiring `kind` (zero for any) and every right in `need`, and run
+  /// `body` with the object reference held for the whole body. This is the
+  /// task-context form of the same one-publication rule used by the object
+  /// call context: type and rights cannot be checked by separate lookups
+  /// because a close/reuse race could make them describe different objects.
+  // Invariant: `tasks` and `process` are the pinned storage the initializer
+  // was promised. The header comes from a grant that holds a reference
+  // until the body has returned.
+  @_semantics("tarwin.context.any")
+  func withPinnedObject<R>(
+    _ name: UInt64, kind: UInt32, need: UInt64,
+    _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    let machine = self.machine
+    let space = unsafe tasks.pointee.space
+    let reader = unsafe process.pointee.reader
+    let found = unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) {
+      reader.pinWithinEpoch(name, kind: kind, need: need)
+    }
+    switch consume found {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let value = unsafe body(grant.header)
+      unsafe grant.drop { unsafe destroyObject(space, machine, $0) }
+      return .value(value)
+    }
+  }
+}
+
 extension KernelTaskContext: ExceptionControlContext where M: CallMachine {
   /// `Debug.bindException`: attach a channel to a thread, process or job
   /// exception lane. The first handle is authority, not merely a name: it
@@ -53,11 +87,11 @@ extension KernelTaskContext: ExceptionControlContext where M: CallMachine {
     case .accessDenied: return .notEntitled
     case .proven:
       let machine = self.machine
-      let resolved = unsafe withPinned(subject, kind: 0, need: TarwinRights.inspect) { subjectHeader in
+      let resolved = unsafe withPinnedObject(subject, kind: 0, need: TarwinRights.inspect) { subjectHeader in
         guard let lane = unsafe exceptionLane(of: subjectHeader) else {
           return ObjectLookup<ExceptionControlOutcome>.wrongType
         }
-        return unsafe withPinned(channel, kind: TarwinKind.channel, need: TarwinRights.write) {
+        return unsafe withPinnedObject(channel, kind: TarwinKind.channel, need: TarwinRights.write) {
           handler in
           switch unsafe exceptions.pointee.bind(lane, to: handler, machine: machine) {
           case .bound: return .bound
@@ -91,7 +125,7 @@ extension KernelTaskContext: ExceptionControlContext where M: CallMachine {
     case .accessDenied: return .notEntitled
     case .proven:
       let machine = self.machine
-      let resolved = unsafe withPinned(subject, kind: 0, need: TarwinRights.inspect) { subjectHeader in
+      let resolved = unsafe withPinnedObject(subject, kind: 0, need: TarwinRights.inspect) { subjectHeader in
         guard let lane = unsafe exceptionLane(of: subjectHeader) else {
           return ExceptionControlOutcome.wrongType
         }
@@ -125,7 +159,7 @@ extension KernelTaskContext: ExceptionControlContext where M: CallMachine {
     case 1: answer = .resumeThread
     default: answer = .terminateThread
     }
-    let resolved = unsafe withPinned(channel, kind: TarwinKind.channel, need: TarwinRights.read) {
+    let resolved = unsafe withPinnedObject(channel, kind: TarwinKind.channel, need: TarwinRights.read) {
       handler in
       unsafe exceptions.pointee.answer(
         thread: thread, exchange: exchange, handler: handler.pointee.koid, response: answer,

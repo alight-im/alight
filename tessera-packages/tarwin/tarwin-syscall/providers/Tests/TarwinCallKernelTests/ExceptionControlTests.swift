@@ -95,7 +95,8 @@ final class ExceptionControlTests: XCTestCase {
 
     let root = host.install(host.tasks.pointee.rootJob, rights: TarwinRights.inspect, in: world.debugger)
     XCTAssertEqual(world.bind(subject: root).status, 0)
-    XCTAssertTrue(host.exceptions!.pointee.isBound(.job(jobKoid: host.tasks.pointee.rootJob.pointee.koid)))
+    XCTAssertEqual(world.unbind(subject: root).status, 0)
+    XCTAssertEqual(host.exceptions!.pointee.laneCount, 0)
   }
 
   /// Attachment is authority-bearing: the resource must be the registered
@@ -132,14 +133,14 @@ final class ExceptionControlTests: XCTestCase {
     host.onOffer = { lane, exchange, koid in
       XCTAssertEqual(lane, .thread(threadKoid: world.thread))
       XCTAssertEqual(koid, host.object(world.channel, of: world.debugger).pointee.koid)
-      XCTAssertEqual(code(world.answer(exchange, response: 3)), 1)
+      XCTAssertEqual(self.code(world.answer(exchange, response: 3)), 1)
       XCTAssertEqual(world.answer(exchange, response: 1).status, 0)
-      XCTAssertEqual(code(world.answer(exchange, response: 1)), 20)
+      XCTAssertEqual(self.code(world.answer(exchange, response: 1)), 20)
       answered = true
       return true
     }
 
-    XCTAssertEqual(host.fault(world.process, thread: world.thread, slot: 1), .resumed(.thread))
+    XCTAssertEqual(host.fault(world.process, thread: world.thread, slot: 1), .resumed(.thread(threadKoid: world.thread)))
     XCTAssertTrue(answered)
     XCTAssertTrue(host.recordedCrashes().isEmpty)
     XCTAssertTrue(host.crashReports().isEmpty)

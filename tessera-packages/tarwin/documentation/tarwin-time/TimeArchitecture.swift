@@ -29,6 +29,20 @@ enum TarwinTimeArchitecture {
         Processor admission then has to prove that the counter is one synchronized epoch across CPUs. The counter rendezvous brackets peer samples twice, requires forward progress and rejects answers outside the accepted span. Without that evidence a per-CPU comparator may still exist, but it is not part of one machine clock and must not be programmed as though it were.
         """#)
 
+        DocText("Machine epoch admission").docHeading(1).tocID("machine-epoch-admission")
+
+        DocText(#"""
+        The boot CPU does not measure its own membership: it defines the epoch by publishing the clock, so its evidence is the definition itself. Every other CPU joins through the two-round rendezvous, and the package owns the three things the wire protocol leaves open. Round pairs are owned by a per-exchange sequencer that can never repeat one, because the answering CPU serves each round at most once and a retried admission on reused rounds could never be answered. The outcome is exact per CPU: silence, skew outside the bracket, a counter that does not advance, an exhausted round space and an unsizable frequency are different machine states, not one failure. And the machine table records every concluded admission in fixed direct-indexed storage, so unmeasured, refused and admitted CPUs are distinct evidence at constant cost at any machine scale.
+        """#)
+
+        DocText(#"""
+        The admission proof is epoch-bound evidence, not a capability. It names the CPU, the frequency it was measured in and how membership was established, and it exists only inside the counter epoch it was proven in: a clock restart discards the whole table with the epoch. Membership is stable within the epoch, so an admitted CPU cannot be re-recorded or downgraded by a later refusal, while a refused CPU can be retried and re-recorded because transient silence is not permanent evidence. Clock-refresh composition consumes the table directly when it selects rendezvous targets: a CPU without a proof does not share the epoch, so its lane and comparator cannot be repaired against the machine clock and it must never appear in a target list.
+        """#)
+
+        DocText(#"""
+        The admission-driven rendezvous form is the ownership boundary for that selection. It requires the admission table and mailbox table to cover the same dense CPU-index space, requires the initiating CPU itself to be admitted, captures the admitted set only after the new generation has reserved the target scratch, and then follows the ordinary publication-first ordering. A busy start therefore cannot overwrite the target list an active generation is still polling, while a mismatch or unproven initiator mutates neither the clock nor a mailbox. Refused, unmeasured and foreign-epoch CPUs are structurally absent rather than merely filtered out by convention.
+        """#)
+
         DocText(#"""
         A paravirtual machine uses the same ownership rule even when the host publishes a fractional conversion. Its scaling record is not rounded into an integer frequency: machine-stable scale/counter snapshots feed a synthetic nanosecond counter, and the x64 deep adapter converts compare words back through the exact inverse in the scale epoch it just proved. Clock reads, UTC seeding and comparator programming therefore share one interpretation of host evidence instead of three approximations.
         """#)

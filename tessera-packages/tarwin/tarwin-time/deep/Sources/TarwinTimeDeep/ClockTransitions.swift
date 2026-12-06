@@ -42,6 +42,12 @@ public enum DeepMachineClockTransition: Equatable, Sendable {
   /// The initiating CPU must be a target for this composition because its
   /// lane evidence is part of the result.
   case invalid
+  /// The epoch-admission table and rendezvous mailbox table describe
+  /// different dense CPU-index spaces. Nothing was published or requested.
+  case admissionMailboxMismatch
+  /// The initiating CPU has no proof of membership in the clock epoch it is
+  /// trying to republish. Nothing was published or requested.
+  case initiatingCPUUnproven
   /// Another clock refresh has not completed or been abandoned.
   case busy
   /// The page accepted the transition but its writer snapshot could not be
@@ -72,6 +78,12 @@ public enum DeepMachineClockSuspend: Equatable, Sendable {
   /// The initiating CPU must be a target because its comparator state is part
   /// of the machine evidence.
   case invalid
+  /// The epoch-admission table and rendezvous mailbox table describe
+  /// different dense CPU-index spaces. Nothing was published or requested.
+  case admissionMailboxMismatch
+  /// The initiating CPU has no proof of membership in the clock epoch whose
+  /// suspend is being published. Nothing was published or requested.
+  case initiatingCPUUnproven
   /// Another clock refresh has not completed or been abandoned.
   case busy
   /// The rendezvous ticket space is exhausted before a generation exists.
@@ -928,4 +940,344 @@ public func deepResumeClockAndLaneInterrupts<Hardware: DeepDeadlineTimerHardware
   return deepResumeClockAndLane(
     sleptNS: sleptNS, clock: &clock, lane: &lane, hardware: &hardware,
     authorizedBy: powerResource, republishExternal: republishExternal)
+}
+
+
+@available(macOS 15, *)
+private func deepMachineClockTransitionFromEpochStart(
+  _ result: DeepClockEpochRefreshStart, local: DeepLaneClockRefresh?,
+  localSnapshotUnavailable: Bool
+) -> DeepMachineClockTransition {
+  switch result {
+  case .admissionMailboxMismatch: return .admissionMailboxMismatch
+  case .initiatingCPUUnproven: return .initiatingCPUUnproven
+  case .started(let start):
+    switch start {
+    case .rejected: return .rejected
+    case .invalid: return .invalid
+    case .busy: return .busy
+    case .failed:
+      if localSnapshotUnavailable { return .snapshotUnavailable }
+      return .failed(local: local)
+    case .complete(let ticket):
+      guard let local else { return .failed(local: nil) }
+      return .complete(ticket: ticket, local: local)
+    case .pending(let ticket):
+      guard let local else { return .failed(local: nil) }
+      return .pending(ticket: ticket, local: local)
+    }
+  }
+}
+
+/// Apply an awake clock transition to exactly the CPUs admitted into the
+/// current machine clock epoch. The admission table, not a parallel caller
+/// list, is the target evidence: unmeasured, refused and foreign-epoch CPUs
+/// cannot be asked to repair a lane against a clock they do not share. The
+/// initiating CPU must itself be admitted because its lane evidence is part
+/// of the result. Admission/mailbox mismatch and an unproven initiator are
+/// pre-publication outcomes and mutate neither the clock nor a mailbox.
+///
+/// The local refresh and remote delivery ordering are the ordinary
+/// publication-first rendezvous contract; this composition adds only the
+/// ownership of target capture. `kick` remains delivery acceptance evidence,
+/// never remote completion evidence.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepApplyAwakeClockTransitionMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
+  _ change: ClockUpdate, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepMachineClockTransition {
+  let counter = hardware.readCounter()
+  var local: DeepLaneClockRefresh?
+  var localSnapshotUnavailable = false
+  let start = unsafe rendezvous.beginClockEpochRefreshAfterPublication(
+    admission: admission, initiatingCpu: initiatingCpu,
+    publish: {
+      clock.update(change, counter: counter, authorizedBy: clockResource)
+    },
+    refreshLocal: { _ in
+      guard let refresh = deepRefreshLaneAfterClockPublication(
+        clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
+      else {
+        localSnapshotUnavailable = true
+        return false
+      }
+      local = refresh
+      return true
+    },
+    kick: kick)
+  return deepMachineClockTransitionFromEpochStart(
+    start, local: local, localSnapshotUnavailable: localSnapshotUnavailable)
+}
+
+/// Machine epoch-owned UTC step form of
+/// `deepApplyAwakeClockTransitionMachineEpoch`.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepStepUTCAndRefreshMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
+  to utc: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepMachineClockTransition {
+  unsafe deepApplyAwakeClockTransitionMachineEpoch(
+    .stepUTC(utc), clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal)
+}
+
+/// Machine epoch-owned UTC slew form of
+/// `deepApplyAwakeClockTransitionMachineEpoch`.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepSlewUTCAndRefreshMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
+  by ns: Int64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepMachineClockTransition {
+  unsafe deepApplyAwakeClockTransitionMachineEpoch(
+    .slewUTC(ns), clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal)
+}
+
+/// Machine epoch-owned leap-smear form of
+/// `deepApplyAwakeClockTransitionMachineEpoch`.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepLeapUTCAndRefreshMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
+  _ leap: LeapSecond, startingAtBoot start: UInt64, clock: inout DeepTimePageClock,
+  lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepMachineClockTransition {
+  unsafe deepApplyAwakeClockTransitionMachineEpoch(
+    .leap(leap, startingAtBoot: start), clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal)
+}
+
+/// Publish one sleep resume to exactly the CPUs admitted into the machine
+/// clock epoch. Resuming is the end of that counter epoch as hardware
+/// evidence, but membership in the pre-sleep machine is still the exact set
+/// of CPUs whose comparator state must be discarded and repaired before the
+/// machine may call the transition complete. Admission/mailbox mismatch and
+/// an unproven initiator are pre-publication outcomes.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepResumeClockAndRefreshMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
+  sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepMachineClockTransition {
+  let counter = hardware.readCounter()
+  var local: DeepLaneClockRefresh?
+  var localSnapshotUnavailable = false
+  let start = unsafe rendezvous.beginClockEpochRefreshAfterPublication(
+    admission: admission, initiatingCpu: initiatingCpu,
+    publish: {
+      clock.resume(counter: counter, sleptNS: sleptNS, authorizedBy: powerResource)
+    },
+    refreshLocal: { _ in
+      lane.noteComparatorHardwareLost()
+      guard let refresh = deepRefreshLaneAfterClockPublication(
+        clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
+      else {
+        localSnapshotUnavailable = true
+        return false
+      }
+      local = refresh
+      return true
+    },
+    kick: kick)
+  return deepMachineClockTransitionFromEpochStart(
+    start, local: local, localSnapshotUnavailable: localSnapshotUnavailable)
+}
+
+/// Publish committed system sleep and disarm exactly the comparators of the
+/// CPUs admitted into the machine clock epoch. This is the irreversible
+/// rendezvous form: a refused delivery leaves the one exact generation active
+/// and retriable rather than inventing a second suspend publication.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepSuspendClockAndDisarmMachineEpoch<Hardware: DeepDeadlineTimerHardware>(
+  clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool
+) -> DeepMachineClockSuspend {
+  let counter = hardware.readCounter()
+  var localDisarmed = false
+  let start = unsafe rendezvous.beginIrreversibleClockEpochRefreshAfterPublication(
+    admission: admission, initiatingCpu: initiatingCpu,
+    publish: {
+      clock.suspend(counter: counter, authorizedBy: powerResource)
+    },
+    refreshLocal: { _ in
+      localDisarmed = lane.disarmComparator(hardware: &hardware)
+    },
+    kick: kick)
+  switch start {
+  case .admissionMailboxMismatch: return .admissionMailboxMismatch
+  case .initiatingCPUUnproven: return .initiatingCPUUnproven
+  case .started(let inner):
+    switch inner {
+    case .rejected: return .rejected
+    case .invalid: return .invalid
+    case .busy: return .busy
+    case .exhausted: return .exhausted
+    case .deliveryRefused(ticket: let ticket, cpu: let cpu):
+      return .deliveryRefused(ticket: ticket, cpu: cpu, localDisarmed: localDisarmed)
+    case .complete(let ticket):
+      return .complete(ticket: ticket, localDisarmed: localDisarmed)
+    case .pending(let ticket):
+      return .pending(ticket: ticket, localDisarmed: localDisarmed)
+    }
+  }
+}
+
+/// Interrupt-safe form of `deepApplyAwakeClockTransitionMachineEpoch`. The
+/// exact token is restored once on every outcome; masking covers counter
+/// sampling, publication, local lane repair and delivery acceptance.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepApplyAwakeClockTransitionMachineEpochInterrupts<
+  Hardware: DeepDeadlineTimerHardware
+>(
+  _ change: ClockUpdate, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return unsafe deepApplyAwakeClockTransitionMachineEpoch(
+    change, clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal)
+}
+
+/// Interrupt-safe machine epoch-owned UTC step.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepStepUTCAndRefreshMachineEpochInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  to utc: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockTransition {
+  unsafe deepApplyAwakeClockTransitionMachineEpochInterrupts(
+    .stepUTC(utc), clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal,
+    mask: mask, restore: restore)
+}
+
+/// Interrupt-safe machine epoch-owned UTC slew.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepSlewUTCAndRefreshMachineEpochInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  by ns: Int64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockTransition {
+  unsafe deepApplyAwakeClockTransitionMachineEpochInterrupts(
+    .slewUTC(ns), clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal,
+    mask: mask, restore: restore)
+}
+
+/// Interrupt-safe machine epoch-owned leap-smear transition.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepLeapUTCAndRefreshMachineEpochInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  _ leap: LeapSecond, startingAtBoot start: UInt64, clock: inout DeepTimePageClock,
+  lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockTransition {
+  unsafe deepApplyAwakeClockTransitionMachineEpochInterrupts(
+    .leap(leap, startingAtBoot: start), clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: clockResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal,
+    mask: mask, restore: restore)
+}
+
+/// Interrupt-safe machine epoch-owned sleep resume.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepResumeClockAndRefreshMachineEpochInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return unsafe deepResumeClockAndRefreshMachineEpoch(
+    sleptNS: sleptNS, clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: powerResource, admission: admission, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, kick: kick, republishExternal: republishExternal)
+}
+
+/// Interrupt-safe machine epoch-owned suspend composition.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepSuspendClockAndDisarmMachineEpochInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  admission: borrowing DeepMachineClockAdmission,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int,
+  kick: (Int, UInt64) -> Bool,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockSuspend {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return unsafe deepSuspendClockAndDisarmMachineEpoch(
+    clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: powerResource,
+    admission: admission, rendezvous: rendezvous, initiatingCpu: initiatingCpu, kick: kick)
 }

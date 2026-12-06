@@ -1,5 +1,3 @@
-import TarwinLoader
-
 private let rsaMaximumLimbs = 128
 
 private struct RSAVector {
@@ -162,7 +160,17 @@ private func rsaSlice(
   return UnsafeRawBufferPointer(rebasing: certificate[range])
 }
 
-func rsaPublicValue(
+/// Apply an RSA public key to `signature` and return the encoded message
+/// bytes in fixed inline storage.
+///
+/// The modulus may be at most 8192 bits, the signature length must equal the
+/// modulus length, and the public exponent must be an odd positive DER
+/// magnitude of at most five bytes. The input signature must be numerically
+/// below the modulus. This is verification-only public-key arithmetic over
+/// caller-supplied immutable bytes; it allocates nothing and uses caller data
+/// rather than trusted key storage. Only the first modulus-length bytes of
+/// the returned inline array are meaningful.
+public func rsaPublicValue(
   modulusBytes: UnsafeRawBufferPointer, exponentBytes: UnsafeRawBufferPointer,
   signature: UnsafeRawBufferPointer
 ) -> InlineArray<1024, UInt8>? {
@@ -196,7 +204,12 @@ private func digestInfoPrefix(_ kind: ChainDigest) -> InlineArray<19, UInt8> {
   }
 }
 
-func verifyRSAPKCS1(
+/// Verify exact PKCS#1 v1.5 DigestInfo padding for `kind` in an RSA encoded
+/// message. `byteCount` is the modulus byte count and therefore the exact
+/// encoded-message length; only that prefix of `encoded` is evidence. The
+/// padding length, 0xff bytes, zero separator, DigestInfo prefix and digest
+/// bytes must all match the recomputed digest of `message`.
+public func verifyRSAPKCS1(
   _ kind: ChainDigest, encoded: InlineArray<1024, UInt8>, byteCount: Int,
   message: UnsafeRawBufferPointer
 ) -> Bool {
@@ -235,7 +248,13 @@ private func mgf1(
   }
 }
 
-func verifyRSAPSS(
+/// Verify exact RSA-PSS encoding for `kind` under the TIR certificate
+/// profile: MGF1 with the same digest, digest-length salt, zero-bit handling
+/// and the trailer byte. `byteCount` is the modulus byte count and
+/// `modulusBits` is the exact bit length advertised by the issuer key. False
+/// covers every malformed encoding or digest mismatch; there is no partial
+/// padding acceptance.
+public func verifyRSAPSS(
   _ kind: ChainDigest, encoded: InlineArray<1024, UInt8>, byteCount: Int,
   modulusBits: Int, message: UnsafeRawBufferPointer
 ) -> Bool {
@@ -269,7 +288,16 @@ func verifyRSAPSS(
   return true
 }
 
-func verifyRSACertificateSignature(
+/// Verify one RSA certificate-signature obligation.
+///
+/// The modulus and exponent ranges must borrow the issuer certificate bytes
+/// parsed as its SubjectPublicKeyInfo; the signature and message are the
+/// exact certificate signature bit string and DER TBSCertificate bytes. This
+/// function performs public-key conversion and then the selected PKCS#1
+/// v1.5 or PSS padding proof. It does not decide chain admission by itself:
+/// callers still owe structural, validity, purpose, revocation and trust
+/// admission.
+public func verifyRSACertificateSignature(
   kind: ChainDigest, pss: Bool, modulusBits: Int,
   issuerCertificate: UnsafeRawBufferPointer, modulusRange: Range<Int>, exponentRange: Range<Int>,
   message: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer

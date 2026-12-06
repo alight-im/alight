@@ -49,6 +49,16 @@ enum ExceptionControlGuide {
         The encoding has one spelling for each logical exception. A TIR trap carries its nonzero trap code; machine faults that section 11.4 maps to runtime integrity checks carry that code; untagged machine faults carry zero. Reserved bits, trailing bytes, inconsistent cause/code pairs and lane subjects that disagree with the lane kind are malformed input, not alternate interpretations. This exactness lets a debugger treat decoding failure as evidence of corruption rather than silently answering the wrong exchange.
         """#)
 
+        DocText("Crash reports").docHeading(1).tocID("crash-reports")
+
+        DocText(#"""
+        When every lane passes on an exception, the process's registered crash reporter receives a separate unsolicited event named `TarwinCrash/report`. It is not another exchange and cannot be answered: its transaction word is zero, its body is LibTessera's CrashReport shape, and its single reason word packs the canonical cause and TIR runtime-code evidence. A memory-error termination has its own cause spelling because it is not a synchronous-fault lane. Registers remain the architecture's ordered u64 snapshot and the backtrace remains frame-pointer return PCs.
+        """#)
+
+        DocText(#"""
+        The same channel-machine primitives carry crash reports through the production bounded queue. The write still happens before termination and still cannot block termination behind a full diagnostic channel; failure consumes nothing and the system crash handler records the crash. Exact decoding rejects nonzero transactions, reserved padding, ambiguous cause/code pairs, non-word register bytes, truncation and trailing bytes, so a receiver never mistakes a damaged report for a second valid interpretation.
+        """#)
+
         DocText("Kernel channel transport").docHeading(1).tocID("transport")
 
         DocText(#"""

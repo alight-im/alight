@@ -179,6 +179,43 @@ public enum DeepClockRefreshCompletion: Equatable, Sendable {
   case complete(UInt64)
 }
 
+/// Outcome of starting a repairable clock refresh whose target list is the
+/// machine clock-admission table itself. The nested rendezvous result keeps
+/// every ordinary publication, delivery and completion outcome exact; the
+/// additional cases are evidence-consistency failures detected before any
+/// ticket was reserved or any clock mutation attempted.
+public enum DeepClockEpochRefreshStart: Equatable, Sendable {
+  /// Capture succeeded and the ordinary rendezvous start produced this exact
+  /// outcome.
+  case started(DeepClockRefreshStart)
+  /// The admission table and rendezvous mailbox table do not describe the
+  /// same fixed CPU-index space. This is machine-construction evidence: an
+  /// admitted CPU outside the mailbox table could otherwise be silently
+  /// omitted or, worse, interpreted through another CPU's mailbox.
+  case admissionMailboxMismatch
+  /// The CPU initiating the transition has no proof of membership in the
+  /// clock epoch it is attempting to republish. Its local lane cannot be
+  /// refreshed against that clock, so the machine must not publish the
+  /// transition as machine-wide evidence.
+  case initiatingCPUUnproven
+}
+
+/// Outcome of starting an irreversible clock refresh from exact clock-epoch
+/// admission evidence. As with the repairable form, consistency failures are
+/// distinct from every publication and delivery outcome and happen before
+/// mutation.
+public enum DeepClockEpochIrreversibleRefreshStart: Equatable, Sendable {
+  /// Capture succeeded and the ordinary irreversible rendezvous start
+  /// produced this exact outcome.
+  case started(DeepClockRefreshIrreversibleStart)
+  /// The admission table and rendezvous mailbox table do not describe the
+  /// same fixed CPU-index space.
+  case admissionMailboxMismatch
+  /// The initiating CPU is not admitted to the epoch it is attempting to
+  /// transition.
+  case initiatingCPUUnproven
+}
+
 /// Outcome of explicitly abandoning a published clock-refresh generation.
 /// Abandonment never rewinds the already-published clock: it withdraws the
 /// exact generation tickets that were still outstanding and makes a repair
@@ -341,42 +378,137 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     return count
   }
 
-  /// Publish one awake clock transition and rendezvous the captured target
-  /// CPUs behind it. Closure contracts:
-  /// - `publish` performs the time-page update and returns whether the new
-  ///   clock was accepted. It runs before every mailbox request, so no CPU
-  ///   can ever receive refresh work for a clock that does not exist.
-  /// - `refreshLocal` performs the complete lane/comparator refresh for the
-  ///   initiating CPU when that CPU is a target. It runs after publication.
-  /// - `kick` arranges for the target CPU to perform the same refresh and
-  ///   acknowledge the ticket; true means delivery was accepted, not that the
-  ///   refresh has completed.
-  ///
-  /// The closure capture order is therefore structural evidence rather than a
-  /// comment: target capture and publication authorization happen before
-  /// mutation, clock publication happens before refresh request publication,
-  /// and completion evidence remains pending until each captured target
-  /// acknowledges exactly this ticket.
+  private enum AdmittedTargetCapture: Equatable {
+    case captured(Int)
+    case admissionMailboxMismatch
+    case initiatingCPUUnproven
+  }
+
+  /// Capture every CPU admitted to the machine clock epoch directly into
+  /// the rendezvous's pinned generation scratch. The admission table is the
+  /// ownership evidence; callers never supply a parallel list that could
+  /// disagree with it. Equality of the two fixed CPU-index spaces is required
+  /// rather than sampling only currently admitted indexes: otherwise a CPU
+  /// admitted later would have no mailbox and the capture contract would
+  /// depend on mutation order.
+  // Invariant: as the rendezvous initializer. `admission` is externally
+  // serialized with this coordinator exactly as the machine clock transition
+  // lock already serializes CPU-online admission and clock publication.
   @_semantics("tarwin.context.any")
-  @unsafe public borrowing func beginAfterPublication(
+  @unsafe private func captureAdmittedTargets(
+    from admission: borrowing DeepMachineClockAdmission, initiatingCpu: Int
+  ) -> AdmittedTargetCapture {
+    let cpuCount = unsafe cpus.count
+    guard admission.capacity == cpuCount else { return .admissionMailboxMismatch }
+    guard admission.proof(forCPU: initiatingCpu) != nil else { return .initiatingCPUUnproven }
+    let selection = unsafe admission.admittedCPUs(into: targetScratch)
+    let count = selection.written
+    // Equal capacities make truncation impossible: every CPU identity in the
+    // admission table is a valid index in the scratch-sized mailbox table.
+    // Verify the initiating proof is represented rather than trusting the
+    // two independent reads never to disagree under incorrect serialization.
+    for position in 0..<count where unsafe targetScratch[position] == initiatingCpu {
+      return .captured(count)
+    }
+    return .initiatingCPUUnproven
+  }
+
+  /// Start a repairable machine clock transition against exactly the CPUs
+  /// admitted to the current counter epoch. This is the preferred clock-
+  /// refresh composition: unproven and refused CPUs can never be placed in
+  /// the target list by mistake, while every admitted CPU is captured before
+  /// publication in the ordinary rendezvous order. The publication, local
+  /// refresh and kick closures have the same contracts as
+  /// `beginAfterPublication`.
+  ///
+  /// The admission table and mailbox table must cover the same dense CPU
+  /// index space. CPU-online serialization must be the same serialization
+  /// that excludes concurrent coordinator operations, so the table cannot
+  /// change between capture and publication. Cost is proportional to the
+  /// machine's CPU-index space for evidence collection plus the admitted
+  /// target count for delivery; it never scans unrelated timer or lane state.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func beginClockEpochRefreshAfterPublication(
+    admission: borrowing DeepMachineClockAdmission,
     initiatingCpu: Int,
-    targets: UnsafeBufferPointer<Int>,
+    publish: () -> Bool,
+    refreshLocal: (UInt64) -> Bool,
+    kick: (Int, UInt64) -> Bool
+  ) -> DeepClockEpochRefreshStart {
+    let cpuCount = unsafe cpus.count
+    guard admission.capacity == cpuCount else { return .admissionMailboxMismatch }
+    guard admission.proof(forCPU: initiatingCpu) != nil else { return .initiatingCPUUnproven }
+    let ticket: UInt64
+    switch reserveTicket() {
+    case .reserved(let reserved): ticket = reserved
+    case .busy: return .started(.busy)
+    case .exhausted: return .started(.failed)
+    }
+
+    let count: Int
+    switch unsafe captureAdmittedTargets(from: admission, initiatingCpu: initiatingCpu) {
+    case .captured(let captured): count = captured
+    case .admissionMailboxMismatch:
+      abandonUnpublished(ticket)
+      return .admissionMailboxMismatch
+    case .initiatingCPUUnproven:
+      abandonUnpublished(ticket)
+      return .initiatingCPUUnproven
+    }
+    return .started(unsafe continueAfterPublication(
+      ticket: ticket, targetCount: count, initiatingCpu: initiatingCpu,
+      publish: publish, refreshLocal: refreshLocal, kick: kick))
+  }
+
+  /// Start an irreversible machine clock transition against exactly the CPUs
+  /// admitted to the current counter epoch. Target ownership and consistency
+  /// rules are those of `beginClockEpochRefreshAfterPublication`; publication
+  /// and delivery ordering are those of `beginIrreversibleAfterPublication`.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func beginIrreversibleClockEpochRefreshAfterPublication(
+    admission: borrowing DeepMachineClockAdmission,
+    initiatingCpu: Int,
+    publish: () -> Bool,
+    refreshLocal: (UInt64) -> Void,
+    kick: (Int, UInt64) -> Bool
+  ) -> DeepClockEpochIrreversibleRefreshStart {
+    let cpuCount = unsafe cpus.count
+    guard admission.capacity == cpuCount else { return .admissionMailboxMismatch }
+    guard admission.proof(forCPU: initiatingCpu) != nil else { return .initiatingCPUUnproven }
+    let ticket: UInt64
+    switch reserveTicket() {
+    case .reserved(let reserved): ticket = reserved
+    case .busy: return .started(.busy)
+    case .exhausted: return .started(.exhausted)
+    }
+
+    let count: Int
+    switch unsafe captureAdmittedTargets(from: admission, initiatingCpu: initiatingCpu) {
+    case .captured(let captured): count = captured
+    case .admissionMailboxMismatch:
+      abandonUnpublished(ticket)
+      return .admissionMailboxMismatch
+    case .initiatingCPUUnproven:
+      abandonUnpublished(ticket)
+      return .initiatingCPUUnproven
+    }
+    return .started(unsafe continueIrreversibleAfterPublication(
+      ticket: ticket, targetCount: count, initiatingCpu: initiatingCpu,
+      publish: publish, refreshLocal: refreshLocal, kick: kick))
+  }
+
+  /// Complete one repairable transition after its ticket has been reserved
+  /// and `targetScratch` already contains exactly this generation's targets.
+  /// Splitting the body here is what lets admission-owned capture write the
+  /// scratch only after reservation: a busy rendezvous must never have the
+  /// target list of its active generation overwritten by a newer attempt.
+  @_semantics("tarwin.context.any")
+  @unsafe private func continueAfterPublication(
+    ticket: UInt64, targetCount: Int, initiatingCpu: Int,
     publish: () -> Bool,
     refreshLocal: (UInt64) -> Bool,
     kick: (Int, UInt64) -> Bool
   ) -> DeepClockRefreshStart {
-    let cpuCount = unsafe cpus.count
-    guard initiatingCpu >= 0, initiatingCpu < cpuCount,
-      unsafe explicitTargetsValid(targets)
-    else { return .invalid }
-    let ticket: UInt64
-    switch reserveTicket() {
-    case .reserved(let reserved): ticket = reserved
-    case .busy: return .busy
-    case .exhausted: return .failed
-    }
-
-    let targetCount = unsafe copyExplicitTargets(targets)
     guard publish() else {
       abandonUnpublished(ticket)
       return .rejected
@@ -428,29 +560,30 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     }
   }
 
-  /// Publish one irreversible clock transition and keep its rendezvous
-  /// active even when initial delivery cannot be arranged. This form exists
-  /// for transitions such as system-suspend publication: once accepted, there
-  /// is no second publication of the same transition with which a skipped
-  /// retry could be correlated, so treating delivery refusal as generation
-  /// failure would strand the machine with unproven comparator state forever.
+  /// Publish one awake clock transition and rendezvous the captured target
+  /// CPUs behind it. Closure contracts:
+  /// - `publish` performs the time-page update and returns whether the new
+  ///   clock was accepted. It runs before every mailbox request, so no CPU
+  ///   can ever receive refresh work for a clock that does not exist.
+  /// - `refreshLocal` performs the complete lane/comparator refresh for the
+  ///   initiating CPU when that CPU is a target. It runs after publication.
+  /// - `kick` arranges for the target CPU to perform the same refresh and
+  ///   acknowledge the ticket; true means delivery was accepted, not that the
+  ///   refresh has completed.
   ///
-  /// The ordering is otherwise the rendezvous ordering: capture targets,
-  /// publish first, publish every mailbox request second, perform the
-  /// initiating CPU's infallible local transition half, activate the generation
-  /// and only then accept remote delivery. Because activation precedes the
-  /// delivery loop, a refusal is explicit pending evidence rather than a
-  /// half-visible or skipped generation. `refreshLocal` is infallible at this
-  /// boundary: a caller whose local half can fail must use the repairable
-  /// awake-transition form and its explicit failure semantics instead.
+  /// The closure capture order is therefore structural evidence rather than a
+  /// comment: target capture and publication authorization happen before
+  /// mutation, clock publication happens before refresh request publication,
+  /// and completion evidence remains pending until each captured target
+  /// acknowledges exactly this ticket.
   @_semantics("tarwin.context.any")
-  @unsafe public borrowing func beginIrreversibleAfterPublication(
+  @unsafe public borrowing func beginAfterPublication(
     initiatingCpu: Int,
     targets: UnsafeBufferPointer<Int>,
     publish: () -> Bool,
-    refreshLocal: (UInt64) -> Void,
+    refreshLocal: (UInt64) -> Bool,
     kick: (Int, UInt64) -> Bool
-  ) -> DeepClockRefreshIrreversibleStart {
+  ) -> DeepClockRefreshStart {
     let cpuCount = unsafe cpus.count
     guard initiatingCpu >= 0, initiatingCpu < cpuCount,
       unsafe explicitTargetsValid(targets)
@@ -459,10 +592,25 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     switch reserveTicket() {
     case .reserved(let reserved): ticket = reserved
     case .busy: return .busy
-    case .exhausted: return .exhausted
+    case .exhausted: return .failed
     }
 
     let targetCount = unsafe copyExplicitTargets(targets)
+    return unsafe continueAfterPublication(
+      ticket: ticket, targetCount: targetCount, initiatingCpu: initiatingCpu,
+      publish: publish, refreshLocal: refreshLocal, kick: kick)
+  }
+
+  /// Complete one irreversible transition after ticket reservation and exact
+  /// target capture. The generation is activated before delivery attempts so
+  /// a refused kick remains retrievable evidence for the same publication.
+  @_semantics("tarwin.context.any")
+  @unsafe private func continueIrreversibleAfterPublication(
+    ticket: UInt64, targetCount: Int, initiatingCpu: Int,
+    publish: () -> Bool,
+    refreshLocal: (UInt64) -> Void,
+    kick: (Int, UInt64) -> Bool
+  ) -> DeepClockRefreshIrreversibleStart {
     guard publish() else {
       abandonUnpublished(ticket)
       return .rejected
@@ -506,6 +654,46 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     case .pending: return .pending(ticket)
     case .idle: return .exhausted
     }
+  }
+
+  /// Publish one irreversible clock transition and keep its rendezvous
+  /// active even when initial delivery cannot be arranged. This form exists
+  /// for transitions such as system-suspend publication: once accepted, there
+  /// is no second publication of the same transition with which a skipped
+  /// retry could be correlated, so treating delivery refusal as generation
+  /// failure would strand the machine with unproven comparator state forever.
+  ///
+  /// The ordering is otherwise the rendezvous ordering: capture targets,
+  /// publish first, publish every mailbox request second, perform the
+  /// initiating CPU's infallible local transition half, activate the generation
+  /// and only then accept remote delivery. Because activation precedes the
+  /// delivery loop, a refusal is explicit pending evidence rather than a
+  /// half-visible or skipped generation. `refreshLocal` is infallible at this
+  /// boundary: a caller whose local half can fail must use the repairable
+  /// awake-transition form and its explicit failure semantics instead.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func beginIrreversibleAfterPublication(
+    initiatingCpu: Int,
+    targets: UnsafeBufferPointer<Int>,
+    publish: () -> Bool,
+    refreshLocal: (UInt64) -> Void,
+    kick: (Int, UInt64) -> Bool
+  ) -> DeepClockRefreshIrreversibleStart {
+    let cpuCount = unsafe cpus.count
+    guard initiatingCpu >= 0, initiatingCpu < cpuCount,
+      unsafe explicitTargetsValid(targets)
+    else { return .invalid }
+    let ticket: UInt64
+    switch reserveTicket() {
+    case .reserved(let reserved): ticket = reserved
+    case .busy: return .busy
+    case .exhausted: return .exhausted
+    }
+
+    let targetCount = unsafe copyExplicitTargets(targets)
+    return unsafe continueIrreversibleAfterPublication(
+      ticket: ticket, targetCount: targetCount, initiatingCpu: initiatingCpu,
+      publish: publish, refreshLocal: refreshLocal, kick: kick)
   }
 
   /// Arrange delivery again for exactly the incomplete targets of the active

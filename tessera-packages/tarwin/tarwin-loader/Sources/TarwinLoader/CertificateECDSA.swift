@@ -1,5 +1,3 @@
-import TarwinLoader
-
 private struct ECVector {
   var words = InlineArray<6, UInt64>(repeating: 0)
   var count: Int
@@ -394,7 +392,16 @@ private func positiveIntegerRange(
   return element.content
 }
 
-func verifyECDSACertificateSignature(
+/// Verify one ECDSA certificate-signature obligation on P-256 or P-384.
+///
+/// The public-key range must borrow the issuer certificate bytes parsed as its
+/// SubjectPublicKeyInfo. The signature is the strict DER ECDSA sequence and
+/// the message is the exact DER TBSCertificate byte string. The verifier
+/// checks the point encoding and curve equation, rejects malformed or
+/// out-of-range scalar integers, recomputes the selected transcript digest and
+/// performs the curve equation in fixed inline arithmetic. It allocates
+/// nothing and does not decide certificate-chain admission by itself.
+public func verifyECDSACertificateSignature(
   kind: ChainDigest, p384: Bool,
   issuerCertificate: UnsafeRawBufferPointer, publicKeyRange: Range<Int>,
   message: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
