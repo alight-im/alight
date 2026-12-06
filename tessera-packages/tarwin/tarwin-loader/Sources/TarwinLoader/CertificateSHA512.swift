@@ -1,5 +1,7 @@
-// FIPS 180-4, SHA-512 for public Ed25519 verification transcripts.
-let roundConstants: InlineArray<80, UInt64> = [
+// FIPS 180-4 SHA-512/SHA-384 compression for public certificate and
+// Ed25519 verification transcripts. The state is fixed inline storage: no
+// allocation or secret-dependent branch exists in this implementation.
+private let certificateSHA512RoundConstants: InlineArray<80, UInt64> = [
   0x428a_2f98_d728_ae22, 0x7137_4491_23ef_65cd, 0xb5c0_fbcf_ec4d_3b2f, 0xe9b5_dba5_8189_dbbc,
   0x3956_c25b_f348_b538, 0x59f1_11f1_b605_d019, 0x923f_82a4_af19_4f9b, 0xab1c_5ed5_da6d_8118,
   0xd807_aa98_a303_0242, 0x1283_5b01_4570_6fbe, 0x2431_85be_4ee4_b28c, 0x550c_7dc3_d5ff_b4e2,
@@ -22,9 +24,23 @@ let roundConstants: InlineArray<80, UInt64> = [
   0x4cc5_d4be_cb3e_42b6, 0x597f_299c_fc65_7e2a, 0x5fcb_6fab_3ad6_faec, 0x6c44_198c_4a47_5817,
 ]
 private func rotate(_ word: UInt64, _ n: Int) -> UInt64 { (word >> n) | (word << (64 - n)) }
-struct SHA512 {
+/// Streaming SHA-512 state used by certificate-signature verification and
+/// the W0 Ed25519 verifier.
+///
+/// This public type is a verification primitive, not a general cryptographic
+/// service interface. It operates only on public transcript bytes, owns no
+/// key material and allocates nothing. `finish()` is terminal for the state;
+/// callers that need another digest create another value. SHA-384 uses the
+/// same compression function through the package-internal initial state.
+public struct CertificateSHA512 {
   private var state: InlineArray<8, UInt64>
-  init(sha384: Bool = false) {
+
+  /// Make empty SHA-512 compression state.
+  public init() {
+    self.init(sha384: false)
+  }
+
+  init(sha384: Bool) {
     state = sha384
       ? [
         0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507, 0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939,
@@ -37,13 +53,17 @@ struct SHA512 {
   }
   private var block = InlineArray<16, UInt64>(repeating: 0)
   private var length: UInt64 = 0
-  mutating func put(_ byte: UInt8) {
+  /// Append one transcript byte.
+  public mutating func put(_ byte: UInt8) {
     let pos = Int(length & 127)
     block[pos >> 3] = (block[pos >> 3] << 8) | UInt64(byte)
     length += 1
     if pos == 127 { compress() }
   }
-  mutating func finish() -> InlineArray<64, UInt8> {
+  /// Finish the stream and return the big-endian SHA-512 digest bytes.
+  /// SHA-384 callers truncate the same compression output to 48 bytes as
+  /// FIPS 180-4 specifies.
+  public mutating func finish() -> InlineArray<64, UInt8> {
     let len = length
     put(128)
     while length % 128 != 112 { put(0) }
@@ -77,7 +97,7 @@ struct SHA512 {
       }
       let t =
         h &+ (rotate(e, 14) ^ rotate(e, 18) ^ rotate(e, 41)) &+ ((e & f) ^ (~e & g))
-        &+ roundConstants[i] &+ block[j]
+        &+ certificateSHA512RoundConstants[i] &+ block[j]
       let u = (rotate(a, 28) ^ rotate(a, 34) ^ rotate(a, 39)) &+ ((a & b) ^ (a & c) ^ (b & c))
       h = g
       g = f

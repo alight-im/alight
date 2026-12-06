@@ -51,7 +51,7 @@ public struct ExceptionWireMessage {
   public let backtrace: ExceptionWireVector
 }
 
-private func exceptionCauseCode(_ cause: ExceptionCause) -> UInt32 {
+func exceptionCauseCode(_ cause: ExceptionCause) -> UInt32 {
   switch cause {
   case .pageNotMapped: 1
   case .permission: 2
@@ -70,7 +70,7 @@ private func exceptionCauseCode(_ cause: ExceptionCause) -> UInt32 {
   }
 }
 
-private func exceptionCause(code: UInt32, tirCode: UInt32) -> ExceptionCause? {
+func exceptionCause(code: UInt32, tirCode: UInt32) -> ExceptionCause? {
   switch code {
   case 1: tirCode == 0 ? .pageNotMapped : nil
   case 2: tirCode == 0 ? .permission : nil
@@ -110,24 +110,24 @@ private func exceptionLane(kind: UInt32, subject: UInt64) -> ExceptionDestinatio
 }
 
 @inline(__always)
-private func put32(_ value: UInt32, into bytes: UnsafeMutableRawBufferPointer, at offset: Int) {
+func put32(_ value: UInt32, into bytes: UnsafeMutableRawBufferPointer, at offset: Int) {
   unsafe bytes.baseAddress?.storeBytes(
     of: value.littleEndian, toByteOffset: offset, as: UInt32.self)
 }
 
 @inline(__always)
-private func put64(_ value: UInt64, into bytes: UnsafeMutableRawBufferPointer, at offset: Int) {
+func put64(_ value: UInt64, into bytes: UnsafeMutableRawBufferPointer, at offset: Int) {
   unsafe bytes.baseAddress?.storeBytes(
     of: value.littleEndian, toByteOffset: offset, as: UInt64.self)
 }
 
 @inline(__always)
-private func load32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
+func load32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
   unsafe UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
 }
 
 @inline(__always)
-private func load64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
+func load64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
   unsafe UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
 }
 

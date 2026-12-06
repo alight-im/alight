@@ -1,6 +1,12 @@
+/// A digest family admitted for RSA or ECDSA certificate-signature
+/// verification in the TIR chain profile. The value selects both the exact
+/// FIPS 180-4 compression function and the digest length encoded in padding.
 public enum ChainDigest {
+  /// SHA-256 as specified by FIPS 180-4.
   case sha256
+  /// SHA-384 as specified by FIPS 180-4.
   case sha384
+  /// SHA-512 as specified by FIPS 180-4.
   case sha512
 
   public var byteCount: Int {
@@ -12,19 +18,36 @@ public enum ChainDigest {
   }
 }
 
+/// The exact signature algorithm named by a certificate's strict DER
+/// AlgorithmIdentifier. Ranges and parameters have already been validated as
+/// the profile's canonical form; unknown or noncanonical algorithms never
+/// reach this type.
 public enum ChainSignatureAlgorithm {
+  /// Pure Ed25519 as specified by RFC 8032.
   case ed25519
+  /// Pure ML-DSA-65 as specified by FIPS 204 with the empty context.
   case mldsa65
+  /// ECDSA using the associated digest family.
   case ecdsa(ChainDigest)
+  /// RSA PKCS#1 v1.5 using the associated DigestInfo digest family.
   case rsaPKCS1(ChainDigest)
+  /// RSA-PSS using the associated digest for hashing, MGF1 and salt length.
   case rsaPSS(ChainDigest)
 }
 
+/// The public-key shape admitted for certificate-chain signature verification.
+/// Byte ranges borrow the issuer certificate's immutable DER bytes. RSA ranges
+/// are positive integer magnitudes with any DER sign padding removed.
 public enum ChainPublicKey {
+  /// A 32-byte Ed25519 public key.
   case ed25519(Range<Int>)
+  /// A 1,952-byte ML-DSA-65 public key.
   case mldsa65(Range<Int>)
+  /// An uncompressed P-256 public point.
   case ecdsaP256(Range<Int>)
+  /// An uncompressed P-384 public point.
   case ecdsaP384(Range<Int>)
+  /// An RSA modulus and public exponent, with the modulus' exact bit length.
   case rsa(modulusBits: Int, exponent: Range<Int>, modulus: Range<Int>)
 }
 
