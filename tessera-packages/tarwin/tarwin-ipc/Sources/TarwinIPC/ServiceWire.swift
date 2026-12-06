@@ -147,6 +147,50 @@ private func serviceWirePut64(_ value: UInt64, into output: UnsafeMutableRawBuff
   }
 }
 
+/// Whether bytes are well-formed UTF-8. String fields are defined as UTF-8;
+/// validating in the shared cursor keeps a byte string outside the contract
+/// from becoming a String value in generated decoding.
+@_semantics("tarwin.context.any")
+private func serviceWireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  var index = 0
+  while index < bytes.count {
+    let first = unsafe bytes[index]
+    if first < 0x80 {
+      index += 1
+      continue
+    }
+    let continuationCount: Int
+    var code: UInt32
+    let minimum: UInt32
+    switch first {
+    case 0xC2...0xDF:
+      continuationCount = 1
+      code = UInt32(first & 0x1F)
+      minimum = 0x80
+    case 0xE0...0xEF:
+      continuationCount = 2
+      code = UInt32(first & 0x0F)
+      minimum = 0x800
+    case 0xF0...0xF4:
+      continuationCount = 3
+      code = UInt32(first & 0x07)
+      minimum = 0x1_0000
+    default:
+      return false
+    }
+    guard continuationCount < bytes.count - index else { return false }
+    for continuation in 1...continuationCount {
+      let byte = unsafe bytes[index + continuation]
+      guard byte & 0xC0 == 0x80 else { return false }
+      code = (code << 6) | UInt32(byte & 0x3F)
+    }
+    guard code >= minimum, !(0xD800...0xDFFF).contains(code), code <= 0x10_FFFF
+    else { return false }
+    index += continuationCount + 1
+  }
+  return true
+}
+
 /// One decoded handle reference in a message body. `index` is nil exactly
 /// for the wire's no-handle sentinel; non-nil indexes have already been
 /// validated against the transport-delivered handle array count.
@@ -274,6 +318,14 @@ public struct ServiceWireWriter {
     }
     position += bytes.count
     return endCountedElements()
+  }
+
+  /// Write a String field. The bytes are validated as well-formed UTF-8
+  /// before anything is published; malformed text bytes are not wire data.
+  @_semantics("tarwin.context.any")
+  public mutating func writeString(_ utf8: UnsafeRawBufferPointer) -> Bool {
+    guard unsafe serviceWireValidUTF8(utf8) else { return false }
+    return writeByteVector(utf8)
   }
 
   /// Write an Optional presence word. The value's encoding follows only
@@ -420,6 +472,18 @@ public struct ServiceWireReader {
   @_semantics("tarwin.context.any")
   public mutating func readCount() -> UInt64? { readUInt64() }
 
+  /// Read a Vector element count already bounded by the smallest encoding
+  /// one element can have. This is the hostile-count rule of the user-side
+  /// decoder: a count that cannot physically fit in the remaining message is
+  /// malformed before generated code loops or allocates for it.
+  @_semantics("tarwin.context.any")
+  public mutating func readVectorCount(minimumElementSize: Int) -> Int? {
+    guard minimumElementSize > 0, let count = readCount(), count <= UInt64(Int.max)
+    else { return nil }
+    guard Int(count) <= remaining / minimumElementSize else { return nil }
+    return Int(count)
+  }
+
   /// Skip the padding after a counted field's inline elements.
   @_semantics("tarwin.context.any")
   public mutating func endCountedElements() -> Bool { align(to: 8) }
@@ -445,6 +509,14 @@ public struct ServiceWireReader {
   public mutating func readOptionalPresence() -> Bool? {
     guard let word = readUInt64(), word <= 1 else { return nil }
     return word == 1
+  }
+
+  /// Read a String field as a borrowing UTF-8 byte slice. Malformed UTF-8 is
+  /// malformed wire input, not a string with replacement characters.
+  @_semantics("tarwin.context.any")
+  public mutating func readString() -> UnsafeRawBufferPointer? {
+    guard let bytes = readByteVector(), unsafe serviceWireValidUTF8(bytes) else { return nil }
+    return bytes
   }
 
   /// Read a handle reference and validate it against the number of handles

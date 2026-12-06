@@ -169,10 +169,36 @@ final class ServiceWireCodecTests: XCTestCase {
       return handle.index == 2
     })
     XCTAssertTrue(decode([9, 0, 0, 0, 0, 0, 0, 0, 1]) { $0.readByteVector() == nil })
+    XCTAssertTrue(decode([2, 0, 0, 0, 0, 0, 0, 0, 1]) {
+      $0.readVectorCount(minimumElementSize: 1) == nil
+    })
+    XCTAssertTrue(decode([1, 0, 0, 0, 0, 0, 0, 0, 1]) {
+      $0.readVectorCount(minimumElementSize: 1) == 1
+    })
     XCTAssertTrue(decode([0, 0, 0, 0, 0, 0, 0, 0]) {
       guard let vector = $0.readByteVector() else { return false }
       return vector.count == 0
     })
+  }
+
+  func testStringReaderRequiresWellFormedUTF8() {
+    func roundTripString(_ payload: [UInt8]) -> [UInt8]? {
+      var storage = [UInt8](repeating: 0, count: 24)
+      let end = storage.withUnsafeMutableBytes { output -> Int? in
+        var writer = unsafe ServiceWireWriter(into: output)
+        return payload.withUnsafeBytes { writer.writeByteVector($0) } ? writer.finish() : nil
+      }
+      guard let end else { return nil }
+      return storage[0..<end].withUnsafeBytes { input in
+        var reader = unsafe ServiceWireReader(reading: input)
+        guard let decoded = unsafe reader.readString(), reader.finish() else { return nil }
+        return Array(decoded)
+      }
+    }
+    XCTAssertEqual(roundTripString([0x41, 0xce, 0xbb]), [0x41, 0xce, 0xbb])
+    XCTAssertNil(roundTripString([0xc0, 0x80]))
+    XCTAssertNil(roundTripString([0xe2, 0x82]))
+    XCTAssertNil(roundTripString([0xed, 0xa0, 0x80]))
   }
 
   func testFinishPadsAndReaderRejectsTrailingBytes() {

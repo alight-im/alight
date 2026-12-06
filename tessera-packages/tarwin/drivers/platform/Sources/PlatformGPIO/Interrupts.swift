@@ -6,6 +6,7 @@
 
 import GPIOBus
 import PlatformDevices
+import PlatformServices
 import Synchronization
 
 /// One GPIO interrupt line as firmware assigns it to a consumer, with the
@@ -135,6 +136,119 @@ public struct PlatformGPIOAssignedEndpoint: GPIOLineEndpoint {
   }
 }
 
+/// Exact evidence that one GPIO controller line reaches a pin controlled by
+/// one pin controller. Values are formed only by `PlatformGPIORegistry` from
+/// firmware's `gpio-ranges`; callers cannot invent the relation. `pin` is
+/// in the pin controller's local numbering, while `line` is in the GPIO
+/// controller's local numbering.
+public struct PlatformGPIOPinMux: Equatable, Sendable {
+  public let gpioControllerNode: UInt64
+  public let gpioControllerPath: String
+  public let pinControllerNode: UInt64
+  public let pinControllerPath: String
+  public let line: UInt32
+  public let pin: UInt32
+  /// The range row that proved the relation, retained for diagnostics and
+  /// exact ownership auditing.
+  public let rangeGPIOOffset: UInt32
+  public let rangePinOffset: UInt32
+  public let rangeCount: UInt32
+}
+
+/// A GPIO line endpoint whose package pin is held in GPIO mux for exactly
+/// the lifetime of the endpoint lease. Copies of this value share one lease:
+/// the first successful `releasePinMux` releases ownership, later calls are
+/// refused, and dropping the last copy without an explicit release performs
+/// a best-effort release so a manager failure cannot leave the pin muxed to
+/// GPIO forever. Explicit release is the only path that reports release
+/// failure and therefore the only path a correct manager uses.
+public struct PlatformGPIOMuxedLine: GPIOLineEndpoint {
+  fileprivate final class Lease: @unchecked Sendable {
+    let pinController: any PinGPIOController
+    let pin: Int
+    let released = Mutex(false)
+
+    init(pinController: any PinGPIOController, pin: Int) {
+      self.pinController = pinController
+      self.pin = pin
+    }
+
+    deinit {
+      let shouldRelease = released.withLock { state -> Bool in
+        if state { return false }
+        state = true
+        return true
+      }
+      if shouldRelease { _ = pinController.releaseGPIO(pin: pin) }
+    }
+  }
+
+  private let endpoint: any GPIOLineEndpoint
+  private let lease: Lease
+  public let mux: PlatformGPIOPinMux
+  public let line: Int
+
+  fileprivate init(
+    endpoint: any GPIOLineEndpoint, lease: Lease, mux: PlatformGPIOPinMux, line: Int
+  ) {
+    self.endpoint = endpoint
+    self.lease = lease
+    self.mux = mux
+    self.line = line
+  }
+
+  private func withLine<T>(
+    _ operation: (any GPIOLineEndpoint) -> Result<T, DriverError>
+  ) -> Result<T, DriverError> {
+    lease.released.withLock { released in
+      guard !released else {
+        return .failure(.invalidRequest("the GPIO pin mux lease has been released"))
+      }
+      return operation(endpoint)
+    }
+  }
+
+  public func configure(_ direction: GPIODirection) -> Result<Void, DriverError> {
+    withLine { $0.configure(direction) }
+  }
+
+  public func read() -> Result<Bool, DriverError> {
+    withLine { $0.read() }
+  }
+
+  public func write(high: Bool) -> Result<Void, DriverError> {
+    withLine { $0.write(high: high) }
+  }
+
+  public func interrupt(trigger: GPIOTrigger) -> Result<any InterruptSourceBackend, DriverError> {
+    withLine { $0.interrupt(trigger: trigger) }
+  }
+
+  public func releaseInterrupt() -> Result<Void, DriverError> {
+    withLine { $0.releaseInterrupt() }
+  }
+
+  /// Ends the assignment's pin ownership after the caller has finished with
+  /// the line. The pin-controller write is serialized with endpoint use; if
+  /// it fails the lease remains owned so the failure can be retried or
+  /// escalated rather than ownership being lost while hardware still muxes
+  /// the pin to GPIO.
+  public func releasePinMux() -> Result<Void, DriverError> {
+    lease.released.withLock { released in
+      guard !released else {
+        return .failure(.invalidRequest("the GPIO pin mux lease is already released"))
+      }
+      switch lease.pinController.releaseGPIO(pin: lease.pin) {
+      case .success:
+        released = true
+        return .success(())
+      case .failure(let error):
+        return .failure(error)
+      }
+    }
+  }
+}
+
 public enum PlatformGPIORefusal: Error, Equatable, Sendable {
   /// The consumer registry node has no bound platform description.
   case unknownConsumer
@@ -156,31 +270,106 @@ public enum PlatformGPIORefusal: Error, Equatable, Sendable {
   case ambiguousLine
   /// The controller implementation does not have the pin firmware assigned.
   case lineOutsideController(pin: UInt16, lineCount: Int)
+  /// The GPIO controller has no `gpio-ranges` evidence at all, so the line
+  /// is direct wiring and needs no pin-control ownership.
+  case directlyWiredGPIO(line: UInt32)
+  /// The GPIO controller has numerical `gpio-ranges` evidence, but no row
+  /// covers this line. That mismatch is not direct wiring.
+  case noPinMux(line: UInt32)
+  /// More than one numerical `gpio-ranges` row covers the line, so firmware
+  /// does not decide one package pin.
+  case ambiguousPinMux(line: UInt32)
+  /// The controller carries named-pin-group ranges. Those pins are defined
+  /// by the pin-controller implementation and cannot be resolved by the
+  /// registry alone, so no overlap or ownership relation may be guessed.
+  case unsupportedPinMuxGroups
+  /// The GPIO controller's `gpio-ranges` bytes were malformed. The mapping
+  /// is unknown, never direct wiring.
+  case malformedPinMuxRanges
+  /// A range names a pin-controller firmware path that is not a bound
+  /// platform node.
+  case unknownPinController(String)
 }
 
 /// The indexed GPIO view of a platform binding. Construction costs one entry
 /// per bound node; each lookup is by consumer node, controller node or exact
 /// firmware path and never walks unrelated devices.
 public struct PlatformGPIORegistry: Sendable {
+  private struct PinMuxRanges: Sendable {
+    var ranges: [PlatformGpioRange]
+    var malformed: Bool
+    var hasNamedGroups: Bool
+  }
+
   private let nodes: [UInt64: PlatformNode]
   private let controllersByPath: [String: UInt64]
   private let controllerNodes: Set<UInt64>
+  private let pinMuxRanges: [UInt64: PinMuxRanges]
 
   public init(binding: PlatformBinding) {
     nodes = binding.nodes
     var controllers: [String: UInt64] = [:]
+    var muxes: [UInt64: PinMuxRanges] = [:]
     controllers.reserveCapacity(binding.nodes.count)
     for (node, description) in binding.nodes {
       controllers[description.path] = node
+      if description.hasMalformedGPIORanges || !description.gpioRanges.isEmpty {
+        muxes[node] = PinMuxRanges(
+          ranges: description.gpioRanges, malformed: description.hasMalformedGPIORanges,
+          hasNamedGroups: description.gpioRanges.contains { $0.groupName != nil })
+      }
     }
     controllersByPath = controllers
     controllerNodes = Set(binding.nodes.keys)
+    pinMuxRanges = muxes
   }
 
   /// The registry node of the controller firmware names at `path`, when the
   /// kernel registry and the firmware inventory both have it.
   public func controllerNode(forFirmwarePath path: String) -> UInt64? {
     controllersByPath[path]
+  }
+
+  /// The exact pin-control ownership relation of GPIO controller line
+  /// `line`, when firmware proves one. Absence of `gpio-ranges` means the
+  /// controller's lines are directly wired and yields `directlyWiredGPIO`;
+  /// malformed, missing, overlapping or implementation-defined group evidence
+  /// is never treated as direct wiring.
+  ///
+  /// Lookup touches only the bounded range rows of this one GPIO controller,
+  /// never unrelated devices or consumer history.
+  public func pinMux(
+    forLine line: UInt32, on gpioControllerNode: UInt64
+  ) -> Result<PlatformGPIOPinMux, PlatformGPIORefusal> {
+    guard let controller = nodes[gpioControllerNode], controllerNodes.contains(gpioControllerNode)
+    else { return .failure(.controllerNotInRegistry(gpioControllerNode)) }
+    guard let rangeIndex = pinMuxRanges[gpioControllerNode] else {
+      return .failure(.directlyWiredGPIO(line: line))
+    }
+    guard !rangeIndex.malformed else { return .failure(.malformedPinMuxRanges) }
+    // The number of pins in a named group is implementation-defined. Until
+    // the pin-controller transport resolves that group, even a numerical row
+    // cannot be proved not to overlap it, so no relation on the controller is
+    // safe to invent.
+    guard !rangeIndex.hasNamedGroups else { return .failure(.unsupportedPinMuxGroups) }
+    var matches: [(range: PlatformGpioRange, offset: UInt32)] = []
+    for range in rangeIndex.ranges where range.groupName == nil && line >= range.gpioOffset {
+      let offset = line - range.gpioOffset
+      if offset < range.count { matches.append((range, offset)) }
+    }
+    guard let only = matches.first, matches.count == 1 else {
+      return .failure(matches.isEmpty ? .noPinMux(line: line) : .ambiguousPinMux(line: line))
+    }
+    guard let pinControllerNode = controllersByPath[only.range.pinControllerPath] else {
+      return .failure(.unknownPinController(only.range.pinControllerPath))
+    }
+    let pin = only.range.pinOffset + only.offset
+    return .success(
+      PlatformGPIOPinMux(
+        gpioControllerNode: gpioControllerNode, gpioControllerPath: controller.path,
+        pinControllerNode: pinControllerNode, pinControllerPath: only.range.pinControllerPath,
+        line: line, pin: pin, rangeGPIOOffset: only.range.gpioOffset,
+        rangePinOffset: only.range.pinOffset, rangeCount: only.range.count))
   }
 
   private func line(
@@ -343,5 +532,42 @@ public struct PlatformGPIORegistry: Sendable {
       PlatformGPIOAssignedEndpoint(
         endpoint: GPIOScopedLine(controller: implementation, line: Int(assigned.pin)),
         input: assigned.input, output: assigned.output))
+  }
+
+  /// Acquires the pin-control ownership of `mux` and scopes the GPIO
+  /// controller implementation to exactly its line. The caller remains
+  /// responsible for passing the implementations of the two registry nodes
+  /// named in `mux`; the mux relation itself is firmware evidence formed by
+  /// `pinMux(forLine:on:)`.
+  ///
+  /// Validation of the line against the GPIO implementation happens before
+  /// the pin ownership request, so a firmware/implementation contradiction
+  /// writes neither GPIO nor pin-control hardware. If pin acquisition fails,
+  /// its `DriverError` is returned unchanged and no GPIO endpoint exists.
+  public func scopedLine(
+    for mux: PlatformGPIOPinMux, controller implementation: any GPIOController,
+    pinController: any PinGPIOController
+  ) -> Result<PlatformGPIOMuxedLine, DriverError> {
+    guard nodes[mux.gpioControllerNode]?.path == mux.gpioControllerPath,
+      nodes[mux.pinControllerNode]?.path == mux.pinControllerPath
+    else {
+      return .failure(.invalidRequest("GPIO pin mux evidence does not match this registry"))
+    }
+    let count = implementation.lineCount
+    guard count >= 0, let line = Int(exactly: mux.line), line < count,
+      let pin = Int(exactly: mux.pin)
+    else {
+      return .failure(.firmwareRejected("GPIO pin mux line is outside the GPIO controller"))
+    }
+    switch pinController.requestGPIO(pin: pin) {
+    case .failure(let error): return .failure(error)
+    case .success:
+      let scoped = GPIOScopedLine(controller: implementation, line: line)
+      return .success(
+        PlatformGPIOMuxedLine(
+          endpoint: scoped,
+          lease: PlatformGPIOMuxedLine.Lease(pinController: pinController, pin: pin),
+          mux: mux, line: line))
+    }
   }
 }

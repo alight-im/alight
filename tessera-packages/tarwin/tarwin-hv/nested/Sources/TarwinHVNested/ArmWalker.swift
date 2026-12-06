@@ -12,11 +12,19 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
   /// evidence descriptor bits 9:8 are not output bits and physical widths
   /// beyond 48 bits are malformed control.
   public var largePhysicalAddresses: Bool
+  /// Whether the guest hypervisor exposed FEAT_BTI's guarded-page descriptor
+  /// encoding. The bit is leaf metadata in this walker: it does not change
+  /// translation, permissions or access state, while the architectural
+  /// indirect-branch check belongs to an instruction-execution model rather
+  /// than address translation. Without the evidence a leaf carrying the bit
+  /// is reserved state and the walk fails closed.
+  public var guardedPages: Bool
 
   public init(
     virtualBits: UInt8 = 48, physicalBits: UInt8 = 48, granuleShift: UInt8 = 12,
     accessFlagUpdate: Bool = true, dirtyBitManagement: Bool = true,
-    writeExecuteNever: Bool = false, largePhysicalAddresses: Bool = false
+    writeExecuteNever: Bool = false, largePhysicalAddresses: Bool = false,
+    guardedPages: Bool = false
   ) {
     self.virtualBits = virtualBits
     self.physicalBits = physicalBits
@@ -25,6 +33,7 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
     self.dirtyBitManagement = dirtyBitManagement
     self.writeExecuteNever = writeExecuteNever
     self.largePhysicalAddresses = largePhysicalAddresses
+    self.guardedPages = guardedPages
   }
 
   public var valid: Bool {
@@ -117,10 +126,10 @@ public struct ArmStageOneWalker: Sendable {
       return true
     }
     if entry & (granule - 1) & ~UInt64(0xfff) != 0 { return true }
-    // Descriptor bit 50 is guarded-page metadata, not an LPA2 output bit.
-    // The nested contract has no BTI/guarded-page evidence bit yet, so it
-    // remains fail-closed reserved state rather than silently ignored.
-    if entry & (UInt64(1) << 50) != 0 { return true }
+    // Descriptor bit 50 is FEAT_BTI guarded-page metadata, not an LPA2
+    // output bit. It has the leaf meaning only with explicit evidence; in a
+    // table descriptor, or without BTI evidence, it remains reserved state.
+    if entry & (UInt64(1) << 50) != 0, !leaf || !configuration.guardedPages { return true }
     return entry & Self.dirtyBitModifier != 0 && (!leaf || !configuration.dirtyBitManagement)
   }
 

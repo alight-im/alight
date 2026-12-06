@@ -58,15 +58,21 @@ public struct VerifiedProbeMachine<
   /// the kernel's life; copying it would duplicate a destructive owner.
   public let backing: UnsafePointer<Backing>
   public let verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>
+  /// Canonical boot-owned instruction-meter evidence when the complete boot
+  /// storage composition is in use. Nil selects the backing port's legacy
+  /// whole-machine answer for compositions that predate pinned meter storage.
+  public let instructionMeters: UnsafePointer<ProbeInstructionMeters>?
 
   public init(
     base: Base,
     verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
-    backing: UnsafePointer<Backing>
+    backing: UnsafePointer<Backing>,
+    instructionMeters: UnsafePointer<ProbeInstructionMeters>? = nil
   ) {
     self.base = base
     unsafe self.verifier = verifier
     unsafe self.backing = backing
+    unsafe self.instructionMeters = instructionMeters
   }
 
   // MARK: ProbeCallMachine
@@ -119,7 +125,10 @@ public struct VerifiedProbeMachine<
   }
 
   public func probeInstructionMetersArmed(cpus: UInt64) -> Bool {
-    unsafe backing.pointee.verifiedProbeInstructionMetersArmed(cpus: cpus)
+    if let meters = unsafe instructionMeters {
+      return unsafe meters.pointee.armed(cpus: cpus)
+    }
+    return unsafe backing.pointee.verifiedProbeInstructionMetersArmed(cpus: cpus)
   }
 
   // MARK: CallMachine forwarding

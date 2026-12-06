@@ -27,13 +27,17 @@ let package = Package(
       dependencies: [
         "PlatformDevices", .product(name: "GPIOBus", package: "gpio"),
         .product(name: "DesignWareGPIO", package: "gpio"),
+        .product(name: "PlatformServices", package: "scmi"),
       ]),
     .target(
       name: "PlatformI2C",
       dependencies: ["PlatformDevices", .product(name: "I2CBus", package: "i2c-hid")]),
     .target(
       name: "PlatformSPI",
-      dependencies: ["PlatformDevices", .product(name: "SPIBus", package: "spi")]),
+      dependencies: [
+        "PlatformDevices", .product(name: "GPIOBus", package: "gpio"),
+        .product(name: "SPIBus", package: "spi"), .product(name: "SPIGPIO", package: "spi"),
+      ]),
     .target(
       name: "PlatformPower",
       dependencies: ["PlatformDevices"]),

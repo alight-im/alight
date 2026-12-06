@@ -354,3 +354,144 @@ private func admitMeasuredBoot(
   }
   #expect(composition.measuredBootEvidence == nil)
 }
+
+@available(macOS 26, *)
+private struct ContinuationPort: TpmPort {
+  var bytes = [UInt8](repeating: 0, count: 256)
+  var pcrs: [UInt32: InlineArray<32, UInt8>] = [:]
+  var commands: [UInt32] = []
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+
+  mutating func submit(_ size: UInt64) -> UInt64 {
+    func be(_ at: Int, _ count: Int) -> Int {
+      bytes[at..<at + count].reduce(0) { $0 << 8 | Int($1) }
+    }
+    guard size == be(2, 4), size >= 10 else { return 0 }
+    let code = be(6, 4)
+    commands.append(UInt32(code))
+    var result: [UInt8]
+    switch code {
+    case 0x17e:
+      guard size == 20, be(0, 2) == 0x8001, be(10, 4) == 1, be(14, 2) == 11 else { return 0 }
+      let mask = bytes[18]
+      var index: UInt32 = 8
+      while index < 12, mask != UInt8(1) << UInt8(index - 8) { index += 1 }
+      let digest = pcrs[index] ?? InlineArray<32, UInt8>(repeating: 0)
+      result = [0x80, 1, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 11,
+        3, 0, mask, 0, 0, 0, 0, 1, 0, 32]
+      for i in 0..<32 { result.append(digest[i]) }
+    case 0x182:
+      guard size >= 65, be(0, 2) == 0x8002 else { return 0 }
+      let index = UInt32(be(10, 4))
+      var digest = InlineArray<32, UInt8>(repeating: 0)
+      for i in 0..<32 { digest[i] = bytes[33 + i] }
+      pcrs[index] = extendSHA256PCR(
+        previous: pcrs[index] ?? InlineArray<32, UInt8>(repeating: 0), event: digest)
+      result = [0x80, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    default:
+      return 0
+    }
+    bytes.replaceSubrange(..<result.count, with: result)
+    return UInt64(result.count)
+  }
+}
+
+@available(macOS 26, *)
+@Test func continuationCopiesTheVerifiedPrefixExactlyOnce() throws {
+  let fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  _ = try admitMeasuredBoot(fixture, into: &composition).get()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 256)
+  try memory.withUnsafeMutableBytes { buffer in
+    switch composition.admitMeasuredBootLogContinuation(into: buffer) {
+    case .success(let continuation):
+      let usedBytes = continuation.usedBytes
+      let capacityBytes = continuation.capacityBytes
+      let stopped = continuation.stopped
+      let firstByte = continuation.byteAt(0)
+      let lastByte = continuation.byteAt(UInt64(fixture.log.count - 1))
+      #expect(usedBytes == UInt64(fixture.log.count))
+      #expect(capacityBytes == buffer.count)
+      #expect(!stopped)
+      #expect(firstByte == fixture.log[0])
+      #expect(lastByte == fixture.log.last)
+    case .failure(let failure):
+      Issue.record("continuation admission failed: \(failure)")
+    }
+  }
+  memory.withUnsafeMutableBytes { buffer in
+    if case .failure(let failure) = composition.admitMeasuredBootLogContinuation(into: buffer) {
+      #expect(failure == .measuredBootLogContinuationAlreadyAdmitted)
+    } else {
+      Issue.record("the machine's one measurement continuation was issued twice")
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func continuationRejectsMutationCapacityAndBootBlockOverlapBeforeWriting() throws {
+  var fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  _ = try admitMeasuredBoot(fixture, into: &composition).get()
+  var small = [UInt8](repeating: 0, count: fixture.log.count)
+  small.withUnsafeMutableBytes { buffer in
+    if case .failure(let failure) = composition.admitMeasuredBootLogContinuation(into: buffer) {
+      guard case .measuredBootLogContinuationCapacityTooSmall(let required, let provided) = failure
+      else {
+        Issue.record("small continuation memory did not expose exact capacity evidence")
+        return
+      }
+      #expect(provided == buffer.count && required > buffer.count)
+    } else {
+      Issue.record("continuation memory without spare event capacity was accepted")
+    }
+  }
+  #expect(!composition.measuredBootLogContinuationAdmitted)
+  fixture.log[fixture.log.count - 1] ^= 1
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 128)
+  memory.withUnsafeMutableBytes { buffer in
+    if case .failure(let failure) = composition.admitMeasuredBootLogContinuation(into: buffer) {
+      #expect(failure == .measuredBootLogMutated)
+    } else {
+      Issue.record("a substituted verified log became continuation evidence")
+    }
+  }
+  #expect(!composition.measuredBootLogContinuationAdmitted)
+  #expect(memory.allSatisfy { $0 == 0 })
+}
+
+@available(macOS 26, *)
+@Test func continuationMeasurementsExtendTrackedPCRChainsWithoutReplayingHistory() throws {
+  let fixture = measuredBootFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitMeasuredFixture(fixture, into: &composition) == nil)
+  _ = try admitMeasuredBoot(fixture, into: &composition).get()
+  var memory = [UInt8](repeating: 0, count: fixture.log.count + 8192)
+  try memory.withUnsafeMutableBytes { buffer in
+    switch composition.admitMeasuredBootLogContinuation(into: buffer) {
+    case .success(var continuation):
+      var expected = InlineArray<32, UInt8>(repeating: 0)
+      var port = ContinuationPort()
+      for round in 0..<64 {
+        var measurement = InlineArray<32, UInt8>(repeating: 0)
+        measurement[0] = UInt8(round + 1)
+        let used = continuation.usedBytes
+        let measured = continuation.measureSystemSnapshotRoot(
+          expected: measurement, observed: measurement, port: &port, label: "r")
+        let usedAfter = continuation.usedBytes
+        #expect(measured)
+        #expect(usedAfter > used)
+        expected = extendSHA256PCR(previous: expected, event: measurement)
+      }
+      for i in 0..<32 { #expect(continuation.pcr11[i] == expected[i]) }
+      #expect(port.commands.filter { $0 == 0x182 }.count == 64)
+    case .failure(let failure):
+      Issue.record("continuation admission failed: \(failure)")
+    }
+  }
+}

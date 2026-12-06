@@ -194,3 +194,38 @@ private func withMachineVerifier<R>(
     }
   }
 }
+
+@Test func verifiedMachinePrefersExactPerCPUMeterEvidenceOverTheBackingAnswer() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let layout = try #require(ProbeInstructionMeterStorageLayout(cpus: 2))
+  let meterBacking = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: layout.totalBytes, alignment: 4096)
+  defer { meterBacking.deallocate() }
+  let meterObject = UnsafeMutablePointer<ProbeInstructionMeters>.allocate(capacity: 1)
+  defer { meterObject.deallocate() }
+  let meters = try #require(layout.install(storage: meterBacking, metersAt: meterObject))
+  defer { meterObject.deinitialize(count: 1) }
+
+  withMachineVerifier(keys) { verifier in
+    let state = MachineBackingState()
+    state.metersArmed = true
+    var backingStore = MachineBacking(state: state)
+    withUnsafePointer(to: &backingStore) { backing in
+      let machine = unsafe VerifiedProbeMachine(
+        base: MachineBase(), verifier: verifier, backing: backing,
+        instructionMeters: UnsafePointer(meters))
+
+      // Even an advisory backing answer of true cannot substitute for exact
+      // per-CPU evidence. The state event list proves the backing method was
+      // not consulted once exact evidence was supplied.
+      #expect(!machine.probeInstructionMetersArmed(cpus: 2))
+      #expect(meters.pointee.recordArmed(cpu: 0))
+      #expect(machine.probeInstructionMetersArmed(cpus: 1))
+      #expect(!machine.probeInstructionMetersArmed(cpus: 2))
+      #expect(meters.pointee.recordArmed(cpu: 1))
+      #expect(machine.probeInstructionMetersArmed(cpus: 2))
+      #expect(!machine.probeInstructionMetersArmed(cpus: 3))
+      #expect(state.events.isEmpty)
+    }
+  }
+}

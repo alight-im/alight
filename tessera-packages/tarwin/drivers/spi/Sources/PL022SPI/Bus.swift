@@ -65,7 +65,7 @@ public struct PL022ClockSelection: Equatable, Sendable {
 /// One PL022 as the `SPI` family's controller implementation. Transactions
 /// are serialized; register access is exactly the width the PrimeCell
 /// defines and every wait is bounded.
-public final class PL022Bus: SPIController {
+public final class PL022Bus: SPIPreflightController {
   public enum Phase: Sendable { case running, suspended, leaving, stopped, removed }
 
   struct State: Sendable {
@@ -102,30 +102,27 @@ public final class PL022Bus: SPIController {
       offset: register.rawValue, width: .u32, value: value, ordering: .ordered)
   }
 
-  private func validate(
-    _ target: SPITarget, outgoing: [UInt16], additionalReadFrames: Int
-  ) -> Result<Int, DriverError> {
+  /// Pure target validation used both by `transfer` and by a composed
+  /// GPIO chip-select layer before that layer asserts a line.
+  public func validateTarget(_ target: SPITarget) -> Result<Void, DriverError> {
     guard target.chipSelect == Self.chipSelect else {
       return .failure(.unsupported("the PL022 has only chip select zero"))
     }
     guard target.chipSelectPolarity == .activeLow else {
       return .failure(.unsupported("the PL022 drives chip select active low"))
     }
-    guard additionalReadFrames >= 0 else {
-      return .failure(.invalidRequest("negative read frame count"))
-    }
-    let total = outgoing.count + additionalReadFrames
-    guard total > 0 else { return .failure(.invalidRequest("empty SPI transaction")) }
-    guard total <= SPILimits.framesPerTransfer else {
-      return .failure(.invalidRequest("SPI transaction is too long"))
-    }
-    guard outgoing.allSatisfy({ $0 & ~target.frameMask == 0 }) else {
-      return .failure(.invalidRequest("outgoing frame does not fit the target width"))
-    }
     guard PL022ClockSelection(inputHertz: inputHertz, maximumHertz: target.hertz) != nil else {
       return .failure(.unsupported("the PL022 cannot clock the target slowly enough"))
     }
-    return .success(total)
+    return .success(())
+  }
+
+  private func validate(
+    _ target: SPITarget, outgoing: [UInt16], additionalReadFrames: Int
+  ) -> Result<Int, DriverError> {
+    if case .failure(let error) = validateTarget(target) { return .failure(error) }
+    return SPITransactionValidation.validate(
+      target: target, outgoing: outgoing, additionalReadFrames: additionalReadFrames)
   }
 
   /// Leaves the controller deselected and drained after a failure. The

@@ -88,6 +88,12 @@ public struct SCMIPins: PinController {
     }
   }
 
+  public func select(states: [Int], replacing: [Int]) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.selectPinStates(states: states, replacing: replacing)
+    }
+  }
+
   public func release(state: Int) -> Result<Void, DriverError> {
     agent.running { platform throws(DriverError) in try platform.releasePinState(state: state) }
   }

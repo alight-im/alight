@@ -40,6 +40,10 @@ public struct VerifiedProbeKernelIntegration<
   /// because its per-CPU helper-frame and running-image slots are the kernel's
   /// single dispatcher state for the boot.
   public let dispatcher: UnsafePointer<ProbeDispatcher>
+  /// Canonical per-CPU instruction-meter evidence when the complete boot
+  /// layout is in use. Machine adapters prefer this exact bitset over a
+  /// backing port's advisory whole-machine answer.
+  public let instructionMeters: UnsafePointer<ProbeInstructionMeters>?
 
   /// Whether a resident image slot can hold the largest image admitted by a
   /// verifier plus the detached hybrid signature appended on the attach wire.
@@ -62,17 +66,22 @@ public struct VerifiedProbeKernelIntegration<
     probes: UnsafePointer<KernelProbeSpace>,
     verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
     backing: UnsafePointer<Backing>,
-    dispatcher: UnsafePointer<ProbeDispatcher>
+    dispatcher: UnsafePointer<ProbeDispatcher>,
+    instructionMeters: UnsafePointer<ProbeInstructionMeters>? = nil
   ) {
     let slotBytes = UInt64(unsafe probes.pointee.imageSlotBytes)
     let imageBytes = unsafe verifier.pointee.maximumImageBytes
     guard Self.validImageCapacity(maximumImageBytes: imageBytes, imageSlotBytes: slotBytes),
       unsafe dispatcher.pointee.cpus == probes.pointee.policy.cpus
     else { return nil }
+    if let meters = unsafe instructionMeters,
+      unsafe meters.pointee.cpus != probes.pointee.policy.cpus
+    { return nil }
     unsafe self.probes = probes
     unsafe self.verifier = verifier
     unsafe self.backing = backing
     unsafe self.dispatcher = dispatcher
+    unsafe self.instructionMeters = instructionMeters
   }
 
   /// Enter a pinned loaded image through the integration's one execution
@@ -125,7 +134,9 @@ public struct VerifiedProbeKernelIntegration<
   public func machine<Base: CallMachine>(
     base: Base
   ) -> ProbeKernelMachine<VerifiedProbeMachine<Base, Trust, Backing>> {
-    let verified = unsafe VerifiedProbeMachine(base: base, verifier: verifier, backing: backing)
+    let verified = unsafe VerifiedProbeMachine(
+      base: base, verifier: verifier, backing: backing,
+      instructionMeters: instructionMeters)
     return unsafe ProbeKernelMachine(base: verified, probes: probes)
   }
 
@@ -175,7 +186,9 @@ public struct VerifiedProbeKernelIntegration<
     >,
     ProbeKernelMachine<VerifiedProbeMachine<Base, Trust, Backing>>
   > {
-    let verified = unsafe VerifiedProbeMachine(base: base, verifier: verifier, backing: backing)
+    let verified = unsafe VerifiedProbeMachine(
+      base: base, verifier: verifier, backing: backing,
+      instructionMeters: instructionMeters)
     return unsafe ProbeKernelIntegration(probes: probes).callProvider(
       base: verified, context: context)
   }

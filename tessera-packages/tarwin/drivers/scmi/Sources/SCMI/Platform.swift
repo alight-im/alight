@@ -1362,6 +1362,158 @@ struct SCMIPlatform: Sendable {
     selectedPinStates.insert(state)
   }
 
+  /// Selects the simultaneous states of one firmware position as one
+  /// ownership transition. The union of their pins is validated before the
+  /// first platform command; two target states may not own one pin because
+  /// the family has no representation for two simultaneous owners. States
+  /// present in both the target and replacement sets are kept without being
+  /// rewritten, which is what lets a consumer move between positions sharing
+  /// part of their firmware state list.
+  mutating func selectPinStates(states wantedList: [Int], replacing leavingList: [Int]) throws(
+    DriverError
+  ) {
+    var wanted: [Int] = []
+    var wantedSet = Set<Int>()
+    for state in wantedList {
+      guard state >= 0, state < pinStates.count else {
+        throw .invalidRequest("the controller has no such pin-control state")
+      }
+      guard wantedSet.insert(state).inserted else {
+        throw .invalidRequest("a pin-control state is repeated")
+      }
+      wanted.append(state)
+    }
+    var leaving: [Int] = []
+    var leavingSet = Set<Int>()
+    for state in leavingList {
+      guard state >= 0, state < pinStates.count else {
+        throw .invalidRequest("the controller has no such pin-control state")
+      }
+      guard leavingSet.insert(state).inserted else {
+        throw .invalidRequest("a pin-control state being replaced is repeated")
+      }
+      guard selectedPinStates.contains(state) else {
+        throw .invalidRequest("the pin-control state being replaced is not selected")
+      }
+      leaving.append(state)
+    }
+    guard wantedSet != leavingSet else { return }
+    for state in wanted where selectedPinStates.contains(state) && !leavingSet.contains(state) {
+      throw .invalidRequest("a pin-control state is selected outside the replacement set")
+    }
+
+    var layouts: [Int: (pins: [Int], groupPins: Set<Int>, directPins: Set<Int>)] = [:]
+    var targetByPin: [Int: Int] = [:]
+    for state in wanted {
+      let layout = try layoutOfPinState(state)
+      layouts[state] = layout
+      for pin in layout.pins {
+        guard targetByPin[pin] == nil else {
+          throw .invalidRequest("two target pin-control states use one pin")
+        }
+        targetByPin[pin] = state
+      }
+    }
+    for pin in targetByPin.keys {
+      if let holder = pinHolders[pin], !leavingSet.contains(holder) {
+        throw .invalidRequest("a pin of the pin-control position is already held")
+      }
+    }
+
+    // Resolve every function association before ownership or muxing starts.
+    // As in the singular transition, firmware evidence that contradicts
+    // itself is never discovered by a partial hardware write.
+    for state in wanted {
+      let description = pinStates[state]
+      if let function = description.function {
+        let groups = try describePinFunction(function).groups
+        for group in description.groups where !groups.contains(group) {
+          throw .invalidRequest("the pin-control state's function does not use one of its groups")
+        }
+      }
+    }
+
+    let newPins = Set(targetByPin.keys)
+    var replacedPins = Set<Int>()
+    var replacedLayouts: [Int: (pins: [Int], groupPins: Set<Int>, directPins: Set<Int>)] = [:]
+    for state in leaving {
+      let layout = try layoutOfPinState(state)
+      replacedLayouts[state] = layout
+      replacedPins.formUnion(layout.pins)
+    }
+
+    var requested: [UInt32] = []
+    do throws(DriverError) {
+      for pin in newPins.subtracting(replacedPins).sorted() {
+        let id = try pinResource(pin, PinWire.pin, "pin")
+        try requestOrReleasePinResource(id, PinWire.pin, request: true)
+        requested.append(id)
+      }
+      for state in wanted where !selectedPinStates.contains(state) {
+        let description = pinStates[state]
+        guard let layout = layouts[state] else {
+          throw .hardware(UInt32(state), "a resolved pin-control state layout is missing")
+        }
+        if let function = description.function {
+          let functionID = try pinResource(function, PinWire.function, "pin function")
+          for group in description.groups {
+            let id = try pinResource(group, PinWire.group, "pin group")
+            try configurePinSettings(
+              id, PinWire.group, function: functionID, configurations: [],
+              "selecting a pin function")
+          }
+          for pin in layout.directPins.sorted() {
+            let id = try pinResource(pin, PinWire.pin, "pin")
+            try configurePinSettings(
+              id, PinWire.pin, function: functionID, configurations: [],
+              "selecting a pin function")
+          }
+        }
+        let configurations = pinConfigurationPairs(description.configuration)
+        if !configurations.isEmpty {
+          for group in description.groups {
+            let id = try pinResource(group, PinWire.group, "pin group")
+            try configurePinSettings(
+              id, PinWire.group, function: PinWire.noFunction, configurations: configurations,
+              "configuring a pin group")
+          }
+          for pin in layout.directPins.sorted() {
+            let id = try pinResource(pin, PinWire.pin, "pin")
+            try configurePinSettings(
+              id, PinWire.pin, function: PinWire.noFunction, configurations: configurations,
+              "configuring a pin")
+          }
+        }
+      }
+    } catch {
+      for id in requested.reversed() {
+        try? requestOrReleasePinResource(id, PinWire.pin, request: false)
+      }
+      throw error
+    }
+
+    for pin in replacedPins.subtracting(newPins).sorted() {
+      let id = try pinResource(pin, PinWire.pin, "pin")
+      try requestOrReleasePinResource(id, PinWire.pin, request: false)
+    }
+    for state in leaving where !wantedSet.contains(state) {
+      guard let layout = replacedLayouts[state] else {
+        throw .hardware(UInt32(state), "a replaced pin-control state layout is missing")
+      }
+      for pin in layout.pins where pinHolders[pin] == state {
+        pinHolders.removeValue(forKey: pin)
+      }
+      selectedPinStates.remove(state)
+    }
+    for state in wanted {
+      guard let layout = layouts[state] else {
+        throw .hardware(UInt32(state), "a target pin-control state layout is missing")
+      }
+      for pin in layout.pins { pinHolders[pin] = state }
+      selectedPinStates.insert(state)
+    }
+  }
+
   mutating func releasePinState(state: Int) throws(DriverError) {
     guard state >= 0, state < pinStates.count else {
       throw .invalidRequest("the controller has no such pin-control state")

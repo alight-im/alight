@@ -55,6 +55,17 @@ public protocol VMXProcessor {
   /// An EPT violation on mapped memory the kernel can satisfy itself (a
   /// write-tracked page). True when the access may simply be retried.
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool
+  /// Execute INVVPID of the architectural kind. False means the invalidation
+  /// did not complete and no translation identifier may be reused on its
+  /// evidence. Test doubles that do not model invalidation use the fail-closed
+  /// default in `VMXVpid.swift`.
+  mutating func invalidateVPID(
+    _ kind: VMXVpidInvalidationKind, vpid: UInt16, linearAddress: UInt64
+  ) -> Bool
+  /// Execute INVEPT of the architectural kind for stage-two maintenance.
+  /// False means stale EPT translations may remain and the operation that
+  /// needed the invalidation must keep its backing memory quarantined.
+  mutating func invalidateEPT(_ kind: VMXEPTInvalidationKind, eptPointer: UInt64) -> Bool
 }
 
 /// The VMX capability MSRs, read by the kernel on the logical CPU.
@@ -95,7 +106,7 @@ public struct VMXGuestControls: Sendable {
   public let timerShift: UInt8
   /// CR0 and CR4 bits VMX operation needs set whatever the guest wrote.
   public let cr0Fixed, cr4Fixed: UInt64
-  public let rdtscp, invpcid, tscScaling: Bool
+  public let rdtscp, invpcid, tscScaling, vpid: Bool
 
   private static func adjusted(_ required: UInt64, _ optional: UInt64, _ msr: UInt64) -> UInt32? {
     let allowed = msr >> 32
@@ -116,8 +127,10 @@ public struct VMXGuestControls: Sendable {
       // The guest owns CR3 and INVLPG under EPT; the windows start closed.
       primary & (1 << 2 | 1 << 9 | 1 << 15 | 1 << 16 | 1 << 22) == 0,
       c.primary >> 32 & (1 << 2 | 1 << 22) == 1 << 2 | 1 << 22,
-      // EPT and unrestricted guest; RDTSCP, INVPCID and TSC scaling where present.
-      let secondary = Self.adjusted(1 << 1 | 1 << 7, 1 << 3 | 1 << 12 | 1 << 25, c.secondary),
+      // EPT and unrestricted guest; RDTSCP, VPID, INVPCID and TSC scaling
+      // where present. VPID is optional hardware support, but a machine that
+      // elects to use it below must allocate identifiers through VMXVpidPool.
+      let secondary = Self.adjusted(1 << 1 | 1 << 7, 1 << 3 | 1 << 5 | 1 << 12 | 1 << 25, c.secondary),
       // Load EFER and PAT. The IA-32e bit follows the guest's mode.
       let entry = Self.adjusted(1 << 14 | 1 << 15, 0, c.entry), entry & (1 << 9) == 0,
       c.entry >> 32 & (1 << 9) != 0,
@@ -137,6 +150,7 @@ public struct VMXGuestControls: Sendable {
     rdtscp = secondary >> 3 & 1 != 0
     invpcid = secondary >> 12 & 1 != 0
     tscScaling = secondary >> 25 & 1 != 0
+    vpid = secondary >> 5 & 1 != 0
   }
 }
 
@@ -161,12 +175,17 @@ public struct VMXGuestConfiguration: Sendable {
   public var wallClock: UInt64
   /// The instruction-set groups the machine was created with (HV-030).
   public var features: X64GuestFeatures
+  /// True when this machine uses VPIDs. The vCPU can then enter only through
+  /// the pool-taking `run` overload, so an identifier cannot be invented or
+  /// reused across logical CPUs without the allocator's generation proof.
+  public var vpid: Bool
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, eptPointer: UInt64,
     msrBitmap: UInt64, tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
-    hostTscHz: UInt64? = nil, features: X64GuestFeatures = .all
+    hostTscHz: UInt64? = nil, features: X64GuestFeatures = .all, vpid: Bool = false
   ) {
     self.features = features
+    self.vpid = vpid
     self.index = index
     self.cpuCount = cpuCount
     self.physicalBits = physicalBits
@@ -202,6 +221,7 @@ public enum VMXRunOutcome {
 }
 
 private enum Field {
+  static let vpid: UInt32 = 0x0000
   static let eptPointer: UInt32 = 0x201a, msrBitmap: UInt32 = 0x2004, tscOffset: UInt32 = 0x2010
   static let tscMultiplier: UInt32 = 0x2032
   static let link: UInt32 = 0x2800, debugControl: UInt32 = 0x2802, pat: UInt32 = 0x2804
@@ -286,6 +306,14 @@ public struct VMXGuestCpu {
   /// the interruptibility state finds none.
   private var blockingReset = false
   private var clockOrigin: UInt64
+  /// The VMCS VPID lease currently travelling with this vCPU. It is a
+  /// software allocation token, never guest-visible state. Zero means none.
+  /// The owner distinguishes otherwise identical numeric/generation leases
+  /// made by different logical-CPU pools, so migration cannot accidentally
+  /// adopt another vCPU's cached translations.
+  public private(set) var vpidIdentifier: UInt16 = 0
+  public private(set) var vpidGeneration: UInt64 = 0
+  public private(set) var vpidOwner: UInt64 = 0
 
   /// `registers` (16 words) and `system` (the 24 words of set 3, holding
   /// valid state such as `X64SystemRegisters.reset`) are this vCPU's
@@ -300,7 +328,8 @@ public struct VMXGuestCpu {
     guard configuration.index >= 0, configuration.index < configuration.cpuCount,
       configuration.tscHz != 0, hostTscHz != 0,
       configuration.msrBitmap & 0xfff == 0,
-      configuration.cr4Allowed & controls.cr4Fixed == 0
+      configuration.cr4Allowed & controls.cr4Fixed == 0,
+      !configuration.vpid || controls.vpid
     else { return nil }
     if hostTscHz != configuration.tscHz {
       guard controls.tscScaling,
@@ -462,9 +491,11 @@ public struct VMXGuestCpu {
   public mutating func install<P: VMXProcessor>(_ p: inout P) {
     p.write(Field.pin, UInt64(controls.pin))
     p.write(Field.primary, UInt64(primary))
-    p.write(
-      Field.secondary,
-      UInt64(tscScaling == nil ? controls.secondary & ~(1 << 25) : controls.secondary))
+    var secondary = controls.secondary
+    if tscScaling == nil { secondary &= ~(1 << 25) }
+    if !configuration.vpid { secondary &= ~(1 << 5) }
+    p.write(Field.secondary, UInt64(secondary))
+    p.write(Field.vpid, UInt64(vpidIdentifier))
     p.write(Field.exitControls, UInt64(controls.exit))
     p.write(Field.entryControls, UInt64(entry))
     p.write(Field.eptPointer, configuration.eptPointer)
@@ -497,6 +528,36 @@ public struct VMXGuestCpu {
     p.write(Field.interruptibility, 0)
     p.write(Field.activity, 0)
     systemDirty = true
+  }
+
+  /// Lease or refresh this vCPU's VPID on the logical CPU whose pool is
+  /// supplied, then write the non-zero identifier into the current VMCS.
+  /// The machine owner calls this immediately before every entry through the
+  /// pool-taking `run` overload. Refusal is fail-closed because entering with
+  /// zero or with a lease of another CPU/generation can consume stale combined
+  /// translations. No identifier is flushed merely because the lease changed:
+  /// the allocator's per-CPU generation and wrap invalidation provide the
+  /// freshness proof.
+  @discardableResult public mutating func assignVpid<P: VMXProcessor>(
+    _ p: inout P, pool: inout VMXVpidPool
+  ) -> Bool {
+    guard configuration.vpid else { return true }
+    guard controls.vpid,
+      let assignment = pool.assign(
+        current: vpidIdentifier, currentGeneration: vpidGeneration,
+        currentOwner: vpidOwner,
+        invalidateAllContexts: {
+          p.invalidateVPID(.allContexts, vpid: 0, linearAddress: 0)
+        })
+    else {
+      failed = true
+      return false
+    }
+    vpidIdentifier = assignment.vpid
+    vpidGeneration = assignment.generation
+    vpidOwner = assignment.owner
+    p.write(Field.vpid, UInt64(assignment.vpid))
+    return true
   }
 
   /// INIT (HV-024 `.initialized`): the architectural reset state. The vCPU
@@ -1157,7 +1218,35 @@ public struct VMXGuestCpu {
   /// Run the guest until an exit is owed to the VMM, the host needs the
   /// CPU, or `slice` TSC ticks have passed. The VMCS is current, the caller
   /// armed the run (`VirtualCpuState.begin`), and `bus` is the machine's.
+  ///
+  /// This no-pool form is valid only for a machine configured without VPIDs.
+  /// A VPID machine must use the overload below so migration and generation
+  /// freshness are proven immediately before entry; refusing here is a kernel
+  /// composition failure, not guest behavior.
   public mutating func run<P: VMXProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, slice: UInt64, effect: (VMXGuestEffect) -> Void
+  ) -> VMXRunOutcome {
+    guard !configuration.vpid else {
+      failed = true
+      return .failed
+    }
+    return runAssigned(&p, bus: &bus, slice: slice, effect: effect)
+  }
+
+  /// Run after leasing a VPID from the pool of the logical CPU on which this
+  /// call is executing. `vpidPool` must be that CPU's long-lived pool; passing
+  /// a fresh or foreign pool loses exactly the migration evidence it exists to
+  /// preserve. When VPIDs are disabled the pool is ignored and this overload is
+  /// equivalent to the no-pool form.
+  public mutating func run<P: VMXProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, slice: UInt64, vpidPool: inout VMXVpidPool,
+    effect: (VMXGuestEffect) -> Void
+  ) -> VMXRunOutcome {
+    guard assignVpid(&p, pool: &vpidPool) else { return .failed }
+    return runAssigned(&p, bus: &bus, slice: slice, effect: effect)
+  }
+
+  private mutating func runAssigned<P: VMXProcessor>(
     _ p: inout P, bus: inout X64ApicBus, slice: UInt64, effect: (VMXGuestEffect) -> Void
   ) -> VMXRunOutcome {
     guard !failed else { return .failed }

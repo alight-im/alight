@@ -87,3 +87,30 @@ private func bestNanosecondsEach(batch: Int, _ body: () -> Void) -> Double {
   // 1,024 times the points; allow cache misses over a 37 MiB table, not a scan.
   #expect(large <= small * 8 + 400, "64 points: \(small) ns, 65,536 points: \(large) ns")
 }
+
+// Canonical adoption is the boot witness that the first six hook identifiers
+// have the required meaning. It compares fixed prefix facts and must never
+// scan the rest of a kernel's hook-point capacity.
+@Test func canonicalHookAdoptionCostDoesNotGrowWithDirectoryCapacity() {
+  func adoptionCost(capacity: UInt64) -> Double {
+    let bytes = Int(ProbeHookDirectory.storageBytes(capacity: capacity)!)
+    let storage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: bytes, alignment: MemoryLayout<ProbeHookPoint>.alignment)
+    defer { storage.deallocate() }
+    var directory = ProbeHookDirectory(storage: storage)!
+    guard let canonical = ProbeCanonicalHookSet.register(into: &directory) else {
+      Issue.record("canonical registration refused")
+      return .infinity
+    }
+    while directory.count < capacity { _ = directory.register(.tracepoint) }
+    var adopted = 0
+    let each = bestNanosecondsEach(batch: 20_000) {
+      if ProbeCanonicalHookSet.adopt(from: directory) == canonical { adopted += 1 }
+    }
+    #expect(adopted == 160_000)
+    return each
+  }
+  let small = adoptionCost(capacity: ProbeCanonicalHookSet.count)
+  let large = adoptionCost(capacity: 65_536)
+  #expect(large <= small * 4 + 200, "six points: \(small) ns, 65,536 points: \(large) ns")
+}

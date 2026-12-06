@@ -54,8 +54,8 @@ private func withVerificationTrust<R>(
     var scratchHash = ProbeBlake3Scratch()
     let identifier = image.withUnsafeBytes { probeBlake3($0, scratch: &scratchHash) }
     #expect(admitted.buildIdentifier == identifier)
-    #expect(verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: 5, mapCount: 0))
-    #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .tracepoint, hookIdentifier: 5, mapCount: 0))
+    #expect(verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 0))
+    #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .tracepoint, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 0))
     #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: 6, mapCount: 0))
   }
 }
@@ -217,21 +217,21 @@ private func withVerificationTrust<R>(
       return
     }
     let accepted = verifiedProbeImageAcceptedForAttachment(
-      admitted, hook: .audit, hookIdentifier: 5, mapCount: 1,
+      admitted, hook: .audit, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 1,
       cpus: 2, byteQuota: 1024,
       imageRead: { image[Int($0)] },
       attachmentMap: { $0 == 0 ? shape : nil })
     #expect(accepted)
     #expect(
       !verifiedProbeImageAcceptedForAttachment(
-        admitted, hook: .audit, hookIdentifier: 5, mapCount: 0,
+        admitted, hook: .audit, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 0,
         cpus: 2, byteQuota: 1024,
         imageRead: { image[Int($0)] },
         attachmentMap: { _ in shape }))
     let wrong = ProbeMapShape(kind: .arrayMap, capacity: 16, elementSize: 16)
     #expect(
       !verifiedProbeImageAcceptedForAttachment(
-        admitted, hook: .audit, hookIdentifier: 5, mapCount: 1,
+        admitted, hook: .audit, hookIdentifier: ProbeCanonicalHookSet.kernelWide.audit, mapCount: 1,
         cpus: 2, byteQuota: 1024,
         imageRead: { image[Int($0)] },
         attachmentMap: { _ in wrong }))

@@ -40,6 +40,31 @@ enum MeasuredBootDocumentation {
     encoding, so this layer cannot manufacture a second measurement of them.
     """#)
 
+    DocText("Log continuation").docHeading(1).tocID("continuation")
+    DocText(#"""
+    The handoff names only the bytes firmware already used in its event log;
+    it does not name append capacity. Treating spare bytes after that extent
+    as writable would therefore be an ownership invention. The composition
+    instead copies the exact verified prefix into caller-pinned continuation
+    memory and issues one noncopyable `BootMeasurementLog`. The copy is made
+    only after its whole pinned extent has been proved disjoint from the
+    immutable handoff, measured log and boot set and every admitted inventory,
+    startup or capability artifact. Its bytes are fingerprinted against the
+    bytes live-PCR verification used, so a well-formed substitution after
+    verification cannot become another history.
+
+    Admission validates and replays the handed prefix once. The continuation
+    keeps PCR 10, PCR 11 and PCR 12 chain state in fixed storage, and each
+    runtime measurement hashes only its input, appends one event and performs
+    that measurement's TPM transaction. Measurement cost does not grow with
+    log history. Once issued, the continuation memory is itself boot evidence:
+    later inventory, processor publication, startup-state and capability-state
+    writes must be disjoint from it. The object deliberately exposes bytes
+    read-only; append authority exists only through measurement methods so
+    callers cannot write an event whose digest was never extended into the
+    machine's TPM.
+    """#)
+
     DocText("Runtime services").docHeading(1).tocID("runtime-services")
     DocText(#"""
     UEFI runtime services are serialized machine transactions. Admission

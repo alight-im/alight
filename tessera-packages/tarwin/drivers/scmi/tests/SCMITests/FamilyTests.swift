@@ -94,6 +94,43 @@ final class FamilyTests: XCTestCase {
     XCTAssertEqual(bench.model.findings, [])
   }
 
+  func testBatchedPinStatesOwnAndReleaseTheirCombinedPins() async throws {
+    let bench = try await startedPinBench()
+    let pins = try bench.pins
+
+    // States zero and one are simultaneous firmware position entries on
+    // disjoint pins. The batched operation owns both without treating one as
+    // a replacement of the other.
+    try pins.select(states: [0, 1], replacing: []).get()
+    XCTAssertEqual(try pins.holder(pin: 0).get(), 0)
+    XCTAssertEqual(try pins.holder(pin: 2).get(), 1)
+    XCTAssertTrue(bench.model.pins[0].requested)
+    XCTAssertTrue(bench.model.pins[2].requested)
+
+    // The replacement set is the whole previous position. Pin 2, absent from
+    // the new one, is released while the UART group moves directly to state 2.
+    try pins.select(states: [2], replacing: [0, 1]).get()
+    XCTAssertEqual(try pins.holder(pin: 0).get(), 2)
+    XCTAssertNil(try pins.holder(pin: 2).get())
+    XCTAssertTrue(bench.model.pins[0].requested)
+    XCTAssertFalse(bench.model.pins[2].requested)
+
+    try pins.select(states: [], replacing: [2]).get()
+    XCTAssertNil(try pins.holder(pin: 0).get())
+    XCTAssertFalse(bench.model.pins[0].requested)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testBatchedPinStatesRejectOverlappingTargetsBeforePlatformCommands() async throws {
+    let bench = try await startedPinBench()
+    let pins = try bench.pins
+    let calls = bench.model.commandCount
+    XCTAssertTrue(isInvalid(pins.select(states: [0, 2], replacing: [])))
+    XCTAssertEqual(bench.model.commandCount, calls)
+    XCTAssertFalse(bench.model.pins[0].requested)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   func testPinOwnershipCommandsAreOptionalInThePlatform() async throws {
     let bench = try await startedPinBench { $0.ownsPinResources = false }
     try bench.pins.select(state: 0, replacing: nil).get()

@@ -234,6 +234,55 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(bench.model.register(0x14), 1)
   }
 
+  func testBatchedStatesMoveTheirCombinedOwnershipInOneTransition() async throws {
+    let description = PinctrlSingleDescription(
+      registerWidth: 32, functionMask: 0x7, functionOff: 7,
+      states: [
+        state("tx", 1, [(0x10, 1)]),
+        state("rx", 2, [(0x14, 2)]),
+        state("sleep", 3, [(0x10, 3)]),
+        state("other", 4, [(0x18, 4)]),
+      ])
+    let bench = Bench(description)
+    try await bench.start().get()
+    let pins = try bench.pins
+
+    try pins.select(states: [0, 1], replacing: []).get()
+    XCTAssertEqual(bench.model.written, [0x10, 0x14])
+    XCTAssertEqual(try pins.holder(pin: 4).get(), 0)
+    XCTAssertEqual(try pins.holder(pin: 5).get(), 1)
+
+    // A batched target that overlaps itself is impossible ownership evidence,
+    // not two ordered applications. Refusal happens before a register access.
+    var overlapping = description
+    overlapping.states.append(state("also-tx", 5, [(0x10, 4)]))
+    let bad = Bench(overlapping)
+    try await bad.start().get()
+    let writesBeforeOverlap = bad.model.writes
+    let badPins = try bad.pins
+    assertRefused(badPins.select(states: [0, 4], replacing: []))
+    XCTAssertEqual(bad.model.writes, writesBeforeOverlap)
+
+    // One state of the new position shares pin 4 with the old position. It
+    // moves directly to the sleep function while pin 5, present only in the
+    // old position, is parked after ownership has moved.
+    try pins.select(states: [2], replacing: [0, 1]).get()
+    XCTAssertEqual(bench.model.register(0x10), 3)
+    XCTAssertEqual(bench.model.register(0x14), 7)
+    XCTAssertEqual(try pins.holder(pin: 4).get(), 2)
+    XCTAssertNil(try pins.holder(pin: 5).get())
+
+    // An empty target is the exact batched release of the whole previous
+    // position; selecting the same empty position again is a no-op.
+    try pins.select(states: [], replacing: [2]).get()
+    XCTAssertEqual(bench.model.register(0x10), 7)
+    XCTAssertNil(try pins.holder(pin: 4).get())
+    let accesses = bench.model.accesses
+    try pins.select(states: [], replacing: []).get()
+    XCTAssertEqual(bench.model.accesses, accesses)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   // MARK: GPIO ranges
 
   private func withGPIORanges(

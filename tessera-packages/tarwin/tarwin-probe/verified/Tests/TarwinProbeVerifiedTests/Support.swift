@@ -38,7 +38,7 @@ func digestBytes(_ digest: ProbeBuildIdentifier) -> [UInt8] {
 
 func canonicalProbeImage(
   hook: ProbeHook = .audit,
-  hookIdentifier: UInt64 = 5,
+  hookIdentifier: UInt64 = ProbeCanonicalHookSet.kernelWide.audit,
   train: ProbeTrainVersion = verifiedTestTrain,
   hardening: UInt64 = verifiedTestHardening,
   cost: UInt64 = 1000,

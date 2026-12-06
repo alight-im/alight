@@ -78,6 +78,47 @@ private struct MeasurementBuffer: ByteBuffer {
     state: &state, log: log, label: label)
 }
 
+/// Extend PCR 11 or 12 in a log whose digest format and complete prefix were
+/// already validated by its owner, using the owner's tracked pre-extension
+/// register value. This is the composition continuation's constant-history
+/// operation; it returns the exact post-extension value only when the event
+/// is published and the live register proves the extension. The terminal
+/// failure rules are exactly those of `measureRoot`.
+@available(macOS 26, *)
+@unsafe func measureRootInValidatedSHA256Log<P: TpmPort>(
+  _ measurement: RootMeasurement, digest: borrowing InlineArray<32, UInt8>,
+  before: borrowing InlineArray<32, UInt8>, port: inout P,
+  state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer, label: StaticString
+) -> InlineArray<32, UInt8>? {
+  guard !state.stopped else { return nil }
+  state.stopped = true
+  guard state.used <= UInt64(log.count), port.byteCount() >= 65,
+    matchesBootPCR(&port, index: measurement.pcr, expected: before)
+  else { return nil }
+  let after = extendSHA256PCR(previous: before, event: digest)
+  var digestCopy = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 { digestCopy[i] = digest[i] }
+  let completed = withUnsafeBytes(of: &digestCopy) { hash -> UInt64 in
+    let hashSource = MeasurementBytes(bytes: hash)
+    let event = MeasurementBytes(bytes: .init(start: label.utf8Start, count: label.utf8CodeUnitCount))
+    var buffer = MeasurementBuffer(bytes: log)
+    let end = stagePcrEvent(UInt32(measurement.pcr), digest: hashSource, event: event,
+      log: &buffer, pos: state.used)
+    guard end != 0 else { return 0 }
+    let size = encodePcrExtend(UInt32(measurement.pcr), digest: hashSource, command: &port)
+    guard size != 0 else { return 0 }
+    let received = port.submit(size)
+    guard validResponse(port, received: received),
+      matchesBootPCR(&port, index: measurement.pcr, expected: after)
+    else { return 0 }
+    return end
+  }
+  guard completed != 0 else { return nil }
+  state.used = completed
+  state.stopped = false
+  return after
+}
+
 /// Extend the SHA-256 bank's PCR 11 or 12 with an independently authenticated hash.
 ///
 /// `initialPCR` is the trusted initial state for the complete log, including
@@ -95,31 +136,18 @@ private struct MeasurementBuffer: ByteBuffer {
   state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer, label: StaticString
 ) -> Bool {
   guard !state.stopped else { return false }
-  state.stopped = true
-  guard state.used <= UInt64(log.count), port.byteCount() >= 65 else { return false }
+  guard state.used <= UInt64(log.count), port.byteCount() >= 65 else {
+    state.stopped = true
+    return false
+  }
   let prefix = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(log)[..<Int(state.used)])
   guard let format = EventLogFormat(prefix), format.banks == 2,
-    let before = replayMeasuredPCR(prefix, index: measurement.pcr, initial: initialPCR),
-    matchesBootPCR(&port, index: measurement.pcr, expected: before)
-  else { return false }
-  let after = extendSHA256PCR(previous: before, event: digest)
-  var digestCopy = InlineArray<32, UInt8>(repeating: 0)
-  for i in 0..<32 { digestCopy[i] = digest[i] }
-  return withUnsafeBytes(of: &digestCopy) { hash in
-    let hashSource = MeasurementBytes(bytes: hash)
-    let event = MeasurementBytes(bytes: .init(start: label.utf8Start, count: label.utf8CodeUnitCount))
-    var buffer = MeasurementBuffer(bytes: log)
-    let end = stagePcrEvent(UInt32(measurement.pcr), digest: hashSource, event: event,
-      log: &buffer, pos: state.used)
-    guard end != 0 else { return false }
-    let size = encodePcrExtend(UInt32(measurement.pcr), digest: hashSource, command: &port)
-    guard size != 0 else { return false }
-    let received = port.submit(size)
-    guard validResponse(port, received: received),
-      matchesBootPCR(&port, index: measurement.pcr, expected: after)
-    else { return false }
-    state.used = end
-    state.stopped = false
-    return true
+    let before = replayMeasuredPCR(prefix, index: measurement.pcr, initial: initialPCR)
+  else {
+    state.stopped = true
+    return false
   }
+  return measureRootInValidatedSHA256Log(
+    measurement, digest: digest, before: before, port: &port,
+    state: &state, log: log, label: label) != nil
 }

@@ -897,6 +897,66 @@ final class WalkerTests: XCTestCase {
         permissions: .all))
   }
 
+  func testArmGuardedPageLeafEncodingIsEvidenceGatedMetadata() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let level2: UInt64 = 0x18000
+    let level3: UInt64 = 0x1c000
+    let data: UInt64 = 0x40000
+    let va: UInt64 = 0x2678
+    let guarded = UInt64(1) << 50
+    func index(_ level: Int) -> UInt64 {
+      let low = UInt64(14 + 11 * (3 - level))
+      return (va >> low) & 2047
+    }
+    _ = memory.store64(root + index(0) * 8, armTable(level1))
+    _ = memory.store64(level1 + index(1) * 8, armTable(level2))
+    _ = memory.store64(level2 + index(2) * 8, armTable(level3))
+    let leafAddress = level3 + index(3) * 8
+    _ = memory.store64(leafAddress, armLeaf(data, ap: 1, af: true) | guarded)
+
+    let unexposed = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(granuleShift: 14))
+    XCTAssertEqual(
+      unexposed.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(granuleShift: 14, guardedPages: true))
+    let translated: NestedTranslation = .translated(
+      hostAddress: data + (va & 0x3fff), intermediateAddress: data + (va & 0x3fff),
+      permissions: .all)
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory), translated)
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .execute,
+        privilege: .user, stage2: stage2, memory: memory), translated)
+    XCTAssertEqual(
+      memory.readWord(leafAddress) & guarded, guarded,
+      "the metadata bit is validated in place, not stripped or rewritten by translation")
+  }
+
+  func testArmGuardedPageBitInATableDescriptorRemainsReserved() {
+    let (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let va: UInt64 = 0x2000
+    _ = memory.store64(root, armTable(level1) | UInt64(1) << 50)
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(granuleShift: 14, guardedPages: true))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
   func testArmRootOutsideAdmittedOutputWidthFaultsBeforeTableUse() {
     let (memory, stage2) = makeIdentityMachine()
     let root = UInt64(1) << 48
@@ -931,7 +991,7 @@ final class WalkerTests: XCTestCase {
     let armConfiguration = ArmStageOneConfiguration(
       virtualBits: 48, physicalBits: 52, granuleShift: 14,
       accessFlagUpdate: true, dirtyBitManagement: true, writeExecuteNever: true,
-      largePhysicalAddresses: true)
+      largePhysicalAddresses: true, guardedPages: true)
     let arm = NestedStageOneDescription.arm(
       configuration: armConfiguration, rootIntermediateAddress: 0x10000)
     XCTAssertEqual(
@@ -939,7 +999,7 @@ final class WalkerTests: XCTestCase {
         mode: arm.mode, packedConfiguration: arm.packedConfiguration,
         rootIntermediateAddress: arm.rootIntermediateAddress),
       arm)
-    for bit in [UInt64(20), 29, 63] {
+    for bit in [UInt64(29), 63] {
       XCTAssertNil(
         NestedStageOneDescription(
           mode: arm.mode, packedConfiguration: arm.packedConfiguration | 1 << bit,

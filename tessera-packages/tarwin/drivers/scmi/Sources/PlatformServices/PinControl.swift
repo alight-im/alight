@@ -87,6 +87,25 @@ public protocol PinController: Sendable {
   /// its sleep state); otherwise nothing is changed. Selecting a state
   /// that is selected changes nothing.
   func select(state: Int, replacing: Int?) -> Result<Void, DriverError>
+
+  /// Puts several states' pins on their functions with their
+  /// configurations as one ownership transition. This is the exact shape of
+  /// a device-tree `pinctrl-N` property that lists more than one state node
+  /// below the same controller: the states are simultaneous, not independent
+  /// ownership leases which may be applied in an order the caller chooses.
+  ///
+  /// `replacing` is the complete set of states of the previous position on
+  /// this controller. Every one of them must be selected. A state present in
+  /// both lists is kept and, as with the singular operation, is not rewritten.
+  /// Duplicates, overlapping pins in two different target states, unselected
+  /// replacement states and target pins held by anything outside `replacing`
+  /// are refused before the first hardware-visible command. An empty target
+  /// releases the replacement set; equal target and replacement sets change
+  /// nothing. A hardware failure after the first write is device evidence and
+  /// is never hidden as a clean rollback, but ownership conflicts never use
+  /// partial writes as their discovery mechanism.
+  func select(states: [Int], replacing: [Int]) -> Result<Void, DriverError>
+
   /// Lets the state's pins go. A controller that has a function for
   /// unused pins puts them on it.
   func release(state: Int) -> Result<Void, DriverError>

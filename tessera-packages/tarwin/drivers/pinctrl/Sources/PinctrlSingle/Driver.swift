@@ -71,6 +71,9 @@ public final class PinctrlSingleController: PinController, PinGPIOController {
   public func select(state: Int, replacing: Int?) -> Result<Void, DriverError> {
     running { pins throws(DriverError) in try pins.select(state: state, replacing: replacing) }
   }
+  public func select(states: [Int], replacing: [Int]) -> Result<Void, DriverError> {
+    running { pins throws(DriverError) in try pins.select(states: states, replacing: replacing) }
+  }
   public func release(state: Int) -> Result<Void, DriverError> {
     running { pins throws(DriverError) in try pins.release(state: state) }
   }

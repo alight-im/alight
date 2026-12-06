@@ -16,17 +16,33 @@ public struct VerifiedProbeBootObjects<Trust: ProbeVerificationTrust, Ports: Pro
   public let verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>
   public let backingStore: UnsafeMutablePointer<ProbeVerifiedBackingStore<Ports>>
   public let dispatcher: UnsafeMutablePointer<ProbeDispatcher>
+  public let instructionMeters: UnsafeMutablePointer<ProbeInstructionMeters>
+  /// The canonical kernel-wide hook identifiers installed before any
+  /// kernel-specific tracepoint, function or filter hook may be registered.
+  public let canonicalHooks: ProbeCanonicalHookSet
 
   /// Construct the verified integration over exactly these object locations.
   /// The integration initializer remains the final cross-package witness:
   /// resident image slots hold the verifier maximum plus the detached
-  /// signature, and the dispatcher covers exactly the probe policy CPUs.
+  /// signature, and the dispatcher and meter evidence cover exactly the probe
+  /// policy CPUs.
   public func integration()
     -> VerifiedProbeKernelIntegration<Trust, ProbeVerifiedBackingStore<Ports>>?
   {
     unsafe VerifiedProbeKernelIntegration(
       probes: UnsafePointer(probeSpace), verifier: verifier,
-      backing: UnsafePointer(backingStore), dispatcher: UnsafePointer(dispatcher))
+      backing: UnsafePointer(backingStore), dispatcher: UnsafePointer(dispatcher),
+      instructionMeters: UnsafePointer(instructionMeters))
+  }
+
+  /// Run the architecture's per-CPU meter reservation operation through the
+  /// canonical evidence bitset. This is deliberately separate from `install`:
+  /// memory composition must be atomic, while counter reservation is the
+  /// architecture boot action that makes that composition usable for attach.
+  public func armInstructionMeters(
+    _ operation: (UInt64) -> Bool
+  ) -> ProbeInstructionMeterArmResult {
+    unsafe instructionMeters.pointee.armAll(operation)
   }
 }
 
@@ -40,9 +56,9 @@ public struct VerifiedProbeBootObjects<Trust: ProbeVerificationTrust, Ports: Pro
 /// different CPU populations for metering and execution, overlap two object
 /// locations, or let one object live inside another object's backing bytes.
 /// This layout derives the image-slot size from the verifier maximum, places
-/// every backing extent in one page-aligned boot extent and validates all six
-/// object locations before any object is initialized. It owns no memory; the
-/// kernel boot allocator remains the memory owner.
+/// every backing extent in one page-aligned boot extent and validates all
+/// seven object locations before any object is initialized. It owns no memory;
+/// the kernel boot allocator remains the memory owner.
 @safe
 public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Ports: ProbeVerifiedBackingPorts>:
   Sendable
@@ -58,12 +74,14 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
   public let verificationLayout: ProbeVerificationStorageLayout<Trust>
   public let backingLayout: ProbeVerifiedBackingStorageLayout<Ports>
   public let dispatcherLayout: ProbeDispatcherStorageLayout
+  public let meterLayout: ProbeInstructionMeterStorageLayout
   public let trainLayout: ProbeTrainRevocationStorageLayout
 
   public let probeOffset: Int
   public let verificationOffset: Int
   public let backingOffset: Int
   public let dispatcherOffset: Int
+  public let meterOffset: Int
   public let trainOffset: Int
 
   private static func aligned(_ value: UInt64, to alignment: UInt64) -> UInt64? {
@@ -84,8 +102,10 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
   /// Compute the complete layout. `maximumImageBytes` is the largest unsigned
   /// canonical ELF half the verifier may authenticate; every resident slot is
   /// page-rounded large enough for that image plus the exact detached hybrid
-  /// signature copied on the attach wire. `cpus` is the single probe-policy
-  /// and dispatcher population. Nil means the population, capacities or
+  /// signature copied on the attach wire. `cpus` is the single probe-policy,
+  /// instruction-meter and dispatcher population. `hookPointCapacity` must
+  /// hold the six canonical kernel-wide hook points plus every kernel-specific
+  /// point the boot will register. Nil means the population, capacities or
   /// machine-memory arithmetic cannot satisfy the composition exactly.
   public init?(
     probeSlots: Int,
@@ -104,7 +124,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     // slot that can satisfy that contract is therefore two pages.
     guard let roundedWire = Self.aligned(wireBytes, to: 4096) else { return nil }
     let slotBytes = max(roundedWire, 8192)
-    guard slotBytes <= UInt64(Int.max),
+    guard slotBytes <= UInt64(Int.max), hookPointCapacity >= Int(ProbeCanonicalHookSet.count),
       let probeLayout = ProbeKernelStorageLayout(
         probeSlots: probeSlots, imageSlotBytes: Int(slotBytes),
         hookPointCapacity: hookPointCapacity),
@@ -112,6 +132,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
         maximumImageBytes: maximumImageBytes),
       let backingLayout = ProbeVerifiedBackingStorageLayout<Ports>(probeSlots: probeSlots),
       let dispatcherLayout = ProbeDispatcherStorageLayout(cpus: cpus),
+      let meterLayout = ProbeInstructionMeterStorageLayout(cpus: cpus),
       let trainLayout = ProbeTrainRevocationStorageLayout(
         capacity: revocationCapacity, serialBytes: deviceSerialBytes)
     else { return nil }
@@ -121,10 +142,12 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
       let verification = Self.section(at: &at, bytes: verificationLayout.totalBytes),
       let backing = Self.section(at: &at, bytes: backingLayout.totalBytes),
       let dispatcher = Self.section(at: &at, bytes: dispatcherLayout.totalBytes),
+      let meters = Self.section(at: &at, bytes: meterLayout.totalBytes),
       let train = Self.section(at: &at, bytes: trainLayout.totalBytes),
       let total = Self.aligned(at, to: 4096), total <= UInt64(Int.max),
       probe <= UInt64(Int.max), verification <= UInt64(Int.max),
-      backing <= UInt64(Int.max), dispatcher <= UInt64(Int.max), train <= UInt64(Int.max)
+      backing <= UInt64(Int.max), dispatcher <= UInt64(Int.max),
+      meters <= UInt64(Int.max), train <= UInt64(Int.max)
     else { return nil }
 
     self.probeSlots = probeSlots
@@ -137,11 +160,13 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     self.verificationLayout = verificationLayout
     self.backingLayout = backingLayout
     self.dispatcherLayout = dispatcherLayout
+    self.meterLayout = meterLayout
     self.trainLayout = trainLayout
     probeOffset = Int(probe)
     verificationOffset = Int(verification)
     backingOffset = Int(backing)
     dispatcherOffset = Int(dispatcher)
+    meterOffset = Int(meters)
     trainOffset = Int(train)
   }
 
@@ -189,6 +214,14 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     unsafe region(in: storage, offset: dispatcherOffset, bytes: dispatcherLayout.totalBytes)
   }
 
+  /// The per-CPU instruction-meter evidence backing region passed to
+  /// `meterLayout`.
+  public func meterStorage(in storage: UnsafeMutableRawBufferPointer)
+    -> UnsafeMutableRawBufferPointer?
+  {
+    unsafe region(in: storage, offset: meterOffset, bytes: meterLayout.totalBytes)
+  }
+
   /// The live train-trust backing region passed to `trainLayout`.
   public func trainStorage(in storage: UnsafeMutableRawBufferPointer)
     -> UnsafeMutableRawBufferPointer?
@@ -212,7 +245,8 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     revocationDirectory: UnsafeMutablePointer<ProbeTrainRevocationDirectory>,
     verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
     backingStore: UnsafeMutablePointer<ProbeVerifiedBackingStore<Ports>>,
-    dispatcher: UnsafeMutablePointer<ProbeDispatcher>
+    dispatcher: UnsafeMutablePointer<ProbeDispatcher>,
+    instructionMeters: UnsafeMutablePointer<ProbeInstructionMeters>
   ) -> Bool {
     guard let base = storage.baseAddress else { return false }
     let storageStart = UInt(bitPattern: base)
@@ -222,6 +256,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     let verifierStart = UInt(bitPattern: verifier)
     let backingStart = UInt(bitPattern: backingStore)
     let dispatcherStart = UInt(bitPattern: dispatcher)
+    let metersStart = UInt(bitPattern: instructionMeters)
 
     let hookBytes = MemoryLayout<ProbeHookDirectory>.size
     let spaceBytes = MemoryLayout<KernelProbeSpace>.size
@@ -229,6 +264,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     let verifierBytes = MemoryLayout<ProbeSignatureVerifier<Trust>>.size
     let backingBytes = MemoryLayout<ProbeVerifiedBackingStore<Ports>>.size
     let dispatcherBytes = MemoryLayout<ProbeDispatcher>.size
+    let metersBytes = MemoryLayout<ProbeInstructionMeters>.size
 
     guard hookStart % UInt(MemoryLayout<ProbeHookDirectory>.alignment) == 0,
       spaceStart % UInt(MemoryLayout<KernelProbeSpace>.alignment) == 0,
@@ -236,12 +272,14 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
       verifierStart % UInt(MemoryLayout<ProbeSignatureVerifier<Trust>>.alignment) == 0,
       backingStart % UInt(MemoryLayout<ProbeVerifiedBackingStore<Ports>>.alignment) == 0,
       dispatcherStart % UInt(MemoryLayout<ProbeDispatcher>.alignment) == 0,
+      metersStart % UInt(MemoryLayout<ProbeInstructionMeters>.alignment) == 0,
       Self.rangesDisjoint(storageStart, storage.count, hookStart, hookBytes),
       Self.rangesDisjoint(storageStart, storage.count, spaceStart, spaceBytes),
       Self.rangesDisjoint(storageStart, storage.count, revocationStart, revocationBytes),
       Self.rangesDisjoint(storageStart, storage.count, verifierStart, verifierBytes),
       Self.rangesDisjoint(storageStart, storage.count, backingStart, backingBytes),
-      Self.rangesDisjoint(storageStart, storage.count, dispatcherStart, dispatcherBytes)
+      Self.rangesDisjoint(storageStart, storage.count, dispatcherStart, dispatcherBytes),
+      Self.rangesDisjoint(storageStart, storage.count, metersStart, metersBytes)
     else { return false }
 
     return Self.rangesDisjoint(hookStart, hookBytes, spaceStart, spaceBytes)
@@ -249,25 +287,31 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
       && Self.rangesDisjoint(hookStart, hookBytes, verifierStart, verifierBytes)
       && Self.rangesDisjoint(hookStart, hookBytes, backingStart, backingBytes)
       && Self.rangesDisjoint(hookStart, hookBytes, dispatcherStart, dispatcherBytes)
+      && Self.rangesDisjoint(hookStart, hookBytes, metersStart, metersBytes)
       && Self.rangesDisjoint(spaceStart, spaceBytes, revocationStart, revocationBytes)
       && Self.rangesDisjoint(spaceStart, spaceBytes, verifierStart, verifierBytes)
       && Self.rangesDisjoint(spaceStart, spaceBytes, backingStart, backingBytes)
       && Self.rangesDisjoint(spaceStart, spaceBytes, dispatcherStart, dispatcherBytes)
+      && Self.rangesDisjoint(spaceStart, spaceBytes, metersStart, metersBytes)
       && Self.rangesDisjoint(revocationStart, revocationBytes, verifierStart, verifierBytes)
       && Self.rangesDisjoint(revocationStart, revocationBytes, backingStart, backingBytes)
       && Self.rangesDisjoint(revocationStart, revocationBytes, dispatcherStart, dispatcherBytes)
+      && Self.rangesDisjoint(revocationStart, revocationBytes, metersStart, metersBytes)
       && Self.rangesDisjoint(verifierStart, verifierBytes, backingStart, backingBytes)
       && Self.rangesDisjoint(verifierStart, verifierBytes, dispatcherStart, dispatcherBytes)
+      && Self.rangesDisjoint(verifierStart, verifierBytes, metersStart, metersBytes)
       && Self.rangesDisjoint(backingStart, backingBytes, dispatcherStart, dispatcherBytes)
+      && Self.rangesDisjoint(backingStart, backingBytes, metersStart, metersBytes)
+      && Self.rangesDisjoint(dispatcherStart, dispatcherBytes, metersStart, metersBytes)
   }
 
   /// Initialize the complete verified-probe object set in caller-pinned
   /// object locations over one layout extent. Every object location must be
   /// naturally aligned, uninitialized, mutually disjoint and outside every
   /// backing byte. `policy.cpus` must equal the layout's single CPU
-  /// population. False initializes none of the six object locations; backing
-  /// bytes may have been zeroed or prepared but no partially initialized
-  /// object is published.
+  /// population. False initializes none of the seven object locations;
+  /// backing bytes may have been zeroed or prepared but no partially
+  /// initialized object is published.
   ///
   /// `trust` is a construction-time nonretained factory. It receives the
   /// pinned revocation-directory address before that object is initialized so
@@ -285,6 +329,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     verifierAt verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
     backingStoreAt backingStore: UnsafeMutablePointer<ProbeVerifiedBackingStore<Ports>>,
     dispatcherAt dispatcher: UnsafeMutablePointer<ProbeDispatcher>,
+    instructionMetersAt instructionMeters: UnsafeMutablePointer<ProbeInstructionMeters>,
     objects: UnsafePointer<KernelObjectSpace>, koids: UnsafePointer<KoidSource>,
     resources: UnsafePointer<ResourceDirectory>, policy: ProbeKernelPolicy,
     trust: (UnsafePointer<ProbeTrainRevocationDirectory>) -> Trust?,
@@ -294,7 +339,8 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
       unsafe objectLocationsValid(
         storage: storage, hookDirectory: hookDirectory, probeSpace: probeSpace,
         revocationDirectory: revocationDirectory, verifier: verifier,
-        backingStore: backingStore, dispatcher: dispatcher),
+        backingStore: backingStore, dispatcher: dispatcher,
+        instructionMeters: instructionMeters),
       policy.cpus == cpus,
       let trustValue = trust(UnsafePointer(revocationDirectory)),
       unsafe trustValue.probeEd25519PublicKey().count == 32,
@@ -303,6 +349,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
       let verificationRegion = unsafe verificationStorage(in: storage),
       let backingRegion = unsafe backingStorage(in: storage),
       let dispatcherRegion = unsafe dispatcherStorage(in: storage),
+      let meterRegion = unsafe meterStorage(in: storage),
       let trainRegion = unsafe trainStorage(in: storage),
       let hookStorage = unsafe probeLayout.hookPointStorage(in: probeRegion),
       let records = unsafe probeLayout.records(in: probeRegion),
@@ -331,7 +378,7 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     unsafe listSlots.initializeElement(at: 0, to: ProbeTrainRevocationListSlot())
     unsafe listSlots.initializeElement(at: 1, to: ProbeTrainRevocationListSlot())
 
-    guard let hookValue = unsafe ProbeHookDirectory(storage: hookStorage),
+    guard var hookValue = unsafe ProbeHookDirectory(storage: hookStorage),
       let spaceValue = unsafe KernelProbeSpace(
         objects: objects, koids: koids, resources: resources,
         hooks: UnsafePointer(hookDirectory), policy: policy,
@@ -345,7 +392,10 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
       let backingValue = unsafe ProbeVerifiedBackingStore(
         ports: ports, rangeStorage: ranges, pinStorage: pins),
       let dispatcherValue = unsafe ProbeDispatcher(
-        storage: dispatcherBacking, cpus: cpus, shadowStack: shadowStack)
+        storage: dispatcherBacking, cpus: cpus, shadowStack: shadowStack),
+      let meterValue = unsafe ProbeInstructionMeters(storage: meterRegion, cpus: cpus)
+    else { return nil }
+    guard let canonicalHooks = ProbeCanonicalHookSet.register(into: &hookValue)
     else { return nil }
 
     unsafe hookDirectory.initialize(to: hookValue)
@@ -354,9 +404,11 @@ public struct VerifiedProbeBootStorageLayout<Trust: ProbeVerificationTrust, Port
     unsafe verifier.initialize(to: verifierValue)
     unsafe backingStore.initialize(to: backingValue)
     unsafe dispatcher.initialize(to: dispatcherValue)
+    unsafe instructionMeters.initialize(to: meterValue)
     return unsafe VerifiedProbeBootObjects(
       hookDirectory: hookDirectory, probeSpace: probeSpace,
       revocationDirectory: revocationDirectory, verifier: verifier,
-      backingStore: backingStore, dispatcher: dispatcher)
+      backingStore: backingStore, dispatcher: dispatcher,
+      instructionMeters: instructionMeters, canonicalHooks: canonicalHooks)
   }
 }

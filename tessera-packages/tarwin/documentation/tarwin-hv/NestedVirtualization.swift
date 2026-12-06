@@ -32,7 +32,7 @@ enum TarwinNestedVirtualization {
         DocText("Stage-one translation is evidence-bearing").docHeading(1).tocID("stage-one")
 
         DocText(#"""
-        Nested translation uses separate stage-one walkers for aarch64, x64 and rv64 rather than a pretend universal page-table format. Each walker models the architecture's hierarchical entries, access and dirty behavior, permission filtering and leaf-size rules. Extension bits are admitted only with machine evidence: aarch64's 52-bit output descriptor format requires FEAT_LPA2 evidence, rv64 shadow-stack memory requires Zicfiss evidence, Svnapot requires its extension evidence, PBMT encodings require Svpbmt and software-reserved bits 60/59 require their exact evidence, and x64 user-page protection keys require CR4.PKE evidence. A leaf that is invalid under the exposed extension closure is not translated as a close-enough ordinary leaf.
+        Nested translation uses separate stage-one walkers for aarch64, x64 and rv64 rather than a pretend universal page-table format. Each walker models the architecture's hierarchical entries, access and dirty behavior, permission filtering and leaf-size rules. Extension bits are admitted only with machine evidence: aarch64's 52-bit output descriptor format requires FEAT_LPA2 evidence and guarded-page leaf metadata requires FEAT_BTI evidence, rv64 shadow-stack memory requires Zicfiss evidence, Svnapot requires its extension evidence, PBMT encodings require Svpbmt and software-reserved bits 60/59 require their exact evidence, and x64 user-page protection keys require CR4.PKE evidence. A leaf that is invalid under the exposed extension closure is not translated as a close-enough ordinary leaf.
         """#)
 
         DocText(#"""
