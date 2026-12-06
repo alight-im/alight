@@ -2,7 +2,7 @@ import DocKit
 
 /// Specification audit for §26, Power and thermal management. Status: Mechanism.
 ///
-/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30033.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 29105–30034.
 /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§26 Power and thermal management — Mechanism", path: "tarwin/spec-audit/systems/26-power-and-thermal-management")
 enum Section26PowerAndThermalManagementAudit {

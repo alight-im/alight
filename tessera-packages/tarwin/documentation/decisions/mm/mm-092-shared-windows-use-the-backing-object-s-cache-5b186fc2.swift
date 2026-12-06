@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-092` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-092 — Shared windows use the backing object's cache-policy domain and first-mapping gate.", path: "tarwin/decisions/mm/mm-092-shared-windows-use-the-backing-object-s-cache-5b186fc2")
+enum DecisionMM092SharedWindowsUseTheBackingObject5B186FC2 {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Shared windows use the backing object's cache-policy domain and first-mapping gate. A pre-map policy change updates every shared view, and separates ordinary COW-shared frames before changing their attributes; pinned frames and immovable contiguous shared frames block the change.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Shared aliases cannot safely expose different cache attributes for the same physical page. Independent snapshots retain their own policy and contents, so separating their frames avoids changing an already mapped snapshot's attributes.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 812, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

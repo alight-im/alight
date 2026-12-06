@@ -2,6 +2,30 @@ import TarwinMMVirt
 import XCTest
 
 final class VirtShareIndexTests: XCTestCase {
+  /// A director-owned index and a translation-owner veneer over the same
+  /// pinned records are one index, not two copies: the continuing veneer sees
+  /// the relation exactly as published, and removal through either veneer is
+  /// removal for both. This is the composition invariant that lets bounded
+  /// revocation enumerate translations the fault path published.
+  func testContinuingVeneerSharesExistingRecordsWithoutResettingThem() {
+    var records = [VirtShareRecord](repeating: VirtShareRecord(), count: 16)
+    var state = VirtShareIndexState()
+    records.withUnsafeMutableBufferPointer { buffer in
+      let owner = VirtShareIndex(records: buffer, state: &state)
+      guard let handle = owner.insert(
+        backingID, consumer: consumer, virtualAddress: 0x5000,
+        write: true, execute: false)
+      else { return XCTFail("failed to insert relation") }
+
+      let veneer = VirtShareIndex(continuing: buffer, state: &state)
+      XCTAssertEqual(
+        veneer.lookup(backingID, consumer: consumer, virtualAddress: 0x5000)?.handle,
+        handle)
+      XCTAssertEqual(veneer.remove(handle)?.virtualAddress, 0x5000)
+      XCTAssertNil(owner.lookup(backingID, consumer: consumer, virtualAddress: 0x5000))
+    }
+  }
+
   private let backingID = VirtBackingIdentity(object: 71, page: 2, backing: 71002)
   private let consumer = VirtConsumer.cpu(addressSpace: 9)
 

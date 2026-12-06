@@ -43,6 +43,11 @@ long_entry:
     movw %ax, %ss
     movw %ax, %fs
     movw %ax, %gs
+    /* CET is the old kernel's inherited control state; CR0.WP is already set
+     * as the architecture requires before this bit. */
+    mov %cr4, %rax
+    or $0x800000, %rax            /* CET */
+    mov %rax, %cr4
     mov %rsi, probe_evidence_words(%rip)
     lea probe_stack_top(%rip), %rsp
     xor %ebp, %ebp

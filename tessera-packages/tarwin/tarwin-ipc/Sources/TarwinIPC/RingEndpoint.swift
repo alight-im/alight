@@ -152,6 +152,10 @@ public struct RingEndpoint: ~Copyable {
     return .transferred(notifyPeer: unsafe words[peerIdle].load(ordering: .sequentiallyConsistent) != 0)
   }
 
+  /// Write one record at the producer cursor and publish it. The record's
+  /// words are stored before the cursor is released, so the consumer never
+  /// observes a half-written record; the answer reports whether the peer was
+  /// idle, which is the one condition a notification may be sent on.
   public mutating func push(_ record: borrowing RingRecord) -> RingStep {
     guard producer else { return .wrongSide }
     if let error = peerReady() { return error }

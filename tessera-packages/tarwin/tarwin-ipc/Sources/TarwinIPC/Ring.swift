@@ -26,18 +26,28 @@ public struct RingGeometry {
   public let count: UInt32
   public let stride: UInt32
 
+  /// Whether the count and stride are a ring the wire contract admits: a
+  /// power-of-two entry count from 64 to 65,536 (Tarwin §10.5 rule 4) and a
+  /// record stride of 64 or 128 bytes.
   public func valid() -> Bool {
     if count < 64 || count > 65_536 { return false }
     if (count & (count - 1)) != 0 { return false }
     return stride == 64 || stride == 128
   }
 
+  /// Whether a shared mapping of `mappingBytes` holds the ring header and
+  /// both rings of this geometry. Checked once at attach; a mapping that
+  /// fails it is never interpreted as a ring at all.
   public func fits(_ mappingBytes: UInt64) -> Bool {
     if !valid() { return false }
     return RingFormat.records + 2 * UInt64(count) * UInt64(stride) <= mappingBytes
   }
 
   // Call after fits(). Neither queue uses the header again after attach.
+  /// The byte offset of one record in the mapping. The free-running index
+  /// is masked to its slot by the power-of-two count, and the completion
+  /// ring follows the submission ring contiguously. Valid only after
+  /// `fits` has admitted the geometry.
   public func offset(_ index: UInt32, _ completion: Bool) -> UInt64 {
     let slot = index & (count - 1)
     var base = RingFormat.records

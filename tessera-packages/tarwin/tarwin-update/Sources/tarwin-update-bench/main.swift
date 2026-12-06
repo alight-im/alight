@@ -517,8 +517,9 @@ for count in [64, 16_384] {
   output.deallocate()
 }
 
-// x64 identity tables for the new kernel: per-gigabyte cost at 4 GiB and 512 GiB.
-for gigabytes in [4, 512] {
+// x64 identity tables for the new kernel: per-gigabyte cost within and beyond
+// the first 512 GiB PDPT page.
+for gigabytes in [4, 512, 1024] {
   for large in [true, false] {
     let limit = UInt64(gigabytes) << 30
     let pages = Int(x64IdentityRootPages(limit: limit, gigabytePages: large)!)

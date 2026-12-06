@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `VM-001` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "VM-001 — Negotiate only implemented features on split queues.", path: "tarwin/decisions/vm/vm-001-negotiate-only-implemented-features-on-split-queues-b524cbad")
+enum DecisionVM001NegotiateOnlyImplementedFeaturesOnSplitB524CBAD {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Negotiate only implemented features on split queues. Snapshot descriptor metadata, pin guest-object spans, bound private I/O buffers and publish used entries after completion.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Unsupported packed/indirect descriptors cannot be interpreted as host addresses.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 322, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

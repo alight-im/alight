@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `TS-001` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "TS-001 — Encode job CPU shares as parts per billion over fixed windows anchored at the first charge in the window.", path: "tarwin/decisions/ts/ts-001-encode-job-cpu-shares-as-parts-per-billion-b6dc772e")
+enum DecisionTS001EncodeJobCpuSharesAsPartsB6DC772E {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Encode job CPU shares as parts per billion over fixed windows anchored at the first charge in the window. Lower numeric jetsam bands are reclaimed earlier, lower numeric I/O values are lower priority, and QoS ordering uses the `tarwin-sched` class numbers. Child jobs must be within every ceiling at creation, while accounting still walks every ancestor.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Section 11.1 names the ceilings but not their encoding, ordering, window shape or creation-time composition; fixed windows and strict narrowing fail closed.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 519, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

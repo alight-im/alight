@@ -105,6 +105,11 @@ public func admitGuest(
   _ host: GuestCapabilities, _ configuration: VirtualMachineConfiguration,
   _ hasEntitlement: Bool, _ hasResource: Bool, _ liveMachines: UInt64
 ) -> HvError {
+  // Validate the architecture's feature-group closure before asking whether
+  // the host intersection contains it. Unknown or half-formed groups are
+  // invalid input; well-formed but unavailable groups are feature evidence.
+  guard validGuestCPUFeatureWord(configuration.architecture, word: configuration.cpuFeatures)
+  else { return .invalid }
   let admission = admitGuest(
     host, configuration.addressBits, configuration.cpuFeatures, configuration.nested,
     configuration.confidential, hasEntitlement, hasResource, liveMachines)

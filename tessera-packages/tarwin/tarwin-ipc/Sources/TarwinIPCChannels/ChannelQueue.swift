@@ -126,6 +126,12 @@ public struct ChannelQueue: ~Copyable {
     return unsafe byteCount <= payload.count - usedBytes
   }
 
+  /// Enqueue one copied message, moving its handles out of the sender's
+  /// table with their rights. The batch is whole or nothing: every handle
+  /// validates before any moves, a full queue answers `shouldWait` having
+  /// consumed nothing, and a closed peer answers `peerClosed` the same way.
+  /// `invalidate` and `retire` end the sender's names and object references
+  /// in the composition's own locking discipline.
   public mutating func write(
     _ bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
     from table: inout HandleTable, invalidate: (UInt64) -> Void,
@@ -287,6 +293,11 @@ public struct ChannelQueue: ~Copyable {
     return .ok
   }
 
+  /// Dequeue one message into the receiver's pinned buffers and handle
+  /// table, the copy-only form for compositions without the page-transfer
+  /// path. Output capacities too small for the head message answer
+  /// `bufferTooSmall` with the exact dimensions needed and the message stays
+  /// queued; a full receiver handle table answers `handleLimit` the same way.
   public mutating func read(
     into bytes: UnsafeMutableRawBufferPointer,
     names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
@@ -419,8 +430,14 @@ public struct ChannelQueue: ~Copyable {
   }
 
   // Reader can drain existing messages after observing peer closure.
+  /// Shut the writing side. Messages already queued remain readable, which
+  /// is what lets a reader drain what was sent before observing the peer's
+  /// close; later writes answer `peerClosed`.
   public mutating func closeSender() { senderClosed = true }
 
+  /// Shut the reading side of the copy-only form, destroying every unread
+  /// message: each queued message's handles are closed exactly once through
+  /// `retire`, and the charged bytes return to their writers' accounts.
   public mutating func closeReceiver(retire: (UnsafePointer<ObjectHeader>) -> Void) {
     var none = NoChannelPageTransfers()
     unsafe closeReceiver(transfers: &none, retire: retire)

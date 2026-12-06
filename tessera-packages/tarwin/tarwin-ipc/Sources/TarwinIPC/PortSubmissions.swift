@@ -57,6 +57,10 @@ public struct PortSubmissionFrame {
       argument3: submissionWord(r, 14))
   }
 
+  /// Encode the submission as its 64-byte wire record, the exact inverse of
+  /// the parsing initializer: reserved lanes are zero and every operand is
+  /// in its lane, so a record re-parsed from this encoding is the same
+  /// submission.
   public func record() -> RingRecord {
     var r = RingRecord()
     submissionWord(&r, 0, key)
@@ -193,6 +197,10 @@ public struct ChannelCallParameters {
       responseHandlesAddress: unsafe words[6], responseHandleCapacity: unsafe words[7])
   }
 
+  /// Encode the parameters as their eight-word block, the inverse of the
+  /// word initializer, so a composition can pass the block through user
+  /// memory and recover exactly these operands. False when the output does
+  /// not hold exactly one block.
   public func write(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     guard words.count == 8 else { return false }
     unsafe words[0] = requestAddress
@@ -394,6 +402,10 @@ public struct RingMapping {
     unsafe words[3].store(stride, ordering: .releasing)
   }
 
+  /// Attach one endpoint of this ring pair. Each of the four endpoints —
+  /// producer and consumer of each ring — is attached at most once, because
+  /// exactly one endpoint owns each local cursor and concurrent callers
+  /// serialize outside the endpoint.
   public func endpoint(completion: Bool, producer: Bool) -> RingEndpoint? {
     unsafe RingEndpoint(fresh: words, completion: completion, producer: producer)
   }

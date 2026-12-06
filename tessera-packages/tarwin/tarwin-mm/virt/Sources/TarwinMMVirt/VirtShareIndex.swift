@@ -102,6 +102,28 @@ public struct VirtShareIndex: ~Copyable {
     self.state = unsafe VirtRecordCell(state)
   }
 
+  /// Continue a reverse index over storage already initialized by one
+  /// `VirtShareIndex` (normally the index consumed by the fault director)
+  /// without resetting a record or the free state. This veneer form exists
+  /// because the fault director and the translation-owner decorator are two
+  /// serialized readers of the same exact relations: constructing either one
+  /// with the resetting initializer after relations existed would erase the
+  /// revocation evidence the other had already published.
+  ///
+  /// The caller promises that the storage was initialized before first use,
+  /// remains pinned, and is reached only inside one serialized memory-owner
+  /// critical section. The two veneers are therefore views of one index,
+  /// never independent ownership domains.
+  // Invariant: the caller's storage and serialization promise above, taken
+  // once; this initializer deliberately writes nothing to the records.
+  public init(
+    continuing records: UnsafeMutableBufferPointer<VirtShareRecord>,
+    state: UnsafeMutablePointer<VirtShareIndexState>
+  ) {
+    self.records = unsafe VirtRecordTable(records)
+    self.state = unsafe VirtRecordCell(state)
+  }
+
   private func backingBucket(_ identity: VirtBackingIdentity) -> Int? {
     guard !records.isEmpty, identity.valid else { return nil }
     return Int(virtAvalanche(identity.backing.chainHash) % UInt64(records.count))

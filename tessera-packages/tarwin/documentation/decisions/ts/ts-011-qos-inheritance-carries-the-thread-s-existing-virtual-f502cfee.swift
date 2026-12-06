@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `TS-011` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "TS-011 — QoS inheritance carries the thread's existing virtual-service position across…", path: "tarwin/decisions/ts/ts-011-qos-inheritance-carries-the-thread-s-existing-virtual-f502cfee")
+enum DecisionTS011QosInheritanceCarriesTheThreadSF502CFEE {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        QoS inheritance carries the thread's existing virtual-service position across scheduling classes and changes only subsequent accounting and ordering; clearing inheritance returns later accounting to the base class.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Section 12.2 requires temporary propagation but does not define migration between per-class EEVDF clocks. Weighted virtual service uses one scale across classes, so preserving it avoids both a boost reset and a starvation loophole.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 548, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

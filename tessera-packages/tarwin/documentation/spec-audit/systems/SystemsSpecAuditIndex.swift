@@ -7,7 +7,17 @@ import DocKit
 enum SystemsSpecAuditIndex {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, evidence citations, mechanism or partial-mechanism status and every unresolved gap.
+        This index covers the system-service sections of the rolling specification audit: device access, storage, networking, GPU and accelerator support, virtualization, security, power, observability, update and recovery, LibTessera, limits, versioning, conformance and diagnostics. Each page preserves the source ledger entry order, evidence citations, mechanism, partial or gap status and every unresolved gap.
+        """#)
+
+        DocText("Reading the ledger").docHeading(1).tocID("reading-the-ledger")
+
+        DocText(#"""
+        In this conversion the systems ledger has three Mechanism sections (§26, §29 and §33), thirteen Partial sections and one Gap section (§34). A Mechanism status is not release acceptance: it means the section's rules exist as package code with host tests, while no linked kernel runs them on a target.
+        """#)
+
+        DocText(#"""
+        Within each page every top-level bullet is one audit ledger entry in source order. Nested list indentation is preserved with `◦` and `▪` markers. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")

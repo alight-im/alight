@@ -363,7 +363,8 @@ private final class Guest {
   guest.replay.write(VMCB.efer, 1 << 10 | 1 << 8 | 1 | 1 << 11)
   guest.wrmsr(0xc000_0080, 1 << 11)
   _ = guest.run()
-  #expect(guest.replay.entries.last == 1 << 31 | 3 << 8 | 1 << 11 | 13)
+  let expectedNestedMsrExit = UInt64(1 << 31 | 3 << 8 | 1 << 11 | 13)
+  #expect(guest.replay.entries.last == expectedNestedMsrExit)
   // An MSR the kernel does not emulate reaches the VMM.
   guest.wrmsr(0xc001_0115, 0xdead)
   let record = try guest.exit()

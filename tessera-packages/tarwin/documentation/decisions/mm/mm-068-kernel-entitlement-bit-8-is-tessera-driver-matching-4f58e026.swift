@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `MM-068` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "MM-068 — Kernel entitlement bit 8 is tessera.driver, matching the §25.4 authority index with bit…", path: "tarwin/decisions/mm/mm-068-kernel-entitlement-bit-8-is-tessera-driver-matching-4f58e026")
+enum DecisionMM068KernelEntitlementBit8IsTessera4F58E026 {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        Kernel entitlement bit 8 is `tessera.driver`, matching the §25.4 authority index with bit zero as the first valid entitlement. `Memory.create(Contiguous)` and `Memory.setCachePolicy` require exactly that bit after executable/job intersection; any other nonzero entitlement mask is NotEntitled. The valid kernel mask is therefore bits 0...8 plus the upper Ember policy bits.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        LibTessera names `tessera.driver` but no kernel bit assignment. The existing kernel entitlement authorities already occupy indexes 0 through 7, so index 8 is the next exact authority; testing any nonzero mask would let unrelated network or scheduling authority create DMA memory and change cache attributes.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 734, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

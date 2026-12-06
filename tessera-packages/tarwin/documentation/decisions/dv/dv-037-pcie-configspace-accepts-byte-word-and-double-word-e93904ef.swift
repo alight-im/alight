@@ -1,0 +1,29 @@
+import DocKit
+
+/// DocKit conversion of `DV-037` from the Tarwin implementation decision ledger.
+///
+/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+@DocPage(title: "DV-037 — PCIe ConfigSpace accepts byte, word and double-word accesses only at natural alignment…", path: "tarwin/decisions/dv/dv-037-pcie-configspace-accepts-byte-word-and-double-word-e93904ef")
+enum DecisionDV037PcieConfigspaceAcceptsByteWordAndE93904EF {
+    static let content: [DocNode] = DocContentBuilder.build {
+        DocText("Decision").docHeading(1).tocID("decision")
+
+        DocText(#"""
+        PCIe `ConfigSpace` accepts byte, word and double-word accesses only at natural alignment inside the architected 4 KiB extended configuration space. The wrapper performs no capability interpretation or filtering policy of its own; the kernel-mediated backend applies Tarwin §19.2's trusted-enumeration write filter and returns refusals unchanged.
+        """#)
+
+        DocText("Reason").docHeading(1).tocID("reason")
+
+        DocText(#"""
+        Tarwin §19.2 fixes the security filter but DeviceKit §9.2 does not define the client-visible access shape. Width-and-alignment validation is the narrowest portable contract. Keeping policy solely in the kernel prevents a user-space wrapper update or compromise from weakening BAR, bus-number, ACS or IOMMU-control protection.
+        """#)
+
+        DocText("Source provenance").docHeading(1).tocID("source-provenance")
+
+        DocText(#"""
+        Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1145, in the ledger section `Tarwin implementation decisions — 26.11.1`.
+
+        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        """#)
+    }
+}

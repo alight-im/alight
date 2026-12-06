@@ -59,6 +59,44 @@ final class VirtTranslationReverseIndexTests: XCTestCase {
     }
   }
 
+  /// The production composition initializes the fault director first and
+  /// then attaches the translation decorator as a second veneer of the same
+  /// pinned records. The continuing initializer must not reset those records:
+  /// a relation the director already published is visible through the
+  /// decorator's CPU-consumer view immediately.
+  func testContinuingInitializerPreservesDirectorOwnedRelations() {
+    let host = Host()
+    let client = Client(host)
+    guard let map = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: map)
+    else { return XCTFail("the process has no live address space") }
+    let identity = VirtBackingIdentity(object: 71, page: 2, backing: 71002)
+    var records = [VirtShareRecord](repeating: VirtShareRecord(), count: 4)
+    var state = VirtShareIndexState()
+    let indexStorage = UnsafeMutableBufferPointer<VirtShareIndex>.allocate(capacity: 1)
+    defer { indexStorage.deallocate() }
+
+    let completed: Bool? = records.withUnsafeMutableBufferPointer { recordBuffer in
+      let owner = VirtShareIndex(records: recordBuffer, state: &state)
+      guard owner.insert(
+        identity, consumer: .cpu(addressSpace: map), virtualAddress: base,
+        write: true, execute: false) != nil
+      else { return nil }
+      guard let indexed = VirtTranslationReverseIndex(
+        wrapping: host.translations,
+        memory: UnsafePointer(host.memory),
+        continuingShareRecords: recordBuffer,
+        state: &state,
+        indexStorage: indexStorage)
+      else { return nil }
+      let relation = indexed.shareEntry(slot: slot, identity: identity, virtualAddress: base)
+      XCTAssertEqual(relation?.consumer, .cpu(addressSpace: map))
+      XCTAssertEqual(relation?.writePublished, true)
+      return relation != nil
+    }
+    XCTAssertEqual(completed, true)
+  }
+
   func testFaultPublicationAndScopedRevocationMaintainTheReverseIndex() {
     let host = Host()
     var client = Client(host)

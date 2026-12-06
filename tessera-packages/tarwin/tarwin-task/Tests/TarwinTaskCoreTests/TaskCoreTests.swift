@@ -422,6 +422,88 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func jobPolicyTighteningIsMonotonicAndUsesEffectiveAncestry() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy(memory: 1_000, processes: 4, realtimePpb: 600_000_000))
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy(memory: 600, processes: 3, realtimePpb: 500_000_000))
+    #expect(rootCreated)
+    #expect(childCreated)
+
+    let original = table.policy(of: 2)
+    let loosened = table.tightenPolicy(of: 2, to: policy(memory: 700, processes: 3, realtimePpb: 500_000_000))
+    #expect(loosened == .loosened)
+    #expect(table.policy(of: 2) == original)
+
+    if let original {
+      let unchanged = table.tightenPolicy(of: 2, to: original)
+      #expect(unchanged == .unchanged)
+    }
+    let missing = table.tightenPolicy(of: 99, to: policy())
+    #expect(missing == .missing)
+
+    let tightenedChild = policy(memory: 600, processes: 2, realtimePpb: 400_000_000)
+    let childTightened = table.tightenPolicy(of: 2, to: tightenedChild)
+    #expect(childTightened == .tightened)
+    #expect(table.policy(of: 2) == tightenedChild)
+
+    let processAdded = table.addProcess(to: 2, initialFootprint: 500)
+    #expect(processAdded)
+    let tightenedRoot = policy(memory: 400, processes: 2, realtimePpb: 300_000_000)
+    let rootTightened = table.tightenPolicy(of: 1, to: tightenedRoot)
+    #expect(rootTightened == .tightened)
+
+    // The child still stores a 600-byte ceiling, but the root now offers only
+    // 400. Creation and replacement beneath the child must use that effective
+    // ancestry ceiling rather than reviving the wider stored descendant cap.
+    let grandchildCreated = table.createJob(parent: 2, id: 3, policy: policy(memory: 500, processes: 1, realtimePpb: 250_000_000))
+    let widerThanEffectiveRoot = table.tightenPolicy(of: 2, to: policy(memory: 500, processes: 2, realtimePpb: 250_000_000))
+    let growthAfterTightening = table.growFootprint(of: 2, by: 1)
+    #expect(!grandchildCreated)
+    #expect(widerThanEffectiveRoot == .loosened)
+    #expect(!growthAfterTightening)
+
+    let narrowedToEffectiveRoot = policy(memory: 400, processes: 2, realtimePpb: 250_000_000)
+    let narrowedToRoot = table.tightenPolicy(of: 2, to: narrowedToEffectiveRoot)
+    #expect(narrowedToRoot == .tightened)
+    #expect(table.policy(of: 2) == narrowedToEffectiveRoot)
+
+    // killOnClose is a one-way protective axis: false-to-true tightens, but
+    // true-to-false would silently expose member processes after the fact.
+    let withKill = policy(memory: 400, processes: 2, kill: true, realtimePpb: 250_000_000)
+    let killTightened = table.tightenPolicy(of: 2, to: withKill)
+    let killLoosened = table.tightenPolicy(of: 2, to: narrowedToEffectiveRoot)
+    #expect(killTightened == .tightened)
+    #expect(killLoosened == .loosened)
+  }
+}
+
+@Test func jobPolicyTighteningAtDeepAncestryDoesNotScanCapacity() {
+  var storage = [JobSlot](repeating: JobSlot(), count: 1_024)
+  storage.withUnsafeMutableBufferPointer { buffer in
+    var table = JobTable(storage: buffer)
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    #expect(rootCreated)
+    var deepest: UInt64 = 1
+    var chainFailures = 0
+    for id in 2...UInt64(1_024) {
+      if !table.createJob(parent: deepest, id: id, policy: policy()) { chainFailures += 1 }
+      deepest = id
+    }
+    #expect(chainFailures == 0)
+
+    var nextMemory: UInt64 = 1_000_000
+    var tighteningFailures = 0
+    measureKernelOperations {
+      nextMemory -= 1
+      if table.tightenPolicy(of: deepest, to: policy(memory: nextMemory)) != .tightened {
+        tighteningFailures += 1
+      }
+    }
+    #expect(tighteningFailures == 0)
+    #expect(table.policy(of: deepest)?.memoryLimit == nextMemory)
+  }
+}
+
 @Test func jobPolicyRejectsValuesAboveArchitecturalProcessThreadAndHandleLimits() {
   func make(
     processes: UInt32 = 8, threads: UInt32 = 4, handles: UInt32 = 8

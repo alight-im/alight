@@ -676,6 +676,10 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     return slots[index].call?.caller
   }
 
+  /// Whether a direct or reserved call of `transaction` is live on the
+  /// service. This is the duplicate-transaction check of the blocking
+  /// call's admission rule: one transaction carries at most one direct or
+  /// blocked call on the same service at a time (IP-056).
   public func contains(service: ServiceEnd, transaction: UInt64) -> Bool {
     indexOf(service: service.service, transaction: transaction) != nil
   }

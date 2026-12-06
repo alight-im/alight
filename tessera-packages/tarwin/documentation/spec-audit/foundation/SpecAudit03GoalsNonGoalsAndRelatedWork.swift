@@ -1,15 +1,24 @@
 import DocKit
 
-/// Audit of Tarwin specification section 3.
+/// Specification audit for §3, Goals, non-goals and related work. Status: Informative.
 ///
-/// Converted from `tessera-packages/tarwin/docs/spec-audit.md` lines
-/// 11818 through 11824. The markdown original remains canonical until
-/// the DocKit pipeline renders this tree end-to-end; do not delete it yet.
+/// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 11817–11823.
+/// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
 @DocPage(title: "§3 Goals, non-goals and related work — Informative", path: "tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work")
 enum SpecAudit03GoalsNonGoalsAndRelatedWork {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-                The goals are measured by section 34.2; see §34. §3.2 re-read at 2462: a search of the kernel packages' sources for a module loader finds none, and hook points are registered once at start (`tarwin-probe/Sources/TarwinProbe/HookPoint.swift:239`); the only system-call table is LibTessera's (`tarwin-syscall`, see §10).
-                """#)
+        Status: Informative. This page preserves every requirement audit, mechanism, partial-mechanism and gap assessment, evidence citation and unresolved gap from the markdown ledger. The original audit-entry order, hard-wrapped evidence lines and list nesting are preserved; markdown emphasis is removed because DocKit text is plain, and markdown links are rendered with both their label and target visible.
+        """#)
+
+        DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
+
+        DocText(#"""
+        The goals are measured by section 34.2; see §34. §3.2 re-read at 2462:
+        a search of the kernel packages' sources for a module loader finds none,
+        and hook points are registered once at start
+        (`tarwin-probe/Sources/TarwinProbe/HookPoint.swift:239`); the only
+        system-call table is LibTessera's (`tarwin-syscall`, see §10).
+        """#)
     }
 }
