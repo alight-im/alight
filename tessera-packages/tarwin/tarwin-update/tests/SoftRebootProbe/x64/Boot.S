@@ -89,6 +89,24 @@ long_entry:
 .globl _start
 _start:
     mov %rdi, probe_evidence_words(%rip)
+    /* Integer-register hygiene at the first entered instruction. RIP-
+     * relative stores disturb none of the sampled registers. rax is recorded
+     * for evidence but excluded from neutrality as the branch register. */
+    mov %rbx, probe_evidence_words + 56(%rip)
+    mov %rcx, probe_evidence_words + 64(%rip)
+    mov %rdx, probe_evidence_words + 72(%rip)
+    mov %rsi, probe_evidence_words + 80(%rip)
+    mov %rbp, probe_evidence_words + 88(%rip)
+    mov %rsp, probe_evidence_words + 96(%rip)
+    mov %r8, probe_evidence_words + 104(%rip)
+    mov %r9, probe_evidence_words + 112(%rip)
+    mov %r10, probe_evidence_words + 120(%rip)
+    mov %r11, probe_evidence_words + 128(%rip)
+    mov %r12, probe_evidence_words + 136(%rip)
+    mov %r13, probe_evidence_words + 144(%rip)
+    mov %r14, probe_evidence_words + 152(%rip)
+    mov %r15, probe_evidence_words + 160(%rip)
+    mov %rax, probe_evidence_words + 168(%rip)
     mov %cr0, %rax
     mov %rax, probe_evidence_words + 8(%rip)
     mov %cr3, %rax
@@ -235,6 +253,27 @@ address_of probe_ap_stub, probe_ap_code
 address_of probe_ap_stub_end, probe_ap_code_end
 address_of probe_train, probe_train_table
 
+/* void probe_enter_trampoline(entry, block, root, trampoline): enter the
+ * upper-half x64 helper with clearable register residue in place. rdi, rsi,
+ * rdx and rcx already carry its nonzero inputs; the other clearable integer
+ * registers are poisoned. Neither this
+ * wrapper nor the helper uses memory or returns, so poisoning rsp cannot
+ * corrupt the kernel that made the jump. */
+function probe_enter_trampoline
+    movabs $0x5151515151515151, %rax
+    mov %rax, %rbx
+    mov %rax, %rbp
+    mov %rax, %rsp
+    mov %rax, %r8
+    mov %rax, %r9
+    mov %rax, %r10
+    mov %rax, %r11
+    mov %rax, %r12
+    mov %rax, %r13
+    mov %rax, %r14
+    mov %rax, %r15
+    jmp tarwin_soft_reboot_x64_enter
+
 /* What an application processor runs after its start-up message: real mode
  * at 0x8000, counting at 0x9000 for as long as it runs. */
 .code16
@@ -252,7 +291,7 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 64
+probe_evidence_words: .zero 176
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

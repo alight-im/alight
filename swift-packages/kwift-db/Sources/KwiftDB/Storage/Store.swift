@@ -274,12 +274,18 @@ public actor Store {
   /// `maintain()` runs.
   ///
   /// - Parameter batch: Ordered puts and deletes to commit atomically.
-  /// - Throws: `KwiftDBError.io` if the log, manifest, or table files cannot be
-  ///   written; the log record is durable once its synchronization succeeds.
+  /// - Throws: `KwiftDBError.io` if the batch cannot be committed. Upkeep
+  ///   failures after the log is synchronized are reported separately.
   public func write(_ batch: WriteBatch) throws {
     try ensureOpen()
     try ensureNotRewriting()
     guard !batch.isEmpty else { return }
+    // Do not grow an already full memory table when its previous rotation
+    // failed. Any error here precedes the new batch's durable record.
+    if memory.bytes > Tuning.memoryTableBytes {
+      try freeze()
+      maintenanceWake?.yield()
+    }
     let sequenced = SequencedBatch(
       sequence: manifest.lastSequence.incremented(),
       operations: batch.operations
@@ -288,8 +294,21 @@ public actor Store {
     memory.insert(sequenced)
     manifest.lastSequence = sequenced.sequence
     if memory.bytes > Tuning.memoryTableBytes {
-      try freeze()
-      if let maintenanceWake { maintenanceWake.yield() } else { try maintainHere() }
+      do {
+        try freeze()
+      } catch {
+        reportMaintenanceFailure(operation: "rotate the write-ahead log", error: error, retryAfterSeconds: 0)
+      }
+    }
+    guard !frozen.isEmpty else { return }
+    if let maintenanceWake {
+      maintenanceWake.yield()
+    } else {
+      do {
+        try maintainHere()
+      } catch {
+        reportMaintenanceFailure(operation: "maintain the committed store", error: error, retryAfterSeconds: 0)
+      }
     }
   }
 
@@ -298,11 +317,18 @@ public actor Store {
   func freeze() throws {
     let number = manifest.takeFileNumber()
     let newLog = try LogWriter.create(at: Self.logURL(directory, number: number))
-    try log.close()
+    let previousLog = log
     frozen.append(FrozenMemory(memory: memory, logs: memoryLogs))
     log = newLog
     memory = MemoryTable()
     memoryLogs = [number]
+    do {
+      try previousLog.close()
+    } catch {
+      // The old log remains on disk until the frozen data is installed.
+      // Its descriptor no longer owns writes, even when close fails.
+      reportMaintenanceFailure(operation: "close the rotated write-ahead log", error: error, retryAfterSeconds: 0)
+    }
   }
 
   /// The first log any memory still needs, which the manifest records.

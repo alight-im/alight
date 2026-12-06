@@ -33,6 +33,11 @@ enum BootOptionsHandoffGuide {
         The complete proof has three parts. First the architecture geometry is exact: image bytes, page/alignment facts and position count match the architecture position table. Second the physical interval is memory-map backed, aligned and disjoint from all non-owned extents. Third the handoff's measured kernel extent, entry base and geometry values agree bit-for-bit with the image verification boundary. `verifyKernelImagePlacementGeometry` recomputes that extent and strictest alignment from verified PT_LOAD bytes and returns the same `KernelImagePlacementGeometry` type consumed by placement and handoff validation; `kernelPhysicalPositionCount` and `kernelPhysicalBase` are the shared contiguous-range position arithmetic behind both the boot-options memory-map scan and flat staging. The ELF file length is never a substitute. The kernel-side validator composes those facts rather than trusting a physical address because it appears in a memory-map region.
         """#)
 
+
+        DocText(#"""
+        Boot ownership evidence is rarely born as one sorted exclusion stream. Firmware memory nodes, the incoming boot set, handoff block and map, firmware-table prefixes, framebuffer memory, panic storage, trampolines and update slots are discovered independently. `mergeKernelPhysicalSpans` is the canonical allocation-free union for independently normalized inventories, `subtractKernelPhysicalSpans` is the matching canonical free-extent transformation when a boot path must publish residual memory itself, and `kernelHandoffExclusionInventory` derives the exact handoff-owned exclusion plane from the same boundary rules used by depth validation, with the memory-map overload supplying the panic-record length that revision 1 carries only as ownership evidence. These are evidence transformations, not convenience sorting: malformed input or exhausted fixed capacity fails closed, overlaps across distinct exclusion inventories are unioned, overlaps among handoff-owned extents are rejected as ownership corruption and fixed caller-owned storage means the boot path never allocates while choosing memory.
+        """#)
+
         DocText("Handoff shape").docHeading(1).tocID("handoff-shape")
 
         DocText(#"""

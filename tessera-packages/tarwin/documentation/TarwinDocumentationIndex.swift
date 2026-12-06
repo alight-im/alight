@@ -5,10 +5,11 @@ import DocKit
 ///
 /// Every page under `tessera-packages/tarwin/documentation` is a `@DocPage`
 /// Swift file, one file per page, sharded into one folder per subsystem so
-/// parallel lanes produce disjoint Cairn merges. The original markdown under
-/// `tessera-packages/tarwin/docs` remains canonical until the DocKit pipeline
-/// renders this tree end-to-end; only then is the markdown deleted. Until
-/// that point this index is the conversion-coverage tracker: each source
+/// parallel lanes produce disjoint Cairn merges. The strict DocKit pipeline
+/// has rendered this tree end-to-end, so the render gate no longer blocks
+/// retirement of the original markdown; deletion is still a separate
+/// tree-wide migration across package ownership boundaries. Until that
+/// migration this index is the conversion-coverage tracker: each source
 /// document is listed here with its conversion state, and the lane keeps
 /// this ledger current in the same request as every conversion.
 @DocPage(title: "Tarwin documentation", path: "tarwin")
@@ -68,7 +69,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 257 non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, and the additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 258 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages. The additive decision inventory matches the tree exactly at 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -448,91 +449,91 @@ enum TarwinDocumentationIndex {
         DocText("Package-owned validation probes and hosted harnesses").docHeading(3).tocID("catalogue-package-owned-validation")
 
         DocText(#"""
-        Virtio guest-controller validation (`tarwin/validation/virtio-guest-controller`) — `package-owned/VirtioGuestControllerValidation.swift`.
+        GuestController (`tarwin/validation/virtio-guest-controller`) — `package-owned/VirtioGuestControllerValidation.swift`.
         """#)
 
         DocText(#"""
-        AArch64 transfer probe validation (`tarwin/validation/aarch64-transfer-probe`) — `package-owned/AArch64TransferProbeValidation.swift`.
+        aarch64 transfer probe (`tarwin/validation/aarch64-transfer-probe`) — `package-owned/AArch64TransferProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        UEFI firmware interop validation (`tarwin/validation/uefi-firmware-interop`) — `package-owned/FirmwareProbeValidation.swift`.
+        UEFI firmware interop (`tarwin/validation/uefi-firmware-interop`) — `package-owned/FirmwareProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        RV64 transfer probe validation (`tarwin/validation/rv64-transfer-probe`) — `package-owned/RV64TransferProbeValidation.swift`.
+        rv64 transfer probe (`tarwin/validation/rv64-transfer-probe`) — `package-owned/RV64TransferProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        VHE host exception probe validation (`tarwin/validation/vhe-host-exception-probe`) — `package-owned/VHEProbeValidation.swift`.
+        VHE host exception probe (`tarwin/validation/vhe-host-exception-probe`) — `package-owned/VHEProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        X64 transfer probe validation (`tarwin/validation/x64-transfer-probe`) — `package-owned/X64TransferProbeValidation.swift`.
+        x64 transfer probe (`tarwin/validation/x64-transfer-probe`) — `package-owned/X64TransferProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Hosted block device validation (`tarwin/validation/hosted-block-device`) — `package-owned/HostedBlockDeviceValidation.swift`.
+        Hosted block device (H4) (`tarwin/validation/hosted-block-device`) — `package-owned/HostedBlockDeviceValidation.swift`.
         """#)
 
         DocText(#"""
-        AArch64 stage-two execution diagnostic (`tarwin/validation/aarch64-stage-two-execution`) — `package-owned/ArmStageTwoProbeValidation.swift`.
+        AArch64 stage-2 execution diagnostic (`tarwin/validation/aarch64-stage-two-execution`) — `package-owned/ArmStageTwoProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Guest-entry and second-level translation diagnostics (`tarwin/validation/stage-two-translation-diagnostics`) — `package-owned/StageTwoHarnessValidation.swift`.
+        Guest-entry and second-level translation diagnostics (§23.2–3) (`tarwin/validation/stage-two-translation-diagnostics`) — `package-owned/StageTwoHarnessValidation.swift`.
         """#)
 
         DocText(#"""
-        VMX machine monitor validation (`tarwin/validation/vmx-machine-monitor`) — `package-owned/VMXMachineValidation.swift`.
+        The VMX machine monitor (§23.3, decision HV-026) (`tarwin/validation/vmx-machine-monitor`) — `package-owned/VMXMachineValidation.swift`.
         """#)
 
         DocText(#"""
-        Hosted image loading validation (`tarwin/validation/hosted-image-loading`) — `package-owned/HostedImageLoadingValidation.swift`.
+        Hosted image loading (`tarwin/validation/hosted-image-loading`) — `package-owned/HostedImageLoadingValidation.swift`.
         """#)
 
         DocText(#"""
-        Loader execution probe validation (`tarwin/validation/loader-execution-probe`) — `package-owned/LoaderExecutionProbeValidation.swift`.
+        Loader execution probe (`tarwin/validation/loader-execution-probe`) — `package-owned/LoaderExecutionProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Hosted Tarwin memory validation (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.
+        Hosted Tarwin memory (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.
         """#)
 
         DocText(#"""
-        Hosted network endpoints and filtering validation (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.
+        Hosted network endpoints and filtering (H4) (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.
         """#)
 
         DocText(#"""
-        Native hit probe validation (`tarwin/validation/native-hit-probe`) — `package-owned/NativeHitProbeValidation.swift`.
+        Native hit probe (`tarwin/validation/native-hit-probe`) — `package-owned/NativeHitProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Security execution probe validation (`tarwin/validation/security-execution-probe`) — `package-owned/SecurityExecutionProbeValidation.swift`.
+        Security execution probe (`tarwin/validation/security-execution-probe`) — `package-owned/SecurityExecutionProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Speculation execution probe validation (`tarwin/validation/speculation-execution-probe`) — `package-owned/SpeculationExecutionProbeValidation.swift`.
+        Speculation execution probe (`tarwin/validation/speculation-execution-probe`) — `package-owned/SpeculationExecutionProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Hosted gate protocol validation (`tarwin/validation/hosted-gate-protocol`) — `package-owned/HostedGateProtocolValidation.swift`.
+        Hosted gate protocol, version 1 (`tarwin/validation/hosted-gate-protocol`) — `package-owned/HostedGateProtocolValidation.swift`.
         """#)
 
         DocText(#"""
-        Execution code in a firmware guest validation (`tarwin/validation/execution-code-firmware-guest`) — `package-owned/ExecutionProbeValidation.swift`.
+        Execution code in a firmware guest (`tarwin/validation/execution-code-firmware-guest`) — `package-owned/ExecutionProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        User trap probe validation (`tarwin/validation/user-trap-probe`) — `package-owned/UserTrapProbeValidation.swift`.
+        System calls from a user process, on a target (`tarwin/validation/user-trap-probe`) — `package-owned/UserTrapProbeValidation.swift`.
         """#)
 
         DocText(#"""
-        Hosted TRFS mount and shared folders validation (`tarwin/validation/hosted-trfs-mount-shared-folders`) — `package-owned/HostedTRFSValidation.swift`.
+        Hosted TRFS mount and shared folders (H4) (`tarwin/validation/hosted-trfs-mount-shared-folders`) — `package-owned/HostedTRFSValidation.swift`.
         """#)
 
         DocText(#"""
-        Debug guest storage check validation (`tarwin/validation/debug-guest-storage-check`) — `package-owned/GuestIOValidation.swift`.
+        Debug guest storage check (`tarwin/validation/debug-guest-storage-check`) — `package-owned/GuestIOValidation.swift`.
         """#)
 
         DocText(#"""
@@ -661,6 +662,14 @@ enum TarwinDocumentationIndex {
         SCMI platform sensors (`tarwin/drivers/scmi-sensors`) — `drivers/SCMISensors.swift`.
         """#)
 
+        DocText(#"""
+        ACPI thermal evidence (`tarwin/drivers/acpi-thermal-evidence`) — `drivers/ACPIThermalEvidence.swift`.
+        """#)
+
+        DocText(#"""
+        ACPI thermal relationships (`tarwin/drivers/acpi-thermal-relationships`) — `drivers/ACPIThermalRelationships.swift`.
+        """#)
+
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
 
         DocText(#"""
@@ -731,6 +740,10 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         x64 instruction-cache publication (`tarwin/arch-x64/instruction-cache`) — `tarwin-arch-x64/X64InstructionCacheGuide.swift`.
+        """#)
+
+        DocText(#"""
+        x64 cache maintenance (`tarwin/arch-x64/cache-maintenance`) — `tarwin-arch-x64/X64CacheMaintenanceGuide.swift`.
         """#)
 
         DocText(#"""
@@ -1064,6 +1077,10 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
+        Process shadow-stack configuration (`tarwin/task/process-shadow-stack-configuration`) — `tarwin-task/ProcessShadowStackConfiguration.swift`.
+        """#)
+
+        DocText(#"""
         Exception backtrace capture (`tarwin/task/exception-backtrace-capture`) — `tarwin-task/ExceptionBacktraceCapture.swift`.
         """#)
 
@@ -1184,7 +1201,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. The markdown originals are deleted only when the DocKit pipeline renders the converted tree end-to-end. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all thirty-nine pairs in that map satisfy it.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging and package-owned operator conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision all thirty-nine pairs in that map satisfy it.
         """#)
 
         DocText(#"""

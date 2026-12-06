@@ -26,6 +26,7 @@ enum Section31LibTesseraOnTarwinAudit {
           inspected. This applies across launcher, process, power, diagnostic and
           trace-ring wire paths. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the change of 16117; read, not run), §31. LibTessera's
@@ -37,6 +38,7 @@ enum Section31LibTesseraOnTarwinAudit {
           any kernel wire format or prove the linked syscall boundary. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15781, LT-069; read, not run),
@@ -49,6 +51,7 @@ enum Section31LibTesseraOnTarwinAudit {
           client-boundary correction, not kernel entitlement composition. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15678; read, not run). LibTessera's
@@ -56,6 +59,7 @@ enum Section31LibTesseraOnTarwinAudit {
           process was started with (`libtessera/Sources/LibTesseraNative/Startup.swift`).
           Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the changes of 14753 and 14890, LT-066 and LT-067;
@@ -71,6 +75,7 @@ enum Section31LibTesseraOnTarwinAudit {
           bytes previously handed callers values outside the String type the wire
           format defines. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the changes of 13758 and 13771, LT-060; read, not run):
@@ -84,6 +89,7 @@ enum Section31LibTesseraOnTarwinAudit {
           kernel decoders in host tests, not new kernel composition. Central
           `docs/decisions.md` lacks the LT-060 row (section 38). No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13721, LT-059; read, not run): positional
@@ -94,6 +100,7 @@ enum Section31LibTesseraOnTarwinAudit {
           kernel decoders and namespace behavior. This is API naming conformance,
           not new file-I/O mechanism. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the change of 13628, LT-058; read, not run):
@@ -106,6 +113,7 @@ enum Section31LibTesseraOnTarwinAudit {
           and job surface, but the Launch service is still not composed in a booted
           Tarwin system. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13410; read, not run), §31.1's native
@@ -116,6 +124,7 @@ enum Section31LibTesseraOnTarwinAudit {
           not evidence of endpoint, channel or process composition in Tarwin. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Kernel side present for objects, ports, memory, threads, time, events,
@@ -124,6 +133,7 @@ enum Section31LibTesseraOnTarwinAudit {
           generation reseed `Epoch.swift:32`); call providers under
           `tarwin-syscall/providers/Sources/TarwinKernelCalls/`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • User side: `libtessera/Sources/LibTesseraNative` has one typed method per
@@ -134,6 +144,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `dispatchCall` and call providers on the host for all three instruction
           sets.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • On a target: `libtessera/Tests/TargetProbe/run.sh` runs an unprivileged
@@ -147,6 +158,7 @@ enum Section31LibTesseraOnTarwinAudit {
           native gate as Embedded Swift with allocation forbidden on the three
           kernel targets (LT-017).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2609 the target probe also runs the events, event pairs,
@@ -160,6 +172,7 @@ enum Section31LibTesseraOnTarwinAudit {
           to trap. No wait sleeps there (the probe has no scheduler): each is
           satisfied or past its deadline.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2767 the target probe also runs `Channel.create`, `Channel.write`,
@@ -173,6 +186,7 @@ enum Section31LibTesseraOnTarwinAudit {
           probe has no memory manager: messages cross through a kernel copy moved
           with the unprivileged accessors, not pinned pages.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 3018 the target probe also runs `Port.create`, `Port.post`,
@@ -190,6 +204,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `tarwin-syscall/tests/UserTrapProbe`, whose boot code no longer carries
           accessors of its own.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The hypervisor domain (§33 rule 5): `libtessera/Sources/LibTesseraNative/Hypervisor.swift`
@@ -203,6 +218,7 @@ enum Section31LibTesseraOnTarwinAudit {
           stage two are a script (host evidence only, no hardware entry).
           `tvmm` does not use it yet.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: on a target only the calls of the target probe have been made
@@ -216,6 +232,7 @@ enum Section31LibTesseraOnTarwinAudit {
           presence", "Namespace" service side) have the client methods only; the
           Launcher, Namespace and Presence services do not exist.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 2465. "Device streams": the provider is `StreamCalls`
@@ -241,6 +258,7 @@ enum Section31LibTesseraOnTarwinAudit {
           GPU or fence method (only the object-type code, `Types.swift:94`), and
           the kernel side is `tarwin-gpu` (see §22).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2436: `Thread.spawn` is composed in the library from `Memory.reserve`,
@@ -251,6 +269,7 @@ enum Section31LibTesseraOnTarwinAudit {
           reply locally before entering the kernel. Host evidence only
           (`Tests/LibTesseraNativeTests/ThreadAndServiceTests.swift`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2511: `Tests/LibTesseraNativeTests/ObjectKernelTests.swift` runs
@@ -267,6 +286,7 @@ enum Section31LibTesseraOnTarwinAudit {
           read and peek handlers, and the kernel-built startup message read from a
           bootstrap channel (host evidence).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2632: `Tests/LibTesseraNativeTests/TaskKernelTests.swift` runs
@@ -284,6 +304,7 @@ enum Section31LibTesseraOnTarwinAudit {
           through `createProcess` directly, since `Process.launch` has no kernel
           conformer (`ProcessLaunchContext`). Host evidence only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 4197 (written as "At 3814"; the change landed as 4197):
@@ -306,6 +327,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `:79`; the three tests at `TaskKernelTests.swift:900`, `:961` and
           `:1040`, the first two on the three ISAs. Not run here.)
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • After 6690: `Sources/LibTesseraNative/Performance.swift` and `Probes.swift`
@@ -323,6 +345,7 @@ enum Section31LibTesseraOnTarwinAudit {
           delivers a session's sample records to its owner; the counter unit and
           the signature check are the test's. Host evidence only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • After 7424: `Sources/LibTesseraNative/TraceRing.swift` adds the writing
@@ -351,6 +374,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `CallProvider` that decodes the calls' words, as section 28.3
           records. Not run here.)
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • After 7400 (section 21.2, "Operations are submitted through port
@@ -375,6 +399,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `tarwin-net/Sources/TarwinNet/EndpointRing.swift`). Tests not run
           here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
@@ -393,6 +418,7 @@ enum Section31LibTesseraOnTarwinAudit {
           file and endpoint ring operations have no kernel-composed backend to run
           against. Host evidence only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Disagreement between two kernel readers of a buffer list.
@@ -417,6 +443,7 @@ enum Section31LibTesseraOnTarwinAudit {
           known-issue wrapper in that test file is the library's to remove.
           Removed after 7400: the transfers there are plain expectations.)
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The entry the change of 3077 wrote above (plain ports in the target
@@ -427,6 +454,7 @@ enum Section31LibTesseraOnTarwinAudit {
           composition: the kernel half is the probe's, not the linked kernel,
           which still has no port (section 16).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The rows "Time" and "Namespace" at 3717. "Time": the timer objects of
@@ -441,6 +469,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `NamespaceContext`); the row's "and file-system servers" has no
           kernel object, and the Namespace service does not exist.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • The row "GPU devices, buffers and fences" and section 10.1 at 4486
@@ -461,12 +490,14 @@ enum Section31LibTesseraOnTarwinAudit {
           `probeAttach` have call numbers and no kernel provider, and no
           method.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read row by row, caller by caller, at 4581 (last at 2465). What
           the earlier entries say of each row's tests stands; this entry is who
           runs the row outside tests.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, the section's first sentence ("Tarwin is LibTessera's native
@@ -478,6 +509,7 @@ enum Section31LibTesseraOnTarwinAudit {
             tests and, for the calls of the target probe, an unprivileged test
             process as its only callers.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, "Every LibTessera guarantee is enforced by the kernel": the
@@ -498,6 +530,7 @@ enum Section31LibTesseraOnTarwinAudit {
             "Entitlements (network, jit, realtime, devices)" is as section 25
             records it, decisions without a caller in a kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Objects and handles; Events; Threads and synchronization; Processes
@@ -516,6 +549,7 @@ enum Section31LibTesseraOnTarwinAudit {
             resource registry (section 9, the re-read of 3607), and there is no
             Launcher.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Ports and completions: `KernelPortContext` and
@@ -523,6 +557,7 @@ enum Section31LibTesseraOnTarwinAudit {
             are generic over `PortCallMachine`, which only tests and the target
             probe implement (section 16, the re-read of 4400).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Memory: `MemoryCallContext`
@@ -534,6 +569,7 @@ enum Section31LibTesseraOnTarwinAudit {
             has none. No native kernel context joins the memory calls to
             `tarwin-mm`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Time: `TimePage` reads the counter through `CounterSource`
@@ -544,6 +580,7 @@ enum Section31LibTesseraOnTarwinAudit {
             `TimeDetailsSource` by tests; the timer calls end at
             `TimerCallMachine`, implemented by tests (section 17).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Channels and IPC: `KernelChannelContext` conforms to the creation
@@ -551,12 +588,14 @@ enum Section31LibTesseraOnTarwinAudit {
             tests, and the service contexts end at `ServiceCallMachine`,
             implemented by one test rig (section 16).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The System channel: the client is
             `libtessera/Sources/LibTesseraNative/SystemChannel.swift`; no source
             is the other end of `tessera.system` (unchanged).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Namespace: `NamespaceContext` and `FileIoContext` have conformers
@@ -567,6 +606,7 @@ enum Section31LibTesseraOnTarwinAudit {
             Nothing registers the `Namespace` resource, and there is no
             Namespace service.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Grants and presence: the rule on rights is enforced where a handle
@@ -576,6 +616,7 @@ enum Section31LibTesseraOnTarwinAudit {
             conformer outside tests, and no source outside the tests and the
             conformance guest creates an object of kind `presence`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Network: `EndpointCallContext` has a conformer in the hosted kernel
@@ -589,6 +630,7 @@ enum Section31LibTesseraOnTarwinAudit {
             issue. (The stride is closed by NET-059: both readers take 16
             bytes an entry.)
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Device streams: unchanged. `StreamContext` has no conformer outside
@@ -598,6 +640,7 @@ enum Section31LibTesseraOnTarwinAudit {
             overruns are drivers' own (`drivers/mac-audio`, `drivers/mac-hid`),
             not kernel-mediated.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ GPU devices, buffers and fences: the fence and doorbell contexts
@@ -605,6 +648,7 @@ enum Section31LibTesseraOnTarwinAudit {
             `KernelGpuDoorbellContext`, GP-052) over `FenceCallMachine` and
             `DoorbellCallMachine`, which tests implement (section 22).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Power and thermal: `PowerCallBridge`
@@ -614,6 +658,7 @@ enum Section31LibTesseraOnTarwinAudit {
             source outside tests names the object kind `wakeLock`, so no
             `WakeLock` object is made (section 26).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Random: gap, "reseeds them when the kernel reports a
@@ -637,6 +682,7 @@ enum Section31LibTesseraOnTarwinAudit {
             page mapped into every process, section 10.4). The two providers
             of `Random.fill` still take different words (section 10).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Diagnostics: `LogCallContext` is implemented by tests and the
@@ -644,6 +690,7 @@ enum Section31LibTesseraOnTarwinAudit {
             `CrashReporterContext` by nothing outside tests; crash reporting
             is as section 11.4 records it (the re-read of 4230).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • The row "Processes and jobs" on a target, and section 11.5, at 5565.
@@ -658,6 +705,7 @@ enum Section31LibTesseraOnTarwinAudit {
           the job reclaimed with only the root left. A test composition, like
           the rest of the probe; processes and threads are not created in it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, section 11.5 (a job with no process left that can have none
@@ -683,6 +731,7 @@ enum Section31LibTesseraOnTarwinAudit {
             publication made when there is no observer); neither is
             LibTessera's.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • The rows "Time" and "Random" on the process side, at 5802 (LT-031,
@@ -716,6 +765,7 @@ enum Section31LibTesseraOnTarwinAudit {
           Appendix A.2 address (the probe has no memory manager), and a suspended
           page is not run on a target.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 11219 (LT-046, the change of 11201; read, not run here),
@@ -737,6 +787,7 @@ enum Section31LibTesseraOnTarwinAudit {
           Appendix A.2 address, and the two incompatible `Random.fill`
           providers of section 10 are still both present.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6370 (the change of 6253; read, tests not run), the Time
@@ -749,6 +800,7 @@ enum Section31LibTesseraOnTarwinAudit {
           still does not list `TarwinIPCKernel`, so the gap of the Time row
           stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 8572 (LT-038, the change of 8421; read, tests not run),
@@ -763,6 +815,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `trfs/kernel` and `tarwin-ipc/kernel` (the decision's reason).
           Before it, the row's two halves had been tested apart.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gaps that stand, in the test file's own words: the test
@@ -775,6 +828,7 @@ enum Section31LibTesseraOnTarwinAudit {
             registry. LT-038's row has two cells and no reason (section 38).
             It changes no status.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (LT-040 and PR-048 to PR-050, the changes of 9205 and
@@ -796,6 +850,7 @@ enum Section31LibTesseraOnTarwinAudit {
           state. Not shown by a run. Still missing: delivery of a session's
           sample records to its owner. Host evidence only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 9247: the entry above on LT-039 (the target probe's time
@@ -804,6 +859,7 @@ enum Section31LibTesseraOnTarwinAudit {
           statement "LT-034 and LT-035 are still not rows" in section 38's
           counts is of before 9167.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9418 (EX-171, the change of 9276; read), LibTessera.md
@@ -815,6 +871,7 @@ enum Section31LibTesseraOnTarwinAudit {
           `PublishedSystemInfo.init` (`:103`) and copied with no lock; Session
           is the calling process's identity, koid and job.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by EX-171: the page's layout and
@@ -822,6 +879,7 @@ enum Section31LibTesseraOnTarwinAudit {
             "shared read-only page mapped at init" is not met yet: the page
             is copied from by the call, and no source maps it into a process.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `SystemInfoMachine` has no conformer outside
@@ -833,6 +891,7 @@ enum Section31LibTesseraOnTarwinAudit {
             so two implementations of the call exist. EX-171 is a row of
             `tarwin-syscall/decisions.md` only.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9418 (LT-041, the change of 9268; read): the time
@@ -840,6 +899,7 @@ enum Section31LibTesseraOnTarwinAudit {
           section 17 entry of the same date. They are outside LibTessera's
           public index, as §9.4 keeps them to the holder of `Clock`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9598 (LT-042, the change of 9528; read, run):
@@ -849,6 +909,7 @@ enum Section31LibTesseraOnTarwinAudit {
           LibTessera's tests do not yet enter that provider and keep their
           own decoding (LT-040); see the section 27 entry of the same date.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 10157 (LT-043; see section 16 for what it does), §31's
@@ -861,6 +922,7 @@ enum Section31LibTesseraOnTarwinAudit {
           no such requirement in those words (the LibTessera owner's to
           cite from LibTessera.md instead). It changes no status.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (LT-049, the change of 12055), §31's Time row. The
@@ -872,6 +934,7 @@ enum Section31LibTesseraOnTarwinAudit {
           every other standing LibTessera composition gap of this section is
           unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12584 (LT-051 and LT-052, the change of 12562; read, the
@@ -892,6 +955,7 @@ enum Section31LibTesseraOnTarwinAudit {
           kernel composition publishes that page to processes. The section's
           unknown-generation and attacker-model gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • LT-055 adds the user side of the power service's train-private resource
@@ -906,6 +970,7 @@ enum Section31LibTesseraOnTarwinAudit {
           stand. The sleep operation has since been numbered (PW-117) and exposed by
           LT-057 below.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • LT-056 adds the user side of the train-private WorkInterval calls of
@@ -917,6 +982,7 @@ enum Section31LibTesseraOnTarwinAudit {
           Gaps: host evidence only; no train composition yet wires the provider
           into the scheduler's production kernel composition.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • LT-057 adds the user side of `Power.sleep` (sections 26.1–3, PW-117):
@@ -929,6 +995,7 @@ enum Section31LibTesseraOnTarwinAudit {
           evidence only; no power service process consumes the surface, and the
           kernel-composition gaps of PW-117 stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 13327: the LT-056 and LT-057 entries immediately above, written
@@ -942,6 +1009,7 @@ enum Section31LibTesseraOnTarwinAudit {
           train service, application or linked kernel exercises either surface.
           Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (LT-065, the change of 14643; read, tests not run),
@@ -960,6 +1028,7 @@ enum Section31LibTesseraOnTarwinAudit {
           composition is shown exchanging launch memory, and §31's other native
           composition gaps stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

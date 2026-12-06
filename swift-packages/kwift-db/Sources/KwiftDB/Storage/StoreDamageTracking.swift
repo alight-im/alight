@@ -1,3 +1,7 @@
+import Logging
+
+private let storageLogger = Logger(label: "kwiftdb.storage")
+
 /// Damage the store has found and works around, the events that report it,
 /// and the scrub that looks for it before a read trips on it.
 extension Store {
@@ -27,6 +31,8 @@ extension Store {
 
   /// Reports a failed upkeep job.
   func reportMaintenanceFailure(operation: String, error: any Error, retryAfterSeconds: Int) {
+    storageLogger.warning(
+      "\(operation) failed: \(error)", metadata: ["retryAfterSeconds": "\(retryAfterSeconds)"])
     eventContinuation?.yield(.maintenanceFailed(operation: operation, error: "\(error)", retryAfterSeconds: retryAfterSeconds))
   }
 

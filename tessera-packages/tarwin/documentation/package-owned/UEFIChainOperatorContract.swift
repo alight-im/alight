@@ -16,6 +16,12 @@ enum UEFIChainOperatorContract {
         firmware starts from the EFI system partition under Secure Boot. The boot
         logic is the `Tarboot` library; this folder holds what makes it a program.
 
+        Entropy has provenance in every UEFI boot: boot seeds and kernel-placement
+        samples are two independent TPM2_GetRandom results through the protected EFI
+        TCG2 command transport. The UEFI RNG protocol is never used as entropy
+        authority because even its RAW algorithm does not identify the physical
+        source. Failed or partial TPM entropy leaves no partial seed.
+
         - `aarch64/Main.swift`: the boot sequence. It observes the section 5.2 facts
           (Secure Boot, UEFI and ACPI versions, IOMMU coverage, TPM state, entropy,
           memory, boot storage), admits every CPU from its own registers, then runs

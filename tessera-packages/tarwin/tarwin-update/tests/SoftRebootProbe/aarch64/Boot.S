@@ -12,7 +12,42 @@
 .section .text.boot,"ax"
 .globl _start
 _start:
-    adr x9, probe_evidence_words
+    /* x16 is the trampoline's one permitted branch-register residue, so use
+     * it as the evidence base and record every non-argument register before
+     * any is otherwise disturbed. */
+    adr x16, probe_evidence_words
+    str x1, [x16, #168]
+    str x2, [x16, #176]
+    str x3, [x16, #184]
+    str x4, [x16, #192]
+    str x5, [x16, #200]
+    str x6, [x16, #208]
+    str x7, [x16, #216]
+    str x8, [x16, #224]
+    str x9, [x16, #232]
+    str x10, [x16, #240]
+    str x11, [x16, #248]
+    str x12, [x16, #256]
+    str x13, [x16, #264]
+    str x14, [x16, #272]
+    str x15, [x16, #280]
+    str x17, [x16, #288]
+    str x18, [x16, #296]
+    str x19, [x16, #304]
+    str x20, [x16, #312]
+    str x21, [x16, #320]
+    str x22, [x16, #328]
+    str x23, [x16, #336]
+    str x24, [x16, #344]
+    str x25, [x16, #352]
+    str x26, [x16, #360]
+    str x27, [x16, #368]
+    str x28, [x16, #376]
+    str x29, [x16, #384]
+    str x30, [x16, #392]
+    mov x10, sp
+    str x10, [x16, #160]
+    mov x9, x16
     mrs x10, CurrentEL
     str x10, [x9]
     mrs x10, sctlr_el2
@@ -20,8 +55,6 @@ _start:
     mrs x10, daif
     str x10, [x9, #16]
     str x0, [x9, #24]
-    mov x10, sp
-    str x10, [x9, #160]
     /* GCS is optional.  Record whether the machine implements it and, when
      * it does, the control state the entered kernel inherited: the reserved
      * trampoline must have left both controls clear before its first call. */
@@ -197,6 +230,41 @@ address_of probe_table, probe_table_page
 address_of probe_secondary_entry, probe_secondary
 address_of probe_train, probe_train_table
 
+/* void probe_enter_trampoline(entry, block, clean_start, clean_end,
+ * trampoline): enter the copied trampoline with clearable register residue in place.
+ * x0 through x3 carry its nonzero inputs, x4 carries the copied entry
+ * address and every clearable non-input register is poisoned. The wrapper uses no memory and never returns, so poisoning sp
+ * cannot corrupt the kernel that made the jump. */
+function probe_enter_trampoline
+    mov x15, #0x5151
+    mov x5, x15
+    mov x6, x15
+    mov x7, x15
+    mov x8, x15
+    mov x9, x15
+    mov x10, x15
+    mov x11, x15
+    mov x12, x15
+    mov x13, x15
+    mov x14, x15
+    mov x16, x15
+    mov x17, x15
+    mov x18, x15
+    mov x19, x15
+    mov x20, x15
+    mov x21, x15
+    mov x22, x15
+    mov x23, x15
+    mov x24, x15
+    mov x25, x15
+    mov x26, x15
+    mov x27, x15
+    mov x28, x15
+    mov x29, x15
+    mov x30, x15
+    mov sp, x15
+    br x4
+
 /* void probe_mmu_on(table): 39-bit stage-one translation at EL2 with the
  * data and instruction caches on. */
 function probe_mmu_on
@@ -242,7 +310,7 @@ probe_secondary:
 
 .section .data,"aw"
 .balign 8
-probe_evidence_words: .zero 192
+probe_evidence_words: .zero 400
 probe_exit_block:
     .quad 0x20026                 /* ADP_Stopped_ApplicationExit */
     .quad 0

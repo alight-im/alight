@@ -28,6 +28,7 @@ enum Section27ProbesAudit {
           path in this interval. No end-to-end signed-probe production composition or
           physical performance-counter acceptance changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15785, PR-060; read, not run), §27.4
@@ -44,6 +45,7 @@ enum Section27ProbesAudit {
           Host scale tests only; no booted compile service or kernel attach path
           uses the directory. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15670; read, not run), §27.4 with
@@ -56,6 +58,7 @@ enum Section27ProbesAudit {
           (`tarwin-probe/verified/Sources/TarwinProbeVerified/Trust.swift`),
           plus scale benchmarks. Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15557 (the change of 15527; read, not run), §27. The new
@@ -66,6 +69,7 @@ enum Section27ProbesAudit {
           to `:62`). Host-tested admission mechanism; the standing hook-site
           gap is unchanged. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15394; read, not run), §27.2. Probe
@@ -78,6 +82,7 @@ enum Section27ProbesAudit {
           probe service or kernel attach path outside tests consumes it. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14096 (the change of 14050, OB-097; read, not run):
@@ -94,6 +99,7 @@ enum Section27ProbesAudit {
           probes through it, or uses its dispatcher in trap recovery. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13808 (the change of 13786, OB-093; read, not run), §27.2
@@ -108,6 +114,7 @@ enum Section27ProbesAudit {
           package's own tests, so no booted kernel or probe dispatcher yet arms or
           reads this meter. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13659 (the change of 13610, AC-047; read, not run), §27.4
@@ -120,6 +127,7 @@ enum Section27ProbesAudit {
           `probe.trivial-ns` budget. This is measurement-path evidence, not proof
           of the reference-device performance target. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §27.2: budget `tarwin-probe/compiler/Sources/ProbeAnalysis/Analyze.swift:139`.
@@ -131,6 +139,7 @@ enum Section27ProbesAudit {
           typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
           point `HookAttach.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §27.1/§27.2 front end: `tarwin-probe/compiler/Sources/ProbeFrontend`
@@ -142,6 +151,7 @@ enum Section27ProbesAudit {
           flow `Flow.swift`, PR-035 to PR-038. Tests run on compiler output for all
           three architectures (`compiler/tests/ProbeFrontendTests`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §27.4 rule 1 linking and §27.2 rule 4 helpers: `linkProbeObject`
@@ -163,6 +173,7 @@ enum Section27ProbesAudit {
           return-address signing or shadow-stack instructions for the freestanding
           targets, so inside a probe only the entry's landing pad is hardened.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Scheduler events: `tarwin-sched` raises every committed switch, wake-up
@@ -173,6 +184,7 @@ enum Section27ProbesAudit {
           (`tarwin-trace/observe/Sources/TarwinObserveSites/Sites.swift`) forwards
           them to the scheduler hook point and the reporting CPU's trace ring.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Block and file events: `tarwin-block` raises every request that reached a
@@ -184,6 +196,7 @@ enum Section27ProbesAudit {
           are those of `ProbeContext.block` and `ProbeContext.file`. `KernelObserver.blockEvent` and `fileEvent` (same file) forward them to
           the block and file hook points, and block events to the trace ring.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Observation points: `KernelObserver`
@@ -208,6 +221,7 @@ enum Section27ProbesAudit {
           fence call, handle-table caller, entitlement check or process creation
           calls these adapters.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Network filters: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
@@ -222,6 +236,7 @@ enum Section27ProbesAudit {
           Gap: no booted kernel image registers the points and calls the attach
           functions when a probe is armed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gap: the callers of `tarwin-object`'s handle table and of
@@ -230,6 +245,7 @@ enum Section27ProbesAudit {
           call are `auditHandleCreation`, `auditEntitlementCheck` and
           `auditProcessCreation` (OB-060).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause at 2645. The entries above stand (the
@@ -238,6 +254,7 @@ enum Section27ProbesAudit {
           `ProbeImageExtents` is used only by the package and the fuzz target).
           Added:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §27.3, rows "Tracepoint", "Function entry and exit" and "Security
@@ -252,6 +269,7 @@ enum Section27ProbesAudit {
             `.tracepoint(cpu`, `.functionEntry(cpu`, `.functionExit(cpu`,
             `.audit(cpu`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.2 rule 3 ("created as kernel objects with fixed capacities"):
@@ -264,6 +282,7 @@ enum Section27ProbesAudit {
             maps reach `attachSignedProbeImage` through its `attachmentMap`
             closure, which only tests, the fuzz target and the guest supply.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 1 ("The compile service verifies ... compiles ... and
@@ -273,6 +292,7 @@ enum Section27ProbesAudit {
             `Sign.swift:17`, `signProbeDeviceImage`). There is no compile service
             on a device and no device key behind the signer outside tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 2 ("Attaching a probe requires the `Probe` resource ...
@@ -288,6 +308,7 @@ enum Section27ProbesAudit {
             probe to any kernel. Open question 15 is about which resource a packet
             filter needs.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"): not
@@ -295,12 +316,14 @@ enum Section27ProbesAudit {
             (§34), and the host figures of `tests/TarwinProbeTests/HelperScaleBenchmarks.swift`
             are of helpers, not of a hook hit on a target.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 3525 (PR-044 and PR-045, the change of 3086; read, not
           run: `tests/NativeHitProbe/run.sh` needs QEMU for the three ISAs and
           was not started). Three things §27 needed and did not have:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §27.4 rule 1 ("under the kernel profile's code model and
@@ -313,6 +336,7 @@ enum Section27ProbesAudit {
             specification says nothing of a probe's use of the interrupted
             stack or of vector state; PR-044 records the rule.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ A probe that traps (the specification has no rule for it: §27.2
@@ -326,6 +350,7 @@ enum Section27ProbesAudit {
             (`Sources/TarwinProbeEntries/Entries.swift:128`), which unwinds that
             hit alone.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 1: `tarwin-probe-build`
@@ -335,6 +360,7 @@ enum Section27ProbesAudit {
             for aarch64, x64 and rv64, as its README states, with a bare image
             playing the kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           Gaps that stand: no architecture port's trap handler calls
@@ -374,6 +400,7 @@ enum Section27ProbesAudit {
           `ProbeLoadedImage` from an attach call, since call 65544 has no
           provider.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 3633. No gap closed
@@ -404,6 +431,7 @@ enum Section27ProbesAudit {
           and exit, and system-call entry and exit, are two kinds each, and
           block and file events are two).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6700 (PR-047, the change of 6642; read; the run of
@@ -421,6 +449,7 @@ enum Section27ProbesAudit {
           image answering `tarwin_probe_current_frame`
           (`conformance/guest/Sources/GuestMain/ProbePort.swift:6`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Closed in part, the PR-046 entry above ("no architecture port and
@@ -432,6 +461,7 @@ enum Section27ProbesAudit {
             the guest is its only user, and `TarwinProbeEntries` is still
             absent from `tessera/build/tarwin-kernel/build-kernel.sh`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand, stated by the guest's README
@@ -447,11 +477,13 @@ enum Section27ProbesAudit {
             (`probes.signed-native` and `probes.resource` have none); §27.5's
             overhead has no on-target case.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ PR-047 is a row of `tarwin-probe/decisions.md` (`:46`) and not of
             `docs/decisions.md` (section 38).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Run here at 6700 on QEMU 6.2 (`sh conformance/check-probes-guest.sh`):
@@ -460,6 +492,7 @@ enum Section27ProbesAudit {
             workspace's file system went away under it. The ten cases were
             not seen to pass or fail here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9247 (PR-048 to PR-050, the change of 9246; read), §27.4
@@ -483,6 +516,7 @@ enum Section27ProbesAudit {
           detaches with no lock held, keeping the image sealed while hits are
           still inside it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not in the specification, chosen by PR-048 to PR-050: the seven
@@ -500,6 +534,7 @@ enum Section27ProbesAudit {
             asking for a map object of its own, which is open question 44.
             No text was changed.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps that stand. `ProbeCallMachine`
@@ -518,6 +553,7 @@ enum Section27ProbesAudit {
             (`ProbeSpaceTests.swift`, 7 tests, and one benchmark). The status
             stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9598 (LT-042, the change of 9528; read,
@@ -539,6 +575,7 @@ enum Section27ProbesAudit {
           kernel dispatches `Probe.attach` (the entry of 9418 above). The
           status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 10557 (last re-read
@@ -554,6 +591,7 @@ enum Section27ProbesAudit {
           and the front end's and linker's tests, which compile for the
           three targets.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §27.1 ("Probes are how Tarwin is extended at run time: there are
@@ -580,6 +618,7 @@ enum Section27ProbesAudit {
             no source under `tessera/build/tarwin-kernel/Sources` names a
             probe type, so the image keeps nothing of the section.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.2 rule 2 ("a verified worst-case instruction count of at
@@ -595,6 +634,7 @@ enum Section27ProbesAudit {
             alone; the conformance guest says the same of its own meter
             (the entry of 6700).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.2 rule 3 and §27.3, new finding: a filter probe may touch
@@ -626,6 +666,7 @@ enum Section27ProbesAudit {
             as a finding about an unrecorded choice, not as a deviation: the
             text allows the reading.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.3, the eight rows: unchanged in the package (the eleven
@@ -639,6 +680,7 @@ enum Section27ProbesAudit {
             for the other five the sites raise events that only a
             constructed observer forwards, which no kernel has.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 1 ("signs it with the device key in the probe role"):
@@ -647,6 +689,7 @@ enum Section27ProbesAudit {
             there is no device key for the role; `tarwin-probe-build` does
             not sign.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 2 ("requires the `Probe` resource (held by the trace
@@ -657,6 +700,7 @@ enum Section27ProbesAudit {
             neither service exists as a process of a booted system. Open
             question 15 stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §27.4 rule 3 ("≤ 50 ns per hook hit on reference devices"):
@@ -675,6 +719,7 @@ enum Section27ProbesAudit {
             device's. The conformance guest has no overhead case (the entry
             of 6700).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           The status stays Partial.
@@ -699,6 +744,7 @@ enum Section27ProbesAudit {
           the §27.4 rule 3 hook-hit overhead still has no native target
           measurement. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (FZ-042 and FZ-043, the changes of 14611 and 14672;
@@ -709,6 +755,7 @@ enum Section27ProbesAudit {
           exercise probe verification, attachment authority or a kernel hook
           site; those gaps of this section stand unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

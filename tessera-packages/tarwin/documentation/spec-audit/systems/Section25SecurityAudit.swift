@@ -31,6 +31,7 @@ enum Section25SecurityAudit {
           metadata and option allowances. These do not complete target security-suite
           acceptance. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15945, 16007, 16118 and 16145; read, not
@@ -44,6 +45,7 @@ enum Section25SecurityAudit {
           developer-mode measurement test was corrected. No production measured-boot
           chain or physical TPM acceptance is claimed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15768, SE-070; read, not run),
@@ -59,6 +61,7 @@ enum Section25SecurityAudit {
           pages. This is hosted fault-model evidence; no linked kernel installs
           the port. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15781, LT-069; read, not run),
@@ -71,6 +74,7 @@ enum Section25SecurityAudit {
           This corrects the client boundary; it does not itself implement the
           kernel entitlement check. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15684; read, not run), §25.
@@ -81,6 +85,7 @@ enum Section25SecurityAudit {
           `MeasuredBootVerificationTests.swift`). Host tests only. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the change of 15375; read, not run), §25.1 and
@@ -96,6 +101,7 @@ enum Section25SecurityAudit {
           (`AttestationState.swift:91` to `:157`). No production boot-chain
           caller was found. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14948 (the change of 14926; read, not run): page-table entry
@@ -105,6 +111,7 @@ enum Section25SecurityAudit {
           admits in a translation. Read at title and path only in this round; the
           entry is refined when section 25 is next re-read. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14905 (the change of 14804, AC-048; read, not run): the
@@ -119,6 +126,7 @@ enum Section25SecurityAudit {
           the trust store, the keyring or the boot information's security byte —
           are unaffected. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14593 (the change of 14571, SE-067; read, not run), §25.1
@@ -136,6 +144,7 @@ enum Section25SecurityAudit {
           prove page-table, keyring, attestation or control-flow enforcement. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the changes of 13330 and 13394, GP-073; section 22's
@@ -146,6 +155,7 @@ enum Section25SecurityAudit {
           specification correction at 13548 removed the leftover `tessera.kmetal.*`
           shorthand from §9.5. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.2: gated writer `tarwin-security/Sources/TarwinSecurity/GatedWriter.swift:2`;
@@ -202,6 +212,7 @@ enum Section25SecurityAudit {
           and still uses `HostedImageLoader(space:cache:)`, which maps verified
           segments without it.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5046 (AH-049, the change of 5006; read, tests not run),
@@ -228,12 +239,14 @@ enum Section25SecurityAudit {
           `KernelProtectedData`. The gaps above stand: no kernel, hosted or
           linked, constructs the protected data.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.3: page-in verification
           `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
           revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Corrected at 2839 (TW-038): §25.4 now lists `tessera.power.wake` and
@@ -255,6 +268,7 @@ enum Section25SecurityAudit {
           (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Storage.swift:60`);
           this is gap (1) of the next entry.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.4 by entitlement, read at 2494: the signed note becomes a mask in
@@ -298,6 +312,7 @@ enum Section25SecurityAudit {
           `testDriverEntitlementIsReadOnlyFromSystemAndDriverImages`,
           `testDriverClaimAdmitsOnlySystemAndDriverImages`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.5: installation kind, developer mode and debug image in the
@@ -305,6 +320,7 @@ enum Section25SecurityAudit {
           `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
           `AttestationTranscript.swift:123`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`;
@@ -315,6 +331,7 @@ enum Section25SecurityAudit {
           ML-DSA-65 key generation and signing for kernel-held keys
           `tarwin-security/Sources/TarwinSecurity/MLDSA65Signing.swift:1`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.8: prediction barrier on process switch
@@ -335,6 +352,7 @@ enum Section25SecurityAudit {
           (`tessera/build/tarwin-hosted`) admits no CPU and takes no barrier
           between jobs.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.2, §34.1 "Security" on target:
@@ -350,6 +368,7 @@ enum Section25SecurityAudit {
           the runtime's `__stack_chk_fail` on all three; the failure entry there is
           the probe's, not the panic package's.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §25.8 "no kernel data accessed speculatively from user-controlled indices
@@ -365,6 +384,7 @@ enum Section25SecurityAudit {
           by a value from user space are still unmasked, and nothing lists those
           reads or checks that each is masked.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §34.1 "speculative-execution test suites per CPU model":
@@ -386,6 +406,7 @@ enum Section25SecurityAudit {
           uses of one branch in one guest, not two processes switched by the
           kernel.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: no kernel path yet keeps its state in the protected records of
@@ -410,6 +431,7 @@ enum Section25SecurityAudit {
           stacks are still not activated (its README), against §25.2; the compile-service role of §25.3 rule 1 is
           not wired into process start (see §7).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 3633. Searches were
@@ -417,6 +439,7 @@ enum Section25SecurityAudit {
           `conformance/`) of every package and of `tessera/build`. Changes of
           fact against the entries above:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §25.2, row "Heap and stack safety" ("stack protector"): the last
@@ -436,6 +459,7 @@ enum Section25SecurityAudit {
             `tarboot/soc/build.sh` and `libtessera/Tests/embedded.sh`), so the
             conformance guest and tarboot's SoC stage run without it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.2.1 and §25.4: `KernelProtectedData` is still constructed only
@@ -460,6 +484,7 @@ enum Section25SecurityAudit {
             LD-137), which a `ProcessLaunchMachine` conformer would call; no
             conformer in a kernel composition does yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.4, the decisions: `deadlineSchedulingPermitted`,
@@ -473,6 +498,7 @@ enum Section25SecurityAudit {
             entitlement is `process.hasPowerWakeGrant`
             (`tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:70`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.3 rule 3, the trust-store table, was not cited above: it is
@@ -489,6 +515,7 @@ enum Section25SecurityAudit {
             LD-146), which also refuses a revocation member that forgets a
             revocation (rule 4); no kernel image owns one yet.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.8 "without masking": `speculationSafeIndex` has a third user,
@@ -499,6 +526,7 @@ enum Section25SecurityAudit {
             `tarwin-security` calls it, as before. The three hosted speculation
             functions are still named only in `tarwin-arch-hosted`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §25.6 and §25.7, new in this reading. §25.7 has "Keys are
@@ -523,6 +551,7 @@ enum Section25SecurityAudit {
             (`libtessera/Sources/LibTesseraNative/Diagnostics.swift:43`). The
             specification gives them no way either: open question 25.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Everything else in the entries above was searched again and stands:
@@ -533,6 +562,7 @@ enum Section25SecurityAudit {
             is named outside that file only by `ExecutableMappings.swift` and
             `Trust.swift` of the same module.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Re-read clause by clause, caller by caller, at 10377 (sources only:
@@ -541,6 +571,7 @@ enum Section25SecurityAudit {
           `conformance/`). The status stays Partial. What changed since 3633,
           what stands, and what is new:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §25.8, changed: the statement of 3633 above that "no boot path
@@ -587,6 +618,7 @@ enum Section25SecurityAudit {
                outside their package. The rv64 kernel therefore comes up on
                any core.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.8, stands: "Process to process: indirect-branch prediction
@@ -610,6 +642,7 @@ enum Section25SecurityAudit {
             `ProtectedRecordTables.swift`, `ProtectedRecords.swift`), none
             outside `tarwin-security`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.2 and §25.2.1, stands with moved evidence: `KernelProtectedData`
@@ -635,6 +668,7 @@ enum Section25SecurityAudit {
             one of them, and `installKernelStackGuard` is named only by
             `tarwin-security/stack-protector/StackProtectorRuntime.swift`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Corrected: older text of this entry (the fold of LD-127) says the
@@ -649,6 +683,7 @@ enum Section25SecurityAudit {
             Loader.swift:128`) and `HostedCodeSigning` (`CodeSigning.swift:13`)
             are constructed by no source.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.3: rule 1 to 3's decision `signerPermitted`
@@ -666,6 +701,7 @@ enum Section25SecurityAudit {
             table; the hosted kernel's one debug key is the "Developer |
             Images on devices in developer mode" row at most.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.4, changed in three ways, none of which closes a gap:
@@ -718,6 +754,7 @@ enum Section25SecurityAudit {
             files; the enforcing packages test the bit themselves. Gaps (1) to
             (3) of the entry read at 2494 stand.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.4, new findings in the hosted kernel (the one composition where
@@ -750,6 +787,7 @@ enum Section25SecurityAudit {
                further entitlements of their own") covers it since the hosted
                kernel plays the launcher.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.4, `tessera.hypervisor`: `admitGuest` takes the answer as two
@@ -758,6 +796,7 @@ enum Section25SecurityAudit {
             a process; with no `Hypervisor` resource created at boot (the
             section 9 entry) both are unreachable.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.5 to §25.7, stands: the bootloader sets the boot information's
@@ -776,6 +815,7 @@ enum Section25SecurityAudit {
             keys, attestation or sealing and the object layer no key kind (open
             question 25 stands).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §25.1 and §25.9: no user or group identity and no superuser is
@@ -783,6 +823,7 @@ enum Section25SecurityAudit {
             §25.1 rule 1 requires; §25.9's sandbox is the resource set, whose
             state the section 9 entry of 10344 holds.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Run for this entry (`nice -n 10 swift test -j 2 --filter
@@ -793,6 +834,7 @@ enum Section25SecurityAudit {
             here is 6.2, and the x64 admission needs a host processor), the
             hosted kernel's suites.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 11421 (SE-063, the change of 11393; read, tests not run),
@@ -808,6 +850,7 @@ enum Section25SecurityAudit {
           is host tests and the Embedded Swift compile, not a target. Status
           unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (FZ-033 and the rv64 probe, the changes of 12043 and
@@ -832,6 +875,7 @@ enum Section25SecurityAudit {
           packed 512-byte tag-image round trip through real tagged-memory
           translations, but changes no kernel composition.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12537 (the change of 12468; `PageTableEntryValidationTests`
@@ -849,6 +893,7 @@ enum Section25SecurityAudit {
           protected-data composition and the target evidence gaps of the section
           stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12750 (SE-065, the change of 12736; `KernelProtectedPageTableTests`
@@ -866,6 +911,7 @@ enum Section25SecurityAudit {
           gate and no target or kernel composition evidence exists. The earlier
           protected-data composition gaps stand; the status stays Partial.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13079 (FZ-038, the change of 13078; read, not run), §25.3
@@ -881,6 +927,7 @@ enum Section25SecurityAudit {
           it was not run here, it exercises package state machines rather than a
           target kernel, and it does not close the signed-code composition gaps.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13243 (SE-066, the change of 13243; read, tests not run),
@@ -899,6 +946,7 @@ enum Section25SecurityAudit {
           composition creates resources through it and no consumer resolves a
           resource object before handles exist. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (SE-068, the change of 14773; read, tests not run),
@@ -917,6 +965,7 @@ enum Section25SecurityAudit {
           kernel composition uses the gate to initialize a table page. The
           protected-data composition gap stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15123 (LD-155, the change of 14681; read, tests not run),
@@ -938,6 +987,7 @@ enum Section25SecurityAudit {
           reads or attests the byte in a linked boot, and the signer/attestation
           composition gaps stand. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

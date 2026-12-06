@@ -17,13 +17,13 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        The page adds no implementation evidence and does not relax the release-blocked status of Tarwin. It also does not make the markdown originals disposable: they remain canonical until the DocKit pipeline renders the converted tree end-to-end.
+        The page adds no implementation evidence and does not relax the release-blocked status of Tarwin. It also does not by itself authorise deletion of the markdown originals: their removal is a separate tree-wide migration outside the validation and package-owned documentation shards.
         """#)
 
         DocText("Transformation contract").docHeading(1).tocID("transformation-contract")
 
         DocText(#"""
-        Each converted source follows the same line-preserving transformation. The first markdown heading becomes the DocKit page title. Every lower-level markdown heading outside a fenced code block becomes a typed DocKit heading with a stable table-of-contents anchor. Every remaining nonblank source line is carried in the same order inside the page's `DocMarkdown` blocks, exactly as written, including tables, inline links, command blocks, bullets, indentation, version strings, evidence caveats and limitation statements. Blank lines are markdown spacing rather than content; the audit compares the ordered nonblank lines.
+        Each converted source follows the same line-preserving transformation. The first markdown heading becomes the DocKit page title. Every lower-level markdown heading outside a fenced code block becomes a typed DocKit heading with a stable table-of-contents anchor. Heading depth is preserved relative to that page title in DocKit's section numbering: a source level-two heading is `docHeading(1)`, a source level-three heading is `docHeading(2)`, and so on. Every remaining nonblank source line is carried in the same order inside the page's `DocMarkdown` blocks, exactly as written, including tables, inline links, command blocks, bullets, indentation, version strings, evidence caveats and limitation statements. The source sequence is contiguous within the page: conversion or integration prose may follow the complete conversion, never interleave with it. Blank lines are markdown spacing rather than content; the audit compares the ordered nonblank lines.
         """#)
 
         DocText(#"""
@@ -37,11 +37,17 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains thirty-nine source/page pairs carrying 6,314 ordered nonblank source lines and eighty-nine typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-2 contract, including positional rows, execution identity uniqueness, reference-ISA logical-CPU population evidence and the `unique-execution-required` performance definition rows exactly as the source specifies.
+        At this ledger revision the operator conversion set contains thirty-nine source/page pairs carrying 6,359 ordered nonheading content lines, thirty-nine first headings represented exactly as page titles and eighty-nine typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-2 contract, including positional rows, execution identity uniqueness, reference-ISA logical-CPU population evidence and the `unique-execution-required` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
         These counts are audit facts rather than caps. When a source gains or loses a line or heading, the source edit and the DocKit conversion move in the same request and this map moves with them. A source that no longer satisfies the line-preserving invariant is not converted for the purposes of the central ledger, even if a page with similar subject matter exists.
+        """#)
+
+        DocText("End-to-end render gate").docHeading(1).tocID("end-to-end-render-gate")
+
+        DocText(#"""
+        At this ledger revision the strict DocKit extraction and render pipeline has processed the complete `tessera-packages/tarwin/documentation` tree end-to-end: 3,362 page units, including every converted operator page and every decision-row page, rendered with zero diagnostics. The pipeline precondition for retiring markdown originals is therefore no longer blocked by these conversions. The originals still remain in the tree because deleting them is a coordinated migration across package ownership boundaries, not because any line in this conversion set is missing or because the render pipeline rejects the tree.
         """#)
 
         DocText("Source-pair map").docHeading(1).tocID("source-pair-map")
@@ -87,7 +93,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `packaging/README.md` — 869 carried lines, 23 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
+        `packaging/README.md` — 897 carried lines, 23 typed headings, page `tarwin/release-packaging`, `package-owned/ReleasePackaging.swift`.
         """#)
 
         DocText(#"""
@@ -95,7 +101,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarboot/uefi/README.md` — 173 carried lines, page `tarwin/boot/uefi-chain-operator-contract`, `package-owned/UEFIChainOperatorContract.swift`.
+        `tarboot/uefi/README.md` — 178 carried lines, page `tarwin/boot/uefi-chain-operator-contract`, `package-owned/UEFIChainOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -111,7 +117,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-panic/README.md` — 518 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
+        `tarwin-panic/README.md` — 528 carried lines, 6 typed headings, page `tarwin/panic/operator-contract`, `package-owned/PanicRecoveryOperatorContract.swift`.
         """#)
 
         DocText(#"""
@@ -123,7 +129,7 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarboot/tests/FirmwareProbe/README.md` — 382 carried lines, 9 typed headings, page `tarwin/validation/uefi-firmware-interop`, `package-owned/FirmwareProbeValidation.swift`.
+        `tarboot/tests/FirmwareProbe/README.md` — 384 carried lines, 9 typed headings, page `tarwin/validation/uefi-firmware-interop`, `package-owned/FirmwareProbeValidation.swift`.
         """#)
 
         DocText(#"""

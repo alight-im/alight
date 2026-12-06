@@ -93,4 +93,30 @@ public enum SoftRebootTrampolineEntryControl {
   public static func rv64Neutral(senvcfg: UInt64) -> Bool {
     senvcfg & 0xc == 0
   }
+
+  /// Whether the sampled non-argument integer registers are neutral.
+  ///
+  /// The reserved trampolines zero every integer register they can before
+  /// the final branch. A sample therefore contains only registers which must
+  /// be zero at the entered kernel's first instruction: it excludes the
+  /// architecture's entry arguments and the one register indispensable to
+  /// the indirect branch itself. Samples are padded with zeroes to 32 words,
+  /// which keeps this predicate allocation-free and identical on the three
+  /// reference ISAs even though their register counts differ.
+  ///
+  /// The probe orders are:
+  ///
+  /// - aarch64: `sp`, then x1 through x15 and x17 through x30; x0 is the
+  ///   block argument and x16 is the branch register.
+  /// - x64: `rbx`, `rcx`, `rdx`, `rsi`, `rbp`, `rsp` and r8 through r15;
+  ///   `rdi` is the block argument and `rax` is the branch register.
+  /// - rv64: `ra`, `sp`, `gp`, `tp`, t0 and t1, a2 through a7, s0 through
+  ///   s11, and t3 through t6; a0 and a1 are the hart and block arguments
+  ///   and t2 is the branch register.
+  public static func integerRegisterResidueNeutral(
+    _ words: borrowing InlineArray<32, UInt64>
+  ) -> Bool {
+    for index in words.indices where words[index] != 0 { return false }
+    return true
+  }
 }

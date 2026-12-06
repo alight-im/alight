@@ -77,11 +77,13 @@ func busyWait(nanoseconds wait: UInt64) {
   func entryStateValid(block: UInt64, images: UnsafeBufferPointer<Range<UInt64>>,
     readsBack: (Range<UInt64>) -> Bool
   ) -> Bool {
-    // In addition to the architectural entry state, the security state the
-    // old kernel owned must be neutral: SCTLR_EL2's BTI and pointer-
-    // authentication enables, composition BT0/EPAN and MTE controls, PAN,
-    // TCO, every PAC key word, inherited stack-pointer state and both GCS
-    // controls where implemented (the boot code records zeroes when they are not).
+    // In addition to the architectural entry state, the security state and
+    // integer-register hygiene the old kernel owned must be neutral. x16 is
+    // excluded as the trampoline's indispensable branch register; every other
+    // non-argument register is sampled.
+    var residue = InlineArray<32, UInt64>(repeating: 0)
+    residue[0] = probe_evidence(20)  // sp
+    for index in 0..<29 { residue[index + 1] = probe_evidence(UInt64(21 + index)) }
     return aarch64KernelEntryStateValid(
       evidence: AArch64KernelEntryEvidence(
         currentEL: probe_evidence(0), sctlrEL2: probe_evidence(1), daif: probe_evidence(2),
@@ -90,7 +92,7 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64Neutral(
         sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
         gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
-      && probe_evidence(20) == 0
+      && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
         apiaLow: probe_evidence(8), apiaHigh: probe_evidence(9),
         apibLow: probe_evidence(10), apibHigh: probe_evidence(11),
@@ -200,7 +202,11 @@ func busyWait(nanoseconds wait: UInt64) {
   func entryStateValid(block: UInt64, images: UnsafeBufferPointer<Range<UInt64>>,
     readsBack: (Range<UInt64>) -> Bool
   ) -> Bool {
-    x64KernelEntryStateValid(
+    // rax is the trampoline's branch-register residue and rdi is the block
+    // argument; every other non-argument integer register must be zero.
+    var residue = InlineArray<32, UInt64>(repeating: 0)
+    for index in 0..<14 { residue[index] = probe_evidence(UInt64(7 + index)) }
+    return x64KernelEntryStateValid(
       evidence: X64KernelEntryEvidence(
         cr0: probe_evidence(1), cr3: probe_evidence(2), cr4: probe_evidence(3),
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
@@ -210,6 +216,7 @@ func busyWait(nanoseconds wait: UInt64) {
       // PGE are the security and translation-caching state the trampoline
       // clears.
       && SoftRebootTrampolineEntryControl.x64Neutral(cr4: probe_evidence(3))
+      && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }
 
@@ -271,7 +278,12 @@ func busyWait(nanoseconds wait: UInt64) {
   func entryStateValid(block: UInt64, images: UnsafeBufferPointer<Range<UInt64>>,
     readsBack: (Range<UInt64>) -> Bool
   ) -> Bool {
-    rv64KernelEntryStateValid(
+    // t2 is the trampoline's branch-register residue while a0 and a1 are
+    // the architectural hart and block arguments; every other non-argument
+    // integer register must be zero.
+    var residue = InlineArray<32, UInt64>(repeating: 0)
+    for index in 0..<28 { residue[index] = probe_evidence(UInt64(5 + index)) }
+    return rv64KernelEntryStateValid(
       RV64KernelEntryEvidence(
         privilege: .supervisor, satp: probe_evidence(2), sstatus: probe_evidence(3),
         a0: probe_evidence(0), a1: probe_evidence(1), bootHartID: state(.bootProcessor),
@@ -279,6 +291,7 @@ func busyWait(nanoseconds wait: UInt64) {
       // senvcfg bits 3 (SSE) and 2 (LPE) are the shadow-stack and landing-
       // pad enables the reserved trampoline must leave clear.
       && SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: probe_evidence(4))
+      && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }
 #endif

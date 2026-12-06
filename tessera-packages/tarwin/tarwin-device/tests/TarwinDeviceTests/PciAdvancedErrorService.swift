@@ -262,3 +262,170 @@ final class PciAdvancedErrorServiceTests: XCTestCase {
       .malformedStatus(offset: 0x104, rawValue: 1))
   }
 }
+
+private func makeService(
+  _ machine: AerConfigMachine
+) -> PciAdvancedErrorService<AerAccess> {
+  PciAdvancedErrorService(access: AerAccess(machine: machine), facts: aerFacts())!
+}
+
+final class PciAdvancedErrorServiceCompositionTests: XCTestCase {
+  func testInterruptDeliversExactNonfatalEventBeforeRecoveryAndAcknowledgesSample() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    let timeout = PciUncorrectableErrors.completionTimeout.rawValue
+    let correctable = PciCorrectableErrors.badTlp.rawValue
+    machine.set32(0x104, timeout)
+    machine.set32(0x110, correctable)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch.effects.count, 2)
+    guard case .deliverEvent(let event) = batch.effects[0] else {
+      return XCTFail("the exact error event was not delivered first")
+    }
+    XCTAssertEqual(event.correctable, .badTlp)
+    XCTAssertEqual(event.nonfatalUncorrectable, .completionTimeout)
+    XCTAssertTrue(event.fatalUncorrectable.isEmpty)
+    XCTAssertEqual(batch.effects[1], .requestDriverRecovery)
+    XCTAssertFalse(batch.acknowledgementPending)
+    XCTAssertEqual(machine.writes.map(\.offset), [0x104, 0x110])
+    XCTAssertEqual(machine.writes.map(\.value), [timeout, correctable])
+    XCTAssertEqual(machine.read32(0x104)!, 0)
+    XCTAssertEqual(machine.read32(0x110)!, 0)
+  }
+
+  func testCorrectableOnlyEventIsDeliveredWithoutRecoveryOrRestart() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x110, PciCorrectableErrors.replayTimerTimeout.rawValue)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch.effects.count, 1)
+    guard case .deliverEvent(let event) = batch.effects[0] else {
+      return XCTFail("correctable status did not produce its informational event")
+    }
+    XCTAssertEqual(event.correctable, .replayTimerTimeout)
+    XCTAssertTrue(event.nonfatalUncorrectable.isEmpty)
+    XCTAssertTrue(event.fatalUncorrectable.isEmpty)
+  }
+
+  func testEmptyStatusIsQuiescentAndWritesNoAcknowledgement() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    var service = makeService(machine)
+    machine.writes.removeAll()
+
+    XCTAssertEqual(service.interrupt(), .quiescent)
+    XCTAssertTrue(machine.writes.isEmpty)
+  }
+
+  func testFatalSeverityDeliversEventThenRestartWithoutRecovery() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    let fatalBit = PciUncorrectableErrors.dataLinkProtocol.rawValue
+    let nonfatalBit = PciUncorrectableErrors.unexpectedCompletion.rawValue
+    machine.set32(0x104, fatalBit | nonfatalBit)
+    machine.set32(0x10c, fatalBit)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch.effects.count, 2)
+    guard case .deliverEvent(let event) = batch.effects[0] else {
+      return XCTFail("fatal sample did not deliver its exact event first")
+    }
+    XCTAssertEqual(event.fatalUncorrectable, .dataLinkProtocol)
+    XCTAssertEqual(event.nonfatalUncorrectable, .unexpectedCompletion)
+    XCTAssertEqual(batch.effects[1], .restartDriver)
+    XCTAssertFalse(batch.effects.contains(.requestDriverRecovery))
+  }
+
+  func testMaskedStatusIsAcknowledgedWithoutDriverEvidence() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    let bit = PciUncorrectableErrors.ecrc.rawValue
+    let correctable = PciCorrectableErrors.replayTimerTimeout.rawValue
+    machine.set32(0x104, bit)
+    machine.set32(0x108, bit)
+    machine.set32(0x110, correctable)
+    machine.set32(0x114, correctable)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch, .quiescent)
+    XCTAssertEqual(machine.writes.map(\.offset), [0x104, 0x110])
+    XCTAssertEqual(machine.read32(0x104)!, 0)
+    XCTAssertEqual(machine.read32(0x110)!, 0)
+  }
+
+  func testUncertainAcknowledgementDoesNotDuplicateEventWhenRetried() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    let bit = PciUncorrectableErrors.completionTimeout.rawValue
+    machine.set32(0x104, bit)
+    machine.keepUncorrectableBits = true
+    var service = makeService(machine)
+
+    let first = service.interrupt()
+    XCTAssertEqual(first.effects.count, 2)
+    XCTAssertTrue(first.acknowledgementPending)
+    machine.keepUncorrectableBits = false
+    let second = service.poll()
+    XCTAssertEqual(second, .quiescent)
+    XCTAssertEqual(machine.writes.filter { $0.offset == 0x104 }.map(\.value), [bit, bit])
+    XCTAssertFalse(service.acknowledgementPending)
+  }
+
+  func testMalformedSampleFailsServiceExactlyOnceWithoutAcknowledgement() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x110, 1 << 1)
+    var service = makeService(machine)
+
+    let first = service.interrupt()
+    XCTAssertEqual(
+      first.effects,
+      [.serviceFailed(.malformedSampleRegister(offset: 0x110, rawValue: 1 << 1))])
+    XCTAssertTrue(machine.writes.isEmpty)
+    XCTAssertEqual(service.interrupt(), .quiescent)
+  }
+
+  func testAcknowledgementFaultFollowsValidErrorEffectsAndIsTerminal() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    let bit = PciUncorrectableErrors.completionTimeout.rawValue
+    machine.set32(0x104, bit)
+    machine.refusedWrites.insert(0x104)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch.effects.count, 3)
+    guard case .deliverEvent = batch.effects[0] else {
+      return XCTFail("valid sampled error was lost behind the service failure")
+    }
+    XCTAssertEqual(batch.effects[1], .requestDriverRecovery)
+    XCTAssertEqual(
+      batch.effects[2], .serviceFailed(.acknowledgementTransactionFault(offset: 0x104)))
+    XCTAssertEqual(service.interrupt(), .quiescent)
+  }
+
+  func testServiceUsesFixedRegisterWorkPerInterruptBesideUnrelatedConfigurationPopulation() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    // Populate unrelated configuration dwords. AER service must still read
+    // and write only the function's five fixed sample registers and the exact
+    // captured status registers, never scan configuration space.
+    for offset in stride(from: UInt32(0x200), through: 0xffc, by: 4) {
+      machine.set32(offset, UInt32(offset))
+    }
+    machine.set32(0x104, PciUncorrectableErrors.completionTimeout.rawValue)
+    var service = makeService(machine)
+    machine.reads.removeAll()
+    machine.writes.removeAll()
+
+    _ = service.interrupt()
+    XCTAssertEqual(machine.reads.filter { $0 >= 0x200 }, [])
+    XCTAssertTrue(machine.writes.allSatisfy { $0.offset < 0x200 })
+  }
+}

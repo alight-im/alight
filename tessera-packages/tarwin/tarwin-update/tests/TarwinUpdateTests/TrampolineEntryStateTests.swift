@@ -78,4 +78,16 @@ import Testing
     #expect(!SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration | 0x4))
     #expect(!SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: configuration | 0x8))
   }
+
+  /// Every sampled non-argument integer register is independently
+  /// observable: one surviving nonzero word makes trampoline entry unclean.
+  @Test func integerRegisterResidueIsExact() {
+    var words = InlineArray<32, UInt64>(repeating: 0)
+    #expect(SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(words))
+    for index in words.indices {
+      words[index] = 1
+      #expect(!SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(words))
+      words[index] = 0
+    }
+  }
 }

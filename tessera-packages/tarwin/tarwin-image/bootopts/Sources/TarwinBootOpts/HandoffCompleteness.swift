@@ -101,7 +101,7 @@ public struct KernelHandoffAdmission: Equatable, Sendable {
   }
 }
 
-private func handoffExtentValid(_ base: UInt64, _ length: UInt64) -> Bool {
+func handoffExtentValid(_ base: UInt64, _ length: UInt64) -> Bool {
   // Appendix A.1 entries use TarwinBoot's conservative representable-end
   // rule: the half-open end itself must fit in a UInt64.
   length != 0 && length <= UInt64.max - base
@@ -170,11 +170,18 @@ private func handoffFirmwareBackingKind(_ kind: UInt32, attributes: UInt32) -> B
 // these roots remain the separate format validators' proofs; ownership of
 // these prefixes is what the handoff itself can prove without dereferencing
 // an untrusted physical address.
-private let kernelHandoffRSDPBytes: UInt64 = 36
-private let kernelHandoffDeviceTreeHeaderBytes: UInt64 = 40
-private let kernelHandoffUEFISystemTableBytes: UInt64 = 120
+/// Bytes of the ACPI root system-description pointer whose ownership and
+/// readability the handoff validator proves. The table's variable-length
+/// contents remain firmware data after this fixed structural prefix.
+public let kernelHandoffRSDPBytes: UInt64 = 36
+/// Bytes of the fixed device-tree header whose ownership and readability the
+/// handoff validator proves before the kernel parses the complete structure.
+public let kernelHandoffDeviceTreeHeaderBytes: UInt64 = 40
+/// Bytes of the fixed UEFI system-table prefix whose ownership and
+/// readability the handoff validator proves before any runtime-table use.
+public let kernelHandoffUEFISystemTableBytes: UInt64 = 120
 
-private func handoffFramebufferBytes(_ info: BootInfo) -> UInt64? {
+func handoffFramebufferBytes(_ info: BootInfo) -> UInt64? {
   if info.framebuffer == 0 {
     return info.width == 0 && info.height == 0 && info.stride == 0 && info.format == 0 ? 0 : nil
   }

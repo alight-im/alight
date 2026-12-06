@@ -28,7 +28,7 @@ enum SpeculationExecutionProbeValidation {
         the processor's own, and an emulated CPU has neither.
         """#)
 
-        DocText("What runs").docHeading(2).tocID("what-runs")
+        DocText("What runs").docHeading(1).tocID("what-runs")
 
         DocMarkdown(#"""
         The guest links the real `TarwinSecurity` module, compiled freestanding
@@ -69,7 +69,7 @@ enum SpeculationExecutionProbeValidation {
         `FAIL suite case` and the run fails.
         """#)
 
-        DocText("Limits").docHeading(2).tocID("limits")
+        DocText("Limits").docHeading(1).tocID("limits")
 
         DocMarkdown(#"""
         - One CPU model per run: the host's. The suite is "per CPU model", so every

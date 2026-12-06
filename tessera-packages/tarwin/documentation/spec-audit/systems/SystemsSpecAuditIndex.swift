@@ -21,7 +21,7 @@ enum SystemsSpecAuditIndex {
         """#)
 
         DocText(#"""
-        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata (`mechanism`, `partial` or `gap`), and the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
+        A refresh of this shard is complete only when every nonblank transformed ledger line equals the corresponding payload line exactly and in order for all seventeen pages, and every page parses as Swift. The leading status node of every audit page carries machine-readable `audit-status` metadata (`mechanism`, `partial` or `gap`), the fidelity note carries `audit-source-path` and `audit-source-lines` metadata matching the visible provenance, and every bullet payload node carries `audit-list-level` metadata recording its zero-based markdown nesting depth. Renderers may ignore those attributes; auditors can use them to detect drift without reparsing prose or inferring list structure after whitespace normalisation. This contract is deliberately mechanical so later audit folds can be checked without reinterpreting the evidence ledger.
         """#)
 
         DocText(#"""
@@ -36,7 +36,7 @@ enum SystemsSpecAuditIndex {
         """#)
 
         DocText(#"""
-        Within each page every source bullet starts a payload node in source scan order. A top-level `•` node begins one audit ledger entry; nested `◦` and `▪` nodes are the evidence rows nested beneath it. When a parent bullet resumes after nested rows, that continuation block is a separate node so list ownership remains exact. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
+        Within each page every source bullet starts a payload node in source scan order. A top-level `•` node begins one audit ledger entry; nested `◦` and `▪` nodes are the evidence rows nested beneath it. Each of those bullet nodes carries `audit-list-level` metadata with values `0`, `1` or `2` respectively. When a parent bullet resumes after nested rows, that continuation block is a separate node without list-level metadata so list ownership remains exact. A `Gap` statement remains unresolved unless the same or a later ledger entry explicitly records its closure or supersedes the earlier assessment.
         """#)
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")

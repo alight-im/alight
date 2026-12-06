@@ -7,7 +7,7 @@ import DocKit
 enum FoundationSpecAuditIndex {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        This index covers the foundation sections of the rolling specification audit: implementation rules and terminology, architecture, hardware admission, boot and image loading, the Swift kernel profile, objects and system calls, processes and scheduling, memory, synchronisation, inter-process communication, time, interrupts, exceptions and traps. Each page preserves the source ledger entry order, hard-wrapped evidence lines, list nesting, mechanism or partial-mechanism status, evidence citations and every unresolved gap.
+        This index covers the foundation sections of the rolling specification audit: implementation rules and terminology, architecture, hardware admission, boot and image loading, the Swift kernel profile, objects and system calls, processes and scheduling, memory, synchronisation, inter-process communication, time, interrupts, exceptions and traps. Each page preserves the source ledger entry order, hard-wrapped evidence lines, list nesting, mechanism or partial-mechanism status, evidence citations and every unresolved gap. The eighteen section catalogue entries below are validated DocKit links whose visible text retains the exact section title, status and canonical path.
         """#)
 
         DocText("Conversion contract").docHeading(1).tocID("conversion-contract")
@@ -40,77 +40,95 @@ enum FoundationSpecAuditIndex {
 
         DocText("Audit pages").docHeading(1).tocID("audit-pages")
 
-        DocText(#"""
-        §1 Status, scope and rules for implementers — Partial. DocKit path `tarwin/spec-audit/foundation/01-status-scope-and-rules`.
-        """#)
+        DocLink(
+            title: "§1 Status, scope and rules for implementers — Partial. DocKit path `tarwin/spec-audit/foundation/01-status-scope-and-rules`.",
+            destination: "doc:tarwin/spec-audit/foundation/01-status-scope-and-rules"
+        )
 
-        DocText(#"""
-        §2 Terminology — Informative. DocKit path `tarwin/spec-audit/foundation/02-terminology`.
-        """#)
+        DocLink(
+            title: "§2 Terminology — Informative. DocKit path `tarwin/spec-audit/foundation/02-terminology`.",
+            destination: "doc:tarwin/spec-audit/foundation/02-terminology"
+        )
 
-        DocText(#"""
-        §3 Goals, non-goals and related work — Informative. DocKit path `tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work`.
-        """#)
+        DocLink(
+            title: "§3 Goals, non-goals and related work — Informative. DocKit path `tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work`.",
+            destination: "doc:tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work"
+        )
 
-        DocText(#"""
-        §4 Architecture — Mechanism. DocKit path `tarwin/spec-audit/foundation/04-architecture`.
-        """#)
+        DocLink(
+            title: "§4 Architecture — Mechanism. DocKit path `tarwin/spec-audit/foundation/04-architecture`.",
+            destination: "doc:tarwin/spec-audit/foundation/04-architecture"
+        )
 
-        DocText(#"""
-        §5 Hardware requirements — Partial. DocKit path `tarwin/spec-audit/foundation/05-hardware-requirements`.
-        """#)
+        DocLink(
+            title: "§5 Hardware requirements — Partial. DocKit path `tarwin/spec-audit/foundation/05-hardware-requirements`.",
+            destination: "doc:tarwin/spec-audit/foundation/05-hardware-requirements"
+        )
 
-        DocText(#"""
-        §6 Boot — Partial. DocKit path `tarwin/spec-audit/foundation/06-boot`.
-        """#)
+        DocLink(
+            title: "§6 Boot — Partial. DocKit path `tarwin/spec-audit/foundation/06-boot`.",
+            destination: "doc:tarwin/spec-audit/foundation/06-boot"
+        )
 
-        DocText(#"""
-        §7 Images and the loader — Mechanism. DocKit path `tarwin/spec-audit/foundation/07-images-and-the-loader`.
-        """#)
+        DocLink(
+            title: "§7 Images and the loader — Mechanism. DocKit path `tarwin/spec-audit/foundation/07-images-and-the-loader`.",
+            destination: "doc:tarwin/spec-audit/foundation/07-images-and-the-loader"
+        )
 
-        DocText(#"""
-        §8 The Swift kernel profile — Partial. DocKit path `tarwin/spec-audit/foundation/08-the-swift-kernel-profile`.
-        """#)
+        DocLink(
+            title: "§8 The Swift kernel profile — Partial. DocKit path `tarwin/spec-audit/foundation/08-the-swift-kernel-profile`.",
+            destination: "doc:tarwin/spec-audit/foundation/08-the-swift-kernel-profile"
+        )
 
-        DocText(#"""
-        §9 Objects, handles and rights — Mechanism. DocKit path `tarwin/spec-audit/foundation/09-objects-handles-and-rights`.
-        """#)
+        DocLink(
+            title: "§9 Objects, handles and rights — Mechanism. DocKit path `tarwin/spec-audit/foundation/09-objects-handles-and-rights`.",
+            destination: "doc:tarwin/spec-audit/foundation/09-objects-handles-and-rights"
+        )
 
-        DocText(#"""
-        §10 System calls — Mechanism. DocKit path `tarwin/spec-audit/foundation/10-system-calls`.
-        """#)
+        DocLink(
+            title: "§10 System calls — Mechanism. DocKit path `tarwin/spec-audit/foundation/10-system-calls`.",
+            destination: "doc:tarwin/spec-audit/foundation/10-system-calls"
+        )
 
-        DocText(#"""
-        §11 Processes, jobs and threads — Mechanism. DocKit path `tarwin/spec-audit/foundation/11-processes-jobs-and-threads`.
-        """#)
+        DocLink(
+            title: "§11 Processes, jobs and threads — Mechanism. DocKit path `tarwin/spec-audit/foundation/11-processes-jobs-and-threads`.",
+            destination: "doc:tarwin/spec-audit/foundation/11-processes-jobs-and-threads"
+        )
 
-        DocText(#"""
-        §12 Scheduling — Mechanism. DocKit path `tarwin/spec-audit/foundation/12-scheduling`.
-        """#)
+        DocLink(
+            title: "§12 Scheduling — Mechanism. DocKit path `tarwin/spec-audit/foundation/12-scheduling`.",
+            destination: "doc:tarwin/spec-audit/foundation/12-scheduling"
+        )
 
-        DocText(#"""
-        §13 Virtual memory — Mechanism. DocKit path `tarwin/spec-audit/foundation/13-virtual-memory`.
-        """#)
+        DocLink(
+            title: "§13 Virtual memory — Mechanism. DocKit path `tarwin/spec-audit/foundation/13-virtual-memory`.",
+            destination: "doc:tarwin/spec-audit/foundation/13-virtual-memory"
+        )
 
-        DocText(#"""
-        §14 Kernel memory allocation — Partial. DocKit path `tarwin/spec-audit/foundation/14-kernel-memory-allocation`.
-        """#)
+        DocLink(
+            title: "§14 Kernel memory allocation — Partial. DocKit path `tarwin/spec-audit/foundation/14-kernel-memory-allocation`.",
+            destination: "doc:tarwin/spec-audit/foundation/14-kernel-memory-allocation"
+        )
 
-        DocText(#"""
-        §15 Synchronization — Mechanism. DocKit path `tarwin/spec-audit/foundation/15-synchronization`.
-        """#)
+        DocLink(
+            title: "§15 Synchronization — Mechanism. DocKit path `tarwin/spec-audit/foundation/15-synchronization`.",
+            destination: "doc:tarwin/spec-audit/foundation/15-synchronization"
+        )
 
-        DocText(#"""
-        §16 Inter-process communication — Mechanism. DocKit path `tarwin/spec-audit/foundation/16-inter-process-communication`.
-        """#)
+        DocLink(
+            title: "§16 Inter-process communication — Mechanism. DocKit path `tarwin/spec-audit/foundation/16-inter-process-communication`.",
+            destination: "doc:tarwin/spec-audit/foundation/16-inter-process-communication"
+        )
 
-        DocText(#"""
-        §17 Time and timers — Partial. DocKit path `tarwin/spec-audit/foundation/17-time-and-timers`.
-        """#)
+        DocLink(
+            title: "§17 Time and timers — Partial. DocKit path `tarwin/spec-audit/foundation/17-time-and-timers`.",
+            destination: "doc:tarwin/spec-audit/foundation/17-time-and-timers"
+        )
 
-        DocText(#"""
-        §18 Interrupts, exceptions and traps — Partial. DocKit path `tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps`.
-        """#)
+        DocLink(
+            title: "§18 Interrupts, exceptions and traps — Partial. DocKit path `tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps`.",
+            destination: "doc:tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps"
+        )
 
         DocText("Conversion verification").docHeading(1).tocID("conversion-verification")
 

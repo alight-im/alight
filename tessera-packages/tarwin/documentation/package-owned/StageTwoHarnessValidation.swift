@@ -76,7 +76,7 @@ enum StageTwoHarnessValidation {
         architecture variants before running untrusted guests.
         """#)
 
-        DocText("Guest-profile debug kernel").docHeading(3).tocID("guest-profile-debug-kernel")
+        DocText("Guest-profile debug kernel").docHeading(2).tocID("guest-profile-debug-kernel")
 
         DocMarkdown(#"""
         The protection diagnostics also trap WFI with no pending interrupt and a delegated
@@ -98,7 +98,7 @@ enum StageTwoHarnessValidation {
         bitmap. Only one CPU can walk the diagnostic root, and there are no DMA writers.
         """#)
 
-        DocText("Separately linked console workload").docHeading(4).tocID("separately-linked-console-workload")
+        DocText("Separately linked console workload").docHeading(3).tocID("separately-linked-console-workload")
 
         DocMarkdown(#"""
         Run `sh run.sh arm kernel`, `sh run.sh rv64 kernel` and `sh run.sh x64 kernel`.

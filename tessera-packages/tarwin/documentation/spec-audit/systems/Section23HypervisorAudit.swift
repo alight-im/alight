@@ -28,6 +28,7 @@ enum Section23HypervisorAudit {
           TVISA engine only; no hardware nested virtualization port ran. No status
           change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15879 (the change of 15824, HV-034; read, not run), §23.6.
@@ -48,6 +49,7 @@ enum Section23HypervisorAudit {
           booted hypervisor yet runs this engine through FEAT_NV2, VMCS
           shadowing, nested SVM or nested H. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15640; read, not run), §23.
@@ -57,6 +59,7 @@ enum Section23HypervisorAudit {
           `SystemExit.swift`), with the fuzz corpus recording the defect class
           (`conformance/fuzz/README.md`). Host tests only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13729 (the change of 13717, HV-033; `SVMExitFuzzTests` run
@@ -71,6 +74,7 @@ enum Section23HypervisorAudit {
           The `system-exit` defect `arm-malformed-esr-accepted` remains open. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13693 (the change of 13686, FZ-040; read, not run): the
@@ -84,6 +88,7 @@ enum Section23HypervisorAudit {
           (`conformance/fuzz/README.md:90`). This is negative conformance evidence,
           not a passed row. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13401, FZ-039; read, not run): the
@@ -98,6 +103,7 @@ enum Section23HypervisorAudit {
           is a failing-closed gap in implementation evidence, not a waiver. No
           status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §23.1: creation is refused without the entitlement or the resource
@@ -105,10 +111,12 @@ enum Section23HypervisorAudit {
           entitlement is read from the signed set at
           `tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:349`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §23.3 `dirtyLog`: bitmap `DirtyLog.swift`, ring `DirtyRing.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §23.6, read at 2456 ("on hardware with FEAT_NV2, VMCS shadowing or
@@ -131,6 +139,7 @@ enum Section23HypervisorAudit {
           composition has to build the capabilities from the CPU for that to be
           what happens.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §23.3: calls `tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:53`; all
@@ -140,6 +149,7 @@ enum Section23HypervisorAudit {
           `begin(_:interruptPending:)`, `Native.swift` `runIdleAwareCpu`, HV-023).
           No architecture run path calls it yet: the probes still use `runCpu`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
@@ -173,6 +183,7 @@ enum Section23HypervisorAudit {
           To verify: `VMXGuestCpu` on a VMX processor with a real guest; nothing has
           executed it outside host tests.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: nothing in `tarwin-hv` calls the x64 or rv64 guest-entry routines
@@ -187,6 +198,7 @@ enum Section23HypervisorAudit {
           TS-105), but no kernel composition forwards them to it yet;
           §23.8 targets are unmeasured.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 2620 (HV-026, VM-043, landed at 2605), §23.2 and §23.3 on x64:
@@ -209,6 +221,7 @@ enum Section23HypervisorAudit {
           (`tessera/build/tarwin-kernel/README.md:59`), and no linked kernel
           calls the hypervisor. SVM, aarch64 and rv64 have no such run.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • HV-028, §23.3 `getRegisters`/`setRegisters` on x64: sets 4 (extended
@@ -228,6 +241,7 @@ enum Section23HypervisorAudit {
           equivalent sets (system registers, GIC/AIA state, vector state), and SVM
           has no run path to capture from.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 2973, clause by clause, caller by caller. The kernel profile
@@ -240,6 +254,7 @@ enum Section23HypervisorAudit {
           `TarwinHV` as not compiling there, is out of date. The rest of the
           read found the following, each a Gap unless said otherwise.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §23.3, the calls. `VirtualMachineCalls`
@@ -257,6 +272,7 @@ enum Section23HypervisorAudit {
             composes them, so every hypervisor call from a process is refused as
             unknown.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.1 ("Creating virtual machines requires the entitlement
@@ -268,6 +284,7 @@ enum Section23HypervisorAudit {
             answer as booleans that only tests and the conformance guest
             (`conformance/guest/Sources/GuestCases/Limits.swift:424`) supply.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.1 ("Tarwin runs at EL2 with VHE on aarch64, in VMX root or SVM
@@ -282,6 +299,7 @@ enum Section23HypervisorAudit {
             `hedeleg` or `hideleg` (`tarwin-arch-rv64/Sources/TarwinArchRv64/GuestEntry.swift:33`
             leaves `hgatp` to its caller).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.2 ("One guest CPU, run by the thread that created it"):
@@ -293,6 +311,7 @@ enum Section23HypervisorAudit {
             §23.8's density target presumes. §24.2's "Up to the host's count" is
             tvmm's, not the kernel's.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3, the exits ("`Exit` reports one of: MMIO access … and canceled
@@ -312,6 +331,7 @@ enum Section23HypervisorAudit {
             `admitAssignment` (`Guest.swift:105`) have no caller outside the
             package and its tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3 ("VirtualMachine.dirtyLog(range) -> bitmap, or a dirty ring"):
@@ -319,6 +339,7 @@ enum Section23HypervisorAudit {
             (`MachineCalls.swift:92`, `:222`). The ring of decision HV-011
             (`DirtyRing.swift`) is reached by no call and by no run path.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3 ("VirtualCpu.getRegisters(set), setRegisters(set, values)"):
@@ -332,6 +353,7 @@ enum Section23HypervisorAudit {
             (incremental, using TRFS clones), restore, live migration between
             hosts") has to save. Open question 22.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.4 ("local APIC with APICv or AVIC posted interrupts", "TSC offset
@@ -342,6 +364,7 @@ enum Section23HypervisorAudit {
             (`GuestInterruptFile.swift`), the virtual timers and `GuestClock`
             have no caller outside the package and its tests.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.5 ("VirtualMachine.assignDevice(slot) // with the Hypervisor
@@ -350,6 +373,7 @@ enum Section23HypervisorAudit {
             translation, route posted interrupts, map isolated, enable); nothing
             in `tarwin-device` or an architecture package supplies them.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.7 ("Tarwin detects hypervisors and uses paravirtual devices
@@ -376,6 +400,7 @@ enum Section23HypervisorAudit {
             stands (no scheduler, lock, clock or watchdog code of Tarwin
             consumes a paravirtual record on the host or on a target).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §33 rule 5 ("The hypervisor API is a LibTessera domain and follows
@@ -390,6 +415,7 @@ enum Section23HypervisorAudit {
             question 22 (guest exceptions, dirty ring, further register sets)
             have no call for the domain to offer.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • §23.4 with §5.1 and §18.2 at 4354 (AH-047, folded at 4400; read,
@@ -409,6 +435,7 @@ enum Section23HypervisorAudit {
           posted interrupts" step of `Assignment.swift` are still not run
           against it, and the gaps of §23.4 and §23.5 above stand as written.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 5259 (the change of 5206; read, tests not run; it records
@@ -431,6 +458,7 @@ enum Section23HypervisorAudit {
           by nothing, so what the entries above record of §23.5 stands, with
           the model that closure would drive now present.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 6370 (AH-055 and AH-056, the change of 6289; read,
@@ -456,6 +484,7 @@ enum Section23HypervisorAudit {
           reports available to the guest"). The entry above stands, with a
           machine the missing code could be tested on.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 6700, clause by clause, caller by caller (last re-read at
@@ -465,6 +494,7 @@ enum Section23HypervisorAudit {
           The section's status does not change: the mechanisms are in
           `tarwin-hv`, and no kernel runs a guest.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Closed since 2973, a correction of the entries above: the
@@ -476,6 +506,7 @@ enum Section23HypervisorAudit {
             source of the kernel composition imports either, so the link keeps
             none of it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Closed in part, the first of the Gaps above ("nothing in
@@ -493,6 +524,7 @@ enum Section23HypervisorAudit {
             (no symbol of `tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S`
             enters a guest).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3, the calls. Gap, stands. The conformers of
@@ -511,6 +543,7 @@ enum Section23HypervisorAudit {
             (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:151` to
             `:161`) are refused as unknown by every kernel that boots.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3 ("CPU feature set"), new since 2973: on x64 the create
@@ -523,6 +556,7 @@ enum Section23HypervisorAudit {
             shown whatever the run path of that architecture will pass through,
             and there is no such run path to say what that is.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.1 ("requires the entitlement `tessera.hypervisor` ... or the
@@ -535,6 +569,7 @@ enum Section23HypervisorAudit {
             (`conformance/guest/Sources/GuestCases/Limits.swift:558`, `:563`,
             `:572`), which passes the permission as a constant.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.1 ("EL2 with VHE", "VMX root or SVM host mode", "HS-mode").
@@ -548,6 +583,7 @@ enum Section23HypervisorAudit {
             (`tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:1878`), and
             nothing writes `hgatp`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3, the exits. Stands: `.reset` is produced by nothing
@@ -560,6 +596,7 @@ enum Section23HypervisorAudit {
             exception the VMM asked to see" has no way to be asked (open
             question 22).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.3 `dirtyLog`, §23.4 and §23.5. Stand: `DirtyRing`,
@@ -574,6 +611,7 @@ enum Section23HypervisorAudit {
             direct-injection, confidential and nested models (entries of 4354,
             5259 and 6370 above) still named only inside `tarwin-arch-hosted`.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.7. Gap, stands: `HypervisorPresence`, `ParavirtualClock`,
@@ -583,6 +621,7 @@ enum Section23HypervisorAudit {
             and its tests. No kernel that boots under QEMU or tvmm asks whether
             it is a guest.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §35 `TARWIN-H0001`, new since 2973: the report of a hypervisor
@@ -592,6 +631,7 @@ enum Section23HypervisorAudit {
             `:82`). `TarwinObserveSites` is imported by its tests only, so no
             refusal of §23.6 is reported by a kernel.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §33 rule 5. Gap, stands: tvmm still reaches the calls through
@@ -600,6 +640,7 @@ enum Section23HypervisorAudit {
             `tvmm/Sources/TVMMLinux/HostMachine.swift:212`), not through
             LibTessera's hypervisor domain.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §23.8 ("MMIO exit round trip to the VMM and back | ≤ 2 µs",
@@ -629,6 +670,7 @@ enum Section23HypervisorAudit {
             guest CPU-bound performance, and SVM, aarch64 and rv64 have no
             measurement of any kind.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, new (§8.1 rule 2): `TarwinHV` does not compile with
@@ -637,6 +679,7 @@ enum Section23HypervisorAudit {
             section 8 has the entry. The statement of the entry of 2973 that
             `check-profile.sh` passes is of 2916.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9598 (HV-031, the change of 9537; read,
@@ -653,12 +696,14 @@ enum Section23HypervisorAudit {
           nothing of NMI blocking, INIT or the records' alignment, so the row
           is where each is chosen, as §1.4 rule 1 asks.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Finding, the fuzz harness's owner's to fix: the harness still
             treats the four as open, so its test fails on main; section 34
             has the entry of this sequence.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 12129 (the change of 12102; read, tests not run), §23.4's
@@ -673,6 +718,7 @@ enum Section23HypervisorAudit {
           and the guest-capability composition gaps of §23 stand; no target
           hypervisor run used the scaling here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13119 (HV-032, the change of 13117; read, tests not run),
@@ -688,6 +734,7 @@ enum Section23HypervisorAudit {
           nested translation, posted-interrupt and MMIO isolation requirements
           remain unproven end to end.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

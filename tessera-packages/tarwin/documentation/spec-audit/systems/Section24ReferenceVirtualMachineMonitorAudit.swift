@@ -31,6 +31,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           ownership exactly once. This is host device-model mechanism; no machine
           wiring or live guest service uses it yet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 16161 (the changes of 15948, 16119, 16144 and 16161; read, not
@@ -43,6 +44,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           host-resource-free boundary. These are model/wire mechanisms; no migration or
           physical passthrough acceptance changed. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15783 (the change of 15731; read, not run), §24.2 and
@@ -61,6 +63,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           device-model mechanisms; no machine wiring or live guest service uses
           them yet. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15710 (the change of 15681; read, not run). The tvgpu
@@ -70,6 +73,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           as the contract states (`drivers/tvgpu/Sources/TvGpuGuest/MachineDevice.swift`).
           Host tests and the embedded check. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15580 (the change of 15571; read, not run), §24.2. The tvmm
@@ -77,6 +81,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (`tvmm/devices/Sources/TVMMDevices/Block.swift`). Host-tested
           device-model composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15557 (the change of 15554; read, not run), §24.2. tvmm's
@@ -84,6 +89,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (`tvmm/devices/Sources/TVMMDevices/Input.swift`). Host-tested
           device-model composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15526 (the changes of 15447 and 15516; read, not run),
@@ -95,6 +101,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           scatter/gather core (`Network.swift`, `ScatterGather.swift`).
           Host-tested device-model composition. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15432 (the changes of 15369 and 15397; read, not run),
@@ -109,6 +116,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           mechanism, with no live guest service use or physical-machine evidence.
           No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15365 (the change of 15301, VM-077; read, not run), §24.1
@@ -121,6 +129,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           useful reference-monitor evidence, not a measured-boot verification on
           physical hardware or a secret-bearing guest. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15319 (the change of 15243; read, not run), §24.3. The
@@ -137,6 +146,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           real device-model composition, but still no MMIO/PCI transport or
           machine wiring exposes it to a guest. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 15225 (the change of 15149; read, not run), §24.3.
@@ -153,6 +163,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           model or machine composition uses it yet; the package itself says it is
           backend-independent core only. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • VM-076 (`tvmm` authenticated-envelope host tests run, 6 passed), §24.4
@@ -171,6 +182,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           key-provisioning handshake, destination machine reconstruction or fencing
           message exists. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • VM-075 (`tvmm` migration-source host tests run, 5 passed), §24.4 live
@@ -193,6 +205,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           confidential connection or control protocol carries verification/fencing,
           and TRFS placement is absent. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 14475 (VM-074; `tvmm` migration-state host tests run, 7
@@ -212,6 +225,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           Checkpoint, no destination machine installs the opaque records, and no
           confidential connection carries the streams. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13568 (the change of 13441, VM-071; read, not run): tvmm's rv64
@@ -224,6 +238,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           Tarwin guest is booted through it and the wider rv64 device/state surface
           remains incomplete. No status change.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13072 (VM-069 with VM-066, the change of 13040; read, not
@@ -240,12 +255,14 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           is still a Linux host directory rather than TRFS, this is the x64 KVM
           composition only, and no live migration carries the state.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
           `Pmem`, `Iommu`, `Audio`, `Rtc`). §24.4: `Checkpoint.swift:43`,
           `MigrationWire.swift:3`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §24.1: `tvmm/Sources/TVMM/NativeHypervisor.swift` is the vCPU backend over
@@ -253,6 +270,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           into `TvmmMachineRuntime.service`), tested against a model of the kernel's
           side of the contract.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §24.2 direct boot on x64: `tvmm/Sources/TVMM/X64BootEnvironment.swift`
@@ -260,6 +278,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           register set 3); `DirectBootInstall.swift` installs it and
           `NativeHypervisor.swift` programs it before the entry address.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §24.1 "over the hypervisor API": `tvmm/Sources/TVMM/HypervisorCalls.swift`
@@ -270,6 +289,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           per vCPU, secondaries powered on by the guest, one end for every thread
           (VM-037; `tarwin-hv/tests/TarwinHVPortTests/MachineTests.swift`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • On a Linux x86-64 host `tvmm run` boots Linux x86-64 guests through the
@@ -280,6 +300,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           startup messages (VM-042). That is the device models and the call
           contract on another kernel's hypervisor, not evidence for Tarwin's own.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §24.2 "Tessera guests boot directly with the Tarwin boot protocol", on the same
@@ -296,6 +317,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           unobserved on tvmm. tvmm verifies neither the image signature nor the
           boot set on this path.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • §24.3 virtio-net, "NAT by default", narrowed (VM-048): the machine has
@@ -331,6 +353,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (`Network.swift:3`) is still read by nothing; a Tessera guest has no
           driver to use the device with.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
@@ -343,6 +366,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           CPU hot-plug `CpuHotplug.swift:13` and its notification log
           `HotplugQueue.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps, read at 2456. §24.4 "Snapshots of complete machine state to
@@ -395,6 +419,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           contacts are composed only for the Android agent
           (`tvmm/Sources/AndroidWire/Input.swift:206`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Gaps: on macOS the `tvmm` executable still runs on Apple's Virtualization
@@ -409,6 +434,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           has no source match in `tvmm`; Venus (§24.3) is absent;
           §24.5 Android has hosted tests only.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 3028, clause by clause, caller by caller (no source of
@@ -422,6 +448,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `VZRunner.swift`, whose devices are Apple's and not these models; on
           any other host it prints "this build has no hypervisor backend").
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ What that machine holds (`HostMachine.swift:7` to `:17`, `:158` to
@@ -431,6 +458,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             segment and memory window, the in-kernel local APIC and ACPI power
             control. "Nothing else exists" (`:16`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps, §24.3. The device models of every other row are
@@ -445,6 +473,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             (`metal-present-check`). So of the eleven rows of the table two have
             a device in a machine that runs, and on another kernel's hypervisor.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.3 virtio-rng, closed for the KVM-hosted machine (VM-050):
@@ -455,6 +484,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             that stand: the source is the hosting kernel's, not Tarwin's
             `Entropy` path; the Tessera guest has no driver for it.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §24.3 virtio-blk ("Multi-queue, discard, write-zeroes;
@@ -468,6 +498,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             snapshots are tvmm's own (VM-047), not TRFS copy-on-write; requests
             of every queue complete on the machine's one device lane.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.2 CPUs ("Up to the host's count; topology and features
@@ -482,6 +513,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             leaves from the vCPU index and §23.3's create call carries no
             topology. aarch64 and rv64 feature words are not defined.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.2 Memory, closed for the KVM-hosted machine ("ballooning
@@ -497,6 +529,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             machine; the Tessera guest has no balloon driver; guest RAM is still
             one memory object of the hosting kernel, not a Tarwin memory object.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.3 virtio-vsock, closed for stream sockets on the KVM-hosted
@@ -523,6 +556,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             words, so the socket types are the decision's choice, not a
             requirement it quotes. Its tests were not run here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.2 Memory, RAM past the device window on the KVM-hosted
@@ -543,6 +577,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             its `memory` stage); the VMX monitor gate has not been run with a
             machine this large.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §24.2 Firmware. "a virtual TPM": `VirtualTPM` is named only
@@ -556,6 +591,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             guest see open question 23: `TarwinGuest.run` enters the kernel with
             a boot set it has not verified and measures nothing.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §24.2, aarch64 and rv64. `HostMachine.run` creates an x64
@@ -566,6 +602,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             source describes an rv64 machine. So tvmm has no machine for two of
             the three architectures of §5.1.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gaps, §24.4. "restore" and "Snapshots": as recorded at 2648,
@@ -587,6 +624,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             that queue. "per-VM resource limits through its job": stands as read
             at 2456.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, §24.5. `AgentChannel`, `AndroidBridge`
@@ -598,6 +636,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             physical run are still required." No `tvmm` configuration is an
             Android guest.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.1 "over the hypervisor API": `VmxMonitorGate`
@@ -609,6 +648,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             tvmm's machine runs over Tarwin's hypervisor code, in a test
             composition and on x64 only. Not run here.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not rerun in this round: the Tessera guest test
@@ -618,6 +658,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             kernel that passes that check and faults later would panic and
             reset instead (§30).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Cause of that halt, read at 8030 (not rerun: `build-kernel.sh x64`
@@ -635,6 +676,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             guest past `virtual` needs a host processor the kernel admits, not a
             change in tvmm.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 6511 (FZ-025, the change of 6381; read, not run), §24.2
@@ -643,6 +685,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (`conformance/fuzz/README.md:79`, `:80`), both read here in the
           source and still there:
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ `frame-longer-than-asked`: `segment(of:maximumBytes:)`
@@ -654,12 +697,14 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             limit, so no guest reaches it today; any other caller of the
             public interface does.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ `frame-from-guest-address`: `refuse` (`NatStream.swift:131`)
             answers a segment the guest addressed to its own address through
             the router with a reset carrying the guest's address as source.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           Neither changes the status of the section.
@@ -695,6 +740,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           harness; no monitor starts or accepts a migration. The two `tvmm-nat`
           findings of the entry above are still listed (`README.md:79`, `:80`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Re-read at 7358, clause by clause, caller by caller (last at 3028;
@@ -703,6 +749,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `tessera-packages/tarwin` and `tessera/build`. Three statements
           above are out of date; the rest stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ §24.4 "Snapshots" and "restore": the sentence of the 3028
@@ -723,6 +770,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             with console, block, balloon, entropy and network devices can be
             snapshotted.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.3 Display: `MetalPresentation.swift` is no longer named by
@@ -730,6 +778,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             and only `tests/TVMMTests/MetalPresentationTests.swift` constructs
             a `MetalPresentation`. The row still has no caller.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.2 Firmware: the refusal of a run without `--kernel` is now
@@ -740,6 +789,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `VirtualTPM` is named only by `VirtualTPM.swift` and
             `VirtualTPMFIFO.swift`, and `VirtualTPMFIFO` by its own file.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.2 "Tessera guests boot directly with the Tarwin boot
@@ -751,6 +801,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `TarwinKernel.swift` verifies a signature or measures anything, so
             open question 23 stands.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ §24.2 Bus ("One PCIe host bridge with MSI and MSI-X; all devices
@@ -762,6 +813,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             accept `VERSION_1` is refused (`PCICommon.swift:44`, `:45`), so no
             legacy virtio device exists. Present for the KVM-hosted machine.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ The machine of `HostMachine.run` (`HostMachine.swift:219`) is as
@@ -781,11 +833,13 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             files and the tests; no source of `tvmm` names a job, `tvgpu` or
             Venus. `ANDROID.md:9` still lists what §24.5 lacks.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not run here: every test of `tvmm` (they need Linux guest images
             or a composed kernel). The section stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 7724 (FZ-027, the change of 7582; read, not run), §24.3
@@ -796,6 +850,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           (`conformance/fuzz/README.md:82`, `:83`), both one defect of the
           device: it advertises more than its transport accepts.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Gap, `advertised-write-size-refused`: INIT answers
@@ -806,6 +861,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             bytes of headers more, so the request the device said it takes
             returns `.invalid` and breaks the request queue.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, `advertised-read-size-refused`: INIT advertises
@@ -813,6 +869,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             16 bytes of `fuse_out_header` more than the transport accepts
             (the guard on the device-writable part, `:423`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ A Linux guest writes and reads in units of `max_write` and
@@ -822,6 +879,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             (`conformance/fuzz/tests/TvmmFuzzTests/TvmmFsFuzzTests.swift:7`).
             The section stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 9111 (VM-058), §24.3 "virtio-fs | Host folders the user granted
@@ -841,6 +899,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `tests/TVMMTests/FolderService.swift` (with its scale benchmark) and
           the host volume's in `LinuxFolders.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ The two gaps of the entry of 7724 just above are closed in the
@@ -850,6 +909,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `tests/TVMMTests/FileSystem.swift`). The fuzz harness still lists
             both as known findings (`conformance/fuzz/README.md:82`, `:83`).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Found by the guest test: the transport refused an INIT whose
@@ -860,17 +920,20 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             `init-shape`) and will report the device's acceptance as a
             difference until it follows.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, DAX windows: the device model has the window
             (`VirtioFS(daxWindowSize:)`), the machine constructs the device
             without one: nothing maps a file's pages into the guest.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, snapshots: a machine with a folder is not snapshotted (the
             device has no stopped state; `tvmm run` refuses the two together).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap, "the picker": the folder comes from `tvmm run`'s argument;
@@ -878,6 +941,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             the same folders to Virtualization.framework
             (`tvmm/Sources/tvmm-cli/VZRunner.swift`; not built here).
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           The section stays Partial.
@@ -910,6 +974,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           that was reading before. Unit tests and the benchmark are
           `tests/TVMMTests/InputDevices.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Not verified: MosaicDisplay as the router. No display server
@@ -919,28 +984,33 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             mapping from a surface's coordinates onto 0 to 32767 is the
             router's to do.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not verified: a Tessera guest. Nothing in the kernel image
             available here drives virtio-input.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Limit: the socket is the Linux-hosted form; on Tarwin
             (`TVMMTarwin`) the same messages would arrive on a channel, and
             nothing there constructs the devices.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Limit: an update the reader thread holds while its device is
             full, and updates still in the socket, are not part of a snapshot.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands: `VirtioSound`, `VirtioIOMMU`, `VirtioGPU`,
             `VirtioPmem` and `VirtioRTC` still have no constructor in a machine
             that runs.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 10051 (VM-061), §24.2 "Firmware | Tessera guests boot directly
@@ -968,6 +1038,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `tests/TVMMTests/TpmWindow.swift`; the runtime and ACPI tests are in
           `MachineRuntime.swift` and `X64Platform.swift`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Fixed on the way: `VirtualTPMFIFO` kept a fully read response
@@ -976,6 +1047,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             bytes dropped and timed out; the interface-capability register
             read as all ones.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Limit: no TCG event log is published (§6.4 rule 3 asks for one
@@ -983,18 +1055,21 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             so quotes (§6.4 rule 3) cannot be produced by a guest; TPM state
             outlives a machine only in a snapshot.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not verified: a Tessera guest reading the PCRs. The kernel
             image available here was booted with the TPM present
             (`tarwinGuest*` tests) but nothing in it reads the TPM.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Gap that stands: "other guests boot UEFI firmware built through
             KLF, with Secure Boot": there is no UEFI firmware; Linux guests are
             booted directly. The section stays Partial.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • At 9552 (VM-060), §24.3 "virtio-fs | Host folders the user granted
@@ -1024,6 +1099,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `kvmMemoryObjectShowsFileRanges` (`KvmGate.swift`),
           `x64AcpiBridgeNamesItsSixtyFourBitWindow` (`X64Platform.swift`).
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Limit: a guest that touches a mapped page beyond the host
@@ -1031,6 +1107,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             a mapping past the end outside its own file system's checks) is
             not served: its run ends with a host error. It harms only itself.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Limit: the VMX monitor gate cannot show files; a machine on it
@@ -1038,16 +1115,19 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             (`PCIFirmware.swift`) names no 64-bit range; no arm64 machine
             composes folders.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ Not verified: a Tessera guest with a folder is handed the
             64-bit range in `_CRS`; no Tessera guest test mounts a folder.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           ◦ For the fuzz harness: its `tvmm-fs` target constructs the BAR-0
             form, which is unchanged.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
           The snapshot and picker gaps above stand; the section stays Partial.
@@ -1067,6 +1147,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           virtio-vsock stream (§24.3, the row "virtio-console, virtio-rng,
           virtio-vsock"); it has no decision row and changes no status.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9032 (FZ-028, the change of 8758; read), §24.3 (virtio
@@ -1082,6 +1163,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           place and read against `tvmm/Sources/TVMM/NetworkReceive.swift:58`
           and `Nat.swift:262`; it stands.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9247 (the change of 9111; read, not run). Tests only: the
@@ -1091,6 +1173,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           `make-initrd.sh:22` refuses an `init` that does not parse. No rule
           of §24 changes; the guest tests were not run here.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Read at 9418: the entry above headed "At 9111 (VM-058)" (written by
@@ -1101,6 +1184,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           still constructs the device without a DAX window). Its heading gives
           9111, the sequence it was authored on; the change landed as 9355.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 9418 (FZ-029, the change of 9320; read, not run), §24.3
@@ -1112,6 +1196,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           reference written from Virtio 1.3 section 5.13 says what each
           request is owed.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Finding the target lists as known (`conformance/fuzz/README.md:87`,
@@ -1124,6 +1209,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             here: the function has no such check at 9418, where the request
             path has (`:533`). It is `tvmm`'s owner's to fix.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 9598 (VM-059, the change of 9537; read, three `tvmm`
@@ -1140,6 +1226,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           guest that did not accept the feature is refused (`:401`), which is
           the fuzz finding `unnegotiated-kind-sent`.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
           ◦ Finding, the fuzz harness's owner's to fix: the `tvmm-iommu`
@@ -1149,6 +1236,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
             has the entry of this sequence, with what else that run showed
             of the NAT and the file-system device.
         """#)
+            .docAttribute("audit-list-level", "1")
 
         DocText(#"""
         • Folded at 11219 (the change of 11187; read; `TvmmTpmFuzzTests` run
@@ -1181,6 +1269,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           put a virtual TPM in every KVM-hosted machine and DAX windows in its
           folder devices; the entries it wrote above were read and stand.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • At 11422 (VM-064), §24.2's virtual TPM command core closes the
@@ -1204,6 +1293,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           FIFO rows already stale at 11264 remain unrelated to this change. The
           section stays Partial for the machine composition gaps above.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 12129 (VM-067, the change of 12031; read, tests not run),
@@ -1220,6 +1310,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           device remains unsnapshottable; the conservative refusal is recorded,
           not conformance for audio workloads.
         """#)
+            .docAttribute("audit-list-level", "0")
 
         DocText(#"""
         • Folded at 13177 (VM-070, the change of 13177; read, tests not run),
@@ -1240,6 +1331,7 @@ enum Section24ReferenceVirtualMachineMonitorAudit {
           cross-host conformance case was run here, and the rest of §24.4 remains
           mechanism-level. Status unchanged.
         """#)
+            .docAttribute("audit-list-level", "0")
 
     }
 }

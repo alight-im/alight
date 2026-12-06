@@ -11,7 +11,39 @@
 .section .text.boot,"ax",@progbits
 .globl _start
 _start:
-    lla t0, probe_evidence_words
+    /* t2 is the trampoline's one permitted branch-register residue, so use
+     * it as the evidence base and record every non-argument register before
+     * any is otherwise disturbed. */
+    lla t2, probe_evidence_words
+    sd ra, 40(t2)
+    sd sp, 48(t2)
+    sd gp, 56(t2)
+    sd tp, 64(t2)
+    sd t0, 72(t2)
+    sd t1, 80(t2)
+    sd a2, 88(t2)
+    sd a3, 96(t2)
+    sd a4, 104(t2)
+    sd a5, 112(t2)
+    sd a6, 120(t2)
+    sd a7, 128(t2)
+    sd s0, 136(t2)
+    sd s1, 144(t2)
+    sd s2, 152(t2)
+    sd s3, 160(t2)
+    sd s4, 168(t2)
+    sd s5, 176(t2)
+    sd s6, 184(t2)
+    sd s7, 192(t2)
+    sd s8, 200(t2)
+    sd s9, 208(t2)
+    sd s10, 216(t2)
+    sd s11, 224(t2)
+    sd t3, 232(t2)
+    sd t4, 240(t2)
+    sd t5, 248(t2)
+    sd t6, 256(t2)
+    mv t0, t2
     sd a0, 0(t0)
     sd a1, 8(t0)
     csrr t1, satp
@@ -126,6 +158,42 @@ address_of probe_table, probe_table_page
 address_of probe_secondary_entry, probe_secondary
 address_of probe_train, probe_train_table
 
+/* void probe_enter_trampoline(entry, block, hart, trampoline): enter the
+ * copied trampoline with clearable register residue in place. a0 through a2
+ * carry its inputs, a3 carries the nonzero copied entry address and every
+ * other clearable register is poisoned. The wrapper
+ * uses no memory and never returns, so poisoning sp cannot corrupt the
+ * kernel that made the jump. */
+function probe_enter_trampoline
+    li t1, 0x5a5a
+    mv ra, t1
+    mv sp, t1
+    mv gp, t1
+    mv tp, t1
+    mv t0, t1
+    mv t2, t1
+    mv t3, t1
+    mv t4, t1
+    mv t5, t1
+    mv t6, t1
+    mv a4, t1
+    mv a5, t1
+    mv a6, t1
+    mv a7, t1
+    mv s0, t1
+    mv s1, t1
+    mv s2, t1
+    mv s3, t1
+    mv s4, t1
+    mv s5, t1
+    mv s6, t1
+    mv s7, t1
+    mv s8, t1
+    mv s9, t1
+    mv s10, t1
+    mv s11, t1
+    jr a3
+
 /* void probe_mmu_on(table): Sv39. */
 function probe_mmu_on
     srli a0, a0, 12
@@ -156,7 +224,7 @@ probe_secondary:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 64
+probe_evidence_words: .zero 264
 .balign 4096
 probe_table_page: .zero 4096
 .balign 16

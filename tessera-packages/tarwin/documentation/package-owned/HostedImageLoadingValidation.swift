@@ -85,7 +85,7 @@ enum HostedImageLoadingValidation {
         through H1's exception pager and the H2 task host.
         """#)
 
-        DocText("Signed guest fixtures").docHeading(2).tocID("signed-guest-fixtures")
+        DocText("Signed guest fixtures").docHeading(1).tocID("signed-guest-fixtures")
 
         DocMarkdown(#"""
         Use the [native image contract](../IMAGE-WIRE.md), not Mach-O or a
@@ -106,7 +106,7 @@ enum HostedImageLoadingValidation {
         authorization.
         """#)
 
-        DocText("Page-in against protected records").docHeading(2).tocID("page-in-against-protected-records")
+        DocText("Page-in against protected records").docHeading(1).tocID("page-in-against-protected-records")
 
         DocMarkdown(#"""
         `hosted/TarwinLoaderProtected` pages signed code in against the kernel's

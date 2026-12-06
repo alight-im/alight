@@ -268,3 +268,308 @@ final class AmdViPageRequestTests: XCTestCase {
         memory: &memory))
   }
 }
+
+final class AmdViPageRequestServiceTests: XCTestCase {
+  private let device: UInt16 = 0x2300
+
+  private func started() -> (PprMachine, AmdViUnit, PprMemory, PprRegisters) {
+    let machine = PprMachine()
+    var memory = PprMemory(m: machine), registers = PprRegisters(m: machine)
+    let unit = AmdViUnit(
+      registerBytes: 0x4000, deviceBits: 16, ats: true, registers: &registers,
+      memory: &memory)!
+    XCTAssertTrue(unit.start(allDevicesBlocked: true, registers: &registers, memory: &memory))
+    return (machine, unit, memory, registers)
+  }
+
+  private func record(
+    pasid: UInt32, tag: UInt16, last: Bool, type: UInt64 = 1,
+    flags: UInt64 = 0x100 | 0x40 | 0x4 | 0x20, address: UInt64, device: UInt16? = nil
+  ) -> (UInt64, UInt64) {
+    let id = UInt64(device ?? self.device)
+    let low =
+      type << 60 | flags << 48 | UInt64((pasid >> 16) & 0xf) << 42 | UInt64(tag) << 32
+      | UInt64(pasid & 0xffff) << 16 | id | (last ? 1 << 41 : 0)
+    return (low, address)
+  }
+
+  private func domain(processes: [UInt64]) -> SvaDomain {
+    guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
+    for process in processes {
+      guard case .success = domain.bind(process: process, attach: { _ in true })
+      else { fatalError("test binding was not admitted") }
+    }
+    return domain
+  }
+
+  func testInterleavedGroupsAreServicedInRingOrderAndAnsweredAtEachLastRecord() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100, 200])
+    machine.offer(record(pasid: 1, tag: 5, last: false, address: 0x4000))
+    machine.offer(record(pasid: 2, tag: 7, last: true, address: 0x8000))
+    machine.offer(record(pasid: 1, tag: 5, last: true, address: 0x5000))
+    var service = AmdViPageRequestService()
+    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { process, address, access in
+      pages.append((process, address, access))
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 3)
+    XCTAssertEqual(batch.servicedPages, 3)
+    XCTAssertEqual(batch.answeredGroups, 2)
+    XCTAssertFalse(batch.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
+    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(machine.completions.map(\.tag), [7, 5])
+    XCTAssertEqual(machine.completions.map(\.status), [0, 0])
+  }
+
+  func testUnboundPasidIsNeverFaultServicedAndTheCompleteGroupIsInvalid() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 6, tag: 3, last: false, address: 0x4000))
+    machine.offer(record(pasid: 6, tag: 3, last: true, address: 0x5000))
+    var service = AmdViPageRequestService()
+    var serviceCalls = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      serviceCalls += 1
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 2)
+    XCTAssertEqual(batch.servicedPages, 0)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(serviceCalls, 0)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].tag, 3)
+    XCTAssertEqual(machine.completions[0].status, 1)
+  }
+
+  func testFaultServiceFailureSkipsLaterPagesOfThatGroupAndAnswersFailureOnce() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 8, last: false, address: 0x4000))
+    machine.offer(record(pasid: 1, tag: 8, last: false, address: 0x5000))
+    machine.offer(record(pasid: 1, tag: 8, last: true, address: 0x6000))
+    var service = AmdViPageRequestService()
+    var serviceCalls = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      serviceCalls += 1
+      return false
+    }
+
+    XCTAssertEqual(batch.servicedPages, 1)
+    XCTAssertEqual(serviceCalls, 1)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].status, 2)
+  }
+
+  func testOneTagInDistinctPasidsNamesIndependentGroups() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100, 200])
+    machine.offer(record(pasid: 1, tag: 4, last: false, address: 0x4000))
+    machine.offer(record(pasid: 2, tag: 4, last: true, address: 0x8000))
+    machine.offer(record(pasid: 1, tag: 4, last: true, address: 0x5000))
+    var service = AmdViPageRequestService()
+    var pages: [(UInt64, UInt64)] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { process, address, _ in
+      pages.append((process, address))
+      return true
+    }
+
+    XCTAssertEqual(batch.conflictingRecords, 0)
+    XCTAssertEqual(batch.answeredGroups, 2)
+    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
+    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(machine.completions.count, 2)
+    XCTAssertEqual(machine.completions.map(\.pasid), [2, 1])
+    XCTAssertEqual(machine.completions.map(\.tag), [4, 4])
+    XCTAssertEqual(machine.completions.map(\.status), [0, 0])
+  }
+
+  func testFiveHundredTwelveOpenGroupsAreIndexedAndExistingKeysStillComplete() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100, 200])
+    var service = AmdViPageRequestService()
+    var serviced = 0
+    for tag: UInt16 in 0..<511 {
+      machine.offer(record(pasid: 1, tag: tag, last: false, address: 0x4000))
+    }
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+    XCTAssertEqual(first.consumedRecords, 511)
+    XCTAssertEqual(service.openGroupCount, 511)
+
+    machine.offer(record(pasid: 1, tag: 511, last: false, address: 0x4000))
+    let second = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+    XCTAssertEqual(second.consumedRecords, 1)
+    XCTAssertEqual(service.openGroupCount, 512)
+
+    machine.offer(record(pasid: 1, tag: 0, last: true, address: 0x5000))
+    let completing = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+    XCTAssertFalse(completing.capacityLimited)
+    XCTAssertEqual(completing.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 511)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].tag, 0)
+
+    machine.offer(record(pasid: 2, tag: 0, last: true, address: 0x8000))
+    let replacement = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { process, _, _ in
+      serviced += 1
+      return process == 200
+    }
+    XCTAssertFalse(replacement.capacityLimited)
+    XCTAssertEqual(replacement.conflictingRecords, 0)
+    XCTAssertEqual(replacement.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 511)
+    XCTAssertEqual(machine.completions.count, 2)
+    XCTAssertEqual(machine.completions[1].pasid, 2)
+    XCTAssertEqual(machine.completions[1].status, 0)
+    XCTAssertEqual(serviced, 514)
+  }
+
+  func testMalformedAnswerableRecordPoisonsItsExactGroupImmediately() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 12, last: false, address: 0x4000))
+    machine.offer(
+      record(pasid: 1, tag: 12, last: false, flags: 0x100 | 0x40 | 0x4 | 0x20 | 0x2 | 0x80,
+        address: 0x5000))
+    machine.offer(record(pasid: 1, tag: 12, last: true, address: 0x6000))
+    var service = AmdViPageRequestService()
+    var serviced = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 3)
+    XCTAssertEqual(batch.malformedRecords, 1)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(serviced, 1)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].tag, 12)
+    XCTAssertEqual(machine.completions[0].status, 2)
+  }
+
+  func testUnsupportedRecordIsNotAnsweredAsIfItWereAPageGroup() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 13, last: true, type: 2, address: 0x4000))
+    var service = AmdViPageRequestService()
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("a malformed record never reaches process faulting")
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 1)
+    XCTAssertEqual(batch.malformedRecords, 1)
+    XCTAssertEqual(batch.answeredGroups, 0)
+    XCTAssertTrue(machine.completions.isEmpty)
+    XCTAssertEqual(service.openGroupCount, 0)
+  }
+
+  func testUncertainResponseIsRetriedWithTheSameIdentityBeforeTheTagIsReusable() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 9, last: true, address: 0x4000))
+    var service = AmdViPageRequestService()
+    machine.stuck = true
+
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertTrue(first.responsesPending)
+    XCTAssertEqual(first.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertTrue(machine.completions.isEmpty)
+
+    machine.offer(record(pasid: 1, tag: 9, last: true, address: 0x5000))
+    let conflict = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("an answering group must never service another page")
+      return true
+    }
+    XCTAssertEqual(conflict.conflictingRecords, 1)
+    XCTAssertTrue(conflict.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 1)
+
+    machine.stuck = false
+    let second = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("an answered group must never service another page")
+      return true
+    }
+    XCTAssertEqual(second.answeredGroups, 1)
+    XCTAssertFalse(second.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].tag, 9)
+    XCTAssertEqual(machine.completions[0].pasid, 1)
+    XCTAssertEqual(machine.completions[0].status, 0)
+  }
+
+  func testOverflowFailsEveryStillCollectingGroupAfterTheRingDrains() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 10, last: false, address: 0x4000))
+    // Fill the rest of the circular log. The final offer overflows rather
+    // than becoming a present record, so the open group can never rely on a
+    // later last-page mark arriving.
+    for tag: UInt16 in 0..<512 where tag != 10 {
+      machine.offer(record(pasid: 1, tag: tag, last: true, address: 0x8000))
+    }
+    var service = AmdViPageRequestService()
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+
+    XCTAssertTrue(batch.lostRequests)
+    XCTAssertEqual(batch.consumedRecords, 511)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(machine.completions.count, 511)
+    guard let openGroupAnswer = machine.completions.first(where: { $0.tag == 10 })
+    else { return XCTFail("the still-open group was not failed") }
+    XCTAssertEqual(openGroupAnswer.status, 2)
+  }
+}
