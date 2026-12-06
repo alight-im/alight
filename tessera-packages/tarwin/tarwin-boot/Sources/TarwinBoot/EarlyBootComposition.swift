@@ -496,6 +496,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of measured-boot log verification
   /// against the handed boot set and the machine's live PCRs.
   case measuredBootVerification(MeasuredBootVerificationFailure)
+  /// The composition's one early-console admission has already been consumed.
+  /// This includes admissions that answered no console because the machine is
+  /// not a debug image or has no usable linear aperture: that negative answer
+  /// is machine evidence too, not an invitation to ask again with different
+  /// caller intent.
+  case debugConsoleAlreadyAdmitted
 }
 
 /// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
@@ -654,6 +660,12 @@ public struct EarlyBootComposition {
   /// handout is exact-once so the machine's boot secret never gains a
   /// second owner through this composition.
   private var bootSeedConsumed = false
+  /// Whether the machine's one early-console answer has been issued. The
+  /// answer may be the noncopyable admission or the exact negative evidence
+  /// that a non-debug machine or a machine without a usable aperture has no
+  /// such console; either way it is a single-writer artifact and cannot be
+  /// re-issued.
+  public private(set) var debugConsoleAdmissionConsumed = false
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The completion evidence of the composition's secondary-startup drive,
@@ -742,6 +754,43 @@ public struct EarlyBootComposition {
         map.baseAddress, byteCount: Int(info.mapCount) * 32)
       return .success(())
     }
+  }
+
+  /// Admit the machine's one early framebuffer console answer from the
+  /// immutable handoff's security state and display description.
+  ///
+  /// The early console exists only on an authenticated debug image. A release
+  /// machine therefore receives nil as positive machine evidence, not a hidden
+  /// console with a caller-supplied boolean. A debug machine with no linear
+  /// aperture, or an aperture too small for one glyph cell, also receives nil:
+  /// the specification permits tarboot to describe no display and console
+  /// absence is not a boot failure. When the handoff does describe a usable
+  /// aperture this method returns the composition's single noncopyable
+  /// admission token. Architecture code then maps exactly that physical
+  /// aperture and consumes the token to create the writer. The train's
+  /// suppress-early-console option is deliberately outside this admission:
+  /// suppression only removes output, so the higher boot-options layer may
+  /// drop the token without creating a second authority or weakening the
+  /// debug-image proof. Keep-console policy likewise concerns the later
+  /// display-driver handoff, not creation of the early writer.
+  ///
+  /// This admission is independent of the heap-ordering chain because the
+  /// console is needed before memory inventory and processor startup. It still
+  /// requires the admitted handoff, never maps or writes memory itself, and is
+  /// exact-once even when its answer is nil.
+  public mutating func admitDebugConsole() -> Result<DebugConsoleAdmission?, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard !debugConsoleAdmissionConsumed else { return .failure(.debugConsoleAlreadyAdmitted) }
+    debugConsoleAdmissionConsumed = true
+    // Appendix A.1 bit 1 is the signed debug-image fact. The canonical full
+    // security-state representation belongs to TarwinSecurity (LD-155); this
+    // composition uses only the one boot-protocol bit that gates the console.
+    guard info.security & 2 != 0 else { return .success(nil) }
+    guard let described = describedFramebuffer(info), described.mode.width >= 6,
+      described.mode.height >= 8
+    else { return .success(nil) }
+    return .success(
+      DebugConsoleAdmission(physicalBase: described.base, mode: described.mode))
   }
 
   /// Admit the runtime services of a UEFI handoff before any post-handoff

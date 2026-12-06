@@ -213,6 +213,23 @@ public struct ImageModuleTable: ~Copyable {
     return records[place.index].exports == nil ? .loading : .loaded(base: records[place.index].base)
   }
 
+  /// Whether `handle` is the live binding of `name` at `base`. Batch
+  /// resolution returns handles before the images they name become process
+  /// entries; this predicate lets the later registration edge consume that
+  /// handoff without trusting a stale or foreign handle merely because the
+  /// module name is still loaded. It reads one record chain and writes
+  /// nothing.
+  public func isBound(
+    _ handle: ImageModuleHandle, name: UnsafeRawBufferPointer, base: UInt64
+  ) -> Bool {
+    guard relocationExtent(name.baseAddress, name.count) != nil,
+      let at = position(of: handle), records[at].exports != nil,
+      records[at].base == base, records[at].name.count == name.count
+    else { return false }
+    for byte in 0..<name.count where records[at].name[byte] != name[byte] { return false }
+    return true
+  }
+
   /// Bind every import of an image against the process's modules.
   /// `section` is the immutable `.tirload` that produced `directory`;
   /// `addresses` has one element per import record and is disjoint from the

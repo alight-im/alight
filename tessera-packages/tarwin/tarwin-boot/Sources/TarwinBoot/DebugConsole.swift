@@ -33,6 +33,27 @@ public func describedFramebuffer(_ info: BootInfo) -> (base: UInt64, mode: Displ
   return (info.framebuffer, mode)
 }
 
+/// Composition-issued authority to create the machine's one early framebuffer
+/// console.
+///
+/// The admission is noncopyable because the display is a single-writer boot
+/// artifact. It carries the physical aperture and display mode already decoded
+/// from the admitted handoff; it does not map memory. Architecture boot code
+/// consumes it once after establishing a writable mapping whose backing is that
+/// exact aperture. A debug image with no framebuffer, or one too small for a
+/// glyph cell, legitimately has no admission.
+public struct DebugConsoleAdmission: ~Copyable {
+  /// Physical base of the linear aperture named by the admitted handoff.
+  public let physicalBase: UInt64
+  /// The aperture's validated linear 32-bit-pixel mode.
+  public let mode: DisplayMode
+
+  init(physicalBase: UInt64, mode: DisplayMode) {
+    self.physicalBase = physicalBase
+    self.mode = mode
+  }
+}
+
 /// A single writer on an authenticated debug image. Its caller owns the mapping
 /// until the console is dropped and before a display driver takes over.
 public struct DebugConsole: ~Copyable {
@@ -43,8 +64,28 @@ public struct DebugConsole: ~Copyable {
 
   /// Only for a mapped, aligned, writable linear pixel aperture with regular
   /// framebuffer store semantics. A physical address or TBIB field is not a mapping.
+  /// This low-level form is for tests and architecture code that already carries
+  /// independent debug-image authority; composition code uses the consuming
+  /// `DebugConsoleAdmission` initializer so the machine has exactly one writer.
   @unsafe public init?(mapped: UnsafeMutableRawBufferPointer, mode: DisplayMode, debugImage: Bool) {
     guard debugImage, mode.width >= 6, mode.height >= 8, mapped.count >= mode.byteCount,
+      let base = mapped.baseAddress, UInt(bitPattern: base) & 3 == 0 else { return nil }
+    self.mode = mode
+    pixels = base.assumingMemoryBound(to: UInt32.self)
+  }
+
+  /// Consume composition-issued debug-console authority over an already mapped
+  /// aperture. `mapped` must be the writable virtual mapping whose backing is
+  /// exactly `admission.physicalBase` for at least the mode's byte count; the
+  /// compiler cannot prove a virtual-to-physical mapping here, so that backing
+  /// fact remains part of the caller's architecture evidence. Consuming the
+  /// noncopyable admission is what makes the console single-writer even though
+  /// the mapping operation itself is external to this package.
+  @unsafe public init?(
+    mapped: UnsafeMutableRawBufferPointer, admission: consuming DebugConsoleAdmission
+  ) {
+    let mode = admission.mode
+    guard mode.width >= 6, mode.height >= 8, mapped.count >= mode.byteCount,
       let base = mapped.baseAddress, UInt(bitPattern: base) & 3 == 0 else { return nil }
     self.mode = mode
     pixels = base.assumingMemoryBound(to: UInt32.self)

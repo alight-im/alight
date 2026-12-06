@@ -142,6 +142,8 @@ private struct TcpInputOptionSummary {
   var timestamp: (value: UInt32, echo: UInt32)?
   var sacks = TcpSackSet()
   var accurateEcn: AccurateEcnOption?
+  var fastOpenCookie: TcpFastOpenCookieValue?
+  var fastOpenSeen = false
   var malformed = false
 
   init(segment: TcpSegmentView) {
@@ -154,6 +156,9 @@ private struct TcpInputOptionSummary {
       case .sackBlock(let block): sacks.insert(block)
       case .timestamp(let value, let echo): timestamp = (value, echo)
       case .accurateEcn(let option): accurateEcn = option
+      case .fastOpenCookie(let cookie):
+        fastOpenSeen = true
+        if let cookie { fastOpenCookie = cookie }
       case .malformed: malformed = true
       default: break
       }
@@ -222,6 +227,20 @@ public struct TcpConnectionCore {
   private var accurateSender = AccurateEcnSender()
   private var accurateByteReceiver = AccurateEcnByteReceiver()
   private var accurateByteSender = AccurateEcnByteSender()
+  /// Fast Open option this endpoint puts on its SYN or SYN/ACK. Active
+  /// opens carry a request or cached cookie; passive Fast Open carries the
+  /// server authority's answer cookie. It is connection state because a
+  /// retransmitted SYN must repeat the same option.
+  private var fastOpenOption: TcpFastOpenOption?
+  /// Whether the unacknowledged SYN flight still owns payload accepted for
+  /// RFC 7413 transmission. While the SYN itself is unacknowledged its
+  /// retransmission is dataless; whatever the SYN/ACK leaves unacknowledged
+  /// becomes the first ordinary post-handshake data retransmission.
+  private var fastOpenDataInSyn = false
+  /// Newest opaque Fast Open cookie the peer sent on a SYN/ACK. Composition
+  /// caches it against the exact remote address for a later open; transport
+  /// never interprets server cookie bytes.
+  public private(set) var peerFastOpenCookie: TcpFastOpenCookieValue?
   private var synAckAccurateAce: UInt8?
   private var recentTimestamp: UInt32?
   private var recentTimestampTime: UInt64 = 0
@@ -333,12 +352,17 @@ public struct TcpConnectionCore {
     {
       options.accurateEcn = accurateByteReceiver.option()
     }
+    if syn, let fastOpenOption {
+      options.fastOpen = fastOpenOption
+    }
     // TCP has forty option bytes. SACK feedback is loss-recovery critical;
     // if everything does not fit, drop byte-counter feedback before any
     // SACK block.
     while options.encodedLength > 40 {
       if options.accurateEcn != nil {
         options.accurateEcn = nil
+      } else if options.fastOpen != nil, !syn {
+        options.fastOpen = nil
       } else if options.sacks.count > 1 {
         var reduced = TcpSackSet()
         for index in 0..<(options.sacks.count - 1) {
@@ -422,6 +446,8 @@ public struct TcpConnectionCore {
   @discardableResult
   public mutating func openActive(now: UInt64, emit handler: TcpEmitHandler) -> Bool {
     guard state == .closed else { return false }
+    fastOpenOption = nil
+    fastOpenDataInSyn = false
     state = .synSent
     localWindowScale = min(configuration.localWindowScale, 14)
     timestamps = configuration.timestamps
@@ -440,6 +466,45 @@ public struct TcpConnectionCore {
     return true
   }
 
+  /// Begin an RFC 7413 active open. `cookie` is the opaque cached cookie
+  /// for this exact peer; when it is absent `requestCookie` emits the
+  /// empty-cookie request and `payload` must be empty. With a valid cached
+  /// cookie the accepted payload prefix travels in the SYN. Acceptance is
+  /// exact and durable, like `send`: the return value is the prefix length
+  /// the connection owns, capped to the pre-handshake MSS and send memory.
+  /// Nil means the connection was not closed or the argument combination
+  /// is not Fast Open evidence.
+  @discardableResult
+  public mutating func openActiveFastOpen(
+    payload: UnsafeBufferPointer<UInt8>, cookie: TcpFastOpenCookieValue?,
+    requestCookie: Bool, now: UInt64, emit handler: TcpEmitHandler
+  ) -> Int? {
+    guard state == .closed else { return nil }
+    guard cookie != nil || (requestCookie && payload.count == 0) else { return nil }
+    let offered = min(payload.count, maximumSegmentSize)
+    let boundedPayload = UnsafeBufferPointer(
+      start: payload.baseAddress, count: offered)
+    let accepted = sendBuffer.append(boundedPayload)
+    fastOpenOption = cookie.map { .cookie($0) } ?? .request
+    fastOpenDataInSyn = accepted > 0
+    state = .synSent
+    localWindowScale = min(configuration.localWindowScale, 14)
+    timestamps = configuration.timestamps
+    selectiveAcknowledgments = configuration.selectiveAcknowledgments
+    if configuration.accurateEcn { accurateEcnMode = .accurate(synMark: .notEct) }
+    let sequence = sendNext
+    emit(
+      sequence: sequence, flags: [.syn], payloadBytes: accepted, cause: .syn, now: now,
+      accurateAce: configuration.accurateEcn ? TcpAccurateEcn.clientSynAce : nil,
+      handler: handler)
+    recordNewFlight(sequence: sequence, payloadBytes: accepted, syn: true, fin: false, now: now)
+    sendNext = sendNext + 1 + accepted
+    retransmissionDeadline = now + roundTrip.timeout
+    lastUnacknowledgedChange = now
+    lastInputAt = now
+    return accepted
+  }
+
   /// Begin the server half of a passive open from a validated SYN. The
   /// listener remains responsible for SYN-cookie/half-open policy; this
   /// method is the exact transport transition into SYN-RECEIVED and emits
@@ -447,6 +512,35 @@ public struct TcpConnectionCore {
   @discardableResult
   public mutating func openPassive(
     syn segment: TcpSegmentView, ipMark: TcpIpEcn? = nil,
+    now: UInt64, emit handler: TcpEmitHandler
+  ) -> Bool {
+    openPassiveImplementation(
+      syn: segment, acceptSynPayload: false, fastOpenAnswer: nil,
+      ipMark: ipMark, now: now, emit: handler)
+  }
+
+  /// Begin the server half of an RFC 7413 passive open. The listener or
+  /// composition must already have validated the cookie and decided
+  /// `acceptSynPayload`; transport deliberately does not know client address
+  /// policy. Accepted SYN payload enters the receive ring at once, so the
+  /// SYN/ACK acknowledges exactly the contiguous prefix the ring admitted
+  /// and the application can read before the handshake's final ACK. An
+  /// invalid or absent cookie must use ordinary `openPassive`, which makes
+  /// the peer retransmit the data after the handshake.
+  @discardableResult
+  public mutating func openPassiveFastOpen(
+    syn segment: TcpSegmentView, acceptSynPayload: Bool,
+    answerCookie: TcpFastOpenCookieValue?, ipMark: TcpIpEcn? = nil,
+    now: UInt64, emit handler: TcpEmitHandler
+  ) -> Bool {
+    openPassiveImplementation(
+      syn: segment, acceptSynPayload: acceptSynPayload, fastOpenAnswer: answerCookie,
+      ipMark: ipMark, now: now, emit: handler)
+  }
+
+  private mutating func openPassiveImplementation(
+    syn segment: TcpSegmentView, acceptSynPayload: Bool,
+    fastOpenAnswer: TcpFastOpenCookieValue?, ipMark: TcpIpEcn?,
     now: UInt64, emit handler: TcpEmitHandler
   ) -> Bool {
     guard state == .closed, segment.flags.contains(.syn), !segment.flags.contains(.rst)
@@ -458,6 +552,11 @@ public struct TcpConnectionCore {
       receiveNext: segment.sequence + 1)
     else { return false }
     receiveWindow = replacement
+    if acceptSynPayload {
+      _ = receiveWindow.insert(sequence: segment.sequence + 1, payload: segment.payload)
+    }
+    fastOpenOption = fastOpenAnswer.map { .cookie($0) }
+    fastOpenDataInSyn = false
     localWindowScale = min(configuration.localWindowScale, 14)
     if let scale = options.windowScale {
       peerWindowScale = min(scale, 14)
@@ -652,6 +751,9 @@ public struct TcpConnectionCore {
       recentTimestamp = stamp.value
       recentTimestampTime = now
     }
+    if let cookie = options.fastOpenCookie {
+      peerFastOpenCookie = cookie
+    }
     let mode = TcpAccurateEcn.clientMode(synAckAce: aceValue(of: segment))
     accurateEcnMode = configuration.accurateEcn ? mode : .notEcn
     if case .accurate(let mark) = accurateEcnMode, mark == .ce {
@@ -733,6 +835,7 @@ public struct TcpConnectionCore {
     timestampEcho: UInt32?, accurateAce: UInt8? = nil,
     events: inout TcpConnectionEvents, handler: TcpEmitHandler
   ) {
+    var fastOpenPayloadLeft = false
     let result = flights.acknowledgeThrough(acknowledgment) { flight in
       if let sample = rack.noteDelivered(
         flight, acknowledgmentTimestampEcho: timestampEcho, now: now)
@@ -746,6 +849,12 @@ public struct TcpConnectionCore {
       sendUnacknowledged = acknowledgment
       sendBuffer.discardThrough(acknowledgment)
       roundTrip.resetBackoff()
+      if fastOpenDataInSyn, result.partialFlightAdvanced,
+        let first = flights.flight(0), !first.includesSyn, first.payloadBytes > 0
+      {
+        fastOpenPayloadLeft = true
+      }
+      fastOpenDataInSyn = false
     }
     // The SYN/ACK (or completing ACK in simultaneous open) is also the
     // first RFC 9293 send-window update. Without taking it here the sender
@@ -760,6 +869,13 @@ public struct TcpConnectionCore {
       sequence: sendNext, flags: [.ack], payloadBytes: 0, cause: .acknowledgment,
       now: now, timestampEcho: timestampEcho, accurateAce: accurateAce,
       handler: handler)
+    if fastOpenPayloadLeft {
+      // RFC 7413 fallback: data the peer did not acknowledge in the SYN/ACK
+      // is not sent in further SYN retransmissions. It becomes ordinary
+      // data immediately after the handshake while preserving its original
+      // sequence allocation and retransmission scoreboard entry.
+      retransmit(0, now: now, probe: false, emit: handler)
+    }
     pump(now: now, maximumSegments: 8, emit: handler)
   }
 
@@ -1330,8 +1446,12 @@ public struct TcpConnectionCore {
     var flags: TcpFlags = [.ack]
     if flight.includesSyn { flags.insert(.syn) }
     if flight.includesFin { flags.insert(.fin) }
+    // RFC 7413: a retransmitted SYN does not carry the data again. The
+    // flight retains that payload in sequence space; once the SYN itself is
+    // acknowledged the remaining bytes are retransmitted as ordinary data.
+    let retransmittedPayload = flight.includesSyn && fastOpenDataInSyn ? 0 : flight.payloadBytes
     emit(
-      sequence: flight.sequence, flags: flags, payloadBytes: flight.payloadBytes,
+      sequence: flight.sequence, flags: flags, payloadBytes: retransmittedPayload,
       cause: probe ? .tailLossProbe : .retransmission, now: now,
       payloadStart: payloadStart, handler: handler)
     _ = flights.noteRetransmission(
@@ -1401,8 +1521,9 @@ public struct TcpConnectionCore {
           var flags: TcpFlags = [.ack]
           if flight.includesSyn { flags.insert(.syn) }
           if flight.includesFin { flags.insert(.fin) }
+          let probePayload = flight.includesSyn && fastOpenDataInSyn ? 0 : flight.payloadBytes
           emit(
-            sequence: flight.sequence, flags: flags, payloadBytes: flight.payloadBytes,
+            sequence: flight.sequence, flags: flags, payloadBytes: probePayload,
             cause: .tailLossProbe, now: now, payloadStart: payloadStart,
             handler: handler)
           _ = flights.noteRetransmission(

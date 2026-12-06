@@ -19,9 +19,16 @@ public enum NinePClientError: Error, Equatable {
   case transport
   case malformed
   case remote([UInt8])
+  /// A 9P2000.L Linux errno reply.
+  case remoteError(UInt32)
   case versionMismatch
   case partialWalk
   case invalid
+}
+
+/// The protocol dialect selected by version negotiation.
+public enum NinePDialect: Equatable, Sendable {
+  case base, linux
 }
 
 public struct NinePOpened: Equatable, Sendable {
@@ -37,6 +44,7 @@ public struct NinePOpened: Equatable, Sendable {
 /// authoritative for every later read/write fragment.
 public final class NinePClient {
   public private(set) var maximumMessageBytes: Int
+  public private(set) var dialect = NinePDialect.base
   private let transport: NinePByteTransport
   private var nextTag: UInt16 = 0
 
@@ -55,7 +63,7 @@ public final class NinePClient {
   /// a malformed frame or a transport close is fatal to the caller's
   /// transaction; the transport object itself decides whether reconnecting
   /// is possible.
-  private func rpc(_ type: NinePMessageType, payload: [UInt8], expect: NinePMessageType) throws
+  func rpc(_ type: NinePMessageType, payload: [UInt8], expect: NinePMessageType) throws
     -> [UInt8]
   {
     let tag = type == .tVersion ? NineP.noTag : tag()
@@ -78,13 +86,25 @@ public final class NinePClient {
       guard decoded.2.count >= 2 + count else { throw NinePClientError.malformed }
       throw NinePClientError.remote(Array(decoded.2[2..<(2 + count)]))
     }
+    if decoded.0 == .rLError {
+      guard decoded.2.count == 4 else { throw NinePClientError.malformed }
+      throw NinePClientError.remoteError(NinePWire.readU32(decoded.2, 0))
+    }
     guard decoded.0 == expect else { throw NinePClientError.malformed }
     return decoded.2
   }
 
-  /// Negotiates 9P2000. The client intentionally rejects older 9P dialects
-  /// rather than silently changing wire semantics.
+  /// Negotiates base 9P2000. The client intentionally rejects unknown
+  /// dialects rather than silently changing wire semantics.
   public func version(maximumBytes: Int) throws {
+    try version(maximumBytes: maximumBytes, preferLinux: false)
+  }
+
+  /// Negotiates 9P2000.L when `preferLinux` is true, accepting base 9P2000
+  /// when that is the version the server selects. A server that explicitly
+  /// answers `unknown` is offered base 9P2000 once; version negotiation is
+  /// the protocol's resetless discovery exchange and no fid exists yet.
+  public func version(maximumBytes: Int, preferLinux: Bool) throws {
     // 9P does not impose a large minimum msize; very small values simply
     // bound which operations can make progress. Keep only a frame/protocol
     // sanity floor here so tests and constrained transports exercise the real
@@ -92,15 +112,31 @@ public final class NinePClient {
     guard maximumBytes >= 64, maximumBytes <= Int(UInt32.max) else {
       throw NinePClientError.invalid
     }
-    let versionBytes = Array(NineP.version.utf8)
-    let payload = NinePWire.u32(UInt32(maximumBytes)) + (try NinePWire.string(versionBytes))
-    let reply = try rpc(.tVersion, payload: payload, expect: .rVersion)
-    guard reply.count >= 6 else { throw NinePClientError.malformed }
-    let serverMaximum = Int(NinePWire.readU32(reply, 0))
-    let count = Int(NinePWire.readU16(reply, 4))
-    guard reply.count == 6 + count else { throw NinePClientError.malformed }
-    let version = Array(reply[6...])
-    guard version == versionBytes else { throw NinePClientError.versionMismatch }
+
+    func exchange(_ versionBytes: [UInt8]) throws -> (Int, [UInt8]) {
+      let payload = NinePWire.u32(UInt32(maximumBytes)) + (try NinePWire.string(versionBytes))
+      let reply = try rpc(.tVersion, payload: payload, expect: .rVersion)
+      guard reply.count >= 6 else { throw NinePClientError.malformed }
+      let count = Int(NinePWire.readU16(reply, 4))
+      guard reply.count == 6 + count else { throw NinePClientError.malformed }
+      return (Int(NinePWire.readU32(reply, 0)), Array(reply[6...]))
+    }
+
+    let linux = Array(NineP.linuxVersion.utf8)
+    let base = Array(NineP.version.utf8)
+    var wanted = preferLinux ? linux : base
+    var (serverMaximum, version) = try exchange(wanted)
+    if preferLinux, version == Array("unknown".utf8) {
+      wanted = base
+      (serverMaximum, version) = try exchange(wanted)
+    }
+    if version == linux {
+      dialect = .linux
+    } else if version == base {
+      dialect = .base
+    } else {
+      throw NinePClientError.versionMismatch
+    }
     maximumMessageBytes = min(maximumBytes, serverMaximum)
     nextTag = 0
   }
@@ -109,8 +145,12 @@ public final class NinePClient {
     throws -> NinePQid
   {
     guard !user.contains(0), !tree.contains(0) else { throw NinePClientError.invalid }
-    let payload = NinePWire.u32(fid) + NinePWire.u32(authenticationFid)
+    var payload = NinePWire.u32(fid) + NinePWire.u32(authenticationFid)
       + (try NinePWire.string(user)) + (try NinePWire.string(tree))
+    // 9P2000.L carries the numeric user as a final u32. Tarwin has no
+    // ambient user identity; zero is the composition-supplied loginless
+    // identity, not ambient superuser authority inside the kernel.
+    if dialect == .linux { payload += NinePWire.u32(0) }
     let reply = try rpc(.tAttach, payload: payload, expect: .rAttach)
     guard reply.count == 13 else { throw NinePClientError.malformed }
     return try NinePWire.readQid(reply, 0)

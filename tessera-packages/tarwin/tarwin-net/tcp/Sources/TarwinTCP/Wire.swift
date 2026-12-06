@@ -28,7 +28,10 @@ public enum TcpOption: Equatable, Sendable {
   case sackBlock(TcpSequenceRange)
   case timestamp(value: UInt32, echo: UInt32)
   case accurateEcn(AccurateEcnOption)
-  case fastOpenCookie(length: Int)
+  /// A Fast Open option. Nil is the empty-cookie request; a value is the
+  /// opaque cookie copied out of packet storage. Structurally invalid Fast
+  /// Open lengths are ignored as unknown options, as RFC 7413 requires.
+  case fastOpenCookie(TcpFastOpenCookieValue?)
   case unknown(kind: UInt8, length: Int)
   case malformed(kind: UInt8, length: Int)
 }
@@ -186,7 +189,21 @@ public struct TcpOptionIterator: IteratorProtocol {
           }
         }
       case 34:
-        return .fastOpenCookie(length: length - 2)
+        // RFC 7413: the option is length 2 (a cookie request) or carries
+        // an even 4...16-byte cookie, making the whole TLV even and at
+        // most 18 bytes. Other lengths are syntactically framed but not
+        // Fast Open evidence; ignore them exactly as unknown options.
+        if length == 2 {
+          return .fastOpenCookie(nil)
+        }
+        if length >= 6, length <= 18, length % 2 == 0 {
+          let body = UnsafeBufferPointer(
+            start: bytes.baseAddress!.advanced(by: start + 2), count: length - 2)
+          if let cookie = TcpFastOpenCookieValue(body) {
+            return .fastOpenCookie(cookie)
+          }
+        }
+        return .unknown(kind: kind, length: length)
       default:
         return .unknown(kind: kind, length: length)
       }
@@ -206,6 +223,7 @@ public struct TcpHeaderOptions: Equatable, Sendable {
       && left.timestamp?.value == right.timestamp?.value
       && left.timestamp?.echo == right.timestamp?.echo
       && left.accurateEcn == right.accurateEcn
+      && left.fastOpen == right.fastOpen
       && left.sacks == right.sacks
   }
 
@@ -214,6 +232,9 @@ public struct TcpHeaderOptions: Equatable, Sendable {
   public var sackPermitted = false
   public var timestamp: (value: UInt32, echo: UInt32)?
   public var accurateEcn: AccurateEcnOption?
+  /// RFC 7413 Fast Open option. It is meaningful on SYNs; non-SYN use is
+  /// composition misuse rather than a wire encoding distinction.
+  public var fastOpen: TcpFastOpenOption?
   public var sacks = TcpSackSet()
 
   public init() {}
@@ -225,6 +246,7 @@ public struct TcpHeaderOptions: Equatable, Sendable {
     if sackPermitted { length += 4 }
     if timestamp != nil { length += 12 }
     if accurateEcn != nil { length += 12 }
+    if let fastOpen { length += 4 * ((2 + fastOpen.bodyBytes + 3) / 4) }
     if sacks.count > 0 { length += 4 * ((2 + sacks.count * 8 + 3) / 4) }
     return length
   }
@@ -322,6 +344,16 @@ public func tcpWriteSegment(
     put24(accurate.ceb ?? 0, at: at + 5)
     put24(third, at: at + 8)
     at += 11
+    optionPadding(toMultipleOf: 4)
+  }
+  if let fastOpen = options.fastOpen {
+    output[at] = 34
+    output[at + 1] = UInt8(2 + fastOpen.bodyBytes)
+    at += 2
+    if case .cookie(let cookie) = fastOpen {
+      // encodedLength proved the room before the fixed-header writer ran.
+      _ = cookie.write(into: output, at: &at)
+    }
     optionPadding(toMultipleOf: 4)
   }
   if options.sacks.count > 0 {

@@ -1144,6 +1144,10 @@ runs against the hosted model (decision AH-074):
   hardware handle the device kernel names. `HostedPlatformDeviceControl` runs
   the same controllers against a hosted power domain for a platform device
   with no bus power substate of its own (section 19.6).
+  `HostedDeviceFirmware` is tarwin-device's mediated-firmware hardware edge
+  (section 19.2): stable trusted-enumeration service tables, one exact live
+  lease epoch, scalar input validation and malformed-answer failure before an
+  ACPI/SCMI operation's outcome reaches the kernel.
 
 Build and test it from `kernel-ports/` with the same capped commands, for
 example `nice -n 10 swift test -j 2 --filter PanicStoresTests`.

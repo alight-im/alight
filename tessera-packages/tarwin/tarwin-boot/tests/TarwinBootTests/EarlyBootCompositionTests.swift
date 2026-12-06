@@ -4502,3 +4502,96 @@ private func admitCompositionDeviceTreeInventoryFamily(
   }
   #expect(report?.enteredSecondaryCount == 1)
 }
+
+private func debugConsoleFixture(security: UInt8, framebuffer: Bool, small: Bool = false) -> CompositionFixture {
+  var fixture = compositionFixture(usableRegions: [])
+  fixture.info.security = security
+  if framebuffer {
+    fixture.info.framebuffer = 0x80000
+    fixture.info.width = small ? 5 : 640
+    fixture.info.height = small ? 7 : 480
+    fixture.info.stride = small ? 5 : 640
+    fixture.info.format = 1
+  }
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  return fixture
+}
+
+@Test func debugConsoleAdmissionRequiresTheAdmittedHandoff() {
+  var composition = EarlyBootComposition()
+  if case .failure(let failure) = composition.admitDebugConsole() {
+    #expect(failure == .ordering(.handoffNotAdmitted))
+  } else {
+    Issue.record("debug-console admission preceded the handoff")
+  }
+  #expect(!composition.debugConsoleAdmissionConsumed)
+}
+
+@Test func nonDebugAndDisplaylessBootsHaveOneNegativeConsoleAnswer() throws {
+  for fixture in [
+    debugConsoleFixture(security: 1, framebuffer: true),
+    debugConsoleFixture(security: 3, framebuffer: false),
+    debugConsoleFixture(security: 3, framebuffer: true, small: true),
+  ] {
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    switch composition.admitDebugConsole() {
+    case .success(nil): break
+    case .success(.some):
+      Issue.record("a machine without debug console authority received one")
+    case .failure(let failure):
+      Issue.record("debug-console admission failed: \(failure)")
+    }
+    #expect(composition.debugConsoleAdmissionConsumed)
+    if case .failure(let failure) = composition.admitDebugConsole() {
+      #expect(failure == .debugConsoleAlreadyAdmitted)
+    } else {
+      Issue.record("the machine's negative console answer was issued twice")
+    }
+  }
+}
+
+@Test func debugConsoleAdmissionCarriesTheHandoffModeExactlyOnce() throws {
+  let fixture = debugConsoleFixture(security: 3, framebuffer: true)
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  switch composition.admitDebugConsole() {
+  case .success(.some(let admission)):
+    let physicalBase = admission.physicalBase
+    let width = admission.mode.width
+    let height = admission.mode.height
+    let stride = admission.mode.stride
+    let format = admission.mode.format
+    let apertureBytes = admission.mode.byteCount
+    #expect(physicalBase == 0x80000)
+    #expect(width == 640 && height == 480)
+    #expect(stride == 640 && format == 1)
+
+    let allocation = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: apertureBytes + 8, alignment: 4)
+    defer { allocation.deallocate() }
+    for index in 0..<allocation.count { allocation[index] = 0xa5 }
+    let mapped = UnsafeMutableRawBufferPointer(
+      rebasing: allocation[4..<(4 + apertureBytes)])
+    guard var console = DebugConsole(mapped: mapped, admission: admission) else {
+      Issue.record("composition admission did not create a console")
+      return
+    }
+    let written = console.write("BOOT")
+    #expect(written)
+    #expect(allocation[0] == 0xa5 && allocation[1] == 0xa5)
+    #expect(allocation[2] == 0xa5 && allocation[3] == 0xa5)
+    let guardEnd = 4 + apertureBytes
+    #expect(allocation[guardEnd] == 0xa5 && allocation[guardEnd + 3] == 0xa5)
+  case .success(nil):
+    Issue.record("a debug image's linear aperture produced no admission")
+  case .failure(let failure):
+    Issue.record("debug-console admission failed: \(failure)")
+  }
+  #expect(composition.debugConsoleAdmissionConsumed)
+  if case .failure(let failure) = composition.admitDebugConsole() {
+    #expect(failure == .debugConsoleAlreadyAdmitted)
+  } else {
+    Issue.record("the machine's console admission was issued twice")
+  }
+}

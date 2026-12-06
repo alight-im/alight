@@ -416,6 +416,96 @@ enum TarwinDocumentationIndex {
         Tarwin massive-scale conformance (`tarwin/validation/massive-scale-conformance`) — `validation/MassiveScaleConformance.swift`.
         """#)
 
+        DocText("Package-owned validation probes and hosted harnesses").docHeading(3).tocID("catalogue-package-owned-validation")
+
+        DocText(#"""
+        Virtio guest-controller validation (`tarwin/validation/virtio-guest-controller`) — `package-owned/VirtioGuestControllerValidation.swift`.
+        """#)
+
+        DocText(#"""
+        AArch64 transfer probe validation (`tarwin/validation/aarch64-transfer-probe`) — `package-owned/AArch64TransferProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        UEFI firmware interop validation (`tarwin/validation/uefi-firmware-interop`) — `package-owned/FirmwareProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        RV64 transfer probe validation (`tarwin/validation/rv64-transfer-probe`) — `package-owned/RV64TransferProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        VHE host exception probe validation (`tarwin/validation/vhe-host-exception-probe`) — `package-owned/VHEProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        X64 transfer probe validation (`tarwin/validation/x64-transfer-probe`) — `package-owned/X64TransferProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted block device validation (`tarwin/validation/hosted-block-device`) — `package-owned/HostedBlockDeviceValidation.swift`.
+        """#)
+
+        DocText(#"""
+        AArch64 stage-two execution diagnostic (`tarwin/validation/aarch64-stage-two-execution`) — `package-owned/ArmStageTwoProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Guest-entry and second-level translation diagnostics (`tarwin/validation/stage-two-translation-diagnostics`) — `package-owned/StageTwoHarnessValidation.swift`.
+        """#)
+
+        DocText(#"""
+        VMX machine monitor validation (`tarwin/validation/vmx-machine-monitor`) — `package-owned/VMXMachineValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted image loading validation (`tarwin/validation/hosted-image-loading`) — `package-owned/HostedImageLoadingValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Loader execution probe validation (`tarwin/validation/loader-execution-probe`) — `package-owned/LoaderExecutionProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted Tarwin memory validation (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted network endpoints and filtering validation (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Native hit probe validation (`tarwin/validation/native-hit-probe`) — `package-owned/NativeHitProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Security execution probe validation (`tarwin/validation/security-execution-probe`) — `package-owned/SecurityExecutionProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Speculation execution probe validation (`tarwin/validation/speculation-execution-probe`) — `package-owned/SpeculationExecutionProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted gate protocol validation (`tarwin/validation/hosted-gate-protocol`) — `package-owned/HostedGateProtocolValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Execution code in a firmware guest validation (`tarwin/validation/execution-code-firmware-guest`) — `package-owned/ExecutionProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        User trap probe validation (`tarwin/validation/user-trap-probe`) — `package-owned/UserTrapProbeValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Hosted TRFS mount and shared folders validation (`tarwin/validation/hosted-trfs-mount-shared-folders`) — `package-owned/HostedTRFSValidation.swift`.
+        """#)
+
+        DocText(#"""
+        Debug guest storage check validation (`tarwin/validation/debug-guest-storage-check`) — `package-owned/GuestIOValidation.swift`.
+        """#)
+
         DocText(#"""
         Tarwin conformance harness (`tarwin/conformance/harness`) — `conformance/ConformanceHarness.swift`.
         """#)
@@ -462,6 +552,14 @@ enum TarwinDocumentationIndex {
 
         DocText(#"""
         LibTessera submission rings (`tarwin/libtessera/submission-rings`) — `libtessera/SubmissionRings.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera System services (`tarwin/libtessera/system-services`) — `libtessera/SystemServices.swift`.
+        """#)
+
+        DocText(#"""
+        LibTessera startup and runtime (`tarwin/libtessera/startup-runtime`) — `libtessera/StartupAndRuntime.swift`.
         """#)
 
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
@@ -1020,6 +1118,35 @@ enum TarwinDocumentationIndex {
         `packaging/README.md` — converted twice and intentionally reconciled rather than deduplicated by dropping either lane. `package-owned/ReleasePackaging.swift` is this lane's exact full-fidelity operator conversion at page `tarwin/release-packaging`; the landed `packaging` shard presents the same source as the subsystem-oriented pages `tarwin/packaging`, `tarwin/packaging/mirror-distribution`, `tarwin/packaging/release-artifacts` and `tarwin/packaging/operations`. Conversion note: in the exact operator conversion command blocks are code nodes, bullets remain explicit flat text and the library inventory is preserved in full rather than compressed into a summary.
         """#)
 
+        DocText("Package-owned validation probe conversions").docHeading(2).tocID("conversion-package-owned-validation")
+
+        DocText(#"""
+        `drivers/virtio/tests/GuestController/README.md` — converted to `package-owned/VirtioGuestControllerValidation.swift` as page `tarwin/validation/virtio-guest-controller`.
+        `tarboot/tests/AArch64TransferProbe/README.md` — converted to `package-owned/AArch64TransferProbeValidation.swift` as page `tarwin/validation/aarch64-transfer-probe`.
+        `tarboot/tests/FirmwareProbe/README.md` — converted to `package-owned/FirmwareProbeValidation.swift` as page `tarwin/validation/uefi-firmware-interop`.
+        `tarboot/tests/RV64TransferProbe/README.md` — converted to `package-owned/RV64TransferProbeValidation.swift` as page `tarwin/validation/rv64-transfer-probe`.
+        `tarboot/tests/VHEProbe/README.md` — converted to `package-owned/VHEProbeValidation.swift` as page `tarwin/validation/vhe-host-exception-probe`.
+        `tarboot/tests/X64TransferProbe/README.md` — converted to `package-owned/X64TransferProbeValidation.swift` as page `tarwin/validation/x64-transfer-probe`.
+        `tarwin-block/hosted/tarwin-block-hosted/README.md` — converted to `package-owned/HostedBlockDeviceValidation.swift` as page `tarwin/validation/hosted-block-device`.
+        `tarwin-hv/tests/ArmStageTwoProbe/README.md` — converted to `package-owned/ArmStageTwoProbeValidation.swift` as page `tarwin/validation/aarch64-stage-two-execution`.
+        `tarwin-hv/tests/StageTwoHarness/README.md` — converted to `package-owned/StageTwoHarnessValidation.swift` as page `tarwin/validation/stage-two-translation-diagnostics`.
+        `tarwin-hv/tests/VMXMachine/README.md` — converted to `package-owned/VMXMachineValidation.swift` as page `tarwin/validation/vmx-machine-monitor`.
+        `tarwin-loader/hosted/README.md` — converted to `package-owned/HostedImageLoadingValidation.swift` as page `tarwin/validation/hosted-image-loading`.
+        `tarwin-loader/tests/LoaderExecutionProbe/README.md` — converted to `package-owned/LoaderExecutionProbeValidation.swift` as page `tarwin/validation/loader-execution-probe`.
+        `tarwin-mm/hosted/README.md` — converted to `package-owned/HostedTarwinMemoryValidation.swift` as page `tarwin/validation/hosted-memory`.
+        `tarwin-net/hosted/tarwin-net-hosted/README.md` — converted to `package-owned/HostedNetworkValidation.swift` as page `tarwin/validation/hosted-network-endpoints`.
+        `tarwin-probe/tests/NativeHitProbe/README.md` — converted to `package-owned/NativeHitProbeValidation.swift` as page `tarwin/validation/native-hit-probe`.
+        `tarwin-security/tests/SecurityExecutionProbe/README.md` — converted to `package-owned/SecurityExecutionProbeValidation.swift` as page `tarwin/validation/security-execution-probe`.
+        `tarwin-security/tests/SpeculationExecutionProbe/README.md` — converted to `package-owned/SpeculationExecutionProbeValidation.swift` as page `tarwin/validation/speculation-execution-probe`.
+        `tarwin-syscall/hosted/README.md` — converted to `package-owned/HostedGateProtocolValidation.swift` as page `tarwin/validation/hosted-gate-protocol`.
+        `tarwin-syscall/tests/ExecutionProbe/README.md` — converted to `package-owned/ExecutionProbeValidation.swift` as page `tarwin/validation/execution-code-firmware-guest`.
+        `tarwin-syscall/tests/UserTrapProbe/README.md` — converted to `package-owned/UserTrapProbeValidation.swift` as page `tarwin/validation/user-trap-probe`.
+        `trfs/hosted/trfs-hosted/README.md` — converted to `package-owned/HostedTRFSValidation.swift` as page `tarwin/validation/hosted-trfs-mount-shared-folders`.
+        `trfs/tests/GuestIO/README.md` — converted to `package-owned/GuestIOValidation.swift` as page `tarwin/validation/debug-guest-storage-check`.
+
+        Conversion note for this probe and hosted-harness group: first markdown headings are represented exactly by page titles, lower-level headings are typed DocKit headings with stable anchors, and every remaining nonblank source line is preserved in order in DocKit markdown nodes. Tables, command blocks, links, bullets, indentation and limitation statements therefore remain source text rather than summaries.
+        """#)
+
         DocText(#"""
         `docs/coverage.md` — converted into the `coverage` shard. `CoverageLedger.swift` carries the opening ledger, `EvidenceAndOpenGates.swift` the closing evidence caveats and open gates, and the sequence shards carry the intermediate requirement-by-requirement rows contiguously through the source file; tables and source links remain flattened under the current DocKit core surface.
         """#)
@@ -1075,19 +1202,12 @@ enum TarwinDocumentationIndex {
         - `drivers/usb/README.md`
         - `drivers/usb4/README.md`
         - `drivers/virtio/README.md`
-        - `drivers/virtio/tests/GuestController/README.md`
         - `kcore/PLATFORM.md`
         - `libtessera/README.md`
         - `tarboot/soc/README.md`
-        - `tarboot/tests/AArch64TransferProbe/README.md`
-        - `tarboot/tests/FirmwareProbe/README.md`
-        - `tarboot/tests/RV64TransferProbe/README.md`
-        - `tarboot/tests/VHEProbe/README.md`
-        - `tarboot/tests/X64TransferProbe/README.md`
         - `tarboot/uefi/README.md`
         - `tarwin-arch-hosted/README.md`
         - `tarwin-block/README.md`
-        - `tarwin-block/hosted/tarwin-block-hosted/README.md`
         - `tarwin-block/kernel-ports/README.md`
         - `tarwin-block/qos/README.md`
         - `tarwin-block/qos/kernel/README.md`
@@ -1100,39 +1220,26 @@ enum TarwinDocumentationIndex {
         - `tarwin-gpu/MosaicDisplay.md`
         - `tarwin-gpu/README.md`
         - `tarwin-gpu/kmetal-driver/README.md`
-        - `tarwin-hv/tests/ArmStageTwoProbe/README.md`
-        - `tarwin-hv/tests/StageTwoHarness/README.md`
-        - `tarwin-hv/tests/VMXMachine/README.md`
         - `tarwin-image/README.md`
         - `tarwin-ipc/ring-memory/README.md`
         - `tarwin-loader/IMAGE-WIRE.md`
         - `tarwin-loader/INTEGRITY.md`
         - `tarwin-loader/SIGN-FIXTURE.md`
-        - `tarwin-loader/hosted/README.md`
-        - `tarwin-loader/tests/LoaderExecutionProbe/README.md`
         - `tarwin-loader/w0/README.md`
-        - `tarwin-mm/hosted/README.md`
         - `tarwin-net/AUDIT.md`
         - `tarwin-net/COMPOSITION.md`
         - `tarwin-net/README.md`
         - `tarwin-net/WORKER.md`
-        - `tarwin-net/hosted/tarwin-net-hosted/README.md`
         - `tarwin-object/decisions.md`
         - `tarwin-panic/README.md`
         - `tarwin-panic/decisions.md`
         - `tarwin-power/README.md`
         - `tarwin-power/decisions.md`
         - `tarwin-probe/decisions.md`
-        - `tarwin-probe/tests/NativeHitProbe/README.md`
         - `tarwin-security/decisions.md`
         - `tarwin-security/random/README.md`
-        - `tarwin-security/tests/SecurityExecutionProbe/README.md`
-        - `tarwin-security/tests/SpeculationExecutionProbe/README.md`
         - `tarwin-sync/decisions.md`
         - `tarwin-syscall/decisions.md`
-        - `tarwin-syscall/hosted/README.md`
-        - `tarwin-syscall/tests/ExecutionProbe/README.md`
-        - `tarwin-syscall/tests/UserTrapProbe/README.md`
         - `tarwin-task/README.md`
         - `tarwin-task/decisions.md`
         - `tarwin-time/decisions.md`
@@ -1142,9 +1249,7 @@ enum TarwinDocumentationIndex {
         - `trfs/README.md`
         - `trfs/TRFS.md`
         - `trfs/external-reference/README.md`
-        - `trfs/hosted/trfs-hosted/README.md`
         - `trfs/journal/README.md`
-        - `trfs/tests/GuestIO/README.md`
         - `tvmm/ANDROID.md`
         """#)
     }

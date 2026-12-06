@@ -77,12 +77,18 @@ func busyWait(nanoseconds wait: UInt64) {
   func entryStateValid(block: UInt64, images: UnsafeBufferPointer<Range<UInt64>>,
     readsBack: (Range<UInt64>) -> Bool
   ) -> Bool {
-    aarch64KernelEntryStateValid(
+    // In addition to the architectural entry state, the control-flow state
+    // the old kernel owned must be neutral: SCTLR_EL2's BTI and pointer-
+    // authentication enables, and both GCS controls where the machine
+    // implements GCS (the boot code records zeroes when it does not).
+    return aarch64KernelEntryStateValid(
       evidence: AArch64KernelEntryEvidence(
         currentEL: probe_evidence(0), sctlrEL2: probe_evidence(1), daif: probe_evidence(2),
         x0: probe_evidence(3), tbibPhysical: block),
       loadedImageExtents: images, cacheCleanToPointOfCoherency: readsBack)
-      && probe_evidence(1) & 4 == 0
+      && SoftRebootTrampolineEntryControl.aarch64Neutral(
+        sctlrEL2: probe_evidence(1), gcscrEL2: probe_evidence(5),
+        gcscre0EL1: probe_evidence(6))
   }
   func entryBlock() -> UInt64 { probe_evidence(3) }
 
@@ -192,7 +198,9 @@ func busyWait(nanoseconds wait: UInt64) {
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
         tbibPhysical: block, codeSegmentIs64Bit: probe_evidence(6) & (1 << 21) != 0),
       loadedImageExtents: images, physicalMemory: PhysicalMemory())
-      && probe_evidence(3) & (1 << 23) == 0
+      // CET, PCIDE and PGE are the control-flow and translation-caching
+      // state the reserved trampoline clears before the root switch.
+      && SoftRebootTrampolineEntryControl.x64Neutral(cr4: probe_evidence(3))
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }
 
@@ -259,6 +267,9 @@ func busyWait(nanoseconds wait: UInt64) {
         privilege: .supervisor, satp: probe_evidence(2), sstatus: probe_evidence(3),
         a0: probe_evidence(0), a1: probe_evidence(1), bootHartID: state(.bootProcessor),
         tbibPhysical: block))
+      // senvcfg bits 3 (SSE) and 2 (LPE) are the shadow-stack and landing-
+      // pad enables the reserved trampoline must leave clear.
+      && SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: probe_evidence(4))
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }
 #endif

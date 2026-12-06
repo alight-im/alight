@@ -230,12 +230,12 @@ final class SetProcess {
   var loaded: ProcessImageSet<SetInstaller>
   var installer = SetInstaller()
 
-  init(images: Int = 16, depth: Int = 8) {
+  init(images: Int = 16, depth: Int = 8, registrations registrationsCapacity: Int? = nil) {
     entries = .allocate(capacity: images)
     frames = .allocate(capacity: depth)
     modules = .allocate(capacity: images)
     modules.initialize(repeating: ImageModuleRecord())
-    registrations = .allocate(capacity: images)
+    registrations = .allocate(capacity: registrationsCapacity ?? images)
     registrations.initialize(repeating: ProcessImageRecord())
     loaded = ProcessImageSet(
       entries: entries, frames: frames, modules: modules, registrations: registrations)
@@ -684,5 +684,261 @@ final class ProcessImageSetBenchmarkTests: XCTestCase {
     let small = try XCTUnwrap(costs[256])
     let large = try XCTUnwrap(costs[4_096])
     XCTAssertLessThan(large, small * 64, "256: \(small) ns, 4,096: \(large) ns")
+  }
+}
+
+private func withPinnedArray<T, R>(_ values: [T], _ body: (UnsafeBufferPointer<T>) -> R) -> R {
+  let pinned = UnsafeMutableBufferPointer<T>.allocate(capacity: values.count)
+  _ = pinned.initialize(from: values)
+  defer {
+    pinned.deinitialize()
+    pinned.deallocate()
+  }
+  return body(UnsafeBufferPointer(pinned))
+}
+
+private func withPinnedMutableArray<T, R>(
+  _ values: [T], _ body: (UnsafeMutableBufferPointer<T>) -> R
+) -> R {
+  let pinned = UnsafeMutableBufferPointer<T>.allocate(capacity: values.count)
+  _ = pinned.initialize(from: values)
+  defer {
+    pinned.deinitialize()
+    pinned.deallocate()
+  }
+  return body(pinned)
+}
+
+final class ProcessImageSetClosureAdoptionTests: XCTestCase {
+  private struct Batch {
+    var images: [Int] = []
+    var records: [ProcessImageRecords] = []
+    var installed: [ProcessImageInstalled?] = []
+    var handles: [ImageModuleHandle?] = []
+  }
+
+  /// Install test images as a finished memory batch would leave them: each
+  /// module name reserved and bound in the process table at its final base,
+  /// while the process set has not yet registered or committed anything.
+  private func installBatch(
+    _ process: SetProcess, names: [String], executable: String
+  ) -> Batch {
+    var batch = Batch()
+    for name in names {
+      let image = process.installer.index(name)
+      let installed = process.installer.install(image, imports: UnsafeBufferPointer(start: nil, count: 0))!
+      var handle: ImageModuleHandle? = nil
+      let records = process.installer.records(image)
+      if name != executable {
+        var reservedHandle: ImageModuleHandle? = nil
+        var bound = false
+        process.loaded.mutateModulesForBatchResolution { modules in
+          if case .reserved(let reserved) = modules.reserve(name: records.name) {
+            reservedHandle = reserved
+            bound = modules.bind(
+              reserved, exports: installed.exports!, base: installed.placement.range.lowerBound
+            ) == .bound
+          }
+        }
+        guard let reserved = reservedHandle, bound else { fatalError("test module reservation failed") }
+        handle = reserved
+      }
+      batch.images.append(image)
+      batch.records.append(records)
+      batch.installed.append(installed)
+      batch.handles.append(handle)
+    }
+    return batch
+  }
+
+  private func adopt(
+    _ process: SetProcess, _ batch: Batch, order: [LoaderImageLoadStep],
+    context: ImageInitializerContext = .processMainThread
+  ) -> ProcessImageSetLoad {
+    withPinnedArray(batch.images) { images in
+      withPinnedArray(batch.records) { records in
+        withPinnedArray(batch.installed) { installed in
+          withPinnedArray(batch.handles) { handles in
+            withPinnedArray(order) { order in
+              withPinnedMutableArray([UInt32](repeating: 0, count: batch.images.count)) { marks in
+                process.loaded.adoptInstalledClosure(
+                  images: images, records: records, installed: installed, handles: handles,
+                  order: order, orderMarks: marks, context: context)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  func testBatchInstalledClosureIsRegisteredSealedAndEmittedInDependencyOrder() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")], initializers: [(0x10, 20, 0)]))
+    installer.add(SetImage(name: "ui", exports: [function("draw")], initializers: [(0x20, 30, 0)]))
+    installer.add(SetImage(name: "app", initializers: [(0x10, 10, 0)], executable: true))
+    let batch = installBatch(process, names: ["core", "ui", "app"], executable: "app")
+
+    XCTAssertEqual(
+      adopt(process, batch, order: [
+        LoaderImageLoadStep(image: 0, reuseExisting: false),
+        LoaderImageLoadStep(image: 1, reuseExisting: false),
+        LoaderImageLoadStep(image: 2, reuseExisting: false),
+      ]),
+      .loaded(first: 0, count: 3))
+    XCTAssertEqual(process.loaded.count, 3)
+    XCTAssertEqual(process.loaded.tables.count, 3)
+    XCTAssertEqual(process.state("core"), .loaded(base: installer.base("core")!))
+    let emitted = process.initializers(on: .processMainThread)
+    XCTAssertEqual(emitted.run, ["core:20", "ui:30", "app:10"])
+    XCTAssertEqual(emitted.last, .done)
+
+    process.loaded.unloadAll(installer: &process.installer)
+    XCTAssertTrue(process.isEmpty)
+  }
+
+  func testAdoptionReusesAnExistingModuleWithoutInitializingItAgain() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")], initializers: [(0x10, 20, 0)]))
+    installer.add(SetImage(name: "plugin", exports: [function("run")], initializers: [(0x20, 30, 0)]))
+    installer.add(SetImage(name: "app", imports: [call("core", "alloc")], executable: true))
+    XCTAssertEqual(process.load("app"), .loaded(first: 0, count: 2))
+    _ = process.initializers(on: .processMainThread)
+    let coreImage = installer.index("core")
+    installer.context = .loadingThread
+    let batch = installBatch(process, names: ["plugin"], executable: "core")
+
+    // The closure order still contains its already-loaded dependency, marked
+    // as reuse. Only the new plugin is adopted.
+    let images = [coreImage] + batch.images
+    let records = [installer.records(coreImage)] + batch.records
+    let installed: [ProcessImageInstalled?] = [nil] + batch.installed
+    let handles: [ImageModuleHandle?] = [nil] + batch.handles
+    let reuse = Batch(images: images, records: records, installed: installed, handles: handles)
+    XCTAssertEqual(
+      adopt(process, reuse, order: [
+        LoaderImageLoadStep(image: 0, reuseExisting: true),
+        LoaderImageLoadStep(image: 1, reuseExisting: false),
+      ], context: .loadingThread),
+      .loaded(first: 2, count: 1))
+    XCTAssertEqual(process.loaded.count, 3)
+    let emitted = process.initializers(on: .loadingThread)
+    XCTAssertEqual(emitted.run, ["plugin:30"])
+  }
+
+  func testAStaleModuleHandleRefusesBeforeAnyRegistration() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    installer.add(SetImage(name: "app", executable: true))
+    let batch = installBatch(process, names: ["core", "app"], executable: "app")
+    let live = batch.handles[0]!
+    var reboundHandle: ImageModuleHandle? = nil
+    process.loaded.mutateModulesForBatchResolution { modules in
+      XCTAssertTrue(modules.withdraw(live))
+      if case .reserved(let rebound) = modules.reserve(name: batch.records[0].name),
+        modules.bind(
+          rebound, exports: batch.installed[0]!.exports!,
+          base: batch.installed[0]!.placement.range.lowerBound) == .bound
+      {
+        reboundHandle = rebound
+      }
+    }
+    guard let rebound = reboundHandle else { return XCTFail("test rebinding failed") }
+    // Keep the stale handle rather than the live rebound one.
+    XCTAssertNotEqual(live, rebound)
+
+    XCTAssertEqual(
+      adopt(process, batch, order: [
+        LoaderImageLoadStep(image: 0, reuseExisting: false),
+        LoaderImageLoadStep(image: 1, reuseExisting: false),
+      ]),
+      .refused(.misnamed))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
+
+  func testAdoptionOfAWideClosureStaysProportionalAtScale() {
+    let width = 256
+    let process = SetProcess(images: width, depth: 2)
+    let installer = process.installer
+    for index in 0..<width {
+      installer.add(SetImage(name: "f\(index)", exports: [function("x\(index)")]))
+    }
+    var names: [String] = []
+    for index in 0..<width { names.append("f\(index)") }
+    let batch = installBatch(process, names: names, executable: "none")
+    var order: [LoaderImageLoadStep] = []
+    for index in 0..<width {
+      order.append(LoaderImageLoadStep(image: UInt32(index), reuseExisting: false))
+    }
+
+    let start = DispatchTime.now().uptimeNanoseconds
+    let adopted = adopt(process, batch, order: order)
+    let cost = DispatchTime.now().uptimeNanoseconds - start
+    XCTAssertEqual(adopted, .loaded(first: 0, count: width))
+    XCTAssertEqual(process.loaded.count, width)
+    XCTAssertEqual(process.loaded.tables.count, width)
+    // Validation, handle proofs, sorted insertion and sealing are all work
+    // over the closure itself. This bound is orders above measured indexed
+    // cost yet far below quadratic behavior at this width.
+    XCTAssertLessThan(cost, 25_000_000)
+  }
+
+
+  func testAnOverlappingRegistrationWithdrawsTheRegistrationsAlreadyMade() {
+    let process = SetProcess(images: 2, depth: 2)
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    installer.add(SetImage(name: "ui", exports: [function("draw")]))
+    var batch = installBatch(process, names: ["core", "ui"], executable: "none")
+
+    // Make the second memory batch evidence overlap the first while its
+    // module handle is still exact for that same base. Registration itself
+    // is therefore the operation that discovers the malformed placement.
+    let first = batch.installed[0]!.placement
+    let old = batch.handles[1]!
+    var rebound: ImageModuleHandle? = nil
+    process.loaded.mutateModulesForBatchResolution { modules in
+      XCTAssertTrue(modules.withdraw(old))
+      if case .reserved(let made) = modules.reserve(name: batch.records[1].name),
+        modules.bind(made, exports: batch.installed[1]!.exports!, base: first.range.lowerBound) == .bound
+      {
+        rebound = made
+      }
+    }
+    guard let handle = rebound else { return XCTFail("test overlap binding failed") }
+    batch.handles[1] = handle
+    batch.installed[1]?.placement = first
+
+    XCTAssertEqual(
+      adopt(process, batch, order: [
+        LoaderImageLoadStep(image: 0, reuseExisting: false),
+        LoaderImageLoadStep(image: 1, reuseExisting: false),
+      ]),
+      .refused(.registration(.overlaps)))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
+  func testRegistrationFailureCommitsNoEntriesOrRegistrations() {
+    let process = SetProcess(images: 2, depth: 2, registrations: 1)
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    installer.add(SetImage(name: "ui", exports: [function("draw")]))
+    let batch = installBatch(process, names: ["core", "ui"], executable: "none")
+
+    // Entry storage proves insufficient before any registration is made.
+    XCTAssertEqual(
+      adopt(process, batch, order: [
+        LoaderImageLoadStep(image: 0, reuseExisting: false),
+        LoaderImageLoadStep(image: 1, reuseExisting: false),
+      ]),
+      .refused(.full))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
   }
 }

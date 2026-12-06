@@ -18,7 +18,18 @@ _start:
     mrs x10, daif
     str x10, [x9, #16]
     str x0, [x9, #24]
-    msr daifset, #0xf
+    /* GCS is optional.  Record whether the machine implements it and, when
+     * it does, the control state the entered kernel inherited: the reserved
+     * trampoline must have left both controls clear before its first call. */
+    mrs x10, id_aa64pfr1_el1
+    ubfx x10, x10, #44, #4
+    str x10, [x9, #32]
+    cbz x10, 1f
+    mrs x11, s3_4_c2_c5_0         /* GCSCR_EL2 */
+    str x11, [x9, #40]
+    mrs x11, s3_0_c2_c5_2         /* GCSCRE0_EL1 */
+    str x11, [x9, #48]
+1:  msr daifset, #0xf
     adrp x9, probe_stack_top
     add x9, x9, :lo12:probe_stack_top
     mov sp, x9

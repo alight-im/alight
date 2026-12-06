@@ -43,12 +43,23 @@ long_entry:
     movw %ax, %ss
     movw %ax, %fs
     movw %ax, %gs
-    /* CET is the old kernel's inherited control state; CR0.WP is already set
-     * as the architecture requires before this bit. */
+    /* Where the processor implements supervisor CET, make it the old
+     * kernel's inherited control state so the probe proves the trampoline
+     * cleared it rather than merely finding a machine that never had it.
+     * CR0.WP is already set as the architecture requires before CR4.CET. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 1f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80, %ecx              /* CPUID.7.0:ECX bit 7: CET_SS */
+    jz 1f
     mov %cr4, %rax
     or $0x800000, %rax            /* CET */
     mov %rax, %cr4
-    mov %rsi, probe_evidence_words(%rip)
+1:  mov %rsi, probe_evidence_words(%rip)
     lea probe_stack_top(%rip), %rsp
     xor %ebp, %ebp
     call probe_main

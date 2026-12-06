@@ -55,7 +55,7 @@ enum TrfsServerVolumesGuide {
         DocText("9P network volumes").docHeading(1).tocID("ninep-network-volumes")
 
         DocText(#"""
-        Network filesystems are user-space filesystem servers too, not kernel exceptions. The 9P volume implementation in `TarwinNetFS` attaches one authenticated byte stream chosen by its host process, negotiates base 9P2000 and then exposes the remote tree as volume-local A.5 nodes. The kernel still performs one-component lookup and capability checks; the network peer never sees a Tarwin path, process capability or namespace authority.
+        Network filesystems are user-space filesystem servers too, not kernel exceptions. The 9P volume implementation in `TarwinNetFS` attaches one authenticated byte stream chosen by its host process, offers 9P2000.L and accepts the server's selected 9P2000.L or base-9P2000 dialect before exposing the remote tree as volume-local A.5 nodes. The kernel still performs one-component lookup and capability checks; the network peer never sees a Tarwin path, process capability or namespace authority.
         """#)
 
         DocText(#"""
@@ -63,7 +63,7 @@ enum TrfsServerVolumesGuide {
         """#)
 
         DocText(#"""
-        The implementation distinguishes what base 9P can express from what it cannot. Reads, positional writes, create, remove, directory enumeration and same-directory no-replace metadata rename are real protocol operations. Base 9P has no statfs, volume-wide fsync, atomic replace or exchange rename, cross-directory rename, hard-link creation, symlink creation or xattr transaction, so those facilities are unsupported rather than emulated with a copy/delete window, invented capacity or a false durability claim.
+        The implementation distinguishes what the negotiated dialect can express from what it cannot. Under 9P2000.L, attributes use `Tgetattr`, enumeration uses `Treaddir`, resize uses `Tsetattr`, directories use `Tmkdir`, files use `Tlcreate`, cross-directory and replacing rename use `Trenameat`/`Trename`, capacity uses `Tstatfs`, and sync uses `Tfsync`; Linux errno replies map to exact A.5 statuses. Under base 9P2000 the volume keeps the honest smaller surface: reads, positional writes, create, remove, stat-record enumeration and same-directory no-replace metadata rename are real protocol operations, while statfs, fsync, cross-directory rename and replacing rename stay unsupported rather than emulated with a copy/delete window, invented capacity or a false durability claim. Hard-link creation, symlink creation and xattrs remain outside the generic writable-volume surface for now even though 9P2000.L wire operations for them exist in the client.
         """#)
 
         DocText(#"""

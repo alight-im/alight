@@ -30,6 +30,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
   private var nextPath: UInt64 = 2
   let rootNode = Node(path: 1, name: [], directory: true)
   var failTransport = false
+  var linux = false
   private(set) var framesSeen = 0
 
   func writeAll(_ bytes: [UInt8]) -> Bool {
@@ -51,8 +52,21 @@ final class FakeNinePServerTransport: NinePByteTransport {
         case .notEmpty: message = Array("not empty".utf8)
         case .unsupported: message = Array("unsupported".utf8)
         }
-        replyType = .rError
-        replyPayload = try NinePWire.string(message)
+        if linux {
+          replyType = .rLError
+          let errno: UInt32
+          switch failure {
+          case .notFound: errno = NinePL.enoent
+          case .exists: errno = NinePL.eexist
+          case .notEmpty: errno = NinePL.enotempty
+          case .unsupported: errno = NinePL.enotsup
+          case .bad, .badFid: errno = NinePL.eio
+          }
+          replyPayload = NinePWire.u32(errno)
+        } else {
+          replyType = .rError
+          replyPayload = try NinePWire.string(message)
+        }
       }
       output += try NinePWire.frame(replyType, tag: tag, payload: replyPayload)
       return true
@@ -88,6 +102,69 @@ final class FakeNinePServerTransport: NinePByteTransport {
         name: node.name, uid: Array("u".utf8), gid: Array("g".utf8), muid: Array("u".utf8)))
   }
 
+  private func linuxMode(_ node: Node) -> UInt32 {
+    node.directory ? NinePL.typeDirectory | 0o755 : 0o100000 | 0o644
+  }
+
+  private func getattrBytes(_ node: Node) -> [UInt8] {
+    var bytes = NinePWire.u64(0x0000_3fff) + NinePWire.qid(qid(node))
+    bytes += NinePWire.u32(linuxMode(node)) + NinePWire.u32(0) + NinePWire.u32(0)
+    bytes += NinePWire.u64(1) + NinePWire.u64(0)
+    bytes += NinePWire.u64(UInt64(node.directory ? 0 : node.data.count))
+    bytes += NinePWire.u64(4096) + NinePWire.u64((UInt64(node.data.count) + 511) / 512)
+    for _ in 0..<10 { bytes += NinePWire.u64(0) }
+    return bytes
+  }
+
+  private func createLinux(_ payload: [UInt8], directory: Bool, mkdir: Bool) throws -> [UInt8] {
+    guard payload.count >= 4 else { throw FakeFailure.bad }
+    let fid = u32(payload, 0)
+    guard let parent = fids[fid], parent.directory, !openFids.contains(fid) else {
+      throw FakeFailure.badFid
+    }
+    let (name, afterName) = try text(payload, 4)
+    guard payload.count == afterName + (mkdir ? 8 : 12) else { throw FakeFailure.bad }
+    guard parent.children[name] == nil else { throw FakeFailure.exists }
+    let node = Node(path: nextPath, name: name, directory: directory, parent: parent)
+    nextPath += 1
+    parent.children[name] = node
+    parent.order.append(name)
+    if mkdir {
+      return NinePWire.qid(qid(node))
+    }
+    fids[fid] = node
+    openFids.insert(fid)
+    return NinePWire.qid(qid(node)) + NinePWire.u32(8192)
+  }
+
+  private func readdirBytes(_ node: Node, offset: UInt64, count: Int) throws -> [UInt8] {
+    var data: [UInt8] = []
+    var index: UInt64 = 0
+    for name in node.order {
+      if index >= offset, let child = node.children[name] {
+        var entry = NinePWire.qid(qid(child)) + NinePWire.u64(index + 1)
+        entry.append(child.directory ? 4 : (child.data.isEmpty && name.first == 108 ? 10 : 8))
+        entry += try NinePWire.string(name)
+        if data.count + entry.count <= count { data += entry }
+      }
+      index += 1
+    }
+    return NinePWire.u32(UInt32(data.count)) + data
+  }
+
+  private func move(_ sourceParent: Node, _ oldName: [UInt8], _ destinationParent: Node, _ newName: [UInt8]) throws {
+    guard let child = sourceParent.children[oldName] else { throw FakeFailure.notFound }
+    if let old = destinationParent.children[newName], !old.children.isEmpty { throw FakeFailure.notEmpty }
+    destinationParent.children.removeValue(forKey: newName)
+    if let index = destinationParent.order.firstIndex(of: newName) { destinationParent.order.remove(at: index) }
+    sourceParent.children.removeValue(forKey: oldName)
+    if let index = sourceParent.order.firstIndex(of: oldName) { sourceParent.order.remove(at: index) }
+    child.name = newName
+    child.parent = destinationParent
+    destinationParent.children[newName] = child
+    destinationParent.order.append(newName)
+  }
+
   private func serve(_ type: NinePMessageType, payload: [UInt8]) throws
     -> (NinePMessageType, [UInt8])
   {
@@ -95,7 +172,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
     case .tVersion:
       guard payload.count >= 6 else { throw FakeFailure.bad }
       let size = min(Int(u32(payload, 0)), 64 * 1024)
-      return (.rVersion, NinePWire.u32(UInt32(size)) + (try NinePWire.string(Array("9P2000".utf8))))
+      return (.rVersion, NinePWire.u32(UInt32(size)) + (try NinePWire.string(Array((linux ? "9P2000.L" : "9P2000").utf8))))
     case .tAttach:
       guard payload.count >= 8 else { throw FakeFailure.bad }
       fids[u32(payload, 0)] = rootNode
@@ -165,6 +242,70 @@ final class FakeNinePServerTransport: NinePByteTransport {
       }
       node.data.replaceSubrange(offset..<(offset + count), with: payload[16...])
       return (.rWrite, NinePWire.u32(UInt32(count)))
+    case .tLOpen:
+      guard payload.count == 8, let node = fids[u32(payload, 0)], !openFids.contains(u32(payload, 0))
+      else { throw FakeFailure.badFid }
+      openFids.insert(u32(payload, 0))
+      return (.rLOpen, NinePWire.qid(qid(node)) + NinePWire.u32(8192))
+    case .tLCreate:
+      return (.rLCreate, try createLinux(payload, directory: false, mkdir: false))
+    case .tMkdir:
+      return (.rMkdir, try createLinux(payload, directory: true, mkdir: true))
+    case .tGetattr:
+      guard payload.count == 12, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }
+      return (.rGetattr, getattrBytes(node))
+    case .tSetattr:
+      guard payload.count == 60, let node = fids[u32(payload, 0)], !node.directory,
+        u32(payload, 4) & NinePL.setSize != 0
+      else { throw FakeFailure.bad }
+      let length = Int(u64(payload, 20))
+      if length > node.data.count { node.data += [UInt8](repeating: 0, count: length - node.data.count) }
+      else { node.data.removeSubrange(length...) }
+      return (.rSetattr, [])
+    case .tStatfs:
+      guard payload.count == 4, fids[u32(payload, 0)] != nil else { throw FakeFailure.badFid }
+      var reply = NinePWire.u32(0x0102_1997) + NinePWire.u32(4096)
+      for value in [UInt64(1024), UInt64(512), UInt64(500), UInt64(1000), UInt64(900), UInt64(42)] {
+        reply += NinePWire.u64(value)
+      }
+      reply += NinePWire.u32(255)
+      return (.rStatfs, reply)
+    case .tFsync:
+      guard payload.count == 8, fids[u32(payload, 0)] != nil else { throw FakeFailure.badFid }
+      return (.rFsync, [])
+    case .tReaddir:
+      guard payload.count == 16, let node = fids[u32(payload, 0)], node.directory,
+        openFids.contains(u32(payload, 0))
+      else { throw FakeFailure.badFid }
+      return (.rReaddir, try readdirBytes(node, offset: u64(payload, 4), count: Int(u32(payload, 12))))
+    case .tRename:
+      guard payload.count >= 10 else { throw FakeFailure.bad }
+      let moving = u32(payload, 0), destination = u32(payload, 4)
+      guard let node = fids[moving], let destinationNode = fids[destination], destinationNode.directory,
+        let sourceParent = node.parent
+      else { throw FakeFailure.badFid }
+      let (name, end) = try text(payload, 8)
+      guard end == payload.count else { throw FakeFailure.bad }
+      try move(sourceParent, node.name, destinationNode, name)
+      return (.rRename, [])
+    case .tRenameat:
+      let source = u32(payload, 0)
+      let (oldName, afterOld) = try text(payload, 4)
+      let destination = u32(payload, afterOld)
+      let (newName, end) = try text(payload, afterOld + 4)
+      guard end == payload.count, let sourceNode = fids[source], let destinationNode = fids[destination]
+      else { throw FakeFailure.badFid }
+      try move(sourceNode, oldName, destinationNode, newName)
+      return (.rRenameat, [])
+    case .tUnlinkat:
+      let parentFid = u32(payload, 0)
+      let (name, end) = try text(payload, 4)
+      guard end + 4 == payload.count, let parent = fids[parentFid], let child = parent.children[name]
+      else { throw FakeFailure.badFid }
+      if !child.children.isEmpty { throw FakeFailure.notEmpty }
+      parent.children.removeValue(forKey: name)
+      if let index = parent.order.firstIndex(of: name) { parent.order.remove(at: index) }
+      return (.rUnlinkat, [])
     case .tClunk:
       guard payload.count == 4 else { throw FakeFailure.bad }
       let fid = u32(payload, 0)
