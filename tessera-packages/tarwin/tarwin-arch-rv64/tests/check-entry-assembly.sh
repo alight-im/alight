@@ -88,6 +88,7 @@ for symbol in \
   tarwin_imsic_claim \
   tarwin_rv64_read_time \
   tarwin_rv64_read_vlenb \
+  tarwin_rv64_read_hpmcounter \
   tarwin_rv64_seed_csr \
   tarwin_rv64_write_ssp \
   tarwin_rv64_ssrdp \

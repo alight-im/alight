@@ -28,6 +28,12 @@ public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
   /// FEAT_HAFDBS hardware update of dirty bit state. Every implementation
   /// with this capability also has the access-flag update.
   public static let hardwareDirtyState = Self(rawValue: 1 << 17)
+  /// FEAT_VMID16 sixteen-bit virtual-machine identifiers.
+  public static let vmid16 = Self(rawValue: 1 << 18)
+  /// FEAT_HAFT hardware update of table-descriptor access flags.
+  public static let hardwareTableAccessFlag = Self(rawValue: 1 << 19)
+  /// FEAT_HDBSS hardware dirty-state bitmap support.
+  public static let hardwareDirtyBitmap = Self(rawValue: 1 << 20)
 
   /// FEAT_LPA2 usable by both Tarwin's stage-one tables and the hypervisor's
   /// stage-two tables. Section 5.1 makes the feature useful only as a pair.
@@ -61,6 +67,9 @@ public struct ArmProcessorFeatures {
   public let randomNumberGenerator: Bool
   public let rasVersion: UInt8
   public let asidBits: UInt8
+  /// Implemented stage-two VMID width: exactly eight or sixteen bits. Zero
+  /// records a reserved VMIDBits encoding, which is fail-closed evidence.
+  public let vmidBits: UInt8
   public let physicalAddressBits: UInt8
 
   // Invariant: `raw.count >= 12` is checked first; `field` is called with
@@ -150,13 +159,26 @@ public struct ArmProcessorFeatures {
     if optionalField(15, 0) == 1 { optional.insert(.translationControl2) }
     if optionalField(15, 8) == 1 { optional.insert(.stage1PermissionIndirection) }
     if optionalField(15, 16) == 1 { optional.insert(.stage1PermissionOverlay) }
-    // ID_AA64MMFR1.HAFDBS is monotonic: zero is software management,
-    // nonzero is hardware access-flag update, and two or later adds dirty
-    // bit state. Later architectural extensions therefore do not erase the
-    // baseline evidence.
+    // ID_AA64MMFR1.HAFDBS is not a wholly monotonic scale after the original
+    // AF/DBM encodings: three is FEAT_HAFT and four is FEAT_HDBSS. Every
+    // nonzero encoding has access-flag update, but only encoding two is the
+    // descriptor dirty-bit-state mechanism the architecture names for VTCR.HD
+    // and TCR.HD. Newer bitmap/table mechanisms must not masquerade as it.
     let hardwareUpdate = field(7, 0)
     if hardwareUpdate != 0 { optional.insert(.hardwareAccessFlag) }
-    if hardwareUpdate >= 2 { optional.insert(.hardwareDirtyState) }
+    if hardwareUpdate == 2 { optional.insert(.hardwareDirtyState) }
+    if hardwareUpdate == 3 { optional.insert(.hardwareTableAccessFlag) }
+    if hardwareUpdate == 4 { optional.insert(.hardwareDirtyBitmap) }
+    // VMIDBits has exactly the same recognized shape as ASIDBits: zero for
+    // eight bits and two for sixteen. Other values are reserved, never a
+    // reason to assume the narrower architecture.
+    let vmidEncoding = field(7, 4)
+    vmidBits = switch vmidEncoding {
+    case 0: 8
+    case 2: 16
+    default: 0
+    }
+    if vmidEncoding == 2 { optional.insert(.vmid16) }
     // ID_AA64ISAR0.TLB encoding 2 is FEAT_TLBIRANGE. Encoding 1 is only
     // FEAT_TLBIOS and does not make the range instructions architected.
     if field(3, 56) == 2 { optional.insert(.tlbiRange) }
@@ -211,6 +233,7 @@ public struct ArmProcessorSetFeatures: Sendable {
   public private(set) var commonOptionalFeatures = ArmOptionalProcessorFeatures()
   public private(set) var randomNumberGeneratorOnEveryCPU = true
   public private(set) var minimumASIDBits: UInt8 = 0
+  public private(set) var minimumVMIDBits: UInt8 = 0
   public private(set) var minimumPhysicalAddressBits: UInt8 = 0
   public private(set) var uniformRASVersion: UInt8? = nil
 
@@ -234,11 +257,13 @@ public struct ArmProcessorSetFeatures: Sendable {
     if first {
       commonOptionalFeatures = cpu.optionalFeatures
       minimumASIDBits = cpu.asidBits
+      minimumVMIDBits = cpu.vmidBits
       minimumPhysicalAddressBits = cpu.physicalAddressBits
       uniformRASVersion = cpu.rasVersion
     } else {
       commonOptionalFeatures.formIntersection(cpu.optionalFeatures)
       minimumASIDBits = min(minimumASIDBits, cpu.asidBits)
+      minimumVMIDBits = min(minimumVMIDBits, cpu.vmidBits)
       minimumPhysicalAddressBits = min(minimumPhysicalAddressBits, cpu.physicalAddressBits)
       if uniformRASVersion != cpu.rasVersion { uniformRASVersion = nil }
     }
@@ -249,6 +274,7 @@ public struct ArmProcessorSetFeatures: Sendable {
   @_semantics("tarwin.context.any")
   public var supportsTarwin: Bool {
     cpuCount != 0 && mandatoryOnEveryCPU && armASIDWidthValid(minimumASIDBits)
+      && (minimumVMIDBits == 8 || minimumVMIDBits == 16)
       && minimumPhysicalAddressBits != 0
   }
 

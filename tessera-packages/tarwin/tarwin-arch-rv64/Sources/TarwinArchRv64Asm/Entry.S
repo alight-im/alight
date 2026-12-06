@@ -1466,6 +1466,43 @@ tarwin_rv64_clear_sip:
 tarwin_rv64_read_scountovf:
     csrr a0, scountovf
     ret
+/* uint64_t tarwin_rv64_read_hpmcounter(uint64_t hpm): hpmcounter3...31.
+   A CSR number is part of its instruction, so the read is a constant-entry
+   jump table. Every entry is twelve bytes in norvc mode: LPAD, CSR read and
+   return. LPAD is both the Zicfilp target marker and otherwise the harmless
+   architectural auipc-x0 form. Inputs outside 3...31 return zero; the Swift
+   port never makes one for an admitted meter. The computed target stays
+   inside this function and is annotated for the stack-depth checker. */
+.balign 4
+.globl tarwin_rv64_read_hpmcounter
+.type tarwin_rv64_read_hpmcounter, @function
+tarwin_rv64_read_hpmcounter:
+.option push
+.option norvc
+    li t0, 3
+    sub t0, a0, t0
+    li t1, 29
+    bgeu t0, t1, 9f
+    slli t1, t0, 3
+    slli t0, t0, 2
+    add t0, t0, t1
+    la t2, 1f
+    add t2, t2, t0
+    jr t2
+.balign 4
+1:
+.set number, 0xc03
+.rept 29
+    lpad 0
+    csrr a0, number
+    ret
+.set number, number + 1
+.endr
+9:
+    li a0, 0
+    ret
+.option pop
+.size tarwin_rv64_read_hpmcounter, . - tarwin_rv64_read_hpmcounter
 /* Clear the sie bits in a0 and return sie as it was, in one instruction, so
    an interrupt between a read and a clear cannot change what is restored. */
 .globl tarwin_rv64_take_sie

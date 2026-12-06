@@ -95,9 +95,22 @@ public struct Rv64PMUCounterInfo: Equatable, Sendable {
   /// and non-standard CSR numbers. scountovf bit X is hpmcounter X.
   @_semantics("tarwin.context.any")
   public var hpmIndex: UInt8? {
-    guard !isFirmware, csr >= 0xc03, csr <= 0xc1f else { return nil }
+    guard isWellFormed, !isFirmware, csr >= 0xc03, csr <= 0xc1f else { return nil }
     return UInt8(csr - 0xc00)
   }
+}
+
+extension Rv64PMUCounterInfo {
+  /// Bits 18...62 of an SBI counter_info word, reserved in SBI 2.0. Bit 63
+  /// is the hardware/firmware type and bits 17...0 carry CSR and width.
+  @_semantics("tarwin.context.any")
+  public var reservedBits: UInt64 { rawValue & 0x7fff_ffff_fffc_0000 }
+
+  /// Whether the word is exact SBI 2.0 evidence. Reserved bits are never
+  /// masked into a best-effort counter because future firmware may assign
+  /// them ownership or type meanings this kernel does not know.
+  @_semantics("tarwin.context.any")
+  public var isWellFormed: Bool { reservedBits == 0 }
 }
 
 /// One hardware performance counter usable as the hart's lockup source.

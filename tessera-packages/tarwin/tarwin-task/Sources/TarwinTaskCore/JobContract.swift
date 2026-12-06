@@ -87,6 +87,9 @@ public struct JobSlot {
   fileprivate var cpuUsedInWindow: UInt64 = 0
   fileprivate var realtimeUsedPpb: UInt64 = 0
   fileprivate var exceptionChannel: UInt64 = 0
+  fileprivate var killed = false
+  fileprivate var deadPending = false
+  fileprivate var deadPublished = false
   // Intrusive job-index, child and allocation links. Job ids are kernel-issued
   // and unique for the boot; mixed values are treap heap priorities. Keeping
   // every link in the fixed slot avoids allocation and makes lookup, admission
@@ -101,6 +104,7 @@ public struct JobSlot {
   fileprivate var indexParent = -1
   fileprivate var indexPriority: UInt64 = 0
   fileprivate var nextFree = -1
+  fileprivate var nextDead = -1
 
   public init() {}
 }
@@ -121,6 +125,28 @@ public enum JobPolicyTightening: Equatable, Sendable {
   case loosened
 }
 
+/// Transition caused by `Job.kill`. `changed` is the only outcome whose
+/// subtree can newly observe terminal standing; `latent` records the job's own
+/// kill bit beneath an ancestor that had already condemned the whole subtree,
+/// while `unchanged` repeats a kill already present on the job itself.
+public enum JobKillTransition: Equatable, Sendable {
+  case changed
+  case latent
+  case unchanged
+  case missing
+}
+
+/// Bounded exact-once publication pass for jobs whose terminal state can no
+/// longer gain a process and whose subtree population has reached zero. The
+/// death transition remains queued until this drain publishes it, so a fixed
+/// job slot cannot be recycled beneath an in-flight object-signal edge.
+public struct JobDeathPublicationDrain: Equatable, Sendable {
+  public var published = 0
+  public var remaining = false
+
+  public init() {}
+}
+
 /// Fixed-capacity job tree. All stored process and memory totals are
 /// aggregate totals for the job's whole subtree; every admission and charge
 /// also walks every ancestor, which is what makes inherited ceilings enforceable
@@ -131,6 +157,12 @@ public struct JobTable: ~Copyable {
   private var rootSlot = -1
   private var freeHead = -1
   private var indexRoot = -1
+  private var deadHead = -1
+  private var deadTail = -1
+  /// Number of terminal vacancies whose exactly-once death transition has not
+  /// yet been consumed by `drainDeadJobPublications`. This is constant-time
+  /// worker evidence, not a scan of job capacity.
+  public private(set) var pendingDeadJobCount = 0
 
   @unsafe public init(storage: UnsafeMutableBufferPointer<JobSlot>) {
     slots = storage
@@ -281,6 +313,79 @@ public struct JobTable: ~Copyable {
 
   private func live(_ i: Int) -> Bool { slots[i].policy != nil }
 
+  /// Whether this slot is terminal through its own kill bit or any ancestor's.
+  /// Terminal standing is inherited and irreversible: no operation clears a
+  /// kill bit, so a descendant remains condemned even when its own bit was
+  /// never set. The walk is bounded by live ancestry and never scans siblings.
+  private func terminalAt(_ start: Int) -> Bool {
+    var current = start
+    var steps = 0
+    while live(current), steps <= slots.count {
+      if slots[current].killed { return true }
+      if current == rootSlot { return false }
+      current = slots[current].parentSlot
+      guard current != -1 else { return false }
+      steps += 1
+    }
+    return false
+  }
+
+  /// Link one newly vacant terminal job into the exact-once death FIFO. The
+  /// pending bit, rather than the zero population alone, is the publication
+  /// ownership edge: repeated removals and repeated kills cannot enqueue a
+  /// second transition for the same fixed slot.
+  private mutating func queueDeadIfVacant(_ slot: Int, terminalKnown: Bool) {
+    guard live(slot), slots[slot].processes == 0,
+      !slots[slot].deadPending, !slots[slot].deadPublished,
+      terminalKnown || terminalAt(slot)
+    else { return }
+    slots[slot].deadPending = true
+    slots[slot].nextDead = -1
+    if deadTail == -1 {
+      deadHead = slot
+    } else {
+      slots[deadTail].nextDead = slot
+    }
+    deadTail = slot
+    pendingDeadJobCount += 1
+  }
+
+  /// Queue every terminal ancestor whose subtree population became zero. A
+  /// process detachment can only change the population of jobs on its own
+  /// ancestry. Terminal standing flows downward, so the first pass finds the
+  /// highest killed ancestor on that chain and the second queues exactly the
+  /// chain beneath it; this stays linear in live ancestry rather than applying
+  /// an ancestry scan per candidate. Terminal descendants outside that chain
+  /// were already vacant when the kill swept them or will be reached by a
+  /// detachment from their own subtree.
+  private mutating func queueDeadAncestors(of job: UInt64) {
+    guard let start = index(of: job), live(start) else { return }
+    var current = start
+    var depth = 0
+    var terminalDepth = -1
+    var steps = 0
+    while live(current), steps <= slots.count {
+      if slots[current].killed { terminalDepth = depth }
+      if current == rootSlot { break }
+      current = slots[current].parentSlot
+      guard current != -1 else { return }
+      depth += 1
+      steps += 1
+    }
+    guard terminalDepth != -1 else { return }
+    current = start
+    depth = 0
+    steps = 0
+    while live(current), depth <= terminalDepth, steps <= slots.count {
+      queueDeadIfVacant(current, terminalKnown: true)
+      if current == rootSlot { break }
+      current = slots[current].parentSlot
+      guard current != -1 else { return }
+      depth += 1
+      steps += 1
+    }
+  }
+
   private func ancestors(of id: UInt64, body: (Int) -> Bool) -> Bool {
     guard var current = index(of: id) else { return false }
     var steps = 0
@@ -297,6 +402,31 @@ public struct JobTable: ~Copyable {
   public func contains(_ id: UInt64) -> Bool {
     guard let i = index(of: id) else { return false }
     return live(i)
+  }
+
+  /// Whether the job is terminally condemned through its own kill bit or any
+  /// ancestor's. Terminal standing is inherited, irreversible and independent
+  /// of whether every member process has already reached its safe point.
+  public func isTerminal(_ job: UInt64) -> Bool {
+    guard let slot = index(of: job), live(slot) else { return false }
+    return terminalAt(slot)
+  }
+
+  /// Nearest killed job on this job's own ancestry, including the job itself.
+  /// The identity is exact kill-bit evidence for diagnostics; absence means
+  /// the job is still runnable as far as job-kill standing is concerned.
+  /// Freeze state is reported separately.
+  public func terminalAncestor(of job: UInt64) -> UInt64? {
+    guard var current = index(of: job), live(current) else { return nil }
+    var steps = 0
+    while live(current), steps <= slots.count {
+      if slots[current].killed { return slots[current].id }
+      if current == rootSlot { return nil }
+      current = slots[current].parentSlot
+      guard current != -1 else { return nil }
+      steps += 1
+    }
+    return nil
   }
 
   /// Validate a proposed stored policy against every ceiling currently
@@ -328,7 +458,9 @@ public struct JobTable: ~Copyable {
   @discardableResult
   public mutating func createJob(parent: UInt64, id: UInt64, policy: JobPolicy) -> Bool {
     guard id != 0, parent != 0, id != parent, contains(parent), index(of: id) == nil,
-      let parentIndex = index(of: parent), policyWithinAncestry(policy, parent: parent),
+      let parentIndex = index(of: parent)
+    else { return false }
+    guard !terminalAt(parentIndex), policyWithinAncestry(policy, parent: parent),
       let slot = takeFreeSlot()
     else { return false }
     slots[slot].id = id
@@ -350,7 +482,7 @@ public struct JobTable: ~Copyable {
     guard job != root, let slot = index(of: job), live(slot),
       slots[slot].firstChild == -1, slots[slot].processes == 0,
       slots[slot].memory == 0, slots[slot].handles == 0,
-      slots[slot].realtimeUsedPpb == 0
+      slots[slot].realtimeUsedPpb == 0, !slots[slot].deadPending
     else { return false }
     unlinkChild(slot)
     removeIndex(slot)
@@ -424,6 +556,82 @@ public struct JobTable: ~Copyable {
     return true
   }
 
+  /// Kill a job and every descendant as one terminal-standing transition.
+  /// Setting the job's own irreversible bit is sufficient for the whole
+  /// subtree because terminal standing is inherited; descendant bits are needed
+  /// only for explicit kills of those descendants. When this transition newly
+  /// condemns the subtree, `condemnProcessesInJob` is invoked once for each
+  /// live job in it, in the same serialized mutation, so the caller can kick
+  /// or terminate exactly the processes it owns beneath each job. The closure
+  /// must not mutate this table; process detachment publishes dead jobs when
+  /// it later reaches the tree's normal accounting edge.
+  ///
+  /// Empty terminal jobs enter the death-publication FIFO in the same sweep.
+  /// Populated jobs enter it only when their final member process is removed.
+  /// A `.latent` or `.unchanged` kill performs no second condemnation sweep:
+  /// every process that could be affected was already condemned by the first
+  /// effective terminal transition, and terminal jobs admit no new processes.
+  @discardableResult
+  public mutating func kill(
+    _ job: UInt64, condemnProcessesInJob: (UInt64) -> Void
+  ) -> JobKillTransition {
+    guard let start = index(of: job), live(start) else { return .missing }
+    guard !slots[start].killed else { return .unchanged }
+    let alreadyTerminal = terminalAt(start)
+    slots[start].killed = true
+    guard !alreadyTerminal else { return .latent }
+
+    var current = start
+    while true {
+      condemnProcessesInJob(slots[current].id)
+      queueDeadIfVacant(current, terminalKnown: true)
+      if slots[current].firstChild != -1 {
+        current = slots[current].firstChild
+        continue
+      }
+      while current != start && slots[current].nextSibling == -1 {
+        current = slots[current].parentSlot
+      }
+      if current == start { break }
+      current = slots[current].nextSibling
+    }
+    return .changed
+  }
+
+  /// Kill a job when the caller tracks process membership by job rather than
+  /// needing the tree's per-job condemnation callback. The terminal transition
+  /// and death-publication queue are identical to the closure-taking form.
+  @discardableResult
+  public mutating func kill(_ job: UInt64) -> JobKillTransition {
+    kill(job, condemnProcessesInJob: { _ in })
+  }
+
+  /// Publish at most `maximum` exact-once job death transitions in FIFO order.
+  /// The transition is marked published before the closure runs, so even a
+  /// composition mistake in the closure cannot make the same fixed slot emit a
+  /// duplicate death edge. The closure must not mutate this table. A positive
+  /// `remaining` is worker-level evidence that another bounded pass is needed.
+  @discardableResult
+  public mutating func drainDeadJobPublications(
+    maximum: Int, publish: (UInt64) -> Void
+  ) -> JobDeathPublicationDrain {
+    var result = JobDeathPublicationDrain()
+    while result.published < maximum, deadHead != -1 {
+      let slot = deadHead
+      let id = slots[slot].id
+      deadHead = slots[slot].nextDead
+      if deadHead == -1 { deadTail = -1 }
+      slots[slot].nextDead = -1
+      slots[slot].deadPending = false
+      slots[slot].deadPublished = true
+      pendingDeadJobCount -= 1
+      publish(id)
+      result.published += 1
+    }
+    result.remaining = deadHead != -1
+    return result
+  }
+
   private func admissionChainAllows(
     _ job: UInt64, memoryDelta: UInt64, processDelta: UInt32
   ) -> Bool {
@@ -481,15 +689,27 @@ public struct JobTable: ~Copyable {
     return true
   }
 
-  /// Admit one process and its initial footprint. On failure no counter changes.
+  /// Admit one process and its initial footprint. On failure no counter
+  /// changes. A terminal job admits nothing: this is the hard edge that makes
+  /// a killed empty job unable ever to become populated again.
   public mutating func addProcess(to job: UInt64, initialFootprint: UInt64) -> Bool {
-    guard admissionChainAllows(job, memoryDelta: initialFootprint, processDelta: 1) else { return false }
+    guard !isTerminal(job), admissionChainAllows(job, memoryDelta: initialFootprint, processDelta: 1)
+    else { return false }
     return updateChain(job, memoryDelta: initialFootprint, processDelta: 1, remove: false)
   }
 
+  /// Remove one process and its final footprint after the process owner's
+  /// termination evidence has been committed. If this is the final process in
+  /// a terminal subtree, the affected jobs join the exact-once death FIFO in
+  /// nearest-first ancestry order; the job closest to the process necessarily
+  /// becomes vacant no later than any ancestor whose count includes it.
   public mutating func removeProcess(from job: UInt64, finalFootprint: UInt64) -> Bool {
     guard contains(job) else { return false }
-    return updateChain(job, memoryDelta: finalFootprint, processDelta: 1, remove: true)
+    guard updateChain(job, memoryDelta: finalFootprint, processDelta: 1, remove: true) else {
+      return false
+    }
+    queueDeadAncestors(of: job)
+    return true
   }
 
   public mutating func growFootprint(of job: UInt64, by delta: UInt64) -> Bool {
@@ -504,14 +724,14 @@ public struct JobTable: ~Copyable {
   }
 
   public func canCreateThread(in job: UInt64, existingThreadsInProcess: UInt32) -> Bool {
-    ancestors(of: job) { i in
+    !isTerminal(job) && ancestors(of: job) { i in
       guard let policy = slots[i].policy else { return false }
       return existingThreadsInProcess < policy.maximumThreadsPerProcess
     }
   }
 
   public func canInstallHandle(in job: UInt64, existingHandlesInProcess: UInt32) -> Bool {
-    ancestors(of: job) { i in
+    !isTerminal(job) && ancestors(of: job) { i in
       guard let policy = slots[i].policy else { return false }
       return existingHandlesInProcess < policy.maximumHandlesPerProcess
     }
@@ -565,7 +785,7 @@ public struct JobTable: ~Copyable {
   /// ancestor. Failure changes no counter.
   @discardableResult
   public mutating func reserveRealtime(in job: UInt64, request: UInt64) -> Bool {
-    guard request != 0, request <= 1_000_000_000, contains(job),
+    guard request != 0, request <= 1_000_000_000, contains(job), !isTerminal(job),
       realtimeChainAllows(job, request: request, remove: false)
     else { return false }
     _ = ancestors(of: job) { i in
@@ -723,14 +943,14 @@ public struct JobTable: ~Copyable {
 
   @discardableResult
   public mutating func freeze(_ job: UInt64) -> Bool {
-    guard let i = index(of: job), live(i) else { return false }
+    guard let i = index(of: job), live(i), !terminalAt(i) else { return false }
     slots[i].frozen = true
     return true
   }
 
   @discardableResult
   public mutating func thaw(_ job: UInt64) -> Bool {
-    guard let i = index(of: job), live(i) else { return false }
+    guard let i = index(of: job), live(i), !terminalAt(i) else { return false }
     slots[i].frozen = false
     return true
   }

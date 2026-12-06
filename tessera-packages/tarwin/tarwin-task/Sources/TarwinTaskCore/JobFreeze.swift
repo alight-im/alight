@@ -2,6 +2,10 @@ public enum JobThreadLocation: UInt8, Equatable, Sendable {
   case outsideKernel
   case insideKernel
   case stoppedAtUserReturn
+  /// The job's terminal standing condemned the thread at the same user-return
+  /// boundary. Unlike a freeze stop this location has no thaw release path;
+  /// only direct kill or process termination may consume it as a safe point.
+  case stoppedAtTerminalUserReturn
 }
 
 public struct JobFreezeSlot {
@@ -31,6 +35,9 @@ public enum UserReturnResult: Equatable, Sendable {
   case invalid
   case resumed
   case stoppedByFreeze
+  /// Terminal job standing won before the user-state restore. This is a
+  /// permanent stop, not a freeze stop that a later thaw may release.
+  case stoppedByTermination
   case stopNotificationFailed
 }
 
@@ -43,9 +50,10 @@ public enum JobThawResult: Equatable, Sendable {
   case pending(released: Int, unreleased: Int)
 }
 
-/// Per-thread realization of Job.freeze's stop-at-user-return rule. The
-/// scheduler must never select stoppedAtUserReturn; thaw releases exactly
-/// those threads whose whole job ancestry is no longer frozen.
+/// Per-thread realization of Job.freeze's stop-at-user-return rule and the
+/// terminal job gate. The scheduler must never select either stopped location;
+/// thaw releases exactly the freeze-stopped threads whose whole job ancestry
+/// is no longer frozen, and never releases a terminal stop.
 public struct JobFreezeController: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<JobFreezeSlot>
   private var freeHead = -1
@@ -336,6 +344,9 @@ public struct JobFreezeController: ~Copyable {
   public mutating func removeThread(_ thread: UInt64) -> Bool {
     guard let slot = index(of: thread) else { return false }
     if slots[slot].location == .stoppedAtUserReturn { unlinkStopped(slot) }
+    // Terminal stops are deliberately outside the thaw index: no later thaw
+    // may enumerate and release them. They still retire through this same
+    // exact thread-ownership removal.
     removeIndex(slot)
     retireSlot(slot)
     return true
@@ -389,13 +400,20 @@ public struct JobFreezeController: ~Copyable {
   }
 
   /// The architecture performs this immediately before restoring user state.
-  /// A frozen thread is left in the kernel-controlled stopped state; it does
-  /// not execute one more user instruction and cannot be selected for CPU.
+  /// Terminal job standing takes precedence because it is irreversible; a
+  /// frozen thread is otherwise left in the kernel-controlled stopped state.
+  /// In neither case does the thread execute one more user instruction or
+  /// remain selectable for CPU.
   @discardableResult
   public mutating func returnToUser(_ thread: UInt64, in table: borrowing JobTable) -> UserReturnResult {
     guard let i = index(of: thread), table.contains(slots[i].job),
-      slots[i].location != .stoppedAtUserReturn
+      slots[i].location != .stoppedAtUserReturn,
+      slots[i].location != .stoppedAtTerminalUserReturn
     else { return .invalid }
+    if table.isTerminal(slots[i].job) {
+      slots[i].location = .stoppedAtTerminalUserReturn
+      return .stoppedByTermination
+    }
     if table.isFrozen(slots[i].job) {
       slots[i].location = .stoppedAtUserReturn
       linkStopped(i)
@@ -414,8 +432,8 @@ public struct JobFreezeController: ~Copyable {
     _ thread: UInt64, in table: borrowing JobTable, installStop: (UInt64) -> Bool
   ) -> UserReturnResult {
     let result = returnToUser(thread, in: table)
-    guard result == .stoppedByFreeze else { return result }
-    return installStop(thread) ? .stoppedByFreeze : .stopNotificationFailed
+    guard result == .stoppedByFreeze || result == .stoppedByTermination else { return result }
+    return installStop(thread) ? result : .stopNotificationFailed
   }
 
   /// Retry scheduler-veto installation for a thread already committed to the
@@ -425,7 +443,10 @@ public struct JobFreezeController: ~Copyable {
   public mutating func notifyUserReturnStop(
     _ thread: UInt64, installStop: (UInt64) -> Bool
   ) -> Bool {
-    guard let i = index(of: thread), slots[i].location == .stoppedAtUserReturn else {
+    guard let i = index(of: thread),
+      slots[i].location == .stoppedAtUserReturn
+        || slots[i].location == .stoppedAtTerminalUserReturn
+    else {
       return false
     }
     return installStop(thread)

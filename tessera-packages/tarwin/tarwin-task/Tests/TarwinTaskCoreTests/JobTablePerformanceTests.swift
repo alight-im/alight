@@ -168,4 +168,41 @@ final class JobTablePerformanceTests: XCTestCase {
       }
     }
   }
+
+  /// Job kill and death publication are real subtree work, but exactly that
+  /// work: ten independent 128-job chains are condemned and drained without
+  /// scanning the spare table capacity or re-visiting already published slots.
+  func testJobKillAndDeathPublicationBenchmarkAtScale() {
+    withTable(1400) { table in
+      let policy = benchmarkPolicy()
+      XCTAssertTrue(table.createRoot(id: 1, policy: policy))
+      for branch in 0..<10 {
+        let base = UInt64(10 + branch * 128)
+        XCTAssertTrue(table.createJob(parent: 1, id: base, policy: policy))
+        for offset in 1..<UInt64(128) {
+          XCTAssertTrue(table.createJob(parent: base + offset - 1, id: base + offset, policy: policy))
+        }
+      }
+
+      var branch = 0
+      var condemned = 0
+      var published = 0
+      var failed = false
+      measureKernelOperations {
+        let base = UInt64(10 + branch * 128)
+        if table.kill(base, condemnProcessesInJob: { _ in condemned += 1 }) != .changed {
+          failed = true
+        }
+        while true {
+          let drain = table.drainDeadJobPublications(maximum: 32) { _ in published += 1 }
+          if !drain.remaining { break }
+        }
+        branch += 1
+      }
+      XCTAssertFalse(failed)
+      XCTAssertEqual(condemned, 1_280)
+      XCTAssertEqual(published, 1_280)
+      XCTAssertEqual(table.pendingDeadJobCount, 0)
+    }
+  }
 }

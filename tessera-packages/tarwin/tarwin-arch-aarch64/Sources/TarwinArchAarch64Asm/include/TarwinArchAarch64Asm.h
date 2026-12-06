@@ -314,6 +314,18 @@ uint64_t tarwin_aarch64_cpu_suspend(uint64_t powerState, uint64_t block);
 void tarwin_aarch64_suspend_resume_entry(uint64_t blockPhysical);
 uint64_t tarwin_aarch64_suspend_resume_entry_address(void);
 
+/* tarwin_aarch64_install_cfi is an assembly-only custom-ABI entry helper:
+ * the machine-wide pointer-authentication key block arrives in x16, not a C
+ * argument register.  It is exported for assembly probe boot images and is
+ * deliberately not given a misleading C prototype. */
+
+/* Exact VTCR_EL2 and VTTBR_EL2 access for stage-two translation control.
+ * Values are architecture-owned complete encodings; writes end in ISB. */
+uint64_t tarwin_aarch64_read_vtcr(void);
+void tarwin_aarch64_write_vtcr(uint64_t value);
+uint64_t tarwin_aarch64_read_vttbr(void);
+void tarwin_aarch64_write_vttbr(uint64_t value);
+
 /* Hypervisor guest entry and exit (Tarwin section 23). state is the
  * TARWIN_GUEST_SIZE block of TarwinArchAarch64Layout.h, read on entry and
  * written back on exit with the exact interrupted guest state; the syndrome

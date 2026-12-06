@@ -875,6 +875,125 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func jobKillCondemnsSubtreeTerminallyAndBlocksNewAdmission() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let grandchildCreated = table.createJob(parent: 2, id: 3, policy: policy())
+    let siblingCreated = table.createJob(parent: 1, id: 4, policy: policy())
+
+    var condemned: [UInt64] = []
+    let first = table.kill(2) { condemned.append($0) }
+    let firstSweep = condemned
+    let claimant = table.terminalAncestor(of: 3)
+    let repeated = table.kill(2) { condemned.append($0) }
+    let latent = table.kill(3) { condemned.append($0) }
+    let terminalChild = table.isTerminal(2)
+    let terminalGrandchild = table.isTerminal(3)
+    let terminalSibling = table.isTerminal(4)
+
+    let terminalJobCreated = table.createJob(parent: 2, id: 5, policy: policy())
+    let terminalProcessAdded = table.addProcess(to: 3, initialFootprint: 1)
+    let terminalThreadAllowed = table.canCreateThread(in: 3, existingThreadsInProcess: 0)
+    let terminalHandleAllowed = table.canInstallHandle(in: 3, existingHandlesInProcess: 0)
+    let terminalRealtimeReserved = table.reserveRealtime(in: 3, request: 1)
+    let liveJobCreated = table.createJob(parent: 4, id: 6, policy: policy())
+    let liveProcessAdded = table.addProcess(to: 4, initialFootprint: 1)
+    let liveThreadAllowed = table.canCreateThread(in: 4, existingThreadsInProcess: 0)
+    let liveHandleAllowed = table.canInstallHandle(in: 4, existingHandlesInProcess: 0)
+
+    #expect(rootCreated && childCreated && grandchildCreated && siblingCreated)
+    #expect(first == .changed && firstSweep == [2, 3] && repeated == .unchanged && latent == .latent)
+    #expect(condemned == [2, 3] && terminalChild && terminalGrandchild && !terminalSibling && claimant == 2)
+    #expect(!terminalJobCreated && !terminalProcessAdded && !terminalThreadAllowed && !terminalHandleAllowed && !terminalRealtimeReserved)
+    #expect(liveJobCreated && liveProcessAdded && liveThreadAllowed && liveHandleAllowed)
+  }
+}
+
+@Test func terminalJobDeathFollowsFinalProcessInNearestFirstOrder() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let grandchildCreated = table.createJob(parent: 2, id: 3, policy: policy())
+    let emptyChildCreated = table.createJob(parent: 2, id: 4, policy: policy())
+    let processAdded = table.addProcess(to: 3, initialFootprint: 0)
+    let killed = table.kill(2)
+    let pendingAfterKill = table.pendingDeadJobCount
+
+    var initiallyDead: [UInt64] = []
+    let initialDrain = table.drainDeadJobPublications(maximum: 8) { initiallyDead.append($0) }
+    let processRemoved = table.removeProcess(from: 3, finalFootprint: 0)
+    let pendingAfterRemoval = table.pendingDeadJobCount
+    var dead: [UInt64] = []
+    let drain = table.drainDeadJobPublications(maximum: 1) { dead.append($0) }
+    let rest = table.drainDeadJobPublications(maximum: 8) { dead.append($0) }
+    let pendingAfterDrain = table.pendingDeadJobCount
+    var repeated: [UInt64] = []
+    let repeatedDrain = table.drainDeadJobPublications(maximum: 8) { repeated.append($0) }
+
+    #expect(rootCreated && childCreated && grandchildCreated && emptyChildCreated && processAdded)
+    #expect(killed == .changed && pendingAfterKill == 1)
+    #expect(initialDrain.published == 1 && !initialDrain.remaining && initiallyDead == [4])
+    #expect(processRemoved && pendingAfterRemoval == 2)
+    #expect(drain.published == 1 && drain.remaining && rest.published == 1 && !rest.remaining)
+    #expect(dead == [3, 2] && pendingAfterDrain == 0 && repeatedDrain.published == 0 && repeated.isEmpty)
+  }
+}
+
+@Test func unpublishedDeadJobCannotBeRemovedOrRecycled() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let killed = table.kill(2)
+    let pendingAfterKill = table.pendingDeadJobCount
+    let closed = table.closeHandle(to: 2)
+    let removalBeforePublication = table.removeJob(2)
+
+    var published: [UInt64] = []
+    let drain = table.drainDeadJobPublications(maximum: 1) { published.append($0) }
+    let removalAfterPublication = table.removeJob(2)
+    let oldJobContained = table.contains(2)
+    let replacementCreated = table.createJob(parent: 1, id: 3, policy: policy())
+    let replacementContained = table.contains(3)
+
+    #expect(rootCreated && childCreated && killed == .changed && pendingAfterKill == 1)
+    #expect(closed == .closedWithoutKill && !removalBeforePublication)
+    #expect(drain.published == 1 && published == [2])
+    #expect(removalAfterPublication && !oldJobContained && replacementCreated && replacementContained)
+  }
+}
+
+@Test func terminalJobGateStopsUserReturnPermanently() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    var freezeStorage = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 2)
+    freezeStorage.withUnsafeMutableBufferPointer { buffer in
+      var controller = JobFreezeController(storage: buffer)
+      let added = controller.addThread(10, to: 2, in: table)
+      let entered = controller.enterKernel(10, in: table)
+      let killed = table.kill(2)
+
+      var installed = false
+      let returned = controller.returnToUser(10, in: table) { thread in
+        installed = thread == 10
+        return true
+      }
+      let stoppedLocation = controller.location(of: 10)
+      let thaw = controller.thaw(2, in: &table, releaseStop: { _ in true })
+      let locationAfterThaw = controller.location(of: 10)
+      let notification = controller.notifyUserReturnStop(10, installStop: { _ in true })
+
+      #expect(rootCreated && childCreated && added && entered && killed == .changed)
+      #expect(returned == .stoppedByTermination && installed && stoppedLocation == .stoppedAtTerminalUserReturn)
+      // Terminal stops are not in the thaw release index. Even a retry of the
+      // job's thaw control cannot turn this permanent safe point back into a
+      // runnable thread.
+      #expect(thaw == nil && locationAfterThaw == .stoppedAtTerminalUserReturn && notification)
+    }
+  }
+}
+
 @Test func emptyLeafJobRemovalUnlinksIndexesAndReusesSlots() throws {
   try withJobTable { table in
     let rootCreated = table.createRoot(id: 1, policy: policy())

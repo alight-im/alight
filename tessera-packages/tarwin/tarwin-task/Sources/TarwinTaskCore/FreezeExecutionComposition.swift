@@ -20,6 +20,9 @@ public enum FreezeExecutionAdmissionOutcome: Equatable, Sendable {
 public enum FreezeUserReturnOutcome: Equatable, Sendable {
   case resumed
   case stoppedByFreeze
+  /// Terminal job standing, rather than freeze policy, committed the thread
+  /// at the user-return boundary. Thaw can never release this stop.
+  case stoppedByTermination
   case stopNotificationFailed
   case stopCompleted(processEmpty: Bool, termination: ProcessTerminationEffects?)
   case invalidToken
@@ -98,9 +101,13 @@ extension ProcessExecutionLifecycle {
     requestThreadStop(
       token, resources: resources,
       alreadyAtSafePoint: { candidate in
-        guard freeze.location(of: candidate.id) == .stoppedAtUserReturn else { return false }
-        // An ended thread must never be released by a later thaw. Ownership
-        // is erased in the same edge; drain removal remains idempotent.
+        let location = freeze.location(of: candidate.id)
+        guard location == .stoppedAtUserReturn || location == .stoppedAtTerminalUserReturn else {
+          return false
+        }
+        // An ended thread must never be released by a later thaw or dispatched
+        // again after terminal standing. Ownership is erased in the same edge;
+        // drain removal remains idempotent.
         _ = freeze.removeThread(candidate.id)
         return true
       })
@@ -141,6 +148,8 @@ extension ProcessExecutionLifecycle {
         return .resumed
       case .stoppedByFreeze:
         return .stoppedByFreeze
+      case .stoppedByTermination:
+        return .stoppedByTermination
       case .stopNotificationFailed:
         return .stopNotificationFailed
       case .invalid:
@@ -169,9 +178,13 @@ extension ProcessExecutionLifecycle {
     terminate(
       cause, authorizedWithManage: authorizedWithManage, resources: resources,
       alreadyAtSafePoint: { token in
-        guard freeze.location(of: token.id) == .stoppedAtUserReturn else { return false }
-        // Removal is part of the same serialized end edge: a later thaw must
-        // never release a thread that process termination has already ended.
+        let location = freeze.location(of: token.id)
+        guard location == .stoppedAtUserReturn || location == .stoppedAtTerminalUserReturn else {
+          return false
+        }
+        // Removal is part of the same serialized end edge: a later thaw or
+        // terminal gate must never release a thread that process termination
+        // has already ended.
         _ = freeze.removeThread(token.id)
         return true
       })

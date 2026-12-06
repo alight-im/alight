@@ -2420,6 +2420,41 @@ tarwin_aarch64_write_hcr:
     isb
     ret
 
+/* Stage-two translation control and root/VMID selection.  Swift constructs
+ * exact complete values and validates the descriptor geometry before any
+ * write; the register operations themselves never synthesize or merge bits.
+ * Writes carry ISB so a following guest regime transition observes them.
+ */
+.balign 16
+.globl tarwin_aarch64_read_vtcr
+tarwin_aarch64_read_vtcr:
+    bti c
+    mrs x0, vtcr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_vtcr
+tarwin_aarch64_write_vtcr:
+    bti c
+    msr vtcr_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_vttbr
+tarwin_aarch64_read_vttbr:
+    bti c
+    mrs x0, vttbr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_vttbr
+tarwin_aarch64_write_vttbr:
+    bti c
+    msr vttbr_el2, x0
+    isb
+    ret
+
 .balign 16
 .globl tarwin_aarch64_read_cptr
 tarwin_aarch64_read_cptr:

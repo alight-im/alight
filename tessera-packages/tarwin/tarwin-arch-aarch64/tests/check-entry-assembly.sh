@@ -70,6 +70,10 @@ for symbol in \
   tarwin_aarch64_rndr_checked \
   tarwin_aarch64_rndrrs_checked \
   tarwin_aarch64_smccc_call \
+  tarwin_aarch64_read_vtcr \
+  tarwin_aarch64_write_vtcr \
+  tarwin_aarch64_read_vttbr \
+  tarwin_aarch64_write_vttbr \
   tarwin_aarch64_guest_run \
   tarwin_aarch64_guest_vectors \
   tarwin_aarch64_cache_clean_poc \
@@ -463,7 +467,7 @@ for symbol in \
   tarwin_aarch64_cache_flush_poc_range \
   tarwin_aarch64_cache_invalidate_poc_range; do
   body=$(llvm-objdump -d "$out/Entry.o" | sed -n "/<$symbol>:/,/^$/p")
-  printf '%s\n' "$body" | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]bti c'
+  printf '%s\n' "$body" | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]bti[[:space:]]+c'
   printf '%s\n' "$body" | grep -q '<tarwin_aarch64_cache_range_common>'
 done
 cacherange=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_cache_range_common>:/,/^$/p')
@@ -548,12 +552,14 @@ printf '%s
 # may map kernel text guarded: forward-edge integrity must not depend on how
 # a call site is constructed.  Data symbols, the vector table itself and the
 # exact access/fixup boundary labels are exported for layout or exception
-# evidence but are not callable entries, so they are the only exclusions.
+# evidence but are not callable entries, so they are excluded. install_cfi
+# is a custom-x16-ABI helper reached by direct assembly branches, never an
+# indirect C-callable boundary.
 missing_bti="$out/missing-bti"
 : >"$missing_bti"
 for symbol in $(grep '^.globl' "$root/Sources/TarwinArchAarch64Asm/Entry.S" \
   | awk '{print $2}' \
-  | grep -vE '^tarwin_aarch64_(boot_stack_(bottom|top)|pac_key_storage|vectors|guest_vectors)$' \
+  | grep -vE '^tarwin_aarch64_(boot_stack_(bottom|top)|pac_key_storage|vectors|guest_vectors|install_cfi)$' \
   | grep -vE '^tarwin_aarch64_.*_(access|fixup)$'); do
   first=$(llvm-objdump -d "$out/Entry.o" \
     | sed -n "/<$symbol>:/,/^\$/p" \

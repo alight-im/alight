@@ -53,6 +53,24 @@ enum TarwinArchRv64InterruptsTimePower {
         The hard-lockup detector uses a machine-discovered overflow-capable performance counter. Counter choice, width, exact period arithmetic, ownership claiming, re-arming and refusal after disarm are validated on the host. The live probe goes further: a spike machine with Sscofpmf programs the counter through SBI PMU evidence, starts it, receives the local counter-overflow interrupt in the supervisor, re-arms and disarms it. That probe is evidence of interrupt delivery, not merely evidence that arithmetic produced a plausible count.
         """#)
 
+        DocText("Probe instruction meter").docHeading(1).tocID("probe-instruction-meter")
+
+        DocText(#"""
+        Native-probe enforcement has a different performance-counter owner from the lockup heartbeat. Each hart reserves one programmable hpmcounter for the retired-instruction meter, configures it for SBI hardware event 2 and counts supervisor mode while user, virtual and machine modes are inhibited. The fixed instret CSR is not a substitute: it counts instructions without the required privilege filter and cannot be claimed as a configurable profiling counter. A composition with no exact programmable meter must not attach probes, because two frozen zero readings would make the signed worst-case bound vacuous.
+        """#)
+
+        DocText(#"""
+        SBI's mode-inhibit bits are only hints unless the platform firmware contract makes them exact, so configuration carries that contract as explicit evidence together with mcounteren admission for the counter read. Discovery scans the complete sparse logical-counter namespace, rejects reserved counter-info bits and duplicate hardware CSR aliases, prefers the highest unreserved hpmcounter and configures every candidate through a one-bit logical mask. Firmware that answers with another counter is malformed evidence; the wrongly configured counter is stopped with reset and no fallback meter is invented.
+        """#)
+
+        DocText(#"""
+        The meter free-runs without using a counter-overflow interrupt. Because hpmcounters may be narrower than 64 bits, the per-hart object widens sequential readings by the architectural forward distance at the discovered width. An exact multiple of the counter modulus is inherently indistinguishable from zero, so the enforcement contract keeps a hit's two ordered same-hart readings far inside half the width rather than pretending finite counter readings can exclude that alias. A read that loses counter-access evidence returns no measurement and leaves both checkpoints unchanged; it never advances a hit as zero cost. The hot path performs one direct hpmcounter read, with ownership enforced by boot-time reservation rather than a firmware transaction around every probe hit.
+        """#)
+
+        DocText(#"""
+        Logical SBI numbering is windowed rather than a counter number in disguise: logical counter 70 is bit 6 of a start or stop mask at base 64. The architecture object carries that translation through configuration, arming and reset so sparse firmware namespaces cannot silently address the wrong counter. Host scale tests cover narrow-width wrapping and dense discovery; the live instruction-meter probe runs the production implementation under machine-mode firmware on QEMU, reads hpmcounter31 through the dynamic-CSR primitive and compares a long user-mode workload with an empty user trip. Pass means supervisor work advances the meter while user retirement is inhibited by the hart's real event filtering, not by software arithmetic.
+        """#)
+
         DocText("Entropy").docHeading(1).tocID("entropy")
 
         DocText(#"""
