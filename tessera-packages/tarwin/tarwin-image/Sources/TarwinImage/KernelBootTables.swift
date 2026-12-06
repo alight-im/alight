@@ -164,8 +164,12 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
     if let pooled = allocateTable() { return pooled }
     let page = encoding.format.pageBytes
     guard let address = frame(), address != 0, address & (page - 1) == 0,
-      // Never a page of the pool: its tables are live.
-      address >= physical + UInt64(pageCount) << encoding.format.pageShift || address + page <= physical,
+      address <= UInt64.max - page,
+      // Never a page of the pool: its tables are live. Form both ends of the
+      // comparison without overflow before deciding whether the frame either
+      // starts after the pool or ends before it.
+      address >= physical + UInt64(pageCount) << encoding.format.pageShift
+        || address + page <= physical,
       let slots = words(address)
     else { return nil }
     for index in 0..<encoding.format.entriesPerTable { slots[index] = 0 }

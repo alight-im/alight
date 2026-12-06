@@ -30,6 +30,20 @@ enum TarwinDeviceHotplugGuide {
         Hot-plugged bridge hierarchies are numbered depth first inside firmware's reserved bus range. Child bridge windows are recursively sized from the exact demand below them and written back with megabyte granularity. Unplaceable BARs and unconfigurable bridges are exact evidence; the rest of the hierarchy is served rather than the whole card being rejected by one unrelated failure.
         """#)
 
+        DocText("Port ownership").docHeading(1).tocID("port-ownership")
+
+        DocText(#"""
+        `PciHotPlugPortOwner` is the serialized composition object for one hot-plug port. It treats slot control, resource assignment and inventory construction as one evidence path rather than as three optional pieces a platform may wire inconsistently. On arrival it assigns the hierarchy's BARs and bridge windows before constructing the complete machine inventory in the same service call. On removal it constructs that inventory without touching the departed card. A removal request remains a DeviceKit driver-stop handshake: slot power is released only after the driver stop path calls back.
+        """#)
+
+        DocText(#"""
+        The mediated endpoint contract is intentionally exact. `PciHotPlugAccess` supplies dword enumeration access, a real 16-bit configuration write for Slot Control and RW1C Slot Status, and the nanosecond clock. `PciHotPlugConfigAccess` maps the slot controller's bridge and function-zero targets onto that endpoint. A read-modify-write dword emulation of a half-word write is not conforming because it can clear or rewrite the neighboring half of a write-sensitive register.
+        """#)
+
+        DocText(#"""
+        The owner returns a typed outcome for every event: no event, removal requested, slot failure, a publication containing the exact assignment and complete inventory, or the exact assignment/enumeration refusal. It does not stage the registry itself. That separation preserves the kernel's admission-freeze and restart-aware commit boundary while removing the platform's freedom to enumerate before resources exist or to publish only the hot-plugged subtree.
+        """#)
+
         DocText("Kernel reconciliation").docHeading(1).tocID("kernel-reconciliation")
 
         DocText(#"""
